@@ -310,6 +310,15 @@ foreach(_entry IN ITEMS Init:init OpenDoor:open_door Blast:blast Face:face Limit
   bicameral_add_shader(bench/soft_pressure.hlsl PROFILE cs_6_8 ENTRY Sp${_function} NAME soft_pressure_${_name})
 endforeach()
 
+# 反応の新しい行の段の捨てる試作(T-1449 = C-4。design-cells §4。呼ぶ順は tests/gpu_cell_rows_bench.cpp)
+foreach(_entry IN ITEMS Init:init Heat:heat HeatReact:heat_react React:react)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  bicameral_add_shader(bench/cell_rows.hlsl PROFILE cs_6_8 ENTRY Cr${_function} NAME cell_rows_${_name})
+endforeach()
+bicameral_add_shader(bench/cell_rows.hlsl PROFILE cs_6_8 ENTRY CrHeatReact NAME cell_rows_heat_copy DEFINES CR_COPY_ONLY=1)
+
 # 気体の流れの 1 小刻みの Compute の段(T-0185 G3 の第 1 段。呼ぶ順は engine/src/sim/gpu_gas.cpp)
 foreach(_entry IN ITEMS GasDerive GasFaceForce GasApplyForce GasFaceFlow GasOutflow GasFaceMoved GasMovedSum GasFaceFinal GasTransfer
                       GasViscosity GasViscosityApply)

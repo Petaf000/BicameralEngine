@@ -1473,3 +1473,12 @@ if(NOT BICAMERAL_BUILD_STOPPED_TESTS)
     surface_detail_test gpu_surface_detail_test
     PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()
+
+# 反応の表の新しい行の形・溢れの箱・網羅の検査と、今のパッケージを写した検査の報告(T-1449 = C-4。捨てる試作。GPU を使わない)
+add_executable(cell_rows_test cell_rows_test.cpp)
+target_link_libraries(cell_rows_test PRIVATE bicameral_test_reaction_table bicameral_reaction_script bicameral_fixed bicameral_core)
+add_test(NAME cell_rows COMMAND cell_rows_test)
+
+# 反応の新しい行の段の ns/セル(④ に入れる / 分ける・反応しないセル / 燃えるセル)と CPU との一致(T-1449 = C-4。捨てる試作)。
+# 合否の無い計測が主なので ctest には登録しない。走らせ方: job.py run -Preset release -Exe gpu_cell_rows_bench [-- --pages 32 32 16]
+bicameral_add_gpu_test(gpu_cell_rows_bench)
