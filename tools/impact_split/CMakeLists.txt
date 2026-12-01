@@ -7,3 +7,11 @@ add_executable(impact_split
   impact_split.cpp
   image_out.cpp
 )
+
+# impact_anim: 同じ分け直しで、欠片が離れていく動きを PNG の連番に書く(GIF にするのは外で。動きは簡単化。本番は O-5)
+add_executable(impact_anim
+  anim.cpp
+  voxel_object.cpp
+  impact_split.cpp
+  image_out.cpp
+)
