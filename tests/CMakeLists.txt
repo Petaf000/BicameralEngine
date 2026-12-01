@@ -28,6 +28,11 @@ add_executable(weight_check_test weight_check_test.cpp)
 target_link_libraries(weight_check_test PRIVATE bicameral_frame bicameral_sim)
 target_precompile_headers(weight_check_test PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/pch.h)  # probe_sim.h が D3D12 の型を使う
 add_test(NAME weight_check COMMAND weight_check_test)
+# 世界の口(sim/world_port・sim/probe_world。R-1・T-1405・ADR-0547): 仮の世界の要約・出来事・読み戻しが口の型へ欠けずに写る(GPU を使わない)
+add_executable(world_port_test world_port_test.cpp)
+target_link_libraries(world_port_test PRIVATE bicameral_sim)
+target_precompile_headers(world_port_test PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/pch.h)  # probe_sim.h が D3D12 の型を使う
+add_test(NAME world_port COMMAND world_port_test)
 
 add_executable(time_control_test time_control_test.cpp)
 target_link_libraries(time_control_test PRIVATE bicameral_editor)
@@ -1398,3 +1403,43 @@ foreach(_name IN ITEMS
     gpu_field_region_test)
   target_link_libraries(${_name} PRIVATE bicameral_test_reaction_table)
 endforeach()
+
+# --- 止めた試験(T-1404・D-726・25 §5.3。ADR-0547)--------------------------------------------------------------
+# 25 の見直しで止めた仕組み(放射の対・世界の中の光の距離ごとの段・相の層・物の殻の流れ・刻みの長さの研究)だけを見る試験。
+# 登録とソースは残し(消すのは仮の世界を退かせる時〔R-13b〕と止める物を消すチケット)、ctest では走らせない(Not Run / Disabled)。
+# 名前は inventory §6 の 48 本 + 数え漏れの刻みの長さの組 4 本 = 52 本(一覧と理由は docs/tickets/T-1404)。新しい試験はここに足さない
+set(BICAMERAL_STOPPED_TESTS
+  # 放射の対・仮の世界の熱の放射(I3。D-570 で置き換え済み・D-707 で正確な熱の放射は持たない)
+  radiation_reference radiation_lines radiation_scene radiation_scene_spread probe_radiation gpu_probe_physics_radiation gpu_radiation_cost
+  # 世界の中の光の距離ごとの段・空との交換(I2。D-717 で光は 1 つの帯の 1 / r² に改める = 今の段の形は使わない)
+  cascade_light cascade_face cascade_light_swing cascade_tree_grid gpu_cascade_light gpu_cascade_light_warp gpu_cascade_light_wide
+  gpu_cascade_tree_grid gpu_cascade_tree_grid_warp sky_port
+  # 相の層(M。凝縮相の熱の厚み = D-703 の例・D-665 取り下げ)
+  phase_layer phase_layer_tree phase_layer_face phase_layer_explicit_lag phase_layer_implicit phase_layer_world
+  gpu_phase_layer gpu_phase_layer_warp probe_phase probe_phase_porous_stone probe_phase_checks
+  # 物の殻の流れ・草を物として起こす研究(L2。D-667 取り下げ)
+  object_shell gpu_object_shell_flow gpu_object_shell_flow_warp gpu_object_shell_flow_large grass_wake
+  # 刻みの長さ・寝て時間を飛ばす研究(N。D-709「眠った所はまとめた決まりで一気に」)
+  time_step_lab time_step_tree
+  time_step_span_dump time_step_event_merge time_step_choose_dump time_step_choose_dump_none time_step_choose_dump_coupling_night
+  time_step_choose_dump_coupling_fire_2 time_step_choose_dump_coupling_fire_4 time_step_choose_dump_coupling_night_4
+  gpu_time_step_span gpu_time_step_event gpu_time_step_event_cost gpu_time_step_choose gpu_time_step_choose_none
+  gpu_time_step_choose_coupling_night gpu_time_step_choose_coupling_fire_2 gpu_time_step_choose_coupling_fire_4
+  gpu_time_step_choose_coupling_night_4)
+set_tests_properties(${BICAMERAL_STOPPED_TESTS} PROPERTIES DISABLED TRUE)
+
+# 止めた試験だけが使う実行ファイルは既定のビルド(ALL)から外す(GPU の試験は 1 つ PCH 約 212 MB・ビルドの重さ T-1376)。
+# 明示すれば作れる(job.py build の目標・または -DBICAMERAL_BUILD_STOPPED_TESTS=ON で今まで通り全部)。
+# gpu_probe_physics_test は放射以外の組が生きているので外さない
+option(BICAMERAL_BUILD_STOPPED_TESTS "止めた試験(T-1404)の実行ファイルも既定のビルドで作る" OFF)
+if(NOT BICAMERAL_BUILD_STOPPED_TESTS)
+  set_target_properties(
+    radiation_reference_test radiation_lines_test radiation_scene_measure probe_radiation_test gpu_radiation_cost_test
+    cascade_light_test cascade_face_test cascade_light_swing_test cascade_tree_grid_test gpu_cascade_light_test
+    gpu_cascade_tree_grid_test sky_port_test
+    phase_layer_test phase_layer_tree_test phase_layer_face_test phase_layer_explicit_lag_test phase_layer_implicit_test
+    phase_layer_world_test gpu_phase_layer_test probe_phase_test
+    object_shell_test gpu_object_shell_flow_test grass_wake_test
+    time_step_lab_test time_step_tree_test gpu_time_step_span_test gpu_time_step_choose_test
+    PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
