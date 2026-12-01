@@ -26,12 +26,17 @@
 #include "render/debug_camera.h"
 #include "sim/lab_box.h"
 #include "sim/probe_sim.h"
+#include "sim/world_command.h"
 #include "sim/world_port.h"
 
 namespace bicameral::editor {
 
     class BrushPanel {
     public:
+        // 世界の見る体積(筆のセル = 見る体積のセル。置く・つつくコマンドはセルの中心と大きさを世界の mm に直して書く。R-4a・T-1440)。
+        // フレームのループがエディタを作った時に呼ぶ
+        void SetWorldVolume(const sim::WorldViewVolume& volume) { m_volume = volume; }
+
         // 世界が今使っている反応表(版が変わった時だけ材料の一覧を作り直す)。Build の前に呼ぶ
         void UseTable(std::shared_ptr<const sim::BakedReactionTable> table, uint64_t version);
 
@@ -47,9 +52,9 @@ namespace bicameral::editor {
 
         // 1 フレームの左ボタンの入力(押した・押したまま通った・離した断面のセル)を、今の筆の置くコマンドの列にする
         // (targetTick は 0。フレームのループが付ける)。waitingCommands = GPU のキューとフレームのループで待っているコマンドの数
-        [[nodiscard]] std::vector<sim::ProbeCommand> Paint(std::span<const render::CellCoordinate> pressed,
-                                                           std::span<const render::CellCoordinate> dragged,
-                                                           bool released, size_t waitingCommands, uint32_t& sequence);
+        [[nodiscard]] std::vector<sim::Command> Paint(std::span<const render::CellCoordinate> pressed,
+                                                      std::span<const render::CellCoordinate> dragged, bool released,
+                                                      size_t waitingCommands, uint32_t& sequence);
 
         // cell を中心にした今の筆の形(カーソルの下に形を描く。T-0279・editor/brush_preview。材料は入らない)
         [[nodiscard]] sim::ProbePlaceShape PreviewShape(const render::CellCoordinate& cell) const {
@@ -70,8 +75,8 @@ namespace bicameral::editor {
         // 元に戻した運び(やり直しで、取り出したコマンドを元の刻みのまま戻す。T-0497・D-491 ②)
         struct UndoneStroke {
             BrushStrokeSequences sequences;
-            std::vector<sim::ProbeCommand> sent;     // GPU へ足していた分(刻みが決まっている)
-            std::vector<sim::ProbeCommand> waiting;  // まだ足していなかった分(戻すと次の刻みに当たる)
+            std::vector<sim::Command> sent;     // GPU へ足していた分(刻みが決まっている)
+            std::vector<sim::Command> waiting;  // まだ足していなかった分(戻すと次の刻みに当たる)
         };
 
         // 最後の運びを元に戻した。firstTick = その運びが最初に当たった刻み・rewindTick = 戻した保存点の刻み
@@ -95,8 +100,8 @@ namespace bicameral::editor {
         void ForgetStrokesFrom(uint32_t sequence);
 
         // 決まった形と材料の鍵で 1 回の運びを作る(--auto-play。材料が無ければ空)
-        [[nodiscard]] std::vector<sim::ProbeCommand> StrokeOnce(const sim::ProbePlaceShape& shape,
-                                                                std::string_view material, uint32_t& sequence);
+        [[nodiscard]] std::vector<sim::Command> StrokeOnce(const sim::ProbePlaceShape& shape, std::string_view material,
+                                                           uint32_t& sequence);
 
         // 世界が刻み tick の境界へ戻った(巻き戻しも元に戻すも)。その刻みから先に置いた記録を消す(流し直すともう一度届く)
         void NoteRewound(uint64_t tick);
@@ -110,9 +115,8 @@ namespace bicameral::editor {
         void StartAuto() { m_autoRunning = true; }
 
         // フレーム frame に投げる自動のコマンド(sequence は通しで増やす)。surface = 今の物の印(sim/probe_surface。無ければ空)
-        [[nodiscard]] std::vector<sim::ProbeCommand> TakeAutoCommands(uint64_t frame, size_t waitingCommands,
-                                                                      std::span<const uint32_t> surface,
-                                                                      uint32_t& sequence);
+        [[nodiscard]] std::vector<sim::Command> TakeAutoCommands(uint64_t frame, size_t waitingCommands,
+                                                                 std::span<const uint32_t> surface, uint32_t& sequence);
 
         // 当てられるはずの置くコマンドが全部 GPU で当たった(当たらない値のコマンドは当たっていない)
         [[nodiscard]] bool AutoPassed() const;
@@ -127,21 +131,26 @@ namespace bicameral::editor {
 
         [[nodiscard]] const sim::LabMaterial* FindMaterial(std::string_view key) const;  // 鍵で
         [[nodiscard]] sim::ProbePlaceShape MakeShape(const BrushCell& center) const;
+        // 見る体積のセルの形と 1 セルあたりの材料 → 世界の長さの置くコマンド(targetTick は 0)
+        [[nodiscard]] sim::Command PlaceCommand(uint32_t sequence, const sim::ProbePlaceShape& shape,
+                                                std::span<const sim::SpeciesAmount> contents) const;
+        [[nodiscard]] sim::Command PokeCommand(uint32_t sequence, uint32_t x, uint32_t y, uint32_t z) const;
         [[nodiscard]] BrushExtents Extents() const;
         [[nodiscard]] uint32_t TemperatureMilliKelvin() const;
         void BuildShape();
         void BuildMaterial();
-        void RunAutoStrokes(uint64_t frame, uint32_t& sequence, std::vector<sim::ProbeCommand>& commands);
+        void RunAutoStrokes(uint64_t frame, uint32_t& sequence, std::vector<sim::Command>& commands);
         void RunAutoPaint(uint64_t frame, size_t waitingCommands, uint32_t& sequence,
-                          std::vector<sim::ProbeCommand>& commands);
+                          std::vector<sim::Command>& commands);
         void RunAutoUndo(uint64_t frame);
         void RunAutoSurface(uint64_t frame, size_t waitingCommands, std::span<const uint32_t> surface,
-                            uint32_t& sequence, std::vector<sim::ProbeCommand>& commands);
+                            uint32_t& sequence, std::vector<sim::Command>& commands);
         void BuildUndo();
         void BeginStroke();
 
         std::shared_ptr<const sim::BakedReactionTable> m_table;
         uint64_t m_tableVersion = 0;
+        sim::WorldViewVolume m_volume;              // SetWorldVolume
         std::vector<sim::LabMaterial> m_materials;  // ひな形
 
         // --- 操作の状態(View。世界に入らない)---

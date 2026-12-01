@@ -159,6 +159,36 @@ namespace bicameral::editor {
         return shape;
     }
 
+    sim::Command BrushPanel::PlaceCommand(uint32_t sequence, const sim::ProbePlaceShape& shape,
+                                          std::span<const sim::SpeciesAmount> contents) const {
+        const uint32_t cell = m_volume.cellSizeMm;
+        sim::WorldPlace place{.center = m_volume.CellCenter(shape.x, shape.y, shape.z),
+                              .size1Mm = shape.radius * cell,
+                              .size2Mm = shape.size2 * cell,
+                              .replace = shape.replace,
+                              .temperatureMilliKelvin = shape.temperatureMilliKelvin};
+        if (shape.kind == sim::PROBE_PLACE_SHAPE_CYLINDER) {
+            place.kind = sim::WorldPlaceKind::Cylinder;
+            place.axis = shape.size3;
+        } else {
+            place.kind = shape.kind == sim::PROBE_PLACE_SHAPE_BOX ? sim::WorldPlaceKind::Box
+                                                                  : static_cast<sim::WorldPlaceKind>(shape.kind);
+            place.size3Mm = shape.size3 * cell;
+        }
+
+        std::vector<sim::WorldPlaceAmount> amounts;
+        amounts.reserve(contents.size());
+        for (const sim::SpeciesAmount& amount : contents)
+            amounts.push_back({.species = amount.species,
+                               .micromolesPerCubicMeter = sim::DensityFromCellAmount(amount.amount, cell)});
+
+        return sim::MakeWorldPlaceCommand(0, sequence, place, amounts);
+    }
+
+    sim::Command BrushPanel::PokeCommand(uint32_t sequence, uint32_t x, uint32_t y, uint32_t z) const {
+        return sim::MakeWorldPokeCommand(0, sequence, m_volume.CellCenter(x, y, z));
+    }
+
     // 形を囲む箱の半幅(common/probe_place.hlsli の ProbeDecodePlace と同じ。ドラッグの間隔に使う)
     BrushExtents BrushPanel::Extents() const {
         const auto radius = static_cast<uint32_t>(m_radiusCells);
@@ -174,10 +204,10 @@ namespace bicameral::editor {
 
     // --- コマンド ---
 
-    std::vector<sim::ProbeCommand> BrushPanel::Paint(std::span<const render::CellCoordinate> pressed,
-                                                     std::span<const render::CellCoordinate> dragged, bool released,
-                                                     size_t waitingCommands, uint32_t& sequence) {
-        std::vector<sim::ProbeCommand> commands;
+    std::vector<sim::Command> BrushPanel::Paint(std::span<const render::CellCoordinate> pressed,
+                                                std::span<const render::CellCoordinate> dragged, bool released,
+                                                size_t waitingCommands, uint32_t& sequence) {
+        std::vector<sim::Command> commands;
         if (m_table == nullptr)
             return commands;
 
@@ -199,7 +229,7 @@ namespace bicameral::editor {
             if (!m_strokes.empty())
                 m_strokes.back().push_back(sequence);
 
-            commands.push_back(sim::MakePlaceCommand(0, sequence++, MakeShape(dab), contents));
+            commands.push_back(PlaceCommand(sequence++, MakeShape(dab), contents));
         }
 
         m_paintedCount += static_cast<uint32_t>(commands.size());
@@ -291,8 +321,8 @@ namespace bicameral::editor {
         std::erase_if(m_redo, [&](const UndoneStroke& undone) { return madeAfter(undone.sequences); });
     }
 
-    std::vector<sim::ProbeCommand> BrushPanel::StrokeOnce(const sim::ProbePlaceShape& shape, std::string_view material,
-                                                          uint32_t& sequence) {
+    std::vector<sim::Command> BrushPanel::StrokeOnce(const sim::ProbePlaceShape& shape, std::string_view material,
+                                                     uint32_t& sequence) {
         const sim::LabMaterial* found = FindMaterial(material);
         if (found == nullptr) {
             Log(Channel::Sim, Level::Error, "筆: 材料「{}」が反応表に無い", material);
@@ -302,7 +332,7 @@ namespace bicameral::editor {
         BeginStroke();
         m_strokes.back().push_back(sequence);
 
-        return {sim::MakePlaceCommand(0, sequence++, shape, found->contents)};
+        return {PlaceCommand(sequence++, shape, found->contents)};
     }
 
     void BrushPanel::NoteRewound(uint64_t tick) {
@@ -457,19 +487,19 @@ namespace bicameral::editor {
 
     // --- 人がいない確認(--auto-place)---
 
-    std::vector<sim::ProbeCommand> BrushPanel::TakeAutoCommands(uint64_t frame, size_t waitingCommands,
-                                                                std::span<const uint32_t> surface, uint32_t& sequence) {
-        std::vector<sim::ProbeCommand> commands;
+    std::vector<sim::Command> BrushPanel::TakeAutoCommands(uint64_t frame, size_t waitingCommands,
+                                                           std::span<const uint32_t> surface, uint32_t& sequence) {
+        std::vector<sim::Command> commands;
         if (!m_autoRunning)
             return commands;
 
         RunAutoStrokes(frame, sequence, commands);
         if (frame == AUTO_IGNITE_FRAME)
-            commands.push_back(sim::MakePokeCommand(0, sequence++, AUTO_CENTER_X, AUTO_CENTER_Y, sim::PROBE_VIEW_Z));
+            commands.push_back(PokeCommand(sequence++, AUTO_CENTER_X, AUTO_CENTER_Y, sim::PROBE_VIEW_Z));
 
         RunAutoPaint(frame, waitingCommands, sequence, commands);
         if (frame == AUTO_AFTER_POKE_FRAME)
-            commands.push_back(sim::MakePokeCommand(0, sequence++, 44, 20, sim::PROBE_VIEW_Z));
+            commands.push_back(PokeCommand(sequence++, 44, 20, sim::PROBE_VIEW_Z));
 
         RunAutoUndo(frame);
         RunAutoSurface(frame, waitingCommands, surface, sequence, commands);
@@ -477,7 +507,7 @@ namespace bicameral::editor {
         return commands;
     }
 
-    void BrushPanel::RunAutoStrokes(uint64_t frame, uint32_t& sequence, std::vector<sim::ProbeCommand>& commands) {
+    void BrushPanel::RunAutoStrokes(uint64_t frame, uint32_t& sequence, std::vector<sim::Command>& commands) {
         for (const AutoStroke& stroke : AUTO_STROKES) {
             if (stroke.frame != frame)
                 continue;
@@ -490,7 +520,7 @@ namespace bicameral::editor {
 
             BeginStroke();
             m_strokes.back().push_back(sequence);
-            commands.push_back(sim::MakePlaceCommand(0, sequence++, stroke.shape, material->contents));
+            commands.push_back(PlaceCommand(sequence++, stroke.shape, material->contents));
             m_autoSent += 1;
             m_autoExpected += stroke.expectApplied ? 1 : 0;
         }
@@ -498,7 +528,7 @@ namespace bicameral::editor {
 
     // ドラッグで塗る(T-0245): パネルの値を決めて、窓の入力と同じ Paint の道で投げる
     void BrushPanel::RunAutoPaint(uint64_t frame, size_t waitingCommands, uint32_t& sequence,
-                                  std::vector<sim::ProbeCommand>& commands) {
+                                  std::vector<sim::Command>& commands) {
         std::vector<render::CellCoordinate> pressed;
         std::vector<render::CellCoordinate> dragged;
         bool released = false;
@@ -543,7 +573,7 @@ namespace bicameral::editor {
             return;
         }
 
-        const std::vector<sim::ProbeCommand> painted = Paint(pressed, dragged, released, waitingCommands, sequence);
+        const std::vector<sim::Command> painted = Paint(pressed, dragged, released, waitingCommands, sequence);
         Log(Channel::Sim, Level::Info, "--auto-place: フレーム {} にドラッグで {} 個", frame, painted.size());
         m_autoPaintSteps += 1;
         m_autoPainted += static_cast<uint32_t>(painted.size());
@@ -572,7 +602,7 @@ namespace bicameral::editor {
 
     // 面に沿って塗る(T-0332): 元に戻すが 2 つとも済み、流し直しが届き、物の印が読み戻されてから 1 回
     void BrushPanel::RunAutoSurface(uint64_t frame, size_t waitingCommands, std::span<const uint32_t> surface,
-                                    uint32_t& sequence, std::vector<sim::ProbeCommand>& commands) {
+                                    uint32_t& sequence, std::vector<sim::Command>& commands) {
         const bool undone = m_autoUndone == AUTO_UNDO_COUNT && m_undoChecks.size() == AUTO_UNDO_COUNT &&
                             std::ranges::all_of(m_undoChecks, [](const UndoCheck& check) { return check.observed; });
         if (m_autoSurfaceDone || !undone || surface.empty())
@@ -609,7 +639,7 @@ namespace bicameral::editor {
 
         const std::vector<render::CellCoordinate> pressed = {cells.front()};
         const std::span<const render::CellCoordinate> dragged = std::span(cells).subspan(1);
-        const std::vector<sim::ProbeCommand> painted = Paint(pressed, dragged, true, waitingCommands, sequence);
+        const std::vector<sim::Command> painted = Paint(pressed, dragged, true, waitingCommands, sequence);
         Log(Channel::Sim, Level::Info, "--auto-place: フレーム {} に面に沿って {} 個(拾った {} / {})", frame,
             painted.size(), m_autoSurfaceMatched, AUTO_SURFACE_Y.size());
         m_autoSurfacePainted = static_cast<uint32_t>(painted.size());

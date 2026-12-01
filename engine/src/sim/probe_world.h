@@ -16,6 +16,7 @@
 
 #include "sim/probe_sim.h"
 #include "sim/world.h"
+#include "sim/world_command.h"
 
 namespace bicameral::sim {
 
@@ -30,6 +31,12 @@ namespace bicameral::sim {
     // 表の差し替えの写し替え(storage に並べて、その span を返す)
     [[nodiscard]] std::span<const ProbeTableSwap> ToProbeTableSwaps(std::span<const WorldTableSwap> swaps,
                                                                     std::vector<ProbeTableSwap>& storage);
+    // 世界の長さのコマンド(sim/world_command.h の型 16・17)を仮の世界の古い型(1 つつく・4 置く。64³ のセル)へ直す(R-4a・T-1440)。
+    // 点は入るセルへ(格子の外は当てないコマンドに)・大きさはセルの数へ丸め・量はセル 1 個の体積を掛ける。ほかの型はそのまま
+    // (古い型 1〜4 の再生ファイルもそのまま流れる)
+    [[nodiscard]] ProbeCommand ToProbeCommand(const Command& command);
+    [[nodiscard]] std::span<const ProbeCommand> ToProbeCommands(std::span<const Command> commands,
+                                                                std::vector<ProbeCommand>& storage);
 
     class ProbeWorld final : public World {
     public:
@@ -78,7 +85,8 @@ namespace bicameral::sim {
         ProbeSim m_sim;
         ProbeFrameReadback m_lastReadback;
         std::function<void(ID3D12GraphicsCommandList10*, const ProbeExtractContext&)> m_probeExtractHook;
-        std::vector<ProbeTableSwap> m_swapStorage;  // RecordFrame の中だけ使う(割り当てを使い回す)
+        std::vector<ProbeTableSwap> m_swapStorage;   // RecordFrame の中だけ使う(割り当てを使い回す)
+        std::vector<ProbeCommand> m_commandStorage;  // 同じ(世界の長さのコマンドを直した列)
     };
 
 }  // namespace bicameral::sim

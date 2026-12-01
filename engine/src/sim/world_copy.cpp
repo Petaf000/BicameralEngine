@@ -198,7 +198,7 @@ namespace bicameral::sim {
                 break;
             }
 
-            taken.push_back(command);
+            taken.push_back(ToProbeCommand(command));  // 窓が作る世界の長さのコマンドを仮の世界の型へ(R-4a・T-1440)
         }
 
         return taken;
