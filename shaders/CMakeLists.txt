@@ -297,6 +297,14 @@ bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpLiquidApply NAM
                      DEFINES CP_COLUMN_SCAN=1)
 bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpColumnScan NAME cell_page_column_scan)
 
+# 空気の柔らかい圧の捨てる試作(T-1431 = C-2。design-cells §3。呼ぶ順は tests/gpu_soft_pressure_bench.cpp)
+foreach(_entry IN ITEMS Init:init OpenDoor:open_door Blast:blast Face:face Limit:limit Apply:apply)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  bicameral_add_shader(bench/soft_pressure.hlsl PROFILE cs_6_8 ENTRY Sp${_function} NAME soft_pressure_${_name})
+endforeach()
+
 # 気体の流れの 1 小刻みの Compute の段(T-0185 G3 の第 1 段。呼ぶ順は engine/src/sim/gpu_gas.cpp)
 foreach(_entry IN ITEMS GasDerive GasFaceForce GasApplyForce GasFaceFlow GasOutflow GasFaceMoved GasMovedSum GasFaceFinal GasTransfer
                       GasViscosity GasViscosityApply)
