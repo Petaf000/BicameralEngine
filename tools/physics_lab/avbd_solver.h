@@ -12,11 +12,13 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <utility>
 #include <vector>
 
 #include "box_collision.h"
 #include "lab_math.h"
+#include "object_fixed.h"
 #include "sim/physics_scene.h"
 
 namespace bicameral::lab {
@@ -48,6 +50,9 @@ namespace bicameral::lab {
         bool objectDirectSolve = false;       // 物の中のつなぎ目を物ごとの連立で直接解く(T-1412)
         // 物の連立は小刻みの初めの反復で 1 回だけ分解し、後の反復は右辺だけ作り直す(T-1412)
         bool objectFactorOnce = true;
+        // 物の連立を整数(int64 の固定小数点の LDLᵀ。object_fixed.h)で解く(T-1425)。Levels なら段の消す順(GPU の log の形)
+        bool objectIntegerSolve = false;
+        ObjectOrder objectIntegerOrder = ObjectOrder::Sequential;
 
         // --- 接触 ---
         double collisionMargin = 0.03;  // この距離まで離れていても接触を作る(m。これに相対速度 × h を足す)
@@ -213,7 +218,20 @@ namespace bicameral::lab {
         // --- 分解(objectFactorOnce の時は小刻みの間持つ)---
         std::vector<Mat6> factorDiagonal;                            // L_kk
         std::vector<std::vector<std::pair<int, Mat6>>> factorLower;  // 列 k の下の L_jk(j > k)
+        std::shared_ptr<ObjectPlan> fixedPlan;                       // 整数の解き(T-1425)
+        std::shared_ptr<FixedObject> fixed;
     };
+
+    // 物の連立を 1 つ写し取る(T-1425 の GPU の測りの入力)。wanted の間に分解する最初の解きで、組み立てた左辺・右辺・double の解を写す
+    struct ObjectCapture {
+        bool wanted = false;
+        bool captured = false;
+        ObjectMatrix matrix;
+        std::vector<Vec6> rhs;
+        std::vector<Vec6> solution;
+    };
+
+    void SetObjectCapture(ObjectCapture* capture);
 
     class AvbdSolver {
     public:

@@ -58,6 +58,8 @@ namespace bicameral::lab {
             bool hardJoints = false;  // 退く道: つなぎ目を硬く(たわまない)する
             bool direct = false;      // 物の中のつなぎ目を直接解く(T-1412)
             bool factorOnce = true;   // 直接の解きの左辺を小刻みに 1 回だけ分解する
+            bool integer = false;     // 物の連立を整数で解く(T-1425)
+            ObjectOrder integerOrder = ObjectOrder::Sequential;
         };
 
         struct Beam {
@@ -144,6 +146,8 @@ namespace bicameral::lab {
             parameters.jointSoftPenaltyFraction = setup.softFraction;
             parameters.objectDirectSolve = setup.direct;
             parameters.objectFactorOnce = setup.factorOnce;
+            parameters.objectIntegerSolve = setup.integer;
+            parameters.objectIntegerOrder = setup.integerOrder;
             Beam beam{.solver = AvbdSolver(MakeBeamScene(setup), parameters), .firstBlock = 2, .blocks = setup.blocks};
             AvbdSolver& solver = beam.solver;
             const double half = BEAM_LENGTH / 2;
@@ -293,6 +297,8 @@ namespace bicameral::lab {
             bool hardJoints = false;
             bool direct = false;
             bool factorOnce = true;
+            bool integer = false;
+            ObjectOrder integerOrder = ObjectOrder::Sequential;
             std::array<int, 3> iterations{5, 10, 20};  // 比べる反復の数
             double seconds = 10;
         };
@@ -313,7 +319,9 @@ namespace bicameral::lab {
                                          .softFraction = settings.softFraction,
                                          .hardJoints = settings.hardJoints,
                                          .direct = settings.direct,
-                                         .factorOnce = settings.factorOnce});
+                                         .factorOnce = settings.factorOnce,
+                                         .integer = settings.integer,
+                                         .integerOrder = settings.integerOrder});
                 }
 
                 const BeamSetup reference{.material = material, .support = support, .blocks = blocks};
@@ -367,7 +375,9 @@ namespace bicameral::lab {
                                   .damping = damage.settings.damping,
                                   .softFraction = damage.settings.softFraction,
                                   .direct = damage.settings.direct,
-                                  .factorOnce = damage.settings.factorOnce});
+                                  .factorOnce = damage.settings.factorOnce,
+                                  .integer = damage.settings.integer,
+                                  .integerOrder = damage.settings.integerOrder});
             const int center = beam.interfaceJoints[BLOCKS / 2 - 1];
             const double sectionModulus = std::pow(BEAM_SIDE, 3) / 6;
             const double strength = CenterMoment(BLOCKS) / (sectionModulus * damage.startRatio);
@@ -459,6 +469,23 @@ namespace bicameral::lab {
 
     }  // namespace
 
+    bool CaptureBeamObject(bool stiff, bool cantilever, int blocks, int ticks, ObjectCapture& capture) {
+        Beam beam = MakeBeam({.material = stiff ? STIFF : SOFT,
+                              .support = cantilever ? Support::Cantilever : Support::Pinned,
+                              .blocks = blocks,
+                              .iterations = 2,
+                              .direct = true});
+        for (int tick = 0; tick < ticks; ++tick)
+            beam.solver.Step();
+
+        capture = {};
+        capture.wanted = true;
+        SetObjectCapture(&capture);
+        beam.solver.Step();
+        SetObjectCapture(nullptr);
+        return capture.captured;
+    }
+
     int RunBeamLab(std::span<char*> arguments) {
         BeamSetup trace{.material = SOFT};
         bool tracing = false;
@@ -489,6 +516,12 @@ namespace bicameral::lab {
                 settings.factorOnce = false;
             else if (name == "--cost")
                 cost = true;
+            else if (name == "--int")
+                settings.integer = true;
+            else if (name == "--int-levels") {
+                settings.integer = true;
+                settings.integerOrder = ObjectOrder::Levels;
+            }
             else if (name == "--soft-fraction" && hasValue)
                 settings.softFraction = std::stod(arguments[++i]);
             else if (name == "--trace" && i + 4 < arguments.size()) {
@@ -510,6 +543,8 @@ namespace bicameral::lab {
             trace.hardJoints = settings.hardJoints;
             trace.direct = settings.direct;
             trace.factorOnce = settings.factorOnce;
+            trace.integer = settings.integer;
+            trace.integerOrder = settings.integerOrder;
             trace.geometric = geometric;
             Log(Channel::Physics, Level::Info, "trace: 式 {:.3f} mm", ReferenceSag(trace) * 1000);
             Trace(trace);
@@ -518,11 +553,12 @@ namespace bicameral::lab {
 
         Log(Channel::Physics, Level::Info,
             "beam_lab: 梁 {} m・断面 {} m 角・真ん中の重り {} N・{} s・小刻み {}・減衰 {} s・柔らかい行の罰則の割合 "
-            "{}・物ごとに直接 {}(分解は小刻みに 1 回 {})。垂れは最後の 0.5 s "
+            "{}・物ごとに直接 {}(分解は小刻みに 1 回 {}・整数 {}・段の順 {})。垂れは最後の 0.5 s "
             "の平均。"
             "反復 {}・{}・{} の順",
             BEAM_LENGTH, BEAM_SIDE, CENTER_LOAD, settings.seconds, settings.substeps, settings.damping,
-            settings.softFraction, settings.direct, settings.factorOnce, settings.iterations[0], settings.iterations[1],
+            settings.softFraction, settings.direct, settings.factorOnce, settings.integer,
+            settings.integerOrder == ObjectOrder::Levels, settings.iterations[0], settings.iterations[1],
             settings.iterations[2]);
         if (cost) {
             for (const BeamMaterial& material : {STIFF, SOFT}) {
