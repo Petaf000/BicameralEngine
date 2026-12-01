@@ -4,6 +4,7 @@ add_executable(physics_lab
   physics_lab.cpp
   avbd_solver.cpp
   avbd_joints.cpp
+  avbd_objects.cpp
   beam_lab.cpp
   box_collision.cpp
 )

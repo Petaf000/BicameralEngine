@@ -98,6 +98,7 @@ namespace bicameral::lab {
     void AvbdSolver::Substep() {
         UpdateContacts();
         WarmStart();
+        BuildObjects();
         WarmStartJoints();
         InitializeBodies();
         Linearize();
@@ -114,9 +115,13 @@ namespace bicameral::lab {
             if (m_parameters.postStabilize)
                 alpha = iteration < iterations ? 1.0 : 0.0;
 
+            const bool refactor = iteration == 0 || !m_parameters.objectFactorOnce;
+            for (ObjectSystem& object : m_objects)
+                SolveObject(object, alpha, refactor);
+
             for (int color = 0; color < m_colorCount; ++color) {
                 for (size_t i = 0; i < m_bodies.size(); ++i) {
-                    if (m_bodies[i].color == color)
+                    if (m_bodies[i].color == color && m_bodyObject[i] < 0)
                         SolveBody((int)i, alpha);
                 }
             }
@@ -519,19 +524,28 @@ namespace bicameral::lab {
 
     void AvbdSolver::SolveBody(int index, double alpha) {
         LabBody& body = m_bodies[index];
+        Mat6 lhs{};
+        Vec6 rhs{};
+        AddBodyTerms(index, alpha, lhs, rhs);
+        AddJointTerms(index, alpha, lhs, rhs);
+        const Vec6 step = SolveSymmetric6(lhs, rhs);
+        body.deltaLinear -= Vec3{step[0], step[1], step[2]};
+        body.deltaAngular -= Vec3{step[3], step[4], step[5]};
+    }
+
+    void AvbdSolver::AddBodyTerms(int index, double alpha, Mat6& lhs, Vec6& rhs) const {
+        const LabBody& body = m_bodies[index];
         const double h2 = SubstepTime() * SubstepTime();
 
         // 慣性の項: M/h² と M/h² (Δ − 慣性の目標)
-        Mat6 lhs{};
-        Vec6 rhs{};
         const Vec3 linearError = (body.deltaLinear - body.inertialLinear) * (body.mass / h2);
         const Vec3 angularError = body.inertiaWorld * (body.deltaAngular - body.inertialAngular);
         for (int i = 0; i < 3; ++i) {
-            lhs[i][i] = body.mass / h2;
-            rhs[i] = linearError[i];
-            rhs[i + 3] = angularError[i] / h2;
+            lhs[i][i] += body.mass / h2;
+            rhs[i] += linearError[i];
+            rhs[i + 3] += angularError[i] / h2;
             for (int j = 0; j < 3; ++j)
-                lhs[i + 3][j + 3] = body.inertiaWorld.row[i][j] / h2;
+                lhs[i + 3][j + 3] += body.inertiaWorld.row[i][j] / h2;
         }
 
         // 拘束の項: J f と k J Jᵀ
@@ -562,11 +576,6 @@ namespace bicameral::lab {
                 }
             }
         }
-
-        AddJointTerms(index, alpha, lhs, rhs);
-        const Vec6 step = SolveSymmetric6(lhs, rhs);
-        body.deltaLinear -= Vec3{step[0], step[1], step[2]};
-        body.deltaAngular -= Vec3{step[3], step[4], step[5]};
     }
 
     void AvbdSolver::UpdateDuals(double alpha) {
