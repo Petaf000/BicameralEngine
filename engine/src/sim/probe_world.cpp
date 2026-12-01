@@ -5,6 +5,10 @@
 #include "core/log.h"
 
 namespace bicameral::sim {
+    // 口の値と仮の世界の値をそのまま渡す所(保存点の「使わない」・押した物の「無し」)
+    static_assert(NO_SAVE_POINT == WORLD_NO_SAVE_POINT);
+    static_assert(PROBE_PUSH_NOTHING == WORLD_PUSHED_NOTHING);
+
     namespace {
         // 仮の世界の場所の語(x | y << 8 | z << 16。セルの番号)→ セルの中心(mm)
         WorldPointMm ProbePlaceCenter(uint32_t place) {

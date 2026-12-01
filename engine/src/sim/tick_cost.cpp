@@ -4,7 +4,7 @@
 namespace bicameral::sim {
 
     bool TickCostAccumulator::Add(uint32_t firstUnit, std::span<const uint64_t> unitGpuTicks,
-                                  std::span<const ProbeTickHash> hashes, std::vector<TickCost>& out) {
+                                  std::span<const WorldTickSummary> summaries, std::vector<TickCost>& out) {
         // 前のフレームの続きでなければ(読み落とし・戻した後)、途中の刻みは数えない
         if (firstUnit != m_nextUnit)
             m_partialValid = false;
@@ -26,16 +26,16 @@ namespace bicameral::sim {
         m_nextUnit = static_cast<uint32_t>((firstUnit + unitGpuTicks.size()) % m_unitsPerTick);
 
         // --- 要約と組にする ---
-        if (finished.size() != hashes.size())
+        if (finished.size() != summaries.size())
             return false;
 
         for (size_t index = 0; index < finished.size(); ++index) {
             if (finished[index] == UINT64_MAX)
                 continue;
 
-            out.push_back({.tick = hashes[index].tick,
+            out.push_back({.tick = summaries[index].tick,
                            .gpuTimestampTicks = finished[index],
-                           .scheduledBlocks = hashes[index].scheduledBlocks});
+                           .scheduledBlocks = summaries[index].scheduledBlocks});
         }
 
         return true;

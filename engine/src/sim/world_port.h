@@ -56,9 +56,12 @@ namespace bicameral::sim {
         Unknown = 0,
         PokeApplied,   // つつきを当てた(place = 当てたセルの中心)
         CommandLate,   // 刻みを過ぎて届いたコマンドを捨てた(CPU の約束違反。detail = コマンドの種類)
-        BodyPushed,    // 押すコマンドを当てた(detail = 押した物の番号。何も押さなかった = UINT32_MAX)
+        BodyPushed,    // 押すコマンドを当てた(detail = 押した物の番号。何も押さなかった = WORLD_PUSHED_NOTHING)
         PlaceApplied,  // 置くコマンドを当てた(place = 形の中心のセルの中心)
     };
+
+    // 押すコマンドが何も押さなかった(WorldEventType::BodyPushed の detail)
+    inline constexpr uint32_t WORLD_PUSHED_NOTHING = UINT32_MAX;
 
     struct WorldEvent {
         uint64_t tick = 0;

@@ -55,8 +55,10 @@
 #include "sim/probe_sim.h"
 #include "sim/probe_surface.h"
 #include "sim/probe_trace.h"
+#include "sim/probe_world.h"
 #include "sim/reaction_table.h"
 #include "sim/tick_cost.h"
+#include "sim/world.h"
 #include "sim/world_physics.h"
 
 namespace bicameral::frame {
@@ -65,7 +67,10 @@ namespace bicameral::frame {
         using Clock = chr::steady_clock;
 
         constexpr uint32_t FRAME_SLOT_COUNT = gpu::SwapChain::BUFFER_COUNT;
-        constexpr uint32_t SIM_SLOT_COUNT = sim::ProbeSim::FRAME_SLOT_COUNT;
+        // 同時に GPU にあってよいシミュのリストの数の上限(世界の FrameSlotCount() はこれ以下。CreateWorldParts が確かめる)
+        constexpr uint32_t MAX_SIM_SLOT_COUNT = 4;
+        // 見る体積の書き先の数 = 抽出の 3 組の約束(ファイルの先頭。世界の ViewVolume().targetCount と同じ。CreateWorldParts が確かめる)
+        constexpr uint32_t VIEW_TARGET_COUNT = 3;
         constexpr uint32_t INITIAL_CLIENT_WIDTH = 1280;
         constexpr uint32_t INITIAL_CLIENT_HEIGHT = 720;
         constexpr uint32_t FRAME_WAIT_TIMEOUT_MS = 100;
@@ -260,7 +265,8 @@ namespace bicameral::frame {
             uint32_t rebuilds = 0;  // この世界の前に作り直した回数(RunFrameLoop が数える。T-0453)
 
             // --- シミュと表示 ---
-            sim::ProbeSim simulation;
+            // 世界(今は仮の世界の包み。FrameLoop は口 sim::World で使い、口に載らない道具だけ包みから。T-1406)
+            std::unique_ptr<sim::ProbeWorld> world;
             sim::ProbePeek peek;        // 覗き窓(T-0096)
             sim::ProbeSurface surface;  // 筆の面に沿って置く物の印(T-0332)
             render::ProbeView view;
@@ -293,7 +299,8 @@ namespace bicameral::frame {
                   m_direct(std::move(parts.loopDevice.direct)),
                   m_compute(std::move(parts.loopDevice.compute)),
                   m_swapChain(std::move(parts.loopDevice.swapChain)),
-                  m_sim(std::move(parts.simulation)),
+                  m_probe(parts.world.get()),
+                  m_world(std::move(parts.world)),
                   m_peek(std::move(parts.peek)),
                   m_surface(std::move(parts.surface)),
                   m_view(std::move(parts.view)),
@@ -301,8 +308,8 @@ namespace bicameral::frame {
                   m_replay(std::move(parts.replay)),
                   // 通常の起動でもファイルを見る(D-438・T-0243)。物質を足す・消す表も当てる(既定の Remap。T-0266)
                   m_tableReload(WorldTableSource(options), std::move(parts.reactionTable), WatchesPackages(options)),
-                  m_scheduler(m_sim.UnitsPerTick(), {.targetFps = static_cast<double>(options.targetFps),
-                                                     .maxUnitsPerFrame = sim::ProbeSim::MAX_UNITS_PER_FRAME}),
+                  m_scheduler(m_world->UnitsPerTick(), {.targetFps = static_cast<double>(options.targetFps),
+                                                        .maxUnitsPerFrame = m_world->MaxUnitsPerFrame()}),
                   m_computeFrequency(m_compute.TimestampFrequency()),
                   m_directFrequency(m_direct.TimestampFrequency()) {
                 // 再生ファイルの差し替えの表は、再生が印の版から探す(T-0193)
@@ -312,7 +319,7 @@ namespace bicameral::frame {
                 // 区画のある世界の表の差し替え: 区画の欄の作りが変わる表は、読み直した時に理由付きで断る(古い表のまま。
                 // 理由はエディタの反応表の行とログ。差し替えの刻みで RecordFrame が断って止まらないように前もって聞く。T-0672・ADR-0300)
                 m_tableReload.SetWorldCheck(
-                    [this](const sim::BakedReactionTable& table) { return m_sim.CheckRegionTableSwap(table); });
+                    [this](const sim::BakedReactionTable& table) { return m_world->CheckTableSwap(table); });
 
                 // --screenshot-tick: その刻みの始めで世界を止める(写すのは S(その刻み)。T-0025)
                 if (options.screenshotTick)
@@ -329,7 +336,14 @@ namespace bicameral::frame {
                 // --record: どの世界の記録か(T-0371)
                 m_recorder.SetWorld(options.world);
                 m_rebuilds = parts.rebuilds;
-                m_tickCosts = sim::TickCostAccumulator(m_sim.UnitsPerTick());
+                m_tickCosts = sim::TickCostAccumulator(m_world->UnitsPerTick());
+                m_simSlotCount = m_world->FrameSlotCount();
+
+                // 覗き窓と面に沿っての印は仮の世界のセルを読む(口の外の道具。見る体積を書いた後の同じリストへ記録する)
+                m_probe->SetProbeExtractHook([this](auto* simList, const auto& context) {
+                    m_peek.RecordAfterExtract(simList, context);
+                    m_surface.RecordAfterExtract(simList, context);
+                });
                 if (options.autoCopy)
                     m_worldCopy.StartAuto();
 
@@ -364,12 +378,12 @@ namespace bicameral::frame {
 
             // --- シミュの読み戻し ---
             void CollectSimSubmissions();
-            void ReportSimReadback(const sim::ProbeFrameReadback& readback);
-            void WatchWeight(const sim::ProbeFrameReadback& readback);
+            void ReportSimReadback(const sim::WorldFrameReadback& readback);
+            void WatchWeight(const sim::WorldFrameReadback& readback);
             void ReportWeightWatch();
             [[nodiscard]] double TickBudgetMilliseconds() const;
-            void ReportEvents(const sim::ProbeFrameReadback& readback);
-            void CheckPhysics(const sim::ProbeTickHash& tickHash);
+            void ReportEvents(const sim::WorldFrameReadback& readback);
+            void CheckPhysics(const sim::WorldTickSummary& summary);
             void NotePhysicsCheckGravity();
             void CollectFrameSlot(uint32_t slotIndex);
 
@@ -466,7 +480,10 @@ namespace bicameral::frame {
             gpu::SwapChain m_swapChain;
 
             // --- シミュと表示 ---
-            sim::ProbeSim m_sim;
+            // 世界は口 sim::World で使う。口に載らない仮の世界の道具(覗き窓・面に沿って・保存点の表・写し・トレース・物理の
+            // カウンタ)は、移る間だけ m_probe から(R-3〜R-13 で減らす。T-1406)
+            sim::ProbeWorld* m_probe = nullptr;  // m_world と同じもの(持たない)
+            std::unique_ptr<sim::World> m_world;
             sim::ProbePeek m_peek;
             sim::ProbeSurface m_surface;
             render::ProbeView m_view;
@@ -504,15 +521,16 @@ namespace bicameral::frame {
 
             // --- シミュの投入と抽出 ---
             SimScheduler m_scheduler;
-            std::array<SimSubmission, SIM_SLOT_COUNT> m_simSubmissions;
+            std::array<SimSubmission, MAX_SIM_SLOT_COUNT> m_simSubmissions;
+            uint32_t m_simSlotCount = 1;  // 使う枠の数(世界の FrameSlotCount())
             uint64_t m_simSubmissionCount = 0;
             uint64_t m_lastExtraction = 0;               // 最後に投げた抽出の番号
             uint64_t m_lastExtractionTick = UINT64_MAX;  // 最後に投げた抽出が写す状態の刻み(まだなら UINT64_MAX)
             CompletedExtraction m_completedExtraction;
 
             // 抽出の組ごとに、最後にそれを読んだ描画のフェンスの値
-            std::array<uint64_t, sim::PROBE_EXTRACTION_COUNT> m_lastRenderReading{};
-            sim::ProbeTickHash m_latestHash;  // 最後に読み戻した刻みの状態のハッシュ
+            std::array<uint64_t, VIEW_TARGET_COUNT> m_lastRenderReading{};
+            sim::WorldTickSummary m_latestHash;  // 最後に読み戻した刻みの状態の要約
 
             // --- CPU の物理との突き合わせ(--check-physics。T-0098)---
             std::unique_ptr<sim::PhysicsWorld> m_physicsCheck;
@@ -794,6 +812,14 @@ namespace bicameral::frame {
             if (!simulation)
                 return std::unexpected(simulation.error());
 
+            // 窓は世界を口 sim::World で使う(今は仮の世界の包み。T-1406・ADR-0547)
+            auto world = std::make_unique<sim::ProbeWorld>(std::move(*simulation));
+            if (world->FrameSlotCount() > MAX_SIM_SLOT_COUNT || world->ViewVolume().targetCount != VIEW_TARGET_COUNT) {
+                return std::unexpected(std::format(
+                    "世界のリストの枠 {}(上限 {})か見る体積の書き先 {}(抽出の 3 組の約束は {})が窓に合わない",
+                    world->FrameSlotCount(), MAX_SIM_SLOT_COUNT, world->ViewVolume().targetCount, VIEW_TARGET_COUNT));
+            }
+
             auto peek = sim::ProbePeek::Create(native, tables.initial->table);
             if (!peek)
                 return std::unexpected(peek.error());
@@ -807,7 +833,7 @@ namespace bicameral::frame {
                 return std::unexpected(view.error());
 
             return FrameLoopParts{.loopDevice = std::move(loopDevice),
-                                  .simulation = std::move(*simulation),
+                                  .world = std::move(world),
                                   .peek = std::move(*peek),
                                   .surface = std::move(*surface),
                                   .view = std::move(*view),
@@ -920,9 +946,9 @@ namespace bicameral::frame {
                                .renderTargetView = m_swapChain.RenderTargetView(index),
                                .width = m_swapChain.Width(),
                                .height = m_swapChain.Height()},
-                              {.extraction0 = m_sim.Extraction(0)->GetGPUVirtualAddress(),
-                               .extraction1 = m_sim.Extraction(1)->GetGPUVirtualAddress(),
-                               .extraction2 = m_sim.Extraction(2)->GetGPUVirtualAddress(),
+                              {.extraction0 = m_world->ViewTarget(0)->GetGPUVirtualAddress(),
+                               .extraction1 = m_world->ViewTarget(1)->GetGPUVirtualAddress(),
+                               .extraction2 = m_world->ViewTarget(2)->GetGPUVirtualAddress(),
                                .constants = slot.constants->GetGPUVirtualAddress()});
 
                 list->EndQuery(m_renderTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + 1);
@@ -960,14 +986,14 @@ namespace bicameral::frame {
         // 投げた順に読む(枠は投げた順に回るので、次に使う枠がいちばん古い)。枠の番号の順に読むと、2 つが同時に終わっていたとき
         // 新しい方の刻みのハッシュが先に届き、再生の突き合わせが古い刻みを「戻ってこなかった」と数える(T-0096 で見つけた)
         void FrameLoop::CollectSimSubmissions() {
-            for (uint32_t index = 0; index < SIM_SLOT_COUNT; ++index) {
-                const auto slot = static_cast<uint32_t>((m_simSubmissionCount + index) % SIM_SLOT_COUNT);
+            for (uint32_t index = 0; index < m_simSlotCount; ++index) {
+                const auto slot = static_cast<uint32_t>((m_simSubmissionCount + index) % m_simSlotCount);
                 SimSubmission& submission = m_simSubmissions[slot];
                 if (submission.read || !m_compute.IsComplete(submission.fence))
                     continue;
 
                 submission.read = true;
-                ReportSimReadback(m_sim.ReadFrame(slot));
+                ReportSimReadback(m_world->ReadFrame(slot));
                 if (auto surface = m_surface.Read(slot)) {
                     m_latestSurface = std::move(surface->words);
                     m_surfaceChanged = true;
@@ -980,8 +1006,8 @@ namespace bicameral::frame {
         }
 
         // 単位ごとの GPU 時間を SimScheduler へ。終えた刻みのハッシュとイベント
-        void FrameLoop::ReportSimReadback(const sim::ProbeFrameReadback& readback) {
-            const uint32_t unitsPerTick = m_sim.UnitsPerTick();
+        void FrameLoop::ReportSimReadback(const sim::WorldFrameReadback& readback) {
+            const uint32_t unitsPerTick = m_world->UnitsPerTick();
             m_interval.unitGpuMilliseconds.resize(unitsPerTick);
             for (size_t index = 0; index < readback.unitGpuTicks.size(); ++index) {
                 const auto unit = static_cast<uint32_t>((readback.firstUnit + index) % unitsPerTick);
@@ -990,36 +1016,38 @@ namespace bicameral::frame {
                 m_interval.unitGpuMilliseconds[unit] += milliseconds;
             }
 
-            gpu::AccumulateGraphStats(m_interval.conductGraph, readback.graphStats);
+            // 伝導のグラフのカウンタとトレースは仮の世界だけの読み戻し(口の外。同じフレームの分)
+            const sim::ProbeFrameReadback& probeReadback = m_probe->LastProbeReadback();
+            gpu::AccumulateGraphStats(m_interval.conductGraph, probeReadback.graphStats);
             m_interval.simGpuMilliseconds += TimestampMilliseconds(readback.gpuBeginTimestamp, readback.gpuEndTimestamp,
                                                                    m_computeFrequency);
             ++m_interval.simSubmissionsMeasured;
-            m_interval.ticks += readback.hashes.size();
-            if (!readback.hashes.empty())
-                m_latestHash = readback.hashes.back();
+            m_interval.ticks += readback.summaries.size();
+            if (!readback.summaries.empty())
+                m_latestHash = readback.summaries.back();
 
-            for (const sim::ProbeTickHash& tickHash : readback.hashes) {
+            for (const sim::WorldTickSummary& summary : readback.summaries) {
                 // 再生ファイルにはセルと物を合わせた要約を入れる(T-0098)
                 if (!m_options.recordPath.empty())
-                    m_recorder.AddHash(tickHash.tick, tickHash.WorldHash());
+                    m_recorder.AddHash(summary.tick, summary.WorldHash());
 
                 if (m_editor)
-                    m_editor->Brush().NoteHash(tickHash.tick, tickHash.WorldHash());
+                    m_editor->Brush().NoteHash(summary.tick, summary.WorldHash());
 
-                m_worldCopy.NoteWorldHash(tickHash);
+                m_worldCopy.NoteWorldHash(summary);
                 if (m_options.autoPlay)
-                    m_autoPlay.NoteHash(tickHash.tick, tickHash.WorldHash());
+                    m_autoPlay.NoteHash(summary.tick, summary.WorldHash());
 
                 if (!m_replay.empty())
-                    m_replay.front().CheckHash(tickHash.tick, tickHash.WorldHash());
+                    m_replay.front().CheckHash(summary.tick, summary.WorldHash());
 
                 if (m_physicsCheck)
-                    CheckPhysics(tickHash);
+                    CheckPhysics(summary);
             }
 
             WatchWeight(readback);
             ReportEvents(readback);
-            CollectTrace(readback);
+            CollectTrace(probeReadback);
         }
 
         // --- 重さの見張り(T-0413・ADR-0204・D-468・06 §6)---
@@ -1031,7 +1059,7 @@ namespace bicameral::frame {
         }
 
         // 終えた刻みの重さ(単位の GPU 時間の和)を予算と比べる。写しの重さの検査と同じ部品で集める(sim/tick_cost)
-        void FrameLoop::WatchWeight(const sim::ProbeFrameReadback& readback) {
+        void FrameLoop::WatchWeight(const sim::WorldFrameReadback& readback) {
             std::vector<sim::TickCost> costs;
             (void)m_tickCosts.Add(readback, costs);
             const double allowance = TickBudgetMilliseconds();
@@ -1073,9 +1101,9 @@ namespace bicameral::frame {
                              physics::PxMakeVec3(direction(6), direction(7), direction(8)), command.payload[9]);
         }
 
-        // CPU の物理を S(tickHash.tick) まで進めて、物のハッシュを比べる(押すコマンドは同じ刻みの Step の前に)
-        void FrameLoop::CheckPhysics(const sim::ProbeTickHash& tickHash) {
-            while (m_physicsCheck->Tick() < tickHash.tick) {
+        // CPU の物理を S(summary.tick) まで進めて、物のハッシュを比べる(押すコマンドは同じ刻みの Step の前に)
+        void FrameLoop::CheckPhysics(const sim::WorldTickSummary& summary) {
+            while (m_physicsCheck->Tick() < summary.tick) {
                 const uint64_t tick = m_physicsCheck->Tick();
                 for (const auto& [gravityTick, gravity] : m_physicsCheckGravity) {
                     if (gravityTick == tick)
@@ -1090,46 +1118,55 @@ namespace bicameral::frame {
                 m_physicsCheck->Step();
             }
 
-            if (m_physicsCheck->StateHash() == tickHash.bodyHash)
+            if (m_physicsCheck->StateHash() == summary.bodyHash)
                 return;
 
             if (m_physicsCheckMismatches++ == 0) {
                 Log(Channel::Sim, Level::Error, "物理の突き合わせ: S({}) の物が CPU と違う(GPU {:016x} CPU {:016x})",
-                    tickHash.tick, tickHash.bodyHash, m_physicsCheck->StateHash());
+                    summary.tick, summary.bodyHash, m_physicsCheck->StateHash());
             }
         }
 
         // つつきが適用されたことをログへ(クリックから CPU に戻るまでの時間つき)。イベントは (刻み, 種類, 場所) の順に届く
-        void FrameLoop::ReportEvents(const sim::ProbeFrameReadback& readback) {
+        void FrameLoop::ReportEvents(const sim::WorldFrameReadback& readback) {
             const auto now = Clock::now();
-            for (const sim::ProbeEvent& event : readback.events) {
+            // 場所は見る体積のセルでログに出す・クリックと突き合わせる(窓の入力がセルのうち。世界の長さにするのは R-4)
+            const sim::WorldViewVolume volume = m_world->ViewVolume();
+            const auto cellOf = [&](const sim::WorldEvent& event) {
+                const auto cell = event.place ? volume.CellOf(*event.place) : std::nullopt;
+                return cell ? render::CellCoordinate{.x = (*cell)[0], .y = (*cell)[1], .z = (*cell)[2]}
+                            : render::CellCoordinate{};
+            };
+
+            for (const sim::WorldEvent& event : readback.events) {
                 ++m_interval.events;
-                if (event.type == sim::PROBE_EVENT_COMMAND_LATE) {
+                if (event.type == sim::WorldEventType::CommandLate) {
                     Log(Channel::Sim, Level::Warning, "種類 {} のコマンドが刻み {} の適用に遅れて届いた(捨てた)",
-                        event.place, event.tick);
+                        event.detail, event.tick);
                     continue;
                 }
 
-                if (event.type == sim::PROBE_EVENT_PLACE_APPLIED) {
+                if (event.type == sim::WorldEventType::PlaceApplied) {
+                    const render::CellCoordinate cell = cellOf(event);
                     if (m_editor)
-                        m_editor->Brush().NotePlaced(event);
+                        m_editor->Brush().NotePlaced(event.tick, cell);
                     else
                         Log(Channel::Sim, Level::Info, "置く: 刻み {} で ({}, {}, {}) を中心に置いた", event.tick,
-                            event.PokeX(), event.PokeY(), event.PokeZ());
+                            cell.x, cell.y, cell.z);
 
                     continue;
                 }
 
-                if (event.type == sim::PROBE_EVENT_BODY_PUSHED) {
-                    if (event.place == sim::PROBE_PUSH_NOTHING)
+                if (event.type == sim::WorldEventType::BodyPushed) {
+                    if (event.detail == sim::WORLD_PUSHED_NOTHING)
                         Log(Channel::Sim, Level::Info, "押す: 刻み {} で光線の先に動く物が無かった", event.tick);
                     else
-                        Log(Channel::Sim, Level::Info, "押す: 刻み {} で物 {} を押した", event.tick, event.place);
+                        Log(Channel::Sim, Level::Info, "押す: 刻み {} で物 {} を押した", event.tick, event.detail);
 
                     continue;
                 }
 
-                const render::CellCoordinate cell{.x = event.PokeX(), .y = event.PokeY(), .z = event.PokeZ()};
+                const render::CellCoordinate cell = cellOf(event);
                 const auto click = rng::find_if(m_clicks, [&](const PendingClick& pending) {
                     return pending.tick == event.tick && pending.cell == cell;
                 });
@@ -1199,7 +1236,7 @@ namespace bicameral::frame {
                 return;
 
             // 筆を持っている間は、左ボタンを押した・ドラッグしたセルを「置く」コマンドに(T-0222・T-0245。自動のクリックはつつきのまま)
-            const size_t waitingCommands = (sim::PROBE_COMMAND_QUEUE_CAPACITY - m_sim.FreeCommandSlots()) +
+            const size_t waitingCommands = (sim::PROBE_COMMAND_QUEUE_CAPACITY - m_world->FreeCommandSlots()) +
                                            m_pendingCommands.size();
             if (m_editor && m_editor->Brush().Holding()) {
                 rng::move(m_editor->Brush().Paint(cells, drag.cells, drag.released, waitingCommands, m_nextSequence),
@@ -1290,12 +1327,11 @@ namespace bicameral::frame {
         // 適用する刻みは「まだ記録していない最初の適用の単位の刻み」以上(06 §3)。コマンドはそこまで GPU のキューで待つので、
         // このフレームに適用の単位が無くてもよい。キューの空きを超える分は次のフレームへ
         std::vector<sim::ProbeCommand> FrameLoop::TakeCommands(SimCursor start) {
-            const uint64_t applyTick = sim::ProbeSim::NextApplyTick(start.tick, start.unit);
-            const uint32_t limit = std::min(m_sim.FreeCommandSlots(), sim::PROBE_MAX_COMMANDS);
+            const uint64_t applyTick = m_world->NextApplyTick(start.tick, start.unit);
+            const uint32_t limit = std::min(m_world->FreeCommandSlots(), sim::PROBE_MAX_COMMANDS);
 
             // このフレームの単位が記録する最後の適用の次の刻み(巻き戻した後のコマンドは、ここより前の分だけ足す)
-            const uint64_t endApplyTick = sim::ProbeSim::NextApplyTick(m_scheduler.Cursor().tick,
-                                                                       m_scheduler.Cursor().unit);
+            const uint64_t endApplyTick = m_world->NextApplyTick(m_scheduler.Cursor().tick, m_scheduler.Cursor().unit);
             std::vector<sim::ProbeCommand> commands = m_replay.empty()
                                                           ? TakeLiveCommands(applyTick, endApplyTick, limit)
                                                           : m_replay.front().TakeCommands(applyTick, limit);
@@ -1325,14 +1361,13 @@ namespace bicameral::frame {
         // 反応表の差し替え(T-0139・ADR-0047): 読み直した表を、このフレームの最初の適用の単位の刻みへ(印のコマンドを足すので
         // 記録にも残る)。再生は印の版の表を探す。当てる差し替えは m_frameTableSwaps(SubmitSim が RecordFrame に渡す)
         void FrameLoop::TakeTableSwaps(SimCursor start, uint32_t limit, std::vector<sim::ProbeCommand>& commands) {
-            const uint32_t unitsPerTick = m_sim.UnitsPerTick();
+            const uint32_t unitsPerTick = m_world->UnitsPerTick();
             const uint64_t firstUnit = (start.tick * unitsPerTick) + start.unit;
             const uint64_t endUnit = (m_scheduler.Cursor().tick * unitsPerTick) + m_scheduler.Cursor().unit;
             // 生の操作で待っている表は、前のフレームまでに足した置くコマンド(前の表の ID のまま GPU のキューにある)が全部当たった
             // 後の刻みにだけ当てる(このフレームのコマンドは RemapLivePlaceCommands が付け替える。T-0266)。
             // 編集の状態では新しい印を作らない(ApplyEditTable が編集の境界の印にする。T-0548)
-            const bool clearOfQueuedPlaces = sim::ProbeSim::NextApplyTick(start.tick, start.unit) >=
-                                             m_queuedPlaceTickEnd;
+            const bool clearOfQueuedPlaces = m_world->NextApplyTick(start.tick, start.unit) >= m_queuedPlaceTickEnd;
             const bool canAdd = commands.size() < limit && clearOfQueuedPlaces && !m_timeControl.Editing();
             auto swaps = m_tableReload.TakeSwaps(firstUnit, static_cast<uint32_t>(endUnit - firstUnit), unitsPerTick,
                                                  !m_replay.empty(), canAdd, m_nextSequence, commands);
@@ -1452,7 +1487,7 @@ namespace bicameral::frame {
 
         // 予算ぶんの単位を記録して compute キューへ(ADR-0011)。記録に失敗したら false(直せない誤り)
         bool FrameLoop::SubmitSim() {
-            const auto slot = static_cast<uint32_t>(m_simSubmissionCount % SIM_SLOT_COUNT);
+            const auto slot = static_cast<uint32_t>(m_simSubmissionCount % m_simSlotCount);
             SimSubmission& submission = m_simSubmissions[slot];
             if (!submission.read) {  // その枠のリストがまだ GPU にある(読めていない)
                 ++m_interval.skippedSubmissions;
@@ -1505,25 +1540,26 @@ namespace bicameral::frame {
             // 抽出は S(終わった後のカーソルの刻み)。刻みの途中で終わったら、その刻みの始めの状態(ProbeSim::RecordFrame)
             const uint64_t extractionTick = m_scheduler.Cursor().tick;
 
-            const auto extractionTarget = static_cast<uint32_t>(extraction % sim::PROBE_EXTRACTION_COUNT);
+            const auto extractionTarget = static_cast<uint32_t>(extraction % VIEW_TARGET_COUNT);
 
             // 物の印は筆が「面に沿って」の時と --auto-place の時だけ読み戻す(T-0332。View)
             const bool brushOnSurface = m_editor && m_editor->Brush().Holding() && m_editor->Brush().OnSurface();
             m_surface.SetEnabled(brushOnSurface || (m_editor && m_options.autoPlace));
-            ID3D12CommandList* list = m_sim.RecordFrame(slot, {.firstTick = start.tick,
-                                                               .firstUnit = start.unit,
-                                                               .unitCount = unitCount,
-                                                               .extract = extract,
-                                                               .extractionTarget = extractionTarget,
-                                                               .commands = commands,
-                                                               .afterExtract =
-                                                                   [this](auto* simList, const auto& context) {
-                                                                       m_peek.RecordAfterExtract(simList, context);
-                                                                       m_surface.RecordAfterExtract(simList, context);
-                                                                   },
-                                                               .saveTo = SaveSlotFor(start, unitCount, restoreFrom),
-                                                               .restoreFrom = restoreFrom,
-                                                               .tableSwaps = m_frameTableSwaps});
+            // 覗き窓と面に沿っての印は、見る体積を書いた後に仮の世界のフックが記録する(作る時に付けた。口の外)
+            // 表の差し替えは口の型へ(差し替えを作る側を口の型にするのは R-3)
+            std::vector<sim::WorldTableSwap> tableSwaps;
+            for (const sim::ProbeTableSwap& swap : m_frameTableSwaps)
+                tableSwaps.push_back({.tick = swap.tick, .table = swap.table});
+
+            ID3D12CommandList* list = m_world->RecordFrame(slot, {.firstTick = start.tick,
+                                                                  .firstUnit = start.unit,
+                                                                  .unitCount = unitCount,
+                                                                  .extract = extract,
+                                                                  .extractionTarget = extractionTarget,
+                                                                  .commands = commands,
+                                                                  .saveTo = SaveSlotFor(start, unitCount, restoreFrom),
+                                                                  .restoreFrom = restoreFrom,
+                                                                  .tableSwaps = tableSwaps});
 
             if (list == nullptr)
                 return false;
@@ -1558,7 +1594,7 @@ namespace bicameral::frame {
             FrameSlot& slot = m_frames[index];
 
             // 見せる抽出: CPU から見て終わっている最新(シミュを待たない。抽出の 3 組の約束。ファイルの先頭)
-            const auto extraction = static_cast<uint32_t>(m_completedExtraction.number % sim::PROBE_EXTRACTION_COUNT);
+            const auto extraction = static_cast<uint32_t>(m_completedExtraction.number % VIEW_TARGET_COUNT);
             const uint64_t tableVersion = m_tableReload.AppliedVersion();
             if (m_viewController.SpeciesScalesVersion() != tableVersion) {
                 if (const auto loaded = m_tableReload.Find(tableVersion); loaded != nullptr)
@@ -1897,7 +1933,7 @@ namespace bicameral::frame {
                     m_worldCopy.Cancel();
             }
 
-            m_worldCopy.Update(m_compute, m_sim, m_scheduler.Cursor(), m_tableReload.AppliedVersion(),
+            m_worldCopy.Update(m_compute, m_probe->Probe(), m_scheduler.Cursor(), m_tableReload.AppliedVersion(),
                                m_scheduler.SpareMilliseconds(), m_scheduler.DroppedTicks(), TickBudgetMilliseconds(),
                                [this] { return WorldCopyFactory(); });
             UpdatePlayMetrics();
@@ -1920,7 +1956,7 @@ namespace bicameral::frame {
         // 指標を測る物を作る関数(別のスレッドで呼ぶので、今の表はここで写して持つ)。場面は今の表の世界の組み立て
         // (元の世界と写しは同じ表から作るので、物の数は本物と違ってもよい)
         PlayMetricRunner::CreateMeasurer FrameLoop::PlayMetricFactory() const {
-            return [device = m_device.Get(), table = m_sim.Table(), physics = m_options.physics,
+            return [device = m_device.Get(), table = m_world->Table(), physics = m_options.physics,
                     broadphaseGraph = !m_options.physicsComputeBroadphase]() {
                 const sim::PhysicsScene scene = sim::MakeLayoutPhysicsScene(table.worldLayout);
                 const bool stack = physics && !table.worldLayout.bodies.empty();
@@ -1939,7 +1975,7 @@ namespace bicameral::frame {
             const sim::BakedReactionTable& initial = m_tableReload.Find(m_tableReload.InitialVersion())->table;
 
             return
-                [device = m_device.Get(), table = m_sim.Table(), layout = initial.worldLayout,
+                [device = m_device.Get(), table = m_world->Table(), layout = initial.worldLayout,
                  stack = HasStackScene(m_options, initial), broadphaseGraph = !m_options.physicsComputeBroadphase]() {
                     const sim::PhysicsScene scene = sim::MakeLayoutPhysicsScene(layout);
                     sim::ProbeSimOptions simOptions{.physicsScene = stack ? &scene : nullptr,
@@ -2082,13 +2118,13 @@ namespace bicameral::frame {
         editor::GraphPanelStatus FrameLoop::MakeGraphPanelStatus() const {
             const Stats& last = m_lastInterval;
             editor::GraphPanelStatus status{
-                .layout = &m_sim.ConductStatsLayout(), .stats = last.conductGraph, .ticks = last.ticks};
+                .layout = &m_probe->Probe().ConductStatsLayout(), .stats = last.conductGraph, .ticks = last.ticks};
 
-            const uint32_t unitsPerTick = m_sim.UnitsPerTick();
+            const uint32_t unitsPerTick = m_world->UnitsPerTick();
             for (uint32_t unit = 0; unit < last.unitGpuMilliseconds.size(); ++unit) {
                 const double perTick = last.ticks > 0 ? last.unitGpuMilliseconds[unit] / static_cast<double>(last.ticks)
                                                       : 0.0;
-                const bool physics = m_sim.Physics() != nullptr && unit == sim::PROBE_UNIT_PHYSICS;
+                const bool physics = m_probe->Probe().Physics() != nullptr && unit == sim::PROBE_UNIT_PHYSICS;
                 const char* name = unit == sim::PROBE_UNIT_APPLY     ? "コマンドの適用"
                                    : unit == sim::PROBE_UNIT_CONDUCT ? "伝導と反応"
                                    : physics                         ? "物理"
@@ -2120,7 +2156,7 @@ namespace bicameral::frame {
             // 刻み 0 の保存点を 1 つ足す(T-0411)。--editor の生の起動は、プレイを始めた刻みの保存点も 1 つ(最後の番号。T-0497)
             const bool playSlot = m_options.editor && m_options.replayPath.empty();
             const uint32_t total = requested + 1 + (playSlot ? 1 : 0);
-            if (!m_sim.CreateSavePoints(m_device.Get(), total)) {
+            if (!m_world->CreateSavePoints(m_device.Get(), total)) {
                 Log(Channel::Sim, Level::Error, "保存点を作れない({} 個)", total);
                 return false;
             }
@@ -2132,7 +2168,7 @@ namespace bicameral::frame {
                 "巻き戻し: 保存点 {} 個(刻み 0 の 1 個 + プレイを始めた刻みの {} 個 + {} 刻みごとに回す {} 個)× {:.1f} "
                 "MiB",
                 total, playSlot ? 1 : 0, m_options.saveIntervalTicks, requested,
-                static_cast<double>(m_sim.SavePointBytes()) / (1024.0 * 1024.0));
+                static_cast<double>(m_probe->Probe().SavePointBytes()) / (1024.0 * 1024.0));
 
             return true;
         }
@@ -2155,7 +2191,7 @@ namespace bicameral::frame {
         std::vector<uint64_t> FrameLoop::SavePointTicks() const {
             std::vector<uint64_t> ticks;
             for (uint32_t index = 0; index < m_savePointCount; ++index) {
-                const uint64_t tick = m_sim.SavePointTick(index);
+                const uint64_t tick = m_world->SavePointTick(index);
                 if (tick != UINT64_MAX)
                     ticks.push_back(tick);
             }
@@ -2191,7 +2227,7 @@ namespace bicameral::frame {
             m_autoPlay.NoteRewound();  // これより後に届くハッシュは戻した世界のもの
             uint32_t index = sim::NO_SAVE_POINT;
             for (uint32_t candidate = 0; candidate < m_savePointCount; ++candidate) {
-                if (m_sim.SavePointTick(candidate) == tick)
+                if (m_world->SavePointTick(candidate) == tick)
                     index = candidate;
             }
 
@@ -2202,7 +2238,9 @@ namespace bicameral::frame {
 
             // 表も保存点の境界の表へ(T-0548): 刻み tick 以降の差し替えは足し直す印でまた当てる。覗き窓も同じ表へ
             m_tableReload.NoteRewound(tick);
-            m_peek.RewindTables(tick, m_sim.SavePointChangesTable(index) ? &m_sim.SavePointTable(index) : nullptr);
+            m_peek.RewindTables(tick, m_probe->Probe().SavePointChangesTable(index)
+                                          ? &m_probe->Probe().SavePointTable(index)
+                                          : nullptr);
 
             const SimCursor from = m_scheduler.Cursor();
             m_scheduler.Rewind(tick);
@@ -2211,7 +2249,7 @@ namespace bicameral::frame {
             else if (catchUpTick > tick)
                 m_scheduler.CatchUpTo(catchUpTick);  // プレイをやめた: プレイを始めた刻みまで流し直す(T-0497)
 
-            m_sim.DiscardSavePointsAfter(tick);
+            m_world->DiscardSavePointsAfter(tick);
             m_queuedPlaceTickEnd = 0;  // 戻すとキューは空になる(足し直す分は、また足す時に数える)
             if (!m_replay.empty())
                 m_replay.front().Rewind(tick);
@@ -2257,11 +2295,11 @@ namespace bicameral::frame {
             // 当て直す。プレイを押すと E がプレイを始めた刻み)。刻み 0 は上の刻み 0 の保存点
             const std::optional<SimCursor> hold = m_scheduler.Hold();
             if (m_timeControl.Editing() && m_playStartSlot != sim::NO_SAVE_POINT && hold && hold->tick == start.tick)
-                return m_sim.SavePointTick(m_playStartSlot) != start.tick ? m_playStartSlot : sim::NO_SAVE_POINT;
+                return m_world->SavePointTick(m_playStartSlot) != start.tick ? m_playStartSlot : sim::NO_SAVE_POINT;
 
             const bool playStart = m_playStartSlot != sim::NO_SAVE_POINT && !m_playStartPending &&
                                    !m_timeControl.Editing() && start.tick == m_playStartTick;
-            if (playStart && m_sim.SavePointTick(m_playStartSlot) != start.tick)
+            if (playStart && m_world->SavePointTick(m_playStartSlot) != start.tick)
                 return m_playStartSlot;
 
             if (start.tick % interval != 0)
@@ -2598,14 +2636,14 @@ namespace bicameral::frame {
         // --auto-play の置く物 A・B・C(T-0497)。気体の区画のある世界(⑤ の場面。T-0672)では、置いた物が区画の欄に届くように
         // 区画の真ん中(C は x の向きに区画の 1/4 ずらす)へ、場面の材料(木が無ければ草・木炭が無ければ水)で置く
         FrameLoop::AutoPlayStrokes FrameLoop::MakeAutoPlayStrokes() const {
-            const auto& materials = m_sim.Table().templates.materials;
+            const auto& materials = m_world->Table().templates.materials;
             const auto pick = [&](std::string_view preferred, std::string_view fallback) {
                 return rng::contains(materials, preferred, &sim::MaterialTemplate::key) ? preferred : fallback;
             };
             const std::string_view solid = pick("wood", "grass");
             const std::string_view extra = pick("charcoal", "water");
 
-            const auto& gas = m_sim.Table().worldLayout.gasRegion;
+            const auto& gas = m_world->Table().worldLayout.gasRegion;
             if (!gas) {
                 return {.a = {.x = 20, .y = 32, .z = sim::PROBE_VIEW_Z, .radius = 3},
                         .b = {.x = 20, .y = 32, .z = sim::PROBE_VIEW_Z, .radius = 1, .replace = false},
@@ -2714,11 +2752,11 @@ namespace bicameral::frame {
                 average(stats.simGpuMilliseconds, stats.simSubmissionsMeasured), m_scheduler.BudgetMilliseconds(),
                 average(stats.renderGpuMilliseconds, stats.renderFramesMeasured), m_scheduler.DroppedTicks(),
                 stats.skippedSubmissions, stats.skippedExtractions, stats.cpuWaits, stats.events, m_latestHash.tick,
-                m_latestHash.hash, static_cast<int64_t>(m_latestHash.energy), m_latestHash.scheduledBlocks);
+                m_latestHash.cellHash, static_cast<int64_t>(m_latestHash.energy), m_latestHash.scheduledBlocks);
 
             if (!stats.conductGraph.nodes.empty()) {
                 Log(Channel::WorkGraph, Level::Info, "{}: {}", label,
-                    gpu::FormatGraphStats(m_sim.ConductStatsLayout(), stats.conductGraph));
+                    gpu::FormatGraphStats(m_probe->Probe().ConductStatsLayout(), stats.conductGraph));
             }
         }
 
@@ -2763,7 +2801,7 @@ namespace bicameral::frame {
                 "フレームのループを始める(vsync {}  先行 {}  目標 {} fps  重さ {}(分けて {} 個。1 刻み {} 単位)  "
                 "描画の優先度 {}  自動クリック {})",
                 m_options.vsync ? "あり" : "なし", m_options.maxFrameLatency, m_options.targetFps, m_options.simLoad,
-                m_options.simSplit, m_sim.UnitsPerTick(), m_options.renderHighPriority ? "HIGH" : "NORMAL",
+                m_options.simSplit, m_world->UnitsPerTick(), m_options.renderHighPriority ? "HIGH" : "NORMAL",
                 m_options.autoClick ? "あり" : "なし");
 
             const render::OrbitCameraState& camera = m_viewController.Camera().State();
@@ -3034,7 +3072,7 @@ namespace bicameral::frame {
                 return;
 
             m_traceRequested = false;
-            const uint64_t tickBegin = sim::ProbeSim::NextApplyTick(start.tick, start.unit);
+            const uint64_t tickBegin = m_world->NextApplyTick(start.tick, start.unit);
             const render::CellCoordinate center = m_lastPokedCell;
             const auto below = [](uint32_t cell) {
                 return cell - std::min(cell, TRACE_KEY_RADIUS_CELLS);
@@ -3049,7 +3087,7 @@ namespace bicameral::frame {
             const fs::path path = m_options.traceDirectory /
                                   std::format(L"trace-t{}-cell{}_{}_{}.txt", tickBegin, center.x, center.y, center.z);
 
-            m_sim.SetTraceFilter(filter);
+            m_probe->Probe().SetTraceFilter(filter);
             m_traceCapture.emplace_back(path, filter);
             Log(Channel::Sim, Level::Info, "トレースを始める: セル ({}, {}, {}) ±{}・刻み [{}, {}) → {}", center.x,
                 center.y, center.z, TRACE_KEY_RADIUS_CELLS, tickBegin, tickBegin + TRACE_KEY_TICKS,
@@ -3073,7 +3111,7 @@ namespace bicameral::frame {
             }
 
             m_traceCapture.clear();
-            m_sim.SetTraceFilter({});
+            m_probe->Probe().SetTraceFilter({});
         }
 
         // 終わるときに、集めている途中のトレース(--trace の終わりの無い範囲・終わっていない T)を書く

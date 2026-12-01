@@ -41,6 +41,7 @@
 #include "reaction_test_table.h"
 #include "sim/physics_world.h"
 #include "sim/probe_sim.h"
+#include "sim/probe_world.h"
 #include "sim/tick_cost.h"
 #include "sim/world_copy.h"
 #include "sim/world_physics.h"
@@ -263,7 +264,7 @@ namespace {
 
                 // 刻みごとの重さ(刻みはフレームをまたぐ。T-0413)
                 std::vector<TickCost> costs;
-                m_costsMatched = m_costs.Add(readback, costs) && m_costsMatched;
+                m_costsMatched = m_costs.Add(ToWorldReadback(readback), costs) && m_costsMatched;
                 for (const TickCost& cost : costs)
                     m_costBlocks[cost.tick] = cost.gpuTimestampTicks > 0 ? cost.scheduledBlocks : UINT32_MAX;
 

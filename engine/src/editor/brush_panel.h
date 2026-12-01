@@ -26,6 +26,7 @@
 #include "render/debug_camera.h"
 #include "sim/lab_box.h"
 #include "sim/probe_sim.h"
+#include "sim/world_port.h"
 
 namespace bicameral::editor {
 
@@ -55,8 +56,8 @@ namespace bicameral::editor {
             return MakeShape({cell.x, cell.y, cell.z});
         }
 
-        // 置いたことが GPU から戻った(PROBE_EVENT_PLACE_APPLIED)
-        void NotePlaced(const sim::ProbeEvent& event);
+        // 置いたことが GPU から戻った(世界の出来事 PlaceApplied。cell = 形の中心の見る体積のセル)
+        void NotePlaced(uint64_t tick, const render::CellCoordinate& cell);
 
         // --- 元に戻す(T-0278・ADR-0101)---
         // 元に戻すを頼まれた(ボタン・Ctrl+Z・--auto-place)。フレームのループがフレームごとに 1 回取る
@@ -76,7 +77,8 @@ namespace bicameral::editor {
         // 最後の運びを元に戻した。firstTick = その運びが最初に当たった刻み・rewindTick = 戻した保存点の刻み
         // (UINT64_MAX = まだ GPU へ足していなかったので除いただけ)・latest = 戻す前に読み戻した最後の状態
         // (流し直した同じ刻みの状態と違えば、運びが世界を変えていた = 本当に除けた)・undone = 取り出したコマンド(やり直しの列へ)
-        void NoteUndone(uint64_t firstTick, uint64_t rewindTick, const sim::ProbeTickHash& latest, UndoneStroke undone);
+        void NoteUndone(uint64_t firstTick, uint64_t rewindTick, const sim::WorldTickSummary& latest,
+                        UndoneStroke undone);
         void NoteUndoFailed(std::string reason);
 
         // --- やり直し(T-0497)。新しい運びを始めると、やり直しの列は空になる ---
