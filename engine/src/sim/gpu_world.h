@@ -1,19 +1,22 @@
-// gpu_world.h — 新しい世界の骨組み GpuWorld(名前は仮。R-6・T-1434・ADR-0557。設計 docs/design/25-reset/design-rehome.md §2.3・§3)。
+// gpu_world.h — 新しい世界の骨組み GpuWorld(名前は仮。R-6・T-1434・T-1436・ADR-0557・ADR-0561。設計 docs/design/25-reset/design-rehome.md §2.3・§3)。
 //
 // 世界の口 sim::World(sim/world.h)を、実験室の箱の GPU(sim/gpu_lab_box = 多重解像度の木 GpuMultires に根を並べた箱)を育てた形で
 // 実装する。中身の法則は今の GpuMultires のまま(反応 + 熱の伝導)。新しいセルの法則(design-cells)は C の列が後でこの裏へ差す。
 // 実験室(sim/lab_session)は R-12 でこの世界の「箱の形・輪なし」の使い手に載せ替える(世界の作りを 1 つにする)。
 //
 // データの流れ(1 フレーム = 1 本のリストに数刻み。毎刻み GPU を待たない。design-rehome §2.3 の「使えない」形を避ける):
-//   RecordFrame: 新しいコマンドを CPU の待ち列へ (targetTick, sequence) の順に足す → このフレームの刻みの分を枠の写しへ 1 度に写す
-//     → 刻みごとに [表の差し替え → コマンドを当てて刻む(GpuLabBox::RecordTickFromBuffer)→ 要約の段(SummarizeWorld)]
+//   RecordFrame: 新しいコマンドを枠の写しへ写し、GPU のコマンドのリング(common/gpu_world.hlsli。仮の世界のキューと同じ形)の末尾へ足す
+//     (EnqueueWorldCommands。コマンドは自分の刻みまでリングで待つ。CPU は中身を持たず、空きを数えるための刻みごとの数だけ持つ)
+//     → 刻みごとに [表の差し替え → リングの先頭からこの刻みのコマンドを 256 スレッドで当てる(ApplyWorldCommands)
+//        → 刻む(GpuLabBox::RecordTickFromBuffer をコマンドなしで = 反応 + 熱の伝導)→ 要約の段(SummarizeWorld)]
 //     → 頼まれたフレームだけ見る体積を書く(ExtractWorldView)→ 要約・タイムスタンプ・デバッグのリングを枠の読み戻しへ写す
 //   ReadFrame: 枠のリストを GPU が終えた後(呼ぶ側がフェンスで数フレーム遅れて呼ぶ)に、刻みの要約・GPU の時間・出来事を読む。
 //   世界の状態を毎刻み CPU へ読み戻さない・CPU と比べない(D-709。CPU とは許容誤差で別の試験が比べる)。
 //
 // 進め方: 1 刻み = 1 単位(コマンドを当てる単位 = 刻む単位)。
-// まだの所(骨組み): 保存点・戻す・写しの早送り(R-8a・R-8b)・GPU の出来事のリング(R-6b)・コマンドの GPU の待ち列
-//   (今は CPU が刻みまで持って、その刻みのフレームで写す)・256 スレッドで当てる(今は lab_box の 1 スレッド)・輪(R-11)。
+// 初めの世界(GpuWorldOptions::start): 表の既定の材料で満たした箱(実験室と同じ)か、パッケージの世界の組み立て(world_cells)。
+// まだの所(骨組み): 保存点・戻す・写しの早送り(R-8a・R-8b)・GPU の出来事のリング(R-6b)・輪(R-11)・根が立方体に並ばない世界・
+//   細かくする印(LAB_COMMAND_TYPE_REFINE。細かくする枠を持たないので当てない)・組み立ての層(settled_umol。箱の木は層を持たない)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #pragma once
 
@@ -21,6 +24,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -33,24 +37,38 @@
 
 namespace bicameral::sim {
 
+    // 初めの世界の中身(T-1436)
+    enum class GpuWorldStart : uint8_t {
+        LabFill,  // 表の既定の材料(editor_defaults の lab_fill)で満たした箱(MakeLabBoxNest。実験室と同じ)
+        Layout,   // パッケージの世界の組み立て(world_cells。仮の世界の初めの世界と同じ格子のセル)
+    };
+
     struct GpuWorldOptions {
         D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
         // 根を並べた数(今は x・y・z が同じ数 = 見る体積が立方体。細かくする枠は使わない)
         lab::LabBoxShape shape = LAB_SINGLE_ROOT_SHAPE;
         // 見る体積に量を書く物質(表の ID。仮の世界の見る物質 3 つと同じ役。口には選ぶ欄が無い = T-1434「口に足りないもの」)
         std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT> viewSpecies{};
+        // 初めの世界(T-1436)
+        GpuWorldStart start = GpuWorldStart::LabFill;
     };
+
+    // 初めの世界の木(CPU。GpuWorld が最初のフレームで GPU へ写すもの = CPU の参照の試験の出発点)。根は x → y → z の順に枠 0 から・
+    // どの根も頁を持つ(コマンドは頁のセルにだけ当たる = 実験室の箱の約束)。Layout は根のセル 1 つ = 組み立ての格子のセル 1 つ
+    // (sim::PlaceLayoutRootBlock と同じ読み方。層は持たない)
+    [[nodiscard]] MultiresNest MakeGpuWorldNest(const BakedReactionTable& table, const GpuWorldOptions& options);
 
     class GpuWorld final : public World {
     public:
         static constexpr uint32_t FRAME_SLOT_COUNT = 4;
         static constexpr uint32_t MAX_UNITS_PER_FRAME = 64;
-        static constexpr uint32_t COMMAND_CAPACITY = 1024;  // 待ち列(まだ当てていないコマンド)の上限
+        // リング(まだ当てていないコマンド)の上限
+        static constexpr uint32_t COMMAND_CAPACITY = gpuworld::GW_RING_CAPACITY;
         // 見る体積の書き先の数(仮の世界の抽出の組と同じ。描画と書く側が別の書き先を使う)
         static constexpr uint32_t VIEW_TARGET_COUNT = 3;
         static constexpr uint32_t CELL_SIZE_MM = 500;  // 箱のレベル 0 のセル(0.5 m)
 
-        // 表の既定の材料を満たした箱(MakeLabBoxNest)を最初のフレームで GPU へ写す
+        // 初めの世界(MakeGpuWorldNest)を最初のフレームで GPU へ写す
         [[nodiscard]] static std::expected<std::unique_ptr<GpuWorld>, std::string> Create(
             ID3D12Device5* device, const BakedReactionTable& table, const GpuWorldOptions& options = {});
 
@@ -64,9 +82,7 @@ namespace bicameral::sim {
         [[nodiscard]] uint64_t NextApplyTick(uint64_t tick, uint32_t unit) const override {
             return unit == 0 ? tick : tick + 1;
         }
-        [[nodiscard]] uint32_t FreeCommandSlots() const override {
-            return COMMAND_CAPACITY - static_cast<uint32_t>(m_pending.size());
-        }
+        [[nodiscard]] uint32_t FreeCommandSlots() const override { return COMMAND_CAPACITY - m_queuedCommandCount; }
 
         [[nodiscard]] ID3D12CommandList* RecordFrame(uint32_t slot, const WorldFrameInput& input) override;
         [[nodiscard]] WorldFrameReadback ReadFrame(uint32_t slot) override;
@@ -87,16 +103,19 @@ namespace bicameral::sim {
             return target < VIEW_TARGET_COUNT ? m_views[target].Get() : nullptr;
         }
 
+        // 試験用: WorldFrameInput::readBodies のフレームの終わりに写した世界の木を読む(そのリストを GPU が終えた後。置き場は 1 つで、
+        // 次の readBodies のフレームが上書きする)。CPU の参照と許容誤差で比べる試験が使う(D-709)
+        [[nodiscard]] bool ReadState(MultiresNest& nest) const { return m_box.Read(nest); }
+
     private:
         struct FrameSlot {
             ComPtr<ID3D12CommandAllocator> allocator;
             ComPtr<ID3D12GraphicsCommandList10> list;
 
-            // --- このフレームのコマンド(刻み i の分は commandBegin[i] から commandBegin[i + 1] まで)---
+            // --- このフレームに足すコマンド(リングの末尾へ写す元)---
             ComPtr<ID3D12Resource> commandUpload;  // CPU が書く写し(COMMAND_CAPACITY 個)
-            ComPtr<ID3D12Resource> commands;       // 当てる段が読む(UAV)
-            std::vector<Command> frameCommands;
-            std::vector<uint32_t> commandBegin;
+            ComPtr<ID3D12Resource> commands;       // Enqueue が読む(UAV の u5)
+            std::vector<Command> newCommands;
 
             // --- 読み戻し ---
             ComPtr<ID3D12Resource> summaries;  // 刻みの要約(MAX_UNITS_PER_FRAME × GW_SUMMARY_WORDS 語。UAV)
@@ -115,9 +134,13 @@ namespace bicameral::sim {
 
         [[nodiscard]] bool CreateResources(ID3D12Device5* device);
         [[nodiscard]] bool ValidateInput(uint32_t slot, const WorldFrameInput& input) const;
-        // 新しいコマンドを待ち列へ足し、このフレームの刻みの分を枠へ移す(刻みを過ぎたコマンドは捨てて出来事に)
-        void TakeFrameCommands(FrameSlot& frame, const WorldFrameInput& input);
-        [[nodiscard]] bool RecordCommandUpload(ID3D12GraphicsCommandList10* list, FrameSlot& frame);
+        // 新しいコマンドを枠へ移す(刻みを過ぎたコマンドは捨てて出来事に)。並びがリングの末尾より前なら false(何も変えない)
+        [[nodiscard]] bool TakeFrameCommands(FrameSlot& frame, const WorldFrameInput& input);
+        void RecordRingClear(ID3D12GraphicsCommandList10* list);
+        [[nodiscard]] bool RecordEnqueue(ID3D12GraphicsCommandList10* list, FrameSlot& frame);
+        void RecordApply(ID3D12GraphicsCommandList10* list, uint64_t tick);
+        // 刻み endTick の前までを記録したので、その刻みのコマンドの数をリングの空きへ返す
+        void RetireQueuedTicks(uint64_t endTick);
         void RecordSummaryClear(ID3D12GraphicsCommandList10* list, FrameSlot& frame);
         [[nodiscard]] bool RecordUnits(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input);
         void RecordSummarize(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint32_t unit);
@@ -135,15 +158,28 @@ namespace bicameral::sim {
         bool m_uploaded = false;
 
         // --- 段 ---
+        ComPtr<ID3D12PipelineState> m_enqueuePipeline;
+        ComPtr<ID3D12PipelineState> m_applyPipeline;
         ComPtr<ID3D12PipelineState> m_summarizePipeline;
         ComPtr<ID3D12PipelineState> m_extractPipeline;
 
-        // --- 枠・見る体積・待ち列 ---
+        // --- 枠・見る体積・コマンドのリング ---
         std::array<FrameSlot, FRAME_SLOT_COUNT> m_slots;
         std::array<ComPtr<ID3D12Resource>, VIEW_TARGET_COUNT> m_views;
         ComPtr<ID3D12Resource> m_summaryZeros;  // 要約の欄を 0 にする写しの元
         ComPtr<ID3D12QueryHeap> m_timestamps;   // 枠 × (MAX_UNITS_PER_FRAME + 2)
-        std::vector<Command> m_pending;         // まだ枠へ移していないコマンド((targetTick, sequence) の昇順)
+        ComPtr<ID3D12Resource> m_commandRing;   // コマンドのリング(UAV の u4。common/gpu_world.hlsli)
+
+        // リングの CPU の側(中身は持たない): 末尾の通し番号・まだ当てていない刻みごとの数(空きを数える)・最後に足したコマンド(並びを守る)
+        struct QueuedTick {
+            uint64_t targetTick = 0;
+            uint32_t count = 0;
+        };
+
+        uint32_t m_ringTail = 0;
+        std::vector<QueuedTick> m_queuedTicks;
+        uint32_t m_queuedCommandCount = 0;
+        std::optional<Command> m_lastEnqueued;
     };
 
 }  // namespace bicameral::sim

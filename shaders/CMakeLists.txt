@@ -265,6 +265,8 @@ bicameral_add_shader(sim/lab_box.hlsl PROFILE cs_6_8 ENTRY RemapLabSpecies NAME 
 # 新しい世界の骨組み GpuWorld の刻みの要約と見る体積(多重解像度のルート署名 + 外の u4。R-6・T-1434)
 bicameral_add_shader(sim/gpu_world.hlsl PROFILE cs_6_8 ENTRY SummarizeWorld NAME gpu_world_summarize)
 bicameral_add_shader(sim/gpu_world.hlsl PROFILE cs_6_8 ENTRY ExtractWorldView NAME gpu_world_extract)
+bicameral_add_shader(sim/gpu_world.hlsl PROFILE cs_6_8 ENTRY EnqueueWorldCommands NAME gpu_world_enqueue)
+bicameral_add_shader(sim/gpu_world.hlsl PROFILE cs_6_8 ENTRY ApplyWorldCommands NAME gpu_world_apply)
 bicameral_add_shader(render/probe_view.hlsl PROFILE vs_6_8 ENTRY VSMain NAME probe_view_vs)
 bicameral_add_shader(render/probe_view.hlsl PROFILE ps_6_8 ENTRY PSMain NAME probe_view_ps)
 
