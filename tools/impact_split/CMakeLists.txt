@@ -40,3 +40,10 @@ add_executable(impact_split_gpu impact_gpu_main.cpp ${PROJECT_SOURCE_DIR}/engine
 target_precompile_headers(impact_split_gpu PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/pch.h)
 target_link_libraries(impact_split_gpu PRIVATE impact_split_core bicameral_gpu Microsoft::DirectX12-Agility)
 add_dependencies(impact_split_gpu bicameral impact_split_gpu_shaders)  # bin/D3D12 とシェーダーを先に作る
+
+# impact_anim: 同じ分け直しで、欠片が離れていく動きを PNG の連番に書く(GIF にするのは外で make_gif.py。動きは簡単化。本番は O-5)
+add_executable(impact_anim
+  anim.cpp
+  image_out.cpp
+)
+target_link_libraries(impact_anim PRIVATE impact_split_core)
