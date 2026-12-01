@@ -13,17 +13,43 @@ RWStructuredBuffer<uint> g_schedule : register(u1);  // 段取り(全部の物�
 
 cbuffer Constants : register(b0) {
     uint g_scheduleLength;  // 段取りの語の数(SCHEDULE_CAPACITY 以下。超える物は走らせない)
+    uint g_objectCount;     // 物の数(グループに物を詰める時、余りの物を走らせない)
 };
 
-static const uint THREADS = 64;
+// 形の違い(T-1437。CMake が -D で渡す。既定は T-1425 の v2):
+//   THREADS: グループのスレッドの数
+//   SCHEDULE_IN_GROUPSHARED: 1 = 段取りを groupshared(30 KB)へ写す(v2)/ 0 = デバイスのメモリから読む(全部の物で同じなのでキャッシュに乗る)
+//   DIAG_LANES: 1 = 対角の 6×6 の分解を 1 列 6 スレッド(行ごと)に割る(右から消す形・和は 128bit のまま足すので結果は同じ)
+#ifndef THREADS
+#define THREADS 64
+#endif
+#ifndef SCHEDULE_IN_GROUPSHARED
+#define SCHEDULE_IN_GROUPSHARED 1
+#endif
+#ifndef DIAG_LANES
+#define DIAG_LANES 0
+#endif
+//   OBJECT_LANES: 1 物のスレッドの数(既定 = THREADS。小さくすると 1 グループに THREADS / OBJECT_LANES 個の物を詰める)
+#ifndef OBJECT_LANES
+#define OBJECT_LANES THREADS
+#endif
+#define OBJECTS_PER_GROUP (THREADS / OBJECT_LANES)
+
 static const uint SCHEDULE_CAPACITY = 7680;  // 30 KB。段取りはグループの始めに groupshared へ写す(依る読み出しの待ちを減らす)
+#if SCHEDULE_IN_GROUPSHARED
 groupshared uint gs_schedule[SCHEDULE_CAPACITY];
+#define SCHEDULE_WORD(i) gs_schedule[i]
+#else
+#define SCHEDULE_WORD(i) g_schedule[i]
+#endif
 
 void LoadSchedule(uint thread) {
+#if SCHEDULE_IN_GROUPSHARED
     for (uint i = thread; i < g_scheduleLength; i += THREADS)
         gs_schedule[i] = g_schedule[i];
 
     GroupMemoryBarrierWithGroupSync();
+#endif
 }
 
 // 段取りの表の番号(object_fixed.cpp の Schedule と同じ)
@@ -41,7 +67,7 @@ static const uint S_LEVEL_BLOCKS = 14;
 static const uint S_BLOCK_COLUMN = 15;
 
 uint Table(uint table, uint index) {
-    return gs_schedule[gs_schedule[table] + index];
+    return SCHEDULE_WORD(SCHEDULE_WORD(table) + index);
 }
 
 struct Layout {
@@ -59,10 +85,10 @@ struct Layout {
 
 Layout MakeLayout(uint object) {
     Layout layout;
-    layout.n = gs_schedule[0];
-    layout.blocks = gs_schedule[1];
-    layout.levels = gs_schedule[2];
-    layout.a = object * gs_schedule[3];
+    layout.n = SCHEDULE_WORD(0);
+    layout.blocks = SCHEDULE_WORD(1);
+    layout.levels = SCHEDULE_WORD(2);
+    layout.a = object * SCHEDULE_WORD(3);
     layout.l = layout.a + layout.blocks * 36;
     layout.w = layout.a + layout.blocks * 72;
     layout.d = layout.a + layout.blocks * 108;
@@ -85,10 +111,91 @@ ObjDiagonalFactor LoadFactor(Layout layout, uint column) {
     return factor;
 }
 
+#if DIAG_LANES
+// --- 対角の分解を 1 列 6 スレッド(行 i ごと)に割る(T-1437)---
+// 右から消す形: 段 p で行 p が D_p と逆数を作り、行 i > p が scaled(i, p)・L(i, p) を作って、自分の行の 128bit の和へ
+// L(i, p) × scaled(j, p)(p < j ≤ i)を足す。和は厳密(足す順に依らない)なので、ObjFactorDiagonal(左から引き寄せる形)と
+// ビット単位で同じ値になる。1 スレッドの持つ語は 6 × 4 で済む(1 スレッドで 6×6 を解くと 36 × 3 語を持ち、並ぶグループが減る)
+static const uint DIAG_COLUMNS = OBJECT_LANES / 6;  // 1 物で 1 回に分解する列の数
+groupshared int64_t gs_scaled[OBJECTS_PER_GROUP * DIAG_COLUMNS * 36];  // [物][列][p][i] = scaled(i, p)(i > p)・[p][p] = D_p
+groupshared int64_t gs_reciprocal[OBJECTS_PER_GROUP * DIAG_COLUMNS * 6];
+
+// columnCount は全部の物で同じ(同期の回数を揃える)。objectActive が偽の物は書かない
+void FactorDiagonalLanes(Layout layout, uint columnBegin, uint columnCount, uint lane, uint slot, bool objectActive) {
+    const uint chunks = (columnCount + DIAG_COLUMNS - 1) / DIAG_COLUMNS;
+    const uint local = lane / 6;
+    const uint i = lane % 6;
+    const uint slotColumn = slot * DIAG_COLUMNS + local;
+    const uint base = slotColumn * 36;
+    for (uint chunk = 0; chunk < chunks; ++chunk) {
+        const uint a = chunk * DIAG_COLUMNS + local;
+        const bool active = objectActive && local < DIAG_COLUMNS && a < columnCount;
+        const uint k = active ? Table(S_LEVEL_COLUMNS, columnBegin + a) : 0;
+        int64_t s[6];
+        FxU128 sum[6];
+        int64_t lower[6];
+        [unroll] for (uint j = 0; j < 6; ++j) {
+            s[j] = active && j <= i ? g_words[layout.w + k * 36 + i * 6 + j] : 0;
+            sum[j] = ObjWideZero();
+            lower[j] = 0;
+        }
+
+        int64_t pivot = 0;
+        int64_t reciprocal = 0;
+        [unroll] for (uint p = 0; p < 6; ++p) {
+            // 段 p: 行 p は D_p、行 i > p は scaled(i, p) を出す
+            const int64_t value = ObjSubtractSum(s[p], sum[p]);
+            if (active && i == p) {
+                if (value > (s[p] >> OBJ_PIVOT_FLOOR_SHIFT)) {
+                    pivot = value;
+                    reciprocal = ObjReciprocal(value);
+                }
+
+                gs_scaled[base + p * 6 + p] = pivot;
+                gs_reciprocal[slotColumn * 6 + p] = reciprocal;
+            }
+
+            if (active && i > p)
+                gs_scaled[base + p * 6 + i] = value;
+
+            GroupMemoryBarrierWithGroupSync();
+
+            // L(i, p) と、行 i の残りの和
+            if (active && i > p) {
+                const int64_t l = ObjDividePivot(value, gs_scaled[base + p * 6 + p], gs_reciprocal[slotColumn * 6 + p],
+                                                 OBJ_FACTOR_SHIFT);
+                lower[p] = l;
+                [unroll] for (uint j = 0; j < 6; ++j) {
+                    if (j > p && j <= i)
+                        sum[j] = ObjWideMulAdd(sum[j], l, gs_scaled[base + p * 6 + j]);
+                }
+            }
+        }
+
+        if (active) {
+            [unroll] for (uint j = 0; j < 6; ++j)
+                g_words[layout.l + k * 36 + i * 6 + j] = lower[j];
+
+            g_words[layout.d + k * 12 + i] = pivot;
+            g_words[layout.d + k * 12 + 6 + i] = reciprocal;
+        }
+
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+#endif
+
 [numthreads(THREADS, 1, 1)]
 void FactorPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (group.x * OBJECTS_PER_GROUP >= g_objectCount)
+        return;
+
+    const uint slot = thread / OBJECT_LANES;
+    const uint lane = thread % OBJECT_LANES;
+    const uint object = group.x * OBJECTS_PER_GROUP + slot;
+    const bool objectActive = object < g_objectCount;
     LoadSchedule(thread);
-    const Layout layout = MakeLayout(group.x);
+    const Layout layout = MakeLayout(object);
     for (uint level = 0; level < layout.levels; ++level) {
         const uint columnBegin = Table(S_LEVEL_COLUMN_START, level);
         const uint columnCount = Table(S_LEVEL_COLUMN_START, level + 1) - columnBegin;
@@ -96,7 +203,7 @@ void FactorPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
         const uint blockCount = Table(S_LEVEL_BLOCK_START, level + 1) - blockBegin;
 
         // ① 引き寄せ(目標 = 段の列の対角 + 下のブロック)。結果は W の置き場へ
-        for (uint e = thread; e < (columnCount + blockCount) * 36; e += THREADS) {
+        for (uint e = lane; objectActive && e < (columnCount + blockCount) * 36; e += OBJECT_LANES) {
             const uint target = e / 36;
             const uint entry = e % 36;
             const uint block = target < columnCount ? Table(S_LEVEL_COLUMNS, columnBegin + target)
@@ -119,7 +226,10 @@ void FactorPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
         DeviceMemoryBarrierWithGroupSync();
 
         // ② 対角の分解
-        for (uint a = thread; a < columnCount; a += THREADS) {
+#if DIAG_LANES
+        FactorDiagonalLanes(layout, columnBegin, columnCount, lane, slot, objectActive);
+#else
+        for (uint a = lane; objectActive && a < columnCount; a += OBJECT_LANES) {
             const uint k = Table(S_LEVEL_COLUMNS, columnBegin + a);
             ObjBlock s;
             [unroll] for (uint e = 0; e < 36; ++e)
@@ -134,11 +244,12 @@ void FactorPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
                 g_words[layout.d + k * 12 + 6 + t] = factor.reciprocals.v[t];
             }
         }
+#endif
 
         DeviceMemoryBarrierWithGroupSync();
 
         // ③ 下のブロックの行: W = S L̃⁻ᵀ・L = W D⁻¹
-        for (uint e = thread; e < blockCount * 6; e += THREADS) {
+        for (uint e = lane; objectActive && e < blockCount * 6; e += OBJECT_LANES) {
             const uint block = Table(S_LEVEL_BLOCKS, blockBegin + e / 6);
             const uint r = e % 6;
             const ObjDiagonalFactor factor = LoadFactor(layout, Table(S_BLOCK_COLUMN, block));
@@ -161,12 +272,19 @@ void FactorPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
 // 前と後ろの代入(右辺 → X)。列ごとに 1 スレッド
 [numthreads(THREADS, 1, 1)]
 void SolvePass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (group.x * OBJECTS_PER_GROUP >= g_objectCount)
+        return;
+
+    const uint slot = thread / OBJECT_LANES;
+    const uint lane = thread % OBJECT_LANES;
+    const uint object = group.x * OBJECTS_PER_GROUP + slot;
+    const bool objectActive = object < g_objectCount;
     LoadSchedule(thread);
-    const Layout layout = MakeLayout(group.x);
+    const Layout layout = MakeLayout(object);
     for (uint level = 0; level < layout.levels; ++level) {
         const uint columnBegin = Table(S_LEVEL_COLUMN_START, level);
         const uint columnEnd = Table(S_LEVEL_COLUMN_START, level + 1);
-        for (uint a = columnBegin + thread; a < columnEnd; a += THREADS) {
+        for (uint a = columnBegin + lane; objectActive && a < columnEnd; a += OBJECT_LANES) {
             const uint k = Table(S_LEVEL_COLUMNS, a);
             ObjRow c;
             const uint rowEnd = Table(S_ROW_START, k + 1);
@@ -197,7 +315,7 @@ void SolvePass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
         const uint level = layout.levels - 1 - back;
         const uint columnBegin = Table(S_LEVEL_COLUMN_START, level);
         const uint columnEnd = Table(S_LEVEL_COLUMN_START, level + 1);
-        for (uint a = columnBegin + thread; a < columnEnd; a += THREADS) {
+        for (uint a = columnBegin + lane; objectActive && a < columnEnd; a += OBJECT_LANES) {
             const uint k = Table(S_LEVEL_COLUMNS, a);
             ObjRow c;
             const uint lowerEnd = Table(S_LOWER_START, k + 1);

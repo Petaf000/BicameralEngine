@@ -5,7 +5,8 @@
 // 比べるもの: ① GPU と CPU の手本(object_fixed.cpp)の語がビット単位で同じか(全部の物・2 回走らせて同じか)
 //            ② 整数の解と double の解の差(並進・回りごとに、一番大きい成分に対する比)
 // 時間: 分解 1 回・代入 1 回のタイムスタンプの中央値。物 1 / 100 / 1000 個を 1 回の発行で並べる。
-// 使い方: object_direct_gpu [--repeat n(既定 21)] [--warp] [--blocks a,b,...]
+// 使い方: object_direct_gpu [--repeat n(既定 21)] [--warp] [--blocks a,b,...] [--variants v2,lanes64,...] [--levels-only]
+//         [--timed-only](形は CMakeLists の OBJECT_DIRECT_VARIANTS。T-1437)
 // 捨てる試作(main の土台の共通部分に足さない)。
 #include <algorithm>
 #include <chrono>
@@ -30,14 +31,30 @@ using namespace bicameral::lab;
 
 namespace {
 
-    constexpr std::array<int, 3> INSTANCE_COUNTS = {1, 100, 1000};
+    constexpr std::array<int, 4> INSTANCE_COUNTS = {1, 100, 300, 1000};
     constexpr size_t SCHEDULE_CAPACITY = 7680;  // object_direct_gpu.hlsl と同じ
 
     struct Options {
         int repeat = 21;
         gpu::AdapterKind adapter = gpu::AdapterKind::Hardware;
         std::vector<int> blocks = {16, 32, 64, 256};
+        std::vector<std::string> variants = {"v2"};
+        bool levelsOnly = false;
+        bool timedOnly = false;
     };
+
+    std::vector<std::string> SplitList(const std::string& list) {
+        std::vector<std::string> items;
+        size_t start = 0;
+        while (start <= list.size()) {
+            const size_t comma = list.find(',', start);
+            items.push_back(list.substr(start, comma - start));
+            if (comma == std::string::npos)
+                break;
+            start = comma + 1;
+        }
+        return items;
+    }
 
     Options ParseOptions(int argc, char** argv) {
         Options options;
@@ -49,16 +66,14 @@ namespace {
                 options.adapter = gpu::AdapterKind::Warp;
             else if (arg == "--blocks" && i + 1 < argc) {
                 options.blocks.clear();
-                std::string list = argv[++i];
-                size_t start = 0;
-                while (start < list.size()) {
-                    const size_t comma = list.find(',', start);
-                    options.blocks.push_back(std::atoi(list.substr(start, comma - start).c_str()));
-                    if (comma == std::string::npos)
-                        break;
-                    start = comma + 1;
-                }
-            }
+                for (const std::string& item : SplitList(argv[++i]))
+                    options.blocks.push_back(std::atoi(item.c_str()));
+            } else if (arg == "--variants" && i + 1 < argc)
+                options.variants = SplitList(argv[++i]);
+            else if (arg == "--levels-only")
+                options.levelsOnly = true;
+            else if (arg == "--timed-only")
+                options.timedOnly = true;
         }
         return options;
     }
@@ -101,15 +116,21 @@ namespace {
 
     class GpuObjectSolver {
     public:
-        bool Create(ID3D12Device5* device, gpu::ImmediateQueue* queue) {
+        bool Create(ID3D12Device5* device, gpu::ImmediateQueue* queue, const std::string& variant) {
             m_device = device;
             m_queue = queue;
-            m_rootSignature = gpu::CreateRootSignature(device, {.uavCount = 2, .rootConstantCount = 1});
+            m_rootSignature = gpu::CreateRootSignature(device, {.uavCount = 2, .rootConstantCount = 2});
             if (!m_rootSignature)
                 return false;
 
+            // 「分解の形/代入の形」と書けば、2 つのパスを別の形で走らせる(T-1437)
+            const size_t slash = variant.find('/');
+            const std::string factorVariant = variant.substr(0, slash);
+            const std::string solveVariant = slash == std::string::npos ? variant : variant.substr(slash + 1);
             for (const char* entry : {"FactorPass", "SolvePass"}) {
-                const auto bytecode = gpu::LoadShader(std::string("object_direct/") + entry + ".cso");
+                const std::string& entryVariant = std::string(entry) == "FactorPass" ? factorVariant : solveVariant;
+                const auto bytecode = gpu::LoadShader(std::string("object_direct/") + entry + "_" + entryVariant +
+                                                      ".cso");
                 if (!bytecode) {
                     std::printf("シェーダーを読めない: %s\n", bytecode.error().c_str());
                     return false;
@@ -171,6 +192,7 @@ namespace {
                 list->SetComputeRootUnorderedAccessView(0, work->GetGPUVirtualAddress());
                 list->SetComputeRootUnorderedAccessView(1, scheduleBuffer->GetGPUVirtualAddress());
                 list->SetComputeRoot32BitConstant(2, static_cast<UINT>(schedule.size()), 0);
+                list->SetComputeRoot32BitConstant(2, static_cast<UINT>(count), 1);
                 const D3D12_RESOURCE_BARRIER uavBarrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
                                                         .UAV = {.pResource = nullptr}};
                 list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
@@ -249,7 +271,8 @@ namespace {
         return bits;
     }
 
-    bool RunCase(GpuObjectSolver& solver, const Case& scene, int repeat) {
+    bool RunCase(GpuObjectSolver& solver, const Case& scene, const Options& options, const std::string& variant) {
+        const int repeat = options.repeat;
         ObjectCapture capture;
         if (!CaptureBeamObject(scene.stiff, scene.cantilever, scene.blocks, 30, capture)) {
             std::printf("%s: 連立を写し取れない\n", scene.name);
@@ -258,6 +281,9 @@ namespace {
 
         const std::vector<std::pair<int, int>> edges = Edges(capture.matrix);
         for (const ObjectOrder order : {ObjectOrder::Sequential, ObjectOrder::Levels}) {
+            if (options.levelsOnly && order == ObjectOrder::Sequential)
+                continue;
+
             const char* orderName = order == ObjectOrder::Sequential ? "逐次" : "段";
             const ObjectPlan plan = BuildObjectPlan(capture.matrix.n, edges, order);
             FixedObject fixed;
@@ -277,18 +303,19 @@ namespace {
             const Error error = Compare(ReadFixedSolution(plan, reference), capture.solution);
             const int64_t* w = reference.words.data();
             std::printf(
-                "%s 塊 %d %s: 段 %d・ブロック %d(埋まり %d)・寄与 %zu・1 物 %.1f KB / 整数と double の解の差 並進 %.2e・回り "
+                "%s 塊 %d %s: 段 %d・ブロック %d(埋まり %d)・寄与 %zu・1 物 %.1f KB / 整数と double の解の差 並進 "
+                "%.2e・回り "
                 "%.2e / 語のビット数 A %d・L %d・W %d・D %d・Z %d・X %d / CPU の手本 分解 %.0f µs・代入 %.0f µs\n",
                 scene.name, scene.blocks, orderName, plan.levelCount, plan.blockCount, plan.fillBlocks,
                 plan.contributions.size(), plan.Words() * 8 / 1024.0, error.linear, error.angular,
                 MaxBits(w, plan.OffsetL()), MaxBits(w + plan.OffsetL(), plan.OffsetW() - plan.OffsetL()),
-                MaxBits(w + plan.OffsetW(), plan.OffsetD() - plan.OffsetW()),
-                PivotBits(plan, w), MaxBits(w + plan.OffsetZ(), (size_t)plan.n * 6),
-                MaxBits(w + plan.OffsetX(), (size_t)plan.n * 6), cpuFactorUs, cpuSolveUs);
+                MaxBits(w + plan.OffsetW(), plan.OffsetD() - plan.OffsetW()), PivotBits(plan, w),
+                MaxBits(w + plan.OffsetZ(), (size_t)plan.n * 6), MaxBits(w + plan.OffsetX(), (size_t)plan.n * 6),
+                cpuFactorUs, cpuSolveUs);
 
             if (plan.Schedule().size() > SCHEDULE_CAPACITY) {
-                std::printf("  段取り %zu 語が groupshared(%zu 語)に入らないので GPU は走らせない\n", plan.Schedule().size(),
-                            SCHEDULE_CAPACITY);
+                std::printf("  段取り %zu 語が groupshared(%zu 語)に入らないので GPU は走らせない\n",
+                            plan.Schedule().size(), SCHEDULE_CAPACITY);
                 continue;
             }
 
@@ -317,11 +344,14 @@ namespace {
                     mismatched += firstRun[i] != reference.words[i] ? 1 : 0;
 
                 std::printf(
-                    "  GPU %s 塊 %d %s・物 %4d 個: 分解 %.4f ms(最小 %.4f)・代入 %.4f ms(最小 %.4f)/ 1 刻み(分解 + 代入 1)%.4f "
-                    "ms・(分解 + 代入 2)%.4f ms / CPU とビット単位で同じ %s(違う語 %zu)・2 回同じ %s・全部の物が同じ %s\n",
-                    scene.name, scene.blocks, orderName, count, times->factorMs, times->factorMinMs, times->solveMs,
-                    times->solveMinMs, times->factorMs + times->solveMs, times->factorMs + 2 * times->solveMs,
-                    sameAsCpu ? "はい" : "いいえ", mismatched, sameTwice ? "はい" : "いいえ", allSame ? "はい" : "いいえ");
+                    "  GPU[%s] %s 塊 %d %s・物 %4d 個: 分解 %.4f ms(最小 %.4f)・代入 %.4f ms(最小 %.4f)/ 1 刻み(分解 + "
+                    "代入 1)%.4f "
+                    "ms・(分解 + 代入 2)%.4f ms / CPU とビット単位で同じ %s(違う語 %zu)・2 回同じ %s・全部の物が同じ "
+                    "%s\n",
+                    variant.c_str(), scene.name, scene.blocks, orderName, count, times->factorMs, times->factorMinMs,
+                    times->solveMs, times->solveMinMs, times->factorMs + times->solveMs,
+                    times->factorMs + 2 * times->solveMs, sameAsCpu ? "はい" : "いいえ", mismatched,
+                    sameTwice ? "はい" : "いいえ", allSame ? "はい" : "いいえ");
             }
         }
         return true;
@@ -338,21 +368,28 @@ namespace {
         if (!queue)
             return 1;
 
-        GpuObjectSolver solver;
-        if (!solver.Create(device->Get(), &*queue)) {
-            std::printf("パイプラインを作れない\n");
-            return 1;
-        }
-
         std::vector<Case> cases;
         for (const int blocks : options.blocks)
-            cases.push_back({.name = "A ピン・柔らかい", .stiff = false, .cantilever = false, .blocks = blocks, .timed = true});
-        cases.push_back({.name = "A ピン・木", .stiff = true, .cantilever = false, .blocks = 32, .timed = false});
-        cases.push_back({.name = "B 片持ち・柔らかい", .stiff = false, .cantilever = true, .blocks = 32, .timed = false});
-        cases.push_back({.name = "B 片持ち・木", .stiff = true, .cantilever = true, .blocks = 32, .timed = false});
-        for (const Case& scene : cases) {
-            if (!RunCase(solver, scene, options.repeat))
+            cases.push_back(
+                {.name = "A ピン・柔らかい", .stiff = false, .cantilever = false, .blocks = blocks, .timed = true});
+        if (!options.timedOnly) {
+            cases.push_back({.name = "A ピン・木", .stiff = true, .cantilever = false, .blocks = 32, .timed = false});
+            cases.push_back(
+                {.name = "B 片持ち・柔らかい", .stiff = false, .cantilever = true, .blocks = 32, .timed = false});
+            cases.push_back({.name = "B 片持ち・木", .stiff = true, .cantilever = true, .blocks = 32, .timed = false});
+        }
+
+        for (const std::string& variant : options.variants) {
+            GpuObjectSolver solver;
+            if (!solver.Create(device->Get(), &*queue, variant)) {
+                std::printf("パイプラインを作れない(形 %s)\n", variant.c_str());
                 return 1;
+            }
+
+            for (const Case& scene : cases) {
+                if (!RunCase(solver, scene, options, variant))
+                    return 1;
+            }
         }
         std::printf("done\n");
         return 0;

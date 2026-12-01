@@ -53,6 +53,9 @@ namespace bicameral::lab {
         // 物の連立を整数(int64 の固定小数点の LDLᵀ。object_fixed.h)で解く(T-1425)。Levels なら段の消す順(GPU の log の形)
         bool objectIntegerSolve = false;
         ObjectOrder objectIntegerOrder = ObjectOrder::Sequential;
+        // 0 より大きければ、小刻みの初めに左辺を組み立てて前に分解した左辺と比べ、変わり(成分の差 ÷ √(対角 × 対角)の最大)が
+        // これより小さければ前の分解をそのまま使う(代入だけ毎回。T-1437)
+        double objectRefactorThreshold = 0;
 
         // --- 接触 ---
         double collisionMargin = 0.03;  // この距離まで離れていても接触を作る(m。これに相対速度 × h を足す)
@@ -220,7 +223,17 @@ namespace bicameral::lab {
         std::vector<std::vector<std::pair<int, Mat6>>> factorLower;  // 列 k の下の L_jk(j > k)
         std::shared_ptr<ObjectPlan> fixedPlan;                       // 整数の解き(T-1425)
         std::shared_ptr<FixedObject> fixed;
+        std::vector<Mat6> matrixDiagonal;  // 前に分解した時の左辺(T-1437 の比べ)
+        std::vector<std::vector<std::pair<int, Mat6>>> matrixLower;
     };
+
+    // 物の連立の分解と解きの回数(T-1437。分解を変わった時だけにした時の割合を見る)
+    struct ObjectFactorCounter {
+        long long factors = 0;
+        long long solves = 0;
+    };
+
+    ObjectFactorCounter& GetObjectFactorCounter();
 
     // 物の連立を 1 つ写し取る(T-1425 の GPU の測りの入力)。wanted の間に分解する最初の解きで、組み立てた左辺・右辺・double の解を写す
     struct ObjectCapture {
