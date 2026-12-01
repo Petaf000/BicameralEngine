@@ -4,6 +4,8 @@
 //
 // データの流れ: sim::PhysicsScene(整数の場面)→ double に直す → Step() を繰り返す → bodies() と StepStats を読む
 // T-1411(O-2・捨てる試作): 塊どうしのつなぎ目(Joint。柔らかさと傷み。design-objects §3.1)を足した。つなぎ目を足さなければ前と同じ。
+// T-1412(O-2b・捨てる試作): objectDirectSolve なら、つなぎ目でつながった動く塊のまとまり(物)を、反復ごとに 1 つの連立として
+// 直接解く(ブロックの疎な Cholesky。avbd_objects.cpp)。接触は今のまま局所(物の連立の対角に入れる)。
 #pragma once
 
 #include <array>
@@ -43,6 +45,9 @@ namespace bicameral::lab {
         // 1 未満 = 硬さ × これ を罰則に、λ を刻みをまたいで持ち、λ ← λ + ρ(C − λ/k)(釣り合いで λ = kC)。力を λ が覚える
         double jointSoftPenaltyFraction = 1;
         bool jointGeometricStiffness = true;  // つなぎ目の 2 階の項を対角で近づけて足す(AVBD の論文の安定化。T-1411)
+        bool objectDirectSolve = false;       // 物の中のつなぎ目を物ごとの連立で直接解く(T-1412)
+        // 物の連立は小刻みの初めの反復で 1 回だけ分解し、後の反復は右辺だけ作り直す(T-1412)
+        bool objectFactorOnce = true;
 
         // --- 接触 ---
         double collisionMargin = 0.03;  // この距離まで離れていても接触を作る(m。これに相対速度 × h を足す)
@@ -177,9 +182,37 @@ namespace bicameral::lab {
         bool deepestIsNew = false;   // 前の刻みにこの組の接触が無かった
         double deepestApproach = 0;  // 法線の向きの近づく速さ(m/s、正なら近づく)
 
+        // --- 物ごとの直接の解き(T-1412)---
+        int objectCount = 0;                 // 塊 2 つ以上の物の数
+        int largestObject = 0;               // 一番大きな物の塊の数
+        int fillBlocks = 0;                  // 分解で増えた 6×6 の塊の数(木・列なら 0)
+        double objectSolveMicroseconds = 0;  // 物の連立の組み立てと解きの時間(この刻みの合計)
+
         // --- 一番大きな速度の飛び(重力のぶんを除く。調べる用)---
         int kickBody = -1;
         double kick = 0;  // m/s(重心の速さ + 角速度 × 外接球の半径の変化)
+    };
+
+    // つなぎ目の 1 行が 2 つの物に足す項(J f と k J Jᵀ と 2 階の項の対角)
+    struct JointRowTerm {
+        double force = 0;
+        double hessianScale = 0;
+        Vec6 jacobianA{};
+        Vec6 jacobianB{};
+        double geometricA = 0;  // 回りの対角に足す 2 階の項の近似
+        double geometricB = 0;
+    };
+
+    // 物(つなぎ目でつながった動く塊のまとまり。T-1412)。bodies は消す順(最小の次数の順)に並べる
+    struct ObjectSystem {
+        double mass = 0;  // 塊の質量の和(つなぎ目の硬い行の硬さの尺度。物の全部が支えに掛かるので)
+        std::vector<int> bodies;
+        std::vector<int> joints;       // 物の中のつなぎ目(両方がこの物の塊)
+        std::vector<int> outerJoints;  // 物の塊と動かない物のつなぎ目(片方の対角だけ)
+
+        // --- 分解(objectFactorOnce の時は小刻みの間持つ)---
+        std::vector<Mat6> factorDiagonal;                            // L_kk
+        std::vector<std::vector<std::pair<int, Mat6>>> factorLower;  // 列 k の下の L_jk(j > k)
     };
 
     class AvbdSolver {
@@ -212,6 +245,7 @@ namespace bicameral::lab {
         void Linearize();
         void ColorBodies();
         void SolveBody(int index, double alpha);
+        void AddBodyTerms(int index, double alpha, Mat6& lhs, Vec6& rhs) const;  // 慣性と接触の項
         void UpdateDuals(double alpha);
         void Finish();
 
@@ -223,6 +257,12 @@ namespace bicameral::lab {
         void MeasureJointForces();
         void UpdateJointDamage();
         [[nodiscard]] JointRows EvaluateJoint(const Joint& joint, bool atStart) const;
+        [[nodiscard]] JointRowTerm EvaluateJointRow(const Joint& joint, const JointRows& rows, int row,
+                                                    double alpha) const;
+
+        // --- 物ごとの直接の解き(T-1412・avbd_objects.cpp)---
+        void BuildObjects();
+        void SolveObject(ObjectSystem& object, double alpha, bool refactor);
         [[nodiscard]] static double RowValue(const Joint& joint, const JointRows& rows, int row, double alpha);
         [[nodiscard]] bool IsJoined(int a, int b) const;
         [[nodiscard]] bool SoftRowsKeepForce() const { return m_parameters.jointSoftPenaltyFraction < 1; }
@@ -239,6 +279,11 @@ namespace bicameral::lab {
         std::vector<std::vector<std::pair<Manifold*, bool>>> m_bodyManifolds;  // 物ごとの接触(true = 物が A)
         std::vector<Joint> m_joints;
         std::vector<std::vector<int>> m_bodyJoints;  // 物ごとの切れていないつなぎ目
+        std::vector<ObjectSystem> m_objects;         // 塊 2 つ以上の物(T-1412)
+        std::vector<int> m_bodyObject;               // 塊ごとの物の番号(-1 = 物に入っていない)
+        std::vector<int> m_bodyPosition;             // 塊ごとの、物の中の消す順の位置
+        // 物を作った時のつなぎ目の切れ・塊の動き(変わらなければ作り直さない)
+        std::vector<char> m_objectsKey;
         int m_colorCount = 0;
         uint64_t m_tick = 0;
         StepStats m_stats;

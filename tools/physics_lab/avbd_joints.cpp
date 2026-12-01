@@ -29,11 +29,6 @@ namespace bicameral::lab {
             return axis * (angle / sine);
         }
 
-        // 行の向き: A の局所の軸 row % 3
-        Vec3 FrameAxis(Quat rotationA, int row) {
-            return RotationMatrix(rotationA).Column(row % 3);
-        }
-
     }  // namespace
 
     int AvbdSolver::AddJoint(Joint joint) {
@@ -75,8 +70,16 @@ namespace bicameral::lab {
 
             const LabBody& a = m_bodies[joint.bodyA];
             const LabBody& b = m_bodies[joint.bodyB];
-            const double massA = a.IsDynamic() ? a.mass : 0;
-            const double massB = b.IsDynamic() ? b.mass : 0;
+            // 物ごとに直接解く時(T-1412)は、塊の質量の代わりに物の質量で硬い行の硬さを決める
+            const auto massOf = [&](int index, const LabBody& body) {
+                if (!body.IsDynamic())
+                    return 0.0;
+
+                const int object = (size_t)index < m_bodyObject.size() ? m_bodyObject[index] : -1;
+                return object >= 0 ? m_objects[object].mass : body.mass;
+            };
+            const double massA = massOf(joint.bodyA, a);
+            const double massB = massOf(joint.bodyB, b);
             const double pairMass = std::max(massA, massB);
             const double lighter = !a.IsDynamic() ? massB : (!b.IsDynamic() ? massA : std::min(massA, massB));
             joint.minPenalty = std::max(p.penaltyMin, p.startPenaltyScale * pairMass / (h * h));
@@ -112,14 +115,15 @@ namespace bicameral::lab {
         const Vec3 positionB = atStart ? b.startPosition : b.startPosition + b.deltaLinear;
         const Quat rotationA = atStart ? a.startRotation : Integrate(a.startRotation, a.deltaAngular);
         const Quat rotationB = atStart ? b.startRotation : Integrate(b.startRotation, b.deltaAngular);
-        const Vec3 armA = RotationMatrix(rotationA) * joint.localA;
+        const Mat3 frameA = RotationMatrix(rotationA);
+        const Vec3 armA = frameA * joint.localA;
         const Vec3 armB = RotationMatrix(rotationB) * joint.localB;
         const Vec3 gap = (positionB + armB) - (positionA + armA);
         const Vec3 twist = RotationVector(rotationB * Conjugate(rotationA * joint.restRelative));
 
         JointRows rows{.armA = Length(armA), .armB = Length(armB)};
         for (int row = 0; row < 6; ++row) {
-            const Vec3 axis = FrameAxis(rotationA, row);
+            const Vec3 axis = frameA.Column(row % 3);
             rows.direction[row] = axis;
             if (row < 3) {
                 rows.value[row] = Dot(axis, gap);
@@ -149,6 +153,38 @@ namespace bicameral::lab {
         return rows.value[row] - (hard ? alpha * joint.c0[row] : 0);
     }
 
+    // 1 行の項。力 f・硬さ k(k J Jᵀ の)・両方の物の J・2 階の項の対角
+    JointRowTerm AvbdSolver::EvaluateJointRow(const Joint& joint, const JointRows& rows, int row, double alpha) const {
+        const bool hard = Joint::IsHard(joint.stiffness[row]);
+        const double c = RowValue(joint, rows, row, alpha);
+        const double damping = hard ? 0 : m_parameters.jointDampingSeconds / SubstepTime();
+        const double stiffness = hard ? 0 : joint.EffectiveStiffness(row);
+        const double dampingForce = stiffness * damping * (c - joint.c0[row]);
+        double force = joint.penalty[row] * c + joint.lambda[row];
+        if (!hard)
+            force = (SoftRowsKeepForce() ? joint.penalty[row] * (c - joint.lambda[row] / stiffness) + joint.lambda[row]
+                                         : joint.penalty[row] * c) +
+                    dampingForce;
+
+        const Vec3 axis = rows.direction[row];
+        const Vec3 linearA = row < 3 ? -axis : Vec3{};
+        const Vec3 linearB = row < 3 ? axis : Vec3{};
+        const Vec3 angularA = rows.angularA[row];
+        const Vec3 angularB = rows.angularB[row];
+        JointRowTerm term{.force = force, .hessianScale = joint.penalty[row] + stiffness * damping};
+        term.jacobianA = {linearA.x, linearA.y, linearA.z, angularA.x, angularA.y, angularA.z};
+        term.jacobianB = {linearB.x, linearB.y, linearB.z, angularB.x, angularB.y, angularB.z};
+
+        // 2 階の項(力 × ∂²C/∂θ²)は正定値でないので、大きさで対角に近づけて足す(AVBD の論文の剛体の安定化の形)。
+        // ずれの行は腕の長さ、回りの行は 1/2 を 2 階の項の大きさの目安にする
+        if (m_parameters.jointGeometricStiffness) {
+            term.geometricA = std::abs(force) * (row < 3 ? rows.armA : 0.5);
+            term.geometricB = std::abs(force) * (row < 3 ? rows.armB : 0.5);
+        }
+
+        return term;
+    }
+
     void AvbdSolver::AddJointTerms(int index, double alpha, Mat6& lhs, Vec6& rhs) const {
         if ((size_t)index >= m_bodyJoints.size())
             return;
@@ -161,37 +197,16 @@ namespace bicameral::lab {
                 if (joint.stiffness[row] == 0)
                     continue;
 
-                const bool hard = Joint::IsHard(joint.stiffness[row]);
-                const double c = RowValue(joint, rows, row, alpha);
-                const double damping = hard ? 0 : m_parameters.jointDampingSeconds / SubstepTime();
-                const double stiffness = hard ? 0 : joint.EffectiveStiffness(row);
-                const double dampingForce = stiffness * damping * (c - joint.c0[row]);
-                double force = joint.penalty[row] * c + joint.lambda[row];
-                if (!hard)
-                    force = (SoftRowsKeepForce()
-                                 ? joint.penalty[row] * (c - joint.lambda[row] / stiffness) + joint.lambda[row]
-                                 : joint.penalty[row] * c) +
-                            dampingForce;
-
-                const double hessianScale = joint.penalty[row] + stiffness * damping;
-                const Vec3 axis = rows.direction[row];
-                const Vec3 linear = row < 3 ? (isA ? -axis : axis) : Vec3{};
-                const Vec3 angular = isA ? rows.angularA[row] : rows.angularB[row];
-                const Vec6 jacobian{linear.x, linear.y, linear.z, angular.x, angular.y, angular.z};
-
+                const JointRowTerm term = EvaluateJointRow(joint, rows, row, alpha);
+                const Vec6& jacobian = isA ? term.jacobianA : term.jacobianB;
                 for (int i = 0; i < 6; ++i) {
-                    rhs[i] += jacobian[i] * force;
+                    rhs[i] += jacobian[i] * term.force;
                     for (int j = 0; j < 6; ++j)
-                        lhs[i][j] += hessianScale * jacobian[i] * jacobian[j];
+                        lhs[i][j] += term.hessianScale * jacobian[i] * jacobian[j];
                 }
 
-                // 2 階の項(力 × ∂²C/∂θ²)は正定値でないので、大きさで対角に近づけて足す(AVBD の論文の剛体の安定化の形)。
-                // ずれの行は腕の長さ、回りの行は 1/2 を 2 階の項の大きさの目安にする
-                if (m_parameters.jointGeometricStiffness) {
-                    const double scale = row < 3 ? (isA ? rows.armA : rows.armB) : 0.5;
-                    for (int i = 3; i < 6; ++i)
-                        lhs[i][i] += std::abs(force) * scale;
-                }
+                for (int i = 3; i < 6; ++i)
+                    lhs[i][i] += isA ? term.geometricA : term.geometricB;
             }
         }
     }

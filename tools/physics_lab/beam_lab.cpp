@@ -2,7 +2,8 @@
 // 塊を並べた梁を AvbdSolver(double)のつなぎ目でつなぎ、たわみを梁の式と比べ、反復の回数でどれだけ変わるかを測る。
 // 場面: A = 両端をピンで支えた梁(塊 8・16・32)+ 真ん中に重り / B = 片持ち(塊 16)/
 //       C = A(16)の真ん中のつなぎ目だけ傷む / D = A(16)の全部のつなぎ目の強さを毎秒下げる(燃える代わり)。
-// 使い方: physics_lab --beam [--seconds s]。結果はログに表とたわみの形(つなぎ目の位置の垂れ mm)で出す。
+// T-1412: --direct で物の中のつなぎ目を物ごとの連立で直接解く(avbd_objects.cpp)。--cost で塊 16・64・256 の 1 刻みの時間。
+// 使い方: physics_lab --beam [--seconds s] [--direct] [--cost]。結果はログに表とたわみの形(つなぎ目の位置の垂れ mm)で出す。
 // 試験の場面で、ゲームの中身ではない(D-006)。材料の値は木の程度の「硬い」と、作り手が書く「柔らかい」の 2 つ。
 #include "beam_lab.h"
 
@@ -40,7 +41,9 @@ namespace bicameral::lab {
         constexpr double BEAM_HEIGHT = 1.0;   // 梁の芯の高さ(m)
         constexpr double CENTER_LOAD = 1000;  // 真ん中の重り(N。場面 A・C・D)
 
-        enum class Support : uint8_t { Pinned, Cantilever };
+        // Resting = つなぎ目なしで台 2 つに載せる(接触だけで支える。T-1412 の場面 E)
+        enum class Support : uint8_t { Pinned, Cantilever, Resting };
+        constexpr double REST_HALF_WIDTH = 0.1;  // 台の幅の半分(m。梁の端から台の芯まで)
 
         struct BeamSetup {
             BeamMaterial material;
@@ -53,6 +56,8 @@ namespace bicameral::lab {
             double damping = 0;       // つなぎ目の減衰(s)
             double softFraction = 1;  // 柔らかい行の罰則の割合(1 未満で λ が力を覚える)
             bool hardJoints = false;  // 退く道: つなぎ目を硬く(たわまない)する
+            bool direct = false;      // 物の中のつなぎ目を直接解く(T-1412)
+            bool factorOnce = true;   // 直接の解きの左辺を小刻みに 1 回だけ分解する
         };
 
         struct Beam {
@@ -84,8 +89,15 @@ namespace bicameral::lab {
             scene.name = "beam";
             scene.tickCount = (uint64_t)(setup.seconds * 60);
             const double half = BEAM_LENGTH / 2;
-            scene.bodies.push_back(MakeBox(-half - 0.3, BEAM_HEIGHT - 0.5, 0.05, 0.05, 0.05, 0));
-            scene.bodies.push_back(MakeBox(half + 0.3, BEAM_HEIGHT - 0.5, 0.05, 0.05, 0.05, 0));
+            if (setup.support == Support::Resting) {
+                const double top = BEAM_HEIGHT - BEAM_SIDE / 2;
+                const double center = half - REST_HALF_WIDTH;
+                scene.bodies.push_back(MakeBox(-center, top - 0.1, REST_HALF_WIDTH, 0.1, 0.2, 0));
+                scene.bodies.push_back(MakeBox(center, top - 0.1, REST_HALF_WIDTH, 0.1, 0.2, 0));
+            } else {
+                scene.bodies.push_back(MakeBox(-half - 0.3, BEAM_HEIGHT - 0.5, 0.05, 0.05, 0.05, 0));
+                scene.bodies.push_back(MakeBox(half + 0.3, BEAM_HEIGHT - 0.5, 0.05, 0.05, 0.05, 0));
+            }
 
             const double segment = SegmentLength(setup.blocks);
             const double blockMass = setup.material.density * segment * BEAM_SIDE * BEAM_SIDE;
@@ -130,6 +142,8 @@ namespace bicameral::lab {
             parameters.jointGeometricStiffness = setup.geometric;
             parameters.jointDampingSeconds = setup.damping;
             parameters.jointSoftPenaltyFraction = setup.softFraction;
+            parameters.objectDirectSolve = setup.direct;
+            parameters.objectFactorOnce = setup.factorOnce;
             Beam beam{.solver = AvbdSolver(MakeBeamScene(setup), parameters), .firstBlock = 2, .blocks = setup.blocks};
             AvbdSolver& solver = beam.solver;
             const double half = BEAM_LENGTH / 2;
@@ -141,12 +155,14 @@ namespace bicameral::lab {
             const int first = beam.firstBlock;
             const int last = first + setup.blocks - 1;
 
-            // 端: ピン(位置だけ硬い・回りは自由)か、片持ちの根(塊どうしと同じ柔らかさ)
+            // 端: ピン(位置だけ硬い・回りは自由)か、片持ちの根(塊どうしと同じ柔らかさ)。
+            // 右のピンは x の向きに滑る(ころ。T-1412: 両端の x を硬く留めると、垂れで梁が伸びて張力が出て、梁の式と比べられない)
             if (setup.support == Support::Pinned) {
                 const std::array<double, 6> pin{HARD_STIFFNESS, HARD_STIFFNESS, HARD_STIFFNESS, 0, 0, 0};
+                const std::array<double, 6> roller{0, HARD_STIFFNESS, HARD_STIFFNESS, 0, 0, 0};
                 solver.AddJoint(MakeJoint(solver, 0, first, {-half, BEAM_HEIGHT, 0}, pin));
-                solver.AddJoint(MakeJoint(solver, 1, last, {half, BEAM_HEIGHT, 0}, pin));
-            } else {
+                solver.AddJoint(MakeJoint(solver, 1, last, {half, BEAM_HEIGHT, 0}, roller));
+            } else if (setup.support == Support::Cantilever) {
                 solver.AddJoint(MakeJoint(solver, 0, first, {-half, BEAM_HEIGHT, 0}, stiffness));
             }
 
@@ -156,8 +172,8 @@ namespace bicameral::lab {
                     solver.AddJoint(MakeJoint(solver, first + i, first + i + 1, anchor, stiffness)));
             }
 
-            // 真ん中の重り(ピンの時だけ): 真ん中の 2 つの塊に半分ずつ
-            if (setup.support == Support::Pinned) {
+            // 真ん中の重り(片持ちでない時): 真ん中の 2 つの塊に半分ずつ
+            if (setup.support != Support::Cantilever) {
                 solver.SetExternalForce(first + setup.blocks / 2 - 1, {0, -CENTER_LOAD / 2, 0});
                 solver.SetExternalForce(first + setup.blocks / 2, {0, -CENTER_LOAD / 2, 0});
             }
@@ -169,7 +185,8 @@ namespace bicameral::lab {
         double ReferenceSag(const BeamSetup& setup) {
             const double ei = setup.material.youngPa * SecondMoment();
             const double w = setup.material.density * BEAM_SIDE * BEAM_SIDE * GRAVITY;
-            const double l = BEAM_LENGTH;
+            // 台に載せた時は台の芯どうしの間を支えの間とみなす(目安。はみ出した端の重さは数えない)
+            const double l = setup.support == Support::Resting ? BEAM_LENGTH - 2 * REST_HALF_WIDTH : BEAM_LENGTH;
             if (setup.support == Support::Cantilever)
                 return w * std::pow(l, 4) / (8 * ei);
 
@@ -228,6 +245,7 @@ namespace bicameral::lab {
             double swing = 0;     // 最後の 1 s の最大 − 最小(m)
             int settleTick = -1;  // これより後は最後の値の ±5 %(か ±0.1 mm)に入ったまま
             double stepMicroseconds = 0;
+            double objectMicroseconds = 0;  // 物の連立の組み立てと解き(1 刻みの平均)
         };
 
         SagReport RunSag(const BeamSetup& setup) {
@@ -235,12 +253,15 @@ namespace bicameral::lab {
             const int ticks = (int)(setup.seconds * 60);
             std::vector<double> sags;
             const auto started = chr::steady_clock::now();
+            double objectMicroseconds = 0;
             for (int tick = 0; tick < ticks; ++tick) {
                 beam.solver.Step();
                 sags.push_back(Sag(beam));
+                objectMicroseconds += beam.solver.Stats().objectSolveMicroseconds;
             }
 
             SagReport report;
+            report.objectMicroseconds = objectMicroseconds / ticks;
             report.stepMicroseconds = chr::duration<double, std::micro>(chr::steady_clock::now() - started).count() /
                                       ticks;
             const int window = 30;
@@ -270,6 +291,9 @@ namespace bicameral::lab {
             double damping = 0;
             double softFraction = 1;
             bool hardJoints = false;
+            bool direct = false;
+            bool factorOnce = true;
+            std::array<int, 3> iterations{5, 10, 20};  // 比べる反復の数
             double seconds = 10;
         };
 
@@ -277,7 +301,7 @@ namespace bicameral::lab {
                          const SolveSettings& settings) {
             for (const int blocks : blockCounts) {
                 std::array<SagReport, 3> reports;
-                const std::array<int, 3> iterations{5, 10, 20};
+                const std::array<int, 3>& iterations = settings.iterations;
                 for (int k = 0; k < 3; ++k) {
                     reports[k] = RunSag({.material = material,
                                          .support = support,
@@ -287,7 +311,9 @@ namespace bicameral::lab {
                                          .substeps = settings.substeps,
                                          .damping = settings.damping,
                                          .softFraction = settings.softFraction,
-                                         .hardJoints = settings.hardJoints});
+                                         .hardJoints = settings.hardJoints,
+                                         .direct = settings.direct,
+                                         .factorOnce = settings.factorOnce});
                 }
 
                 const BeamSetup reference{.material = material, .support = support, .blocks = blocks};
@@ -295,17 +321,19 @@ namespace bicameral::lab {
                 const double lowest = std::min({reports[0].finalSag, reports[1].finalSag, reports[2].finalSag});
                 const double highest = std::max({reports[0].finalSag, reports[1].finalSag, reports[2].finalSag});
                 Log(Channel::Physics, Level::Info,
-                    "{} {} 塊 {:2}: 式 {:.3f} mm / 垂れ 反復5 {:.3f}・10 {:.3f}・20 {:.3f} mm(式の "
+                    "{} {} 塊 {:2}: 式 {:.3f} mm / 垂れ(反復の順){:.3f}・{:.3f}・{:.3f} mm(式の "
                     "{:.2f}・{:.2f}・{:.2f} 倍。"
                     "差 {:.1f} %)/ 0.5 s の垂れ {:.3f}・{:.3f}・{:.3f} mm / 揺れ {:.4f}・{:.4f}・{:.4f} mm / "
-                    "落ち着く刻み {}・{}・{} / 1 刻み {:.0f}・{:.0f}・{:.0f} µs",
-                    support == Support::Pinned ? "A ピン" : "B 片持ち", material.name, blocks, expected * 1000,
-                    reports[0].finalSag * 1000, reports[1].finalSag * 1000, reports[2].finalSag * 1000,
-                    reports[0].finalSag / expected, reports[1].finalSag / expected, reports[2].finalSag / expected,
-                    (highest - lowest) / highest * 100, reports[0].earlySag * 1000, reports[1].earlySag * 1000,
-                    reports[2].earlySag * 1000, reports[0].swing * 1000, reports[1].swing * 1000,
-                    reports[2].swing * 1000, reports[0].settleTick, reports[1].settleTick, reports[2].settleTick,
-                    reports[0].stepMicroseconds, reports[1].stepMicroseconds, reports[2].stepMicroseconds);
+                    "落ち着く刻み {}・{}・{} / 1 刻み {:.0f}・{:.0f}・{:.0f} µs(物の解き {:.0f}・{:.0f}・{:.0f} µs)",
+                    support == Support::Pinned ? "A ピン" : (support == Support::Cantilever ? "B 片持ち" : "E 台"),
+                    material.name, blocks, expected * 1000, reports[0].finalSag * 1000, reports[1].finalSag * 1000,
+                    reports[2].finalSag * 1000, reports[0].finalSag / expected, reports[1].finalSag / expected,
+                    reports[2].finalSag / expected, (highest - lowest) / highest * 100, reports[0].earlySag * 1000,
+                    reports[1].earlySag * 1000, reports[2].earlySag * 1000, reports[0].swing * 1000,
+                    reports[1].swing * 1000, reports[2].swing * 1000, reports[0].settleTick, reports[1].settleTick,
+                    reports[2].settleTick, reports[0].stepMicroseconds, reports[1].stepMicroseconds,
+                    reports[2].stepMicroseconds, reports[0].objectMicroseconds, reports[1].objectMicroseconds,
+                    reports[2].objectMicroseconds);
             }
         }
 
@@ -337,7 +365,9 @@ namespace bicameral::lab {
                                   .iterations = damage.iterations,
                                   .substeps = damage.settings.substeps,
                                   .damping = damage.settings.damping,
-                                  .softFraction = damage.settings.softFraction});
+                                  .softFraction = damage.settings.softFraction,
+                                  .direct = damage.settings.direct,
+                                  .factorOnce = damage.settings.factorOnce});
             const int center = beam.interfaceJoints[BLOCKS / 2 - 1];
             const double sectionModulus = std::pow(BEAM_SIDE, 3) / 6;
             const double strength = CenterMoment(BLOCKS) / (sectionModulus * damage.startRatio);
@@ -391,7 +421,8 @@ namespace bicameral::lab {
                     lastDamage = std::max(lastDamage, beam.solver.Joints()[index].damage);
 
                 lastKink = KinkDegrees(beam, center);
-                if (visibleSeconds < 0 && Sag(beam) > BEAM_LENGTH / 100) {
+                // 1 % を超えた時は傷み始めの後だけ数える(重りを置いた直後の揺れの行き過ぎを数えない)
+                if (visibleSeconds < 0 && seconds > START_SECONDS && Sag(beam) > BEAM_LENGTH / 100) {
                     visibleSeconds = seconds;
                     visibleShape = ShapeText(beam);
                 }
@@ -432,6 +463,7 @@ namespace bicameral::lab {
         BeamSetup trace{.material = SOFT};
         bool tracing = false;
         bool geometric = true;
+        bool cost = false;
         SolveSettings settings;
         for (size_t i = 0; i < arguments.size(); ++i) {
             const std::string name = arguments[i];
@@ -446,6 +478,17 @@ namespace bicameral::lab {
                 settings.damping = std::stod(arguments[++i]);
             else if (name == "--hard")
                 settings.hardJoints = true;
+            else if (name == "--direct")
+                settings.direct = true;
+            else if (name == "--iterations" && i + 3 < arguments.size()) {
+                for (int k = 0; k < 3; ++k)
+                    settings.iterations[k] = std::stoi(arguments[i + 1 + k]);
+
+                i += 3;
+            } else if (name == "--refactor")
+                settings.factorOnce = false;
+            else if (name == "--cost")
+                cost = true;
             else if (name == "--soft-fraction" && hasValue)
                 settings.softFraction = std::stod(arguments[++i]);
             else if (name == "--trace" && i + 4 < arguments.size()) {
@@ -465,6 +508,8 @@ namespace bicameral::lab {
             trace.damping = settings.damping;
             trace.softFraction = settings.softFraction;
             trace.hardJoints = settings.hardJoints;
+            trace.direct = settings.direct;
+            trace.factorOnce = settings.factorOnce;
             trace.geometric = geometric;
             Log(Channel::Physics, Level::Info, "trace: 式 {:.3f} mm", ReferenceSag(trace) * 1000);
             Trace(trace);
@@ -473,14 +518,25 @@ namespace bicameral::lab {
 
         Log(Channel::Physics, Level::Info,
             "beam_lab: 梁 {} m・断面 {} m 角・真ん中の重り {} N・{} s・小刻み {}・減衰 {} s・柔らかい行の罰則の割合 "
-            "{}。垂れは最後の 0.5 s "
+            "{}・物ごとに直接 {}(分解は小刻みに 1 回 {})。垂れは最後の 0.5 s "
             "の平均。"
-            "反復 5・10・20 の順",
+            "反復 {}・{}・{} の順",
             BEAM_LENGTH, BEAM_SIDE, CENTER_LOAD, settings.seconds, settings.substeps, settings.damping,
-            settings.softFraction);
+            settings.softFraction, settings.direct, settings.factorOnce, settings.iterations[0], settings.iterations[1],
+            settings.iterations[2]);
+        if (cost) {
+            for (const BeamMaterial& material : {STIFF, SOFT}) {
+                RunSagTable(material, Support::Pinned, {16, 64, 256}, settings);
+                RunSagTable(material, Support::Cantilever, {64}, settings);
+            }
+
+            return 0;
+        }
+
         for (const BeamMaterial& material : {STIFF, SOFT}) {
             RunSagTable(material, Support::Pinned, {8, 16, 32}, settings);
-            RunSagTable(material, Support::Cantilever, {16}, settings);
+            RunSagTable(material, Support::Cantilever, {16, 32}, settings);
+            RunSagTable(material, Support::Resting, {16, 32}, settings);
         }
 
         RunDamage({.name = "C 真ん中だけ傷む(速さ 0.5)", .rate = 0.5, .settings = settings});
