@@ -1,6 +1,7 @@
 // multires_liquid.cpp — 多重解像度の世界の 1 段で液体を流す CPU(運ぶ計算の共通の土台の段 2 ②。T-0717)。約束は multires_liquid.h。
 // 1 刻み = 一覧と面の先 → 見立て(セルと欄を読む)→ 欄の合わせ直し → 圧力 → 面の力 → 上限と当てる → 運動量を運ぶ → エネルギーを熱へ
 // (+ 静止の丸め)→ 書き戻す。面の先は世界の Neighbor(MrFindFaceNeighbor・WeEdgeNeighbor。T-0771・T-0774)、縦は WE_UP_AXIS。
+// レベルをまたぐ面(研究・T-1416 = 広い水 W-2 の案 A。multires_liquid.h の「境目の面」): 葉のブロックはどのレベルでもよく、帳簿はレベルごと。
 // 式は common/liquid_flow.hlsli(仮の世界 sim/probe_liquid.cpp と同じ関数)。回し方も仮の世界と同じ Jacobi 型(刻みの初めの値だけから決め、
 // 足し引きは整数なので順に依存しない)なので、セルを並べる順(ブロックの順 × ブロックの中の番号)が仮の世界と違っても値はビット単位で同じ。
 #include "sim/multires_liquid.h"
@@ -29,7 +30,10 @@ namespace bicameral::sim {
         constexpr uint64_t TICK_RATE = 60;                     // 刻み / 秒
         constexpr uint64_t LEVEL_ZERO_EDGE_MILLIMETERS = 500;  // レベル 0 のセルの 1 辺(仮の世界と同じ)
         constexpr uint32_t NO_CELL = UINT32_MAX;
-        constexpr uint32_t EDGE_LINK = 0x80000000u;         // 面の先が開いた世界の端(下の桁 = 外の柱の行)
+        constexpr uint32_t EDGE_LINK = 0x80000000u;  // 面の先が開いた世界の端(下の桁 = 外の柱の行)
+        constexpr uint32_t
+            CROSS_LINK = 0x40000000u;  // 面の先が 1 段粗いセル(細かい側が持ち主の境目の面。下の桁 = 粗いセル。T-1416)
+        constexpr uint32_t CROSS_SHIFT = 3;                 // 2:1 の境目の量の換算(細かい単位 8 = 粗い単位 1)
         constexpr uint32_t UP_AXIS = multires::WE_UP_AXIS;  // 世界の上の軸(D-518。縦の面・柱・高さ。T-0774)
 
         // + の面・− の面の番号(TxFlowCell の 6 面: 軸 = face / 2、正の向き = face % 2)
@@ -42,19 +46,39 @@ namespace bicameral::sim {
         }
 
         // --- 1 段の世界のセルの並び(刻むブロックの順 × ブロックの中の番号)と面の先(世界の Neighbor から。T-0771)---
-        // 面の先(links の値): セルの番号 / NO_CELL = 閉じた面(wall の端・真空の開いた端・木の穴)/ EDGE_LINK | 行 = 開いた世界の端
+        // 面の先(links の値): セルの番号 / NO_CELL = 閉じた面(wall の端・真空の開いた端・木の穴・粗い側から見た境目の面)/
+        // EDGE_LINK | 行 = 開いた世界の端 / CROSS_LINK | 粗いセル = 境目の面(細かい側から。T-1416)
         struct LiquidGrid {
             std::vector<uint32_t> slots;                        // 刻むブロックの枠(枠の順)
             std::array<std::vector<uint32_t>, MR_FACES> links;  // 面ごとに セル → 面の先
-            std::vector<int64_t> originUp;                      // ブロックの順 → 原点の縦の座標(セル)
-            int64_t floorUp = 0;  // 一番下のブロックの原点の縦の座標(位置のエネルギーの高さの元)
+            std::vector<int64_t> originUp;                      // ブロックの順 → 原点の縦の座標(そのレベルのセル)
+            std::vector<int32_t> levels;                        // ブロックの順 → レベル
+            int64_t floorMillimeters = 0;  // 一番下のブロックの原点の高さ(mm。位置のエネルギーの高さの元)
+            int32_t coarsestLevel = 0;
+            int32_t finestLevel = 0;
 
             [[nodiscard]] uint32_t Count() const { return (uint32_t)slots.size() * MR_BLOCK_CELLS; }
 
-            [[nodiscard]] static bool IsCell(uint32_t link) { return link < EDGE_LINK; }
+            [[nodiscard]] static bool IsCell(uint32_t link) { return link < CROSS_LINK; }
             [[nodiscard]] static bool IsEdge(uint32_t link) { return link != NO_CELL && link >= EDGE_LINK; }
+            [[nodiscard]] static bool IsCross(uint32_t link) {
+                return link != NO_CELL && (link & (EDGE_LINK | CROSS_LINK)) == CROSS_LINK;
+            }
+
             [[nodiscard]] static uint32_t EdgeRow(uint32_t link) { return link & ~EDGE_LINK; }
+            [[nodiscard]] static uint32_t CrossCell(uint32_t link) { return link & ~CROSS_LINK; }
             [[nodiscard]] static uint32_t CellOf(uint32_t link) { return IsCell(link) ? link : NO_CELL; }
+
+            [[nodiscard]] int32_t LevelOf(uint32_t cell) const { return levels[cell / MR_BLOCK_CELLS]; }
+
+            // レベルの順(0 = 一番粗い。帳簿と見立ての値の置き場)
+            [[nodiscard]] uint32_t LevelSlot(uint32_t cell) const { return (uint32_t)(LevelOf(cell) - coarsestLevel); }
+            [[nodiscard]] uint32_t LevelCount() const { return (uint32_t)(finestLevel - coarsestLevel + 1); }
+
+            // セルの縦の座標(そのレベルのセル)
+            [[nodiscard]] int64_t UpOf(uint32_t cell) const {
+                return originUp[cell / MR_BLOCK_CELLS] + multires::WeCellAxis(cell % MR_BLOCK_CELLS, UP_AXIS);
+            }
 
             [[nodiscard]] uint32_t Link(uint32_t cell, uint32_t face) const { return links[face][cell]; }
 
@@ -67,11 +91,11 @@ namespace bicameral::sim {
                 return CellOf(links[MinusFace(axis)][cell]);
             }
 
-            // セルの高さ(一番下のブロックの段から数えたセルの数。縦は WE_UP_AXIS)
-            [[nodiscard]] uint32_t HeightCells(uint32_t cell) const {
-                const int64_t local = multires::WeCellAxis(cell % MR_BLOCK_CELLS, UP_AXIS);
+            // セルの中心の高さ(mm。一番下のブロックの段から。縦は WE_UP_AXIS。1 段の世界では LqCellHeightMillimeters と同じ値)
+            [[nodiscard]] uint64_t HeightMillimeters(uint32_t cell) const {
+                const auto edge = (int64_t)LiquidCellEdgeMillimeters(LevelOf(cell));
 
-                return (uint32_t)(originUp[cell / MR_BLOCK_CELLS] + local - floorUp);
+                return (uint64_t)((UpOf(cell) * edge) - floorMillimeters + (edge / 2));
             }
         };
 
@@ -87,7 +111,19 @@ namespace bicameral::sim {
                 return (order[neighbor.slot] * MR_BLOCK_CELLS) + neighbor.index;
             }
 
-            // 違うレベルの面は 1 段の世界に無い(断ったまま。BuildGrid が根のレベル・子なしを確かめた)
+            // 境目の面(T-1416・案 A): 細かい側が持ち主。今は 2:1・横の面・細かい側が − 側(細かいセルの + の面 = 自分の欄)だけ。
+            // 粗い側が − 側の面は、細かいブロックに境目の面の欄(疎)が要る(design-cells §6.2。T-1416 の「土台に足りないもの」)
+            if (neighbor.kind == multires::MR_NEIGHBOR_COARSER) {
+                FX_ASSERT(neighbor.gap == 1 && face % 2 == 1 && face / 2 != UP_AXIS);
+                return CROSS_LINK | ((order[neighbor.slot] * MR_BLOCK_CELLS) + neighbor.index);
+            }
+
+            // 粗い側から見た境目の面は閉じた面(細かい側が計算して両側へ当てる。押し返しは壁の列 = 細かい側の帳簿と合わせて閉じる)
+            if (neighbor.kind == multires::MR_NEIGHBOR_FINER) {
+                FX_ASSERT(face % 2 == 0 && face / 2 != UP_AXIS);
+                return NO_CELL;
+            }
+
             FX_ASSERT(neighbor.kind == multires::MR_NEIGHBOR_NONE);
             const MultiresWorldEdges& edges = nest.edges;
             const multires::MrFaceNeighbor edge = multires::WeEdgeNeighbor(
@@ -98,24 +134,38 @@ namespace bicameral::sim {
             return EDGE_LINK | edge.index;
         }
 
-        // 刻むブロックの一覧(根のレベルの本物のブロック全部)と面の先。1 段の世界だけ(子・違うレベルは断る)
+        // 刻むブロックの一覧(本物の葉のブロック全部。どのレベルでも。子を持つブロックは 8 つとも子で覆われていること)と面の先
         LiquidGrid BuildGrid(const MultiresNest& nest) {
             LiquidGrid grid;
+            grid.coarsestLevel = nest.capacity.rootLevel;
+            grid.finestLevel = nest.capacity.rootLevel;
             std::vector<uint32_t> order(nest.blocks.size(), NO_CELL);
+            std::vector<int64_t> originMillimeters;
             for (uint32_t slot = 0; slot < nest.capacity.worldBlocks; ++slot) {
                 const multires::MrBlock& block = nest.blocks[slot];
                 if (block.kind != multires::MR_BLOCK_REAL)
                     continue;
 
-                FX_ASSERT(block.level == nest.capacity.rootLevel);
-                FX_ASSERT(rng::all_of(block.children, [](uint32_t child) { return child == multires::MR_NO_BLOCK; }));
+                const auto noChild = [](uint32_t child) {
+                    return child == multires::MR_NO_BLOCK;
+                };
+                if (!rng::all_of(block.children, noChild)) {
+                    FX_ASSERT(rng::none_of(block.children, noChild));
+                    continue;
+                }
+
                 order[slot] = (uint32_t)grid.slots.size();
                 grid.slots.push_back(slot);
                 grid.originUp.push_back(multires::WeOriginAxis(block, UP_AXIS));
+                grid.levels.push_back(block.level);
+                grid.finestLevel = std::max(grid.finestLevel, block.level);
+                originMillimeters.push_back(grid.originUp.back() * (int64_t)LiquidCellEdgeMillimeters(block.level));
             }
 
-            if (!grid.originUp.empty())
-                grid.floorUp = *rng::min_element(grid.originUp);
+            if (!originMillimeters.empty()) {
+                grid.floorMillimeters = *rng::min_element(originMillimeters);
+                grid.coarsestLevel = *rng::min_element(grid.levels);
+            }
 
             for (std::vector<uint32_t>& links : grid.links)
                 links.assign(grid.Count(), NO_CELL);
@@ -177,15 +227,32 @@ namespace bicameral::sim {
 
         struct LiquidApplyWorld;
 
+        // レベルごとの帳簿の量(帳簿はレベルの単位なので、レベルごとに足して AddLedger で載せる。T-1416)
+        struct LevelBooks {
+            int64_t potentialHeat = 0;  // 位置のエネルギー → セルの熱(帳簿の「重さの仕事」)
+            std::array<int64_t, 3>
+                kineticHeat{};                  // 運動のエネルギー → セルの熱(軸ごと。帳簿の「物理の熱」+ 下の丸めの分)
+            std::array<int64_t, 3> restHeat{};  // そのうち静止の丸めの分(帳簿の「静止の丸め」)
+            TxCellChange edgeChange;            // 開いた世界の端から外へ出た包みの和(正 = 出た。帳簿の「世界の端」)
+        };
+
+        // 境目の面の相手(粗いセル)を細かい単位に置いた見立てと圧力(T-1416・案 A)
+        struct GhostCell {
+            LqCellView view{};
+            int64_t pressure = 0;
+        };
+
         // --- 1 刻み ---
 
         struct LiquidStep {
             const BakedReactionTable& table;
             std::span<const multires::CvSpeciesPhase> phases;
-            const liquid::LqParams& params;
+            const liquid::LqParams& params;  // 根のレベル(開いた世界の端の外のセル)
             const LiquidGrid& grid;
-            uint32_t restSpeed = 0;  // 静止の丸めの速さ(µm/s。0 = 切る。T-0777)
-            uint64_t tick = 0;       // 世界の刻み(1 mg までの面の順番 LqHoldTurn。T-0778)
+            std::vector<liquid::LqParams> levelParams;  // レベルの順(LiquidGrid::LevelSlot)ごとの見立ての値
+            bool crossCenterDistance = true;            // 境目の面の距離 = 中心の間(MultiresLiquidOptions。T-1416)
+            uint32_t restSpeed = 0;                     // 静止の丸めの速さ(µm/s。0 = 切る。T-0777)
+            uint64_t tick = 0;                          // 世界の刻み(1 mg までの面の順番 LqHoldTurn。T-0778)
 
             // --- 刻みの初めの値(セルと欄。書き戻すまで木は変えない)---
             std::vector<reaction::RxCell> cells;
@@ -214,17 +281,29 @@ namespace bicameral::sim {
             std::vector<multires::TxLimit> limits;      // 当てる段の上限(セルごとの倍率)
             std::array<std::vector<int64_t>, 3> moved;  // 面を通って実際に動いた質量(mg。+ 向きが正)
             std::vector<TxCellChange> changes;          // 当てる段の包みの和(セルごと)
-            TxCellChange edgeChange;  // 開いた世界の端から外へ出た包みの和(正 = 出た。帳簿の「世界の端」)
             std::vector<int64_t> potentialCarried;
-            int64_t potentialHeat = 0;  // 位置のエネルギー → セルの熱(帳簿の「重さの仕事」)
-            std::array<int64_t, 3>
-                kineticHeat{};                  // 運動のエネルギー → セルの熱(軸ごと。帳簿の「物理の熱」+ 下の丸めの分)
-            std::array<int64_t, 3> restHeat{};  // そのうち静止の丸めの分(帳簿の「静止の丸め」)
             std::array<std::vector<int64_t>, 3> kineticCarried;
             std::vector<uint8_t> changed;
+            std::vector<GhostCell> ghostLower;  // 粗いセル → 細かい単位の下の半分(境目の相手だけ。T-1416)
+            std::vector<GhostCell> ghostUpper;  // 同じ上の半分
+            std::vector<uint8_t> ghostReady;
+
+            // --- 報告と帳簿(レベルの順ごと。T-1416)---
+            std::vector<MultiresLiquidStepReport> reports;
+            std::vector<LevelBooks> books;
+
+            [[nodiscard]] MultiresLiquidStepReport& Rep(uint32_t cell) { return reports[grid.LevelSlot(cell)]; }
+            [[nodiscard]] LevelBooks& Books(uint32_t cell) { return books[grid.LevelSlot(cell)]; }
+            [[nodiscard]] const liquid::LqParams& ParamsOf(uint32_t cell) const {
+                return levelParams[grid.LevelSlot(cell)];
+            }
 
             // 面の先の見立てと圧力(セルか開いた端の外のセル。種類は外のセルを読むだけで端の場合分けを持たない。T-0774)
+            // 境目の面の先は粗いセル(空きの割合はレベルによらない。力は GhostOf の細かい単位の見立てで)
             [[nodiscard]] const LqCellView& StateOf(uint32_t link) const {
+                if (LiquidGrid::IsCross(link))
+                    return states[LiquidGrid::CrossCell(link)];
+
                 return LiquidGrid::IsEdge(link) ? outside[LiquidGrid::EdgeRow(link)] : states[link];
             }
 
@@ -263,9 +342,7 @@ namespace bicameral::sim {
             }
 
             [[nodiscard]] int64_t PotentialOf(uint32_t cell, uint64_t massMilligrams) const {
-                const uint64_t height = liquid::LqCellHeightMillimeters(grid.HeightCells(cell), params);
-
-                return liquid::LqPotentialEnergy(massMilligrams, height, params);
+                return liquid::LqPotentialEnergy(massMilligrams, grid.HeightMillimeters(cell), ParamsOf(cell));
             }
 
             // 1 mg までの面の順番(LqHoldTurn)。軸の組は仮の世界の格子の x・y・z の順(上 = y)、座標の偶奇はブロックの中の座標
@@ -289,29 +366,36 @@ namespace bicameral::sim {
                 return rng::all_of(potential, zero);
             }
 
-            void Read(const MultiresNest& nest, const MultiresLiquidFields& fields, MultiresLiquidStepReport& report);
+            void Read(const MultiresNest& nest, const MultiresLiquidFields& fields);
             void ReadBlocked(const MultiresNest& nest);
-            void FollowMassChange(MultiresLiquidStepReport& report);
-            void ComputePressure(MultiresLiquidStepReport& report);
-            void ApplyForces(MultiresLiquidStepReport& report);
+            void FollowMassChange();
+            void ComputePressure();
+            void ComputeGhostColumn(uint32_t top);
+            [[nodiscard]] const GhostCell& GhostOf(uint32_t cell, uint32_t coarse) const;
+            [[nodiscard]] int64_t CrossPressure(uint32_t cell, uint32_t coarse, int64_t pressureFine) const;
+            void ApplyForces();
+            void CrossFaceForce(uint32_t cell, uint32_t axis, MultiresLiquidStepReport& report);
             void MinusEdgeForce(uint32_t cell, uint32_t axis, uint32_t link, MultiresLiquidStepReport& report);
             [[nodiscard]] int64_t EdgeStartMomentum(uint32_t cell, uint32_t axis, bool plusEdge) const;
             void AddDesired(uint32_t from, uint32_t to, uint64_t mass);
-            void LimitAndApply(MultiresLiquidStepReport& report);
+            void LimitAndApply();
             [[nodiscard]] FaceRecord RecordOf(uint32_t cell, uint32_t face) const;
             void ApplyFace(const LiquidApplyWorld& world, uint32_t cell, uint32_t face,
                            MultiresLiquidStepReport& report);
+            void ApplyCrossFace(const LiquidApplyWorld& world, uint32_t cell, uint32_t axis, const FaceRecord& record,
+                                MultiresLiquidStepReport& report);
             [[nodiscard]] multires::TxPacket Pack(uint32_t from, uint64_t mass) const;
-            void AdvectMomentum(MultiresLiquidStepReport& report);
-            void SettleEnergy(MultiresLiquidStepReport& report);
+            void AdvectMomentum();
+            void SettleEnergy();
             void RestFace(liquid::LqSettledFace& settled, uint32_t axis, uint32_t cell, uint64_t doubledMass,
                           MultiresLiquidStepReport& report);
-            void AddLedger(MultiresNest& nest, const MultiresLiquidFields& fields,
-                           const MultiresLiquidStepReport& report) const;
+            void AddLedger(MultiresNest& nest, const MultiresLiquidFields& fields, int32_t level,
+                           const MultiresLiquidStepReport& report, const LevelBooks& levelBooks) const;
             void Write(MultiresNest& nest, const MultiresLiquidFields& fields,
                        std::vector<uint32_t>& changedSlots) const;
 
-            // 運動量の面 axis の、across 向きの境ごとに visit(下の面, 上の面, 2 倍の質量の流れ)(仮の世界の ForEachBoundary と同じ)
+            // 運動量の面 axis の、across 向きの境ごとに visit(下の面, 上の面, 2 倍の質量の流れ)(仮の世界の ForEachBoundary と同じ)。
+            // 境目の面(T-1416)の運動量は運ばない(レベルをまたいで運ぶ形は W-2 では作らない。小さな波では移流は小さい)
             template <typename Visit>
             void ForEachBoundary(uint32_t axis, uint32_t across, Visit&& visit) const {
                 const uint32_t count = grid.Count();
@@ -321,6 +405,10 @@ namespace bicameral::sim {
                     if (alongAxis == NO_CELL || alongAcross == NO_CELL)
                         continue;  // 世界の端の面(閉じている)
 
+                    if (LiquidGrid::IsCross(grid.Link(cell, PlusFace(axis))) ||
+                        LiquidGrid::IsCross(grid.Link(alongAcross, PlusFace(axis))))
+                        continue;
+
                     const int64_t flow = moved[across][cell] + moved[across][alongAxis];
                     if (flow != 0)
                         visit(cell, alongAcross, flow);
@@ -329,8 +417,7 @@ namespace bicameral::sim {
         };
 
         // 刻みの初めのセルと欄を読む。セルの見立て(MakeCellView)から液体の見立てを作る(一様なブロックは 1 回)
-        void LiquidStep::Read(const MultiresNest& nest, const MultiresLiquidFields& fields,
-                              MultiresLiquidStepReport& report) {
+        void LiquidStep::Read(const MultiresNest& nest, const MultiresLiquidFields& fields) {
             const uint32_t count = grid.Count();
             const CellViewTable viewTable = {.reaction = table.View(), .phases = phases};
             cells.resize(count);
@@ -359,7 +446,7 @@ namespace bicameral::sim {
                                            : MakeLiquidCellView(
                                                  multires::MakeCellView(viewTable, cells[cell], block.level, 0));
                     if (states[cell].mass != 0)
-                        ++report.wetCells;
+                        ++Rep(cell).wetCells;
 
                     for (uint32_t axis = 0; axis < 3; ++axis) {
                         faces[axis][cell] = LoadNestField(nest, fields.momentum, slot, index, axis);
@@ -404,7 +491,7 @@ namespace bicameral::sim {
 
         // 段の外(蒸発・凝縮・反応・置く操作)で液体の質量が変わった面の運動量を合わせ直す(仮の世界の FollowMassChange。T-0656。
         // 当てる段の「欄が物質に付く」T-0718 へ移す所)
-        void LiquidStep::FollowMassChange(MultiresLiquidStepReport& report) {
+        void LiquidStep::FollowMassChange() {
             const uint32_t count = grid.Count();
             for (uint32_t axis = 0; axis < 3; ++axis) {
                 for (uint32_t cell = 0; cell < count; ++cell) {
@@ -419,7 +506,7 @@ namespace bicameral::sim {
                         continue;
 
                     const int64_t kept = follow::FmMomentumAfterMassChange(face, before, now);
-                    report.vanished[axis] -= face - kept;
+                    Rep(cell).vanished[axis] -= face - kept;
                     face = kept;
                 }
             }
@@ -427,7 +514,7 @@ namespace bicameral::sim {
 
         // 圧力(質量の単位)。列ごとに上から(列の一番上 = 上〔WE_UP_AXIS〕の隣がセルでない)。下が開いた世界の端なら
         // 外のセル(液体が無い = 上の液体を支えない。区画の床〔閉じた面〕は全部支える)
-        void LiquidStep::ComputePressure(MultiresLiquidStepReport& report) {
+        void LiquidStep::ComputePressure() {
             const uint32_t count = grid.Count();
             pressure.assign(count, 0);
             above.assign(count, 0);
@@ -440,13 +527,101 @@ namespace bicameral::sim {
                     const uint32_t below = grid.Link(cell, MinusFace(UP_AXIS));
                     const uint32_t hasBelow = below == NO_CELL ? 0u : 1u;
                     const liquid::LqColumnStep column = liquid::LqColumnPressure(
-                        states[cell], supported, hasBelow, hasBelow != 0 ? StateOf(below) : states[cell], params);
+                        states[cell], supported, hasBelow, hasBelow != 0 ? StateOf(below) : states[cell],
+                        ParamsOf(cell));
                     pressure[cell] = column.pressure;
                     above[cell] = supported;
-                    report.overfilledCells += column.overfilled;
+                    Rep(cell).overfilledCells += column.overfilled;
                     supported = column.above;
                 }
             }
+
+            // --- 境目の面の相手(粗い柱)を細かい単位に置き直す(T-1416)---
+            ghostLower.assign(count, {});
+            ghostUpper.assign(count, {});
+            ghostReady.assign(count, 0);
+            for (uint32_t cell = 0; cell < count; ++cell) {
+                for (uint32_t axis = 0; axis < 3; ++axis) {
+                    const uint32_t link = grid.Link(cell, PlusFace(axis));
+                    if (!LiquidGrid::IsCross(link) || ghostReady[LiquidGrid::CrossCell(link)] != 0)
+                        continue;
+
+                    uint32_t top = LiquidGrid::CrossCell(link);
+                    while (grid.Plus(top, UP_AXIS) != NO_CELL)
+                        top = grid.Plus(top, UP_AXIS);
+
+                    ComputeGhostColumn(top);
+                }
+            }
+        }
+
+        // 粗いセルの液体を細かい単位の下と上の半分へ下から詰める(置かれ方で配る = D-664 の細かくする形。細かい単位の 1 つのセルの数は
+        // 一様なら粗いセルと同じ数)。満ちた・溢れたセルは半分ずつ同じ(溢れの圧力を両方に)
+        std::array<LqCellView, 2> SplitCoarseView(const LqCellView& coarse) {
+            if (coarse.mass == 0 || coarse.wall != 0 || coarse.volume >= coarse.room)
+                return {coarse, coarse};
+
+            const uint64_t pairVolume = 2 * coarse.volume;
+            const uint64_t pairMass = 2 * coarse.mass;
+            const uint64_t lowerVolume = std::min(pairVolume, coarse.room);
+            const uint64_t lowerMass = liquid::LqMulDiv(pairMass, lowerVolume, pairVolume);
+            const auto half = [&](uint64_t mass, uint64_t volume) {
+                LqCellView view = coarse;
+                view.mass = mass;
+                view.volume = volume;
+                view.equivalent = view.open == liquid::LQ_OPEN_FULL || view.open == 0
+                                      ? mass
+                                      : liquid::LqMulDiv(mass, liquid::LQ_OPEN_FULL, view.open);
+
+                return view;
+            };
+
+            return {half(lowerMass, lowerVolume), half(pairMass - lowerMass, pairVolume - lowerVolume)};
+        }
+
+        // 粗い柱(一番上 top)の置き直した細かい単位の柱を上から(LqColumnPressure を細かいレベルの値で。ComputePressure と同じ形)
+        void LiquidStep::ComputeGhostColumn(uint32_t top) {
+            const liquid::LqParams& fine = levelParams[grid.LevelSlot(top) + 1];
+            uint64_t supported = 0;
+            for (uint32_t cell = top; cell != NO_CELL; cell = grid.Minus(cell, UP_AXIS)) {
+                const std::array<LqCellView, 2> halves = SplitCoarseView(states[cell]);
+                const uint32_t below = grid.Link(cell, MinusFace(UP_AXIS));
+                const liquid::LqColumnStep upper = liquid::LqColumnPressure(halves[1], supported, 1, halves[0], fine);
+                ghostUpper[cell] = {.view = halves[1], .pressure = upper.pressure};
+
+                const uint32_t hasBelow = below == NO_CELL ? 0u : 1u;
+                LqCellView belowView = halves[0];
+                if (LiquidGrid::IsCell(below))
+                    belowView = SplitCoarseView(states[below])[1];
+                else if (LiquidGrid::IsEdge(below))
+                    belowView = StateOf(below);
+
+                const liquid::LqColumnStep lower = liquid::LqColumnPressure(halves[0], upper.above, hasBelow, belowView,
+                                                                            fine);
+                ghostLower[cell] = {.view = halves[0], .pressure = lower.pressure};
+                supported = lower.above;
+                ghostReady[cell] = 1;
+            }
+        }
+
+        // 細かいセル cell の高さの、粗いセル coarse を置き直した細かい単位の見立て(縦の座標の偶奇で下か上)
+        const GhostCell& LiquidStep::GhostOf(uint32_t cell, uint32_t coarse) const {
+            const int64_t half = grid.UpOf(cell) - (2 * grid.UpOf(coarse));
+            FX_ASSERT(half == 0 || half == 1);
+
+            return half == 0 ? ghostLower[coarse] : ghostUpper[coarse];
+        }
+
+        // 境目の面の圧力(細かい単位)を面の係数で: 押しは「差 ÷ 中心の間の距離」なので、細かいセルの 1 辺の式に
+        // 細かい 1 辺 ÷ 中心の間の距離 = 2 dx細 ÷ (dx細 + dx粗) を掛ける(面積は細かい面 = 細かい単位のまま。design-cells §6.2)
+        int64_t LiquidStep::CrossPressure(uint32_t cell, uint32_t coarse, int64_t pressureFine) const {
+            if (!crossCenterDistance)
+                return pressureFine;
+
+            const uint64_t fineEdge = LiquidCellEdgeMillimeters(grid.LevelOf(cell));
+            const uint64_t coarseEdge = LiquidCellEdgeMillimeters(grid.LevelOf(coarse));
+
+            return liquid::LqScaleSigned(pressureFine, 2 * fineEdge, fineEdge + coarseEdge);
         }
 
         void AddForce(MultiresLiquidStepReport& report, uint32_t axis, const liquid::LqFaceForce& force) {
@@ -467,7 +642,7 @@ namespace bicameral::sim {
 
         // 面の運動量に力(圧力の差・重さ・壁・摩擦)を足し、望む動く質量を決める。面の力は + 側の面の欄の持ち主(− 側のセル)が 1 回。
         // − 側が開いた世界の端の面は持ち主のセルが無いので、+ 側のセル(自分)が刻みの中だけの値で持つ(MinusEdgeForce)
-        void LiquidStep::ApplyForces(MultiresLiquidStepReport& report) {
+        void LiquidStep::ApplyForces() {
             const uint32_t count = grid.Count();
             outgoing.assign(count, 0);
             incoming.assign(count, 0);
@@ -479,6 +654,7 @@ namespace bicameral::sim {
                 for (uint32_t cell = 0; cell < count; ++cell) {
                     const LqCellView& a = states[cell];
                     int64_t& face = faces[axis][cell];
+                    MultiresLiquidStepReport& report = Rep(cell);
 
                     // − 側が閉じていれば、その面の押し返しは壁から(+ 向き)。開いた世界の端なら外のセルとの面
                     const uint32_t minus = grid.Link(cell, MinusFace(axis));
@@ -487,8 +663,14 @@ namespace bicameral::sim {
                     if (LiquidGrid::IsEdge(minus))
                         MinusEdgeForce(cell, axis, minus, report);
 
-                    // + 側の面(開いた世界の端なら刻みの初めの運動量を内側の面から写す。帳簿の「世界の端」の入)
+                    // + 側の面(境目の面は細かい側の自分が両側の分を。開いた世界の端なら刻みの初めの運動量を内側の面から写す。
+                    // 帳簿の「世界の端」の入)
                     const uint32_t plus = grid.Link(cell, PlusFace(axis));
+                    if (LiquidGrid::IsCross(plus)) {
+                        CrossFaceForce(cell, axis, report);
+                        continue;
+                    }
+
                     if (LiquidGrid::IsEdge(plus)) {
                         face = EdgeStartMomentum(cell, axis, true);
                         report.edge[axis] += face;
@@ -498,12 +680,12 @@ namespace bicameral::sim {
                     liquid::LqFaceForce force = liquid::LqClosedFace(face, a, pressure[cell]);
                     if (faceOpen != 0) {
                         force = liquid::LqOpenFaceForce(face, faceOpen, vertical, a, pressure[cell], StateOf(plus),
-                                                        PressureOf(plus), params);
+                                                        PressureOf(plus), ParamsOf(cell));
 
                         // 整数の釣り合い(T-0781・ADR-0341)。開いた端の外のセルとの面は見ない(外は柱を持たない無限の溜め)
                         if (LiquidGrid::IsCell(plus))
                             force = liquid::LqHoldAtBalance(force, carry[axis][cell], HoldTurn(cell, axis), vertical,
-                                                            BalanceSide(cell), BalanceSide(plus), params);
+                                                            BalanceSide(cell), BalanceSide(plus), ParamsOf(cell));
                     }
 
                     face = force.face;
@@ -515,6 +697,41 @@ namespace bicameral::sim {
                     desired[axis][cell] = force.desired;
                     AddDesired(face > 0 ? cell : plus, face > 0 ? plus : cell, force.desired);
                 }
+            }
+        }
+
+        // 境目の面(T-1416・案 A = 流束を揃える): 細かい側(cell)が、粗いセルを細かい単位に置き直した見立て(GhostOf)と細かいレベルの
+        // 値で面の力を決める(粗い側の値は刻みの初めで一定 = 1 次)。望む動く質量は細かい単位で、粗い側の出る・入る合計へは 1/8 を切り上げて。
+        // 1 mg までの釣り合い(LqHoldAtBalance)は見ない。帳簿: 自分の圧力 −p は閉じた面と同じに壁へ・面が受けた押しも壁から
+        // (粗い側は − の面を閉じた面として +p を自分のレベルの壁へ)→ レベルごとの運動量の列が閉じる
+        void LiquidStep::CrossFaceForce(uint32_t cell, uint32_t axis, MultiresLiquidStepReport& report) {
+            int64_t& face = faces[axis][cell];
+            const uint32_t coarse = LiquidGrid::CrossCell(grid.Link(cell, PlusFace(axis)));
+            const GhostCell& ghost = GhostOf(cell, coarse);
+            const uint32_t faceOpen = FaceOpenQ16(cell, PlusFace(axis));
+            liquid::LqFaceForce force = liquid::LqClosedFace(face, states[cell], pressure[cell]);
+            if (faceOpen != 0) {
+                const int64_t pressureA = CrossPressure(cell, coarse, pressure[cell]);
+                const int64_t pressureB = CrossPressure(cell, coarse, ghost.pressure);
+                force = liquid::LqOpenFaceForce(face, faceOpen, 0, states[cell], pressureA, ghost.view, pressureB,
+                                                ParamsOf(cell));
+                force.wall += pressureA - pressureB - pressure[cell];
+            }
+
+            face = force.face;
+            carry[axis][cell] = 0;
+            AddForce(report, axis, force);
+            if (force.desired == 0)
+                return;
+
+            desired[axis][cell] = force.desired;
+            const uint64_t coarseShare = (force.desired + 7) >> CROSS_SHIFT;
+            if (face > 0) {
+                outgoing[cell] += force.desired;
+                incoming[coarse] += coarseShare;
+            } else {
+                outgoing[coarse] += coarseShare;
+                incoming[cell] += force.desired;
             }
         }
 
@@ -548,8 +765,9 @@ namespace bicameral::sim {
             const uint32_t vertical = axis == UP_AXIS ? 1u : 0u;
             const int64_t start = EdgeStartMomentum(cell, axis, false);
             report.edge[axis] += start;
-            const liquid::LqFaceForce force = liquid::LqOpenFaceForce(
-                start, faceOpen, vertical, StateOf(link), PressureOf(link), states[cell], pressure[cell], params);
+            const liquid::LqFaceForce force = liquid::LqOpenFaceForce(start, faceOpen, vertical, StateOf(link),
+                                                                      PressureOf(link), states[cell], pressure[cell],
+                                                                      ParamsOf(cell));
             edgeFaces[axis][cell] = force.face;
             AddForce(report, axis, force);
             if (force.desired == 0)
@@ -574,9 +792,9 @@ namespace bicameral::sim {
             }
 
             // 外の側(外のセルは変わらない): 自分が上流(incoming = 0)なら外へ出た = 正
-            void AddEdgePacket(uint32_t /*slot*/, uint32_t /*cell*/, const multires::TxPacket& packet,
+            void AddEdgePacket(uint32_t /*slot*/, uint32_t cell, const multires::TxPacket& packet,
                                uint32_t incoming) const {
-                sim::AddPacket(step->edgeChange, packet, incoming == 0);
+                sim::AddPacket(step->Books(cell).edgeChange, packet, incoming == 0);
             }
         };
 
@@ -613,14 +831,13 @@ namespace bicameral::sim {
 
         // 当てる段(T-0714・T-0770・T-0771): 上限(出る側 = 中身 ÷ 出る合計・入る側 = 器の残り ÷ 入る合計。液体は器で切らない)→
         // セルごとに 6 面(TxFlowCell と同じ回し方)を自分の側だけ当てる(ApplyFace)。望む流れは刻みの初めの面の運動量から(Jacobi)
-        void LiquidStep::LimitAndApply(MultiresLiquidStepReport& report) {
+        void LiquidStep::LimitAndApply() {
             const uint32_t count = grid.Count();
             changes.assign(count, {});
-            edgeChange = {};
             limits.resize(count);
             for (uint32_t cell = 0; cell < count; ++cell) {
                 if (outgoing[cell] > states[cell].mass)
-                    ++report.limitedCells;
+                    ++Rep(cell).limitedCells;
 
                 limits[cell] = multires::TxMakeLimit(states[cell].mass, outgoing[cell], multires::TX_ROOM_UNLIMITED,
                                                      incoming[cell]);
@@ -632,7 +849,7 @@ namespace bicameral::sim {
             const LiquidApplyWorld world{.step = this};
             for (uint32_t cell = 0; cell < count; ++cell) {
                 for (uint32_t face = 0; face < MR_FACES; ++face)
-                    ApplyFace(world, cell, face, report);
+                    ApplyFace(world, cell, face, Rep(cell));
             }
 
             potentialCarried = potential;
@@ -667,6 +884,11 @@ namespace bicameral::sim {
             if (record.desired == 0)
                 return;
 
+            if (LiquidGrid::IsCross(record.upper)) {
+                ApplyCrossFace(world, cell, face / 2, record, report);
+                return;
+            }
+
             const uint32_t from = record.forward ? record.lower : record.upper;
             const uint32_t to = record.forward ? record.upper : record.lower;
             const uint64_t mass = multires::TxLimitAmount(world, 0, from, 0, to, record.desired);
@@ -689,8 +911,78 @@ namespace bicameral::sim {
                 moved[face / 2][cell] = record.forward ? (int64_t)mass : -(int64_t)mass;
         }
 
+        // 包みの量を 2:1 の境目で換算する(細かい単位 8 = 粗い単位 1)。toCoarse = 1 は細かい包みを 8 の倍数に切り捨てて ÷ 8
+        // (fine に切り捨てた細かい包みを返す)、0 は粗い包みを × 8。同じ整数の両側なので量のずれは 0(案 A。端数の枠は使わない =
+        // MrSplitCrossFlow の端数の無い形と同じ。1 刻みに 8 µmol 未満の流れは動かない)
+        multires::TxPacket ScaleCrossPacket(multires::TxPacket& fine, const multires::TxPacket& coarse,
+                                            uint32_t toCoarse) {
+            constexpr uint64_t mask = ((uint64_t)1 << CROSS_SHIFT) - 1;
+            const auto truncate = [](int64_t value) {
+                return fx::FxApplySign(fx::FxAbsU64(value) & ~mask, value < 0);
+            };
+            multires::TxPacket result = toCoarse != 0 ? fine : coarse;
+            if (toCoarse != 0) {
+                for (uint32_t i = 0; i < fine.speciesCount; ++i) {
+                    fine.amounts[i] &= ~mask;
+                    result.amounts[i] = fine.amounts[i] >> CROSS_SHIFT;
+                }
+
+                fine.energy = truncate(fine.energy);
+                result.energy = fine.energy / (1 << CROSS_SHIFT);
+                for (uint32_t i = 0; i < multires::TX_PACKET_CARRIED; ++i) {
+                    fine.carried[i] = truncate(fine.carried[i]);
+                    result.carried[i] = fine.carried[i] / (1 << CROSS_SHIFT);
+                }
+
+                return result;
+            }
+
+            for (uint32_t i = 0; i < coarse.speciesCount; ++i)
+                result.amounts[i] = coarse.amounts[i] << CROSS_SHIFT;
+
+            result.energy = coarse.energy * (1 << CROSS_SHIFT);
+            for (uint32_t i = 0; i < multires::TX_PACKET_CARRIED; ++i)
+                result.carried[i] = coarse.carried[i] * (1 << CROSS_SHIFT);
+
+            return result;
+        }
+
+        // 境目の面を両側へ当てる(細かい側 cell の回で 1 回。粗い側の − の面は閉じた面なので当てない)。上限は両側の倍率(粗い側の倍率は
+        // 粗い単位の合計から = 比なので細かい単位の望む質量にそのまま掛かる)。包みは上流のセルの単位で作って換算する
+        void LiquidStep::ApplyCrossFace(const LiquidApplyWorld& world, uint32_t cell, uint32_t axis,
+                                        const FaceRecord& record, MultiresLiquidStepReport& report) {
+            const uint32_t coarse = LiquidGrid::CrossCell(record.upper);
+            const uint32_t from = record.forward ? cell : coarse;
+            const uint32_t to = record.forward ? coarse : cell;
+            const uint64_t mass = multires::TxLimitAmount(world, 0, from, 0, to, record.desired);
+            multires::TxPacket fine = multires::TxMakePacket();
+            multires::TxPacket coarsePacket = multires::TxMakePacket();
+            uint64_t movedFine = 0;
+            if (record.forward) {
+                fine = Pack(cell, mass);
+                coarsePacket = ScaleCrossPacket(fine, coarsePacket, 1);
+                movedFine = mass;
+            } else {
+                coarsePacket = Pack(coarse, mass >> CROSS_SHIFT);
+                fine = ScaleCrossPacket(fine, coarsePacket, 0);
+                movedFine = (mass >> CROSS_SHIFT) << CROSS_SHIFT;
+            }
+
+            bool any = false;
+            for (uint32_t i = 0; i < coarsePacket.speciesCount; ++i)
+                any = any || coarsePacket.amounts[i] != 0;
+
+            if (!any)
+                return;
+
+            sim::AddPacket(changes[cell], fine, !record.forward);
+            sim::AddPacket(changes[coarse], coarsePacket, record.forward);
+            report.movedMilligrams += movedFine;
+            moved[axis][cell] = record.forward ? (int64_t)movedFine : -(int64_t)movedFine;
+        }
+
         // 面の運動量(と運動のエネルギー)を、面のまわりの体積の境を通る質量の流れで風上に運ぶ(T-0610・ADR-0276)
-        void LiquidStep::AdvectMomentum(MultiresLiquidStepReport& report) {
+        void LiquidStep::AdvectMomentum() {
             const uint32_t count = grid.Count();
             for (uint32_t axis = 0; axis < 3; ++axis) {
                 // 面から出る 2 倍の流れの合計(2 倍の質量を超えれば比で縮める)
@@ -723,7 +1015,7 @@ namespace bicameral::sim {
 
                         // 閉じた面(壁・wall の世界の端)へ入る運動量は壁が受ける(開いた端の面へ入った分は SettleEnergy が「世界の端」へ)
                         if (FaceOpenQ16(to, PlusFace(axis)) == 0)
-                            report.wall[axis] -= carried.momentum;
+                            Rep(to).wall[axis] -= carried.momentum;
                         else
                             faces[axis][to] += carried.momentum;
                     });
@@ -732,7 +1024,7 @@ namespace bicameral::sim {
         }
 
         // 液体を当て、まわりが空の面・速さの上限を直し、位置と運動のエネルギーを計算し直して差をセルの熱にする
-        void LiquidStep::SettleEnergy(MultiresLiquidStepReport& report) {
+        void LiquidStep::SettleEnergy() {
             const uint32_t count = grid.Count();
             changed.assign(count, 0);
             std::vector<uint64_t> mass(count, 0);
@@ -749,6 +1041,8 @@ namespace bicameral::sim {
             for (uint32_t axis = 0; axis < 3; ++axis) {
                 for (uint32_t cell = 0; cell < count; ++cell) {
                     int64_t& face = faces[axis][cell];
+                    MultiresLiquidStepReport& report = Rep(cell);
+                    LevelBooks& levelBooks = Books(cell);
 
                     // 開いた世界の端の面は運動量を持ち越さない(刻みの終わりの値は帳簿の「世界の端」の出。運んできた運動のエネルギーは
                     // 自分の熱へ。T-0774)
@@ -757,17 +1051,22 @@ namespace bicameral::sim {
                         report.edge[axis] -= face;
                         face = 0;
                         kinetic[axis][cell] = 0;
-                        kineticHeat[axis] += kineticCarried[axis][cell];
+                        levelBooks.kineticHeat[axis] += kineticCarried[axis][cell];
                         heat[cell] += kineticCarried[axis][cell];
                         continue;
                     }
 
+                    // 境目の面の 2 倍の質量は、自分と刻みの初めの置き直した相手(細かい単位)から。熱は全部自分へ(T-1416)
                     FX_ASSERT(face == 0 || FaceOpenQ16(cell, PlusFace(axis)) != 0);
+                    const uint32_t link = grid.Link(cell, PlusFace(axis));
                     const uint32_t neighbor = grid.Plus(cell, axis);
                     const bool inside = neighbor != NO_CELL;
-                    const uint64_t doubled = inside ? mass[cell] + mass[neighbor] : 0;
+                    uint64_t doubled = inside ? mass[cell] + mass[neighbor] : 0;
+                    if (LiquidGrid::IsCross(link))
+                        doubled = mass[cell] + GhostOf(cell, LiquidGrid::CrossCell(link)).view.mass;
+
                     liquid::LqSettledFace settled = liquid::LqSettleFace(face, doubled, kineticCarried[axis][cell],
-                                                                         params);
+                                                                         ParamsOf(cell));
                     RestFace(settled, axis, cell, doubled, report);
                     face = settled.face;
                     report.dropped[axis] += settled.dropped;
@@ -778,7 +1077,7 @@ namespace bicameral::sim {
                     if (released == 0)
                         continue;
 
-                    kineticHeat[axis] += released;
+                    levelBooks.kineticHeat[axis] += released;
 
                     if (!inside) {
                         heat[cell] += released;
@@ -795,13 +1094,13 @@ namespace bicameral::sim {
             for (uint32_t cell = 0; cell < count; ++cell) {
                 const int64_t settledPotential = PotentialOf(cell, mass[cell]);
                 heat[cell] += potentialCarried[cell] - settledPotential;
-                potentialHeat += potentialCarried[cell] - settledPotential;
+                Books(cell).potentialHeat += potentialCarried[cell] - settledPotential;
                 potential[cell] = settledPotential;
                 if (heat[cell] == 0)
                     continue;
 
                 cells[cell].energy += heat[cell];
-                report.heat += heat[cell];
+                Rep(cell).heat += heat[cell];
                 changed[cell] = 1;
             }
         }
@@ -822,7 +1121,7 @@ namespace bicameral::sim {
                 return;
 
             report.rested[axis] += result.ledgerMomentum;
-            restHeat[axis] += result.heat;
+            Books(cell).restHeat[axis] += result.heat;
             settled.face = result.momentum;
             settled.released += result.heat;
             settled.kinetic = result.kinetic;
@@ -833,9 +1132,8 @@ namespace bicameral::sim {
         // (正 → 入・負 → 出)、位置と運動のエネルギーの欄の列に「熱になった分」を出し、同じ量をエネルギーの列(セルの熱)に入れる。
         // 段の外で液体が現れた・消えた分の位置のエネルギーは「段の外の質量の変化」の入。
         // これで ComputeConservedTotals(Σ 保存量 − 帳簿)が液体の刻みで列ごとに変わらない
-        void LiquidStep::AddLedger(MultiresNest& nest, const MultiresLiquidFields& fields,
-                                   const MultiresLiquidStepReport& report) const {
-            const int32_t level = nest.capacity.rootLevel;
+        void LiquidStep::AddLedger(MultiresNest& nest, const MultiresLiquidFields& fields, int32_t level,
+                                   const MultiresLiquidStepReport& report, const LevelBooks& levelBooks) const {
             const uint32_t base = NestFieldLedgerBase(nest);
             for (uint32_t axis = 0; axis < 3; ++axis) {
                 const uint32_t column = base + NestConservedIndex(nest, fields.momentum) + axis;
@@ -849,8 +1147,9 @@ namespace bicameral::sim {
                 // 運動のエネルギー → セルの熱(静止の丸めで消した分は「静止の丸め」・残りは「物理の熱」)
                 const uint32_t kineticColumn = base + NestConservedIndex(nest, fields.kinetic) + axis;
                 const std::array<std::pair<uint32_t, int64_t>, 2> heats = {
-                    std::pair{multires::WL_REASON_PHYSICS_HEAT, kineticHeat[axis] - restHeat[axis]},
-                    std::pair{multires::WL_REASON_REST_ROUNDING, restHeat[axis]}};
+                    std::pair{multires::WL_REASON_PHYSICS_HEAT,
+                              levelBooks.kineticHeat[axis] - levelBooks.restHeat[axis]},
+                    std::pair{multires::WL_REASON_REST_ROUNDING, levelBooks.restHeat[axis]}};
                 for (const auto& [reason, amount] : heats) {
                     AddLedgerSigned(nest, reason, multires::WL_DIRECTION_OUT, level, kineticColumn, amount);
                     AddLedgerSigned(nest, reason, multires::WL_DIRECTION_IN, level, multires::WL_COLUMN_ENERGY, amount);
@@ -861,11 +1160,12 @@ namespace bicameral::sim {
             AddLedgerSigned(nest, multires::WL_REASON_FOLLOW_MASS, multires::WL_DIRECTION_IN, level, potentialColumn,
                             report.potentialEntered);
             AddLedgerSigned(nest, multires::WL_REASON_GRAVITY_WORK, multires::WL_DIRECTION_OUT, level, potentialColumn,
-                            potentialHeat);
+                            levelBooks.potentialHeat);
             AddLedgerSigned(nest, multires::WL_REASON_GRAVITY_WORK, multires::WL_DIRECTION_IN, level,
-                            multires::WL_COLUMN_ENERGY, potentialHeat);
+                            multires::WL_COLUMN_ENERGY, levelBooks.potentialHeat);
 
             // 開いた世界の端から外へ出た液体(物質・エネルギー・位置のエネルギー。外のセルは変わらない。T-0774)
+            const TxCellChange& edgeChange = levelBooks.edgeChange;
             for (const auto& [species, amount] : edgeChange.amounts)
                 AddLedgerSigned(nest, multires::WL_REASON_WORLD_EDGE, multires::WL_DIRECTION_OUT, level,
                                 multires::WL_COLUMN_SPECIES_BASE + species, amount);
@@ -928,6 +1228,36 @@ namespace bicameral::sim {
                 PokeNestBlock(nest, slot);
                 changedSlots.push_back(slot);
             }
+        }
+
+        // レベルごとの報告を 1 つに(数はレベルの単位のまま足す。1 段の世界では足すものが 1 つなので前と同じ値)
+        MultiresLiquidStepReport MergeReports(const std::vector<MultiresLiquidStepReport>& reports) {
+            MultiresLiquidStepReport total;
+            for (const MultiresLiquidStepReport& part : reports) {
+                for (uint32_t axis = 0; axis < 3; ++axis) {
+                    total.wall[axis] += part.wall[axis];
+                    total.gravity[axis] += part.gravity[axis];
+                    total.friction[axis] += part.friction[axis];
+                    total.dropped[axis] += part.dropped[axis];
+                    total.capped[axis] += part.capped[axis];
+                    total.vanished[axis] += part.vanished[axis];
+                    total.rested[axis] += part.rested[axis];
+                    total.edge[axis] += part.edge[axis];
+                }
+
+                total.heat += part.heat;
+                total.potentialEntered += part.potentialEntered;
+                total.cappedFaces += part.cappedFaces;
+                total.restedFaces += part.restedFaces;
+                total.wetCells += part.wetCells;
+                total.changedCells += part.changedCells;
+                total.limitedCells += part.limitedCells;
+                total.overfilledCells += part.overfilledCells;
+                total.movedMilligrams += part.movedMilligrams;
+                total.edgeMilligrams += part.edgeMilligrams;
+            }
+
+            return total;
         }
 
         uint32_t Register(MultiresNest& nest, const char* name, uint32_t place, uint32_t scale, uint32_t flags,
@@ -1020,49 +1350,62 @@ namespace bicameral::sim {
 
     MultiresLiquidStepReport MultiresLiquid::Step(MultiresNest& nest, const BakedReactionTable& table, uint64_t tick,
                                                   std::vector<uint32_t>& changedSlots) const {
-        MultiresLiquidStepReport report;
         const LiquidGrid grid = BuildGrid(nest);
         const std::vector<multires::CvSpeciesPhase> phases = MakeSpeciesPhases(table);
         const uint32_t count = grid.Count();
 
-        // --- 刻みの初めの値(セルの見立てと欄)---
+        // --- 刻みの初めの値(セルの見立てと欄)。見立ての値・報告・帳簿はレベルごと(T-1416)---
         LiquidStep step{.table = table,
                         .phases = phases,
                         .params = m_params,
                         .grid = grid,
+                        .crossCenterDistance = m_options.crossFaceCenterDistance,
                         .restSpeed = m_options.restSpeedMicrometersPerSecond};
-        step.Read(nest, m_fields, report);
+        for (uint32_t slot = 0; slot < grid.LevelCount(); ++slot) {
+            const uint64_t edge = LiquidCellEdgeMillimeters(grid.coarsestLevel + (int32_t)slot);
+            FX_ASSERT(m_options.maxSpeedMillimetersPerSecond <= edge * TICK_RATE);
+            step.levelParams.push_back(liquid::LqMakeParams(
+                table.environment.gravityMicrometersPerSecond2, edge, m_options.frictionShift,
+                m_options.overfillStiffness, m_options.maxSpeedMillimetersPerSecond, m_options.advection ? 1u : 0u));
+        }
+
+        step.reports.assign(grid.LevelCount(), {});
+        step.books.assign(grid.LevelCount(), {});
+        step.Read(nest, m_fields);
         step.ReadBlocked(nest);
         step.tick = tick;
-        if (report.wetCells == 0 && step.AtRest()) {
+        if (MergeReports(step.reports).wetCells == 0 && step.AtRest()) {
             // 液体が無く、動いている面もエネルギーも無い(ブランクの世界・液体の無い表)。前の質量だけ 0 に
             rng::fill(step.massBefore, int64_t{0});
             step.changed.assign(count, 0);
             step.Write(nest, m_fields, changedSlots);
-            return report;
+            return MergeReports(step.reports);
         }
 
         // --- 段の外(反応・置いた水)で液体が現れた・消えた分の位置のエネルギーを帳簿へ ---
         for (uint32_t cell = 0; cell < count; ++cell) {
             const int64_t potential = step.PotentialOf(cell, step.states[cell].mass);
-            report.potentialEntered += potential - step.potential[cell];
+            step.Rep(cell).potentialEntered += potential - step.potential[cell];
             step.potential[cell] = potential;
         }
 
-        step.FollowMassChange(report);
+        step.FollowMassChange();
         step.facesBefore =
             step.faces;  // 刻みの初めの面の運動量(合わせ直しの後。静止の丸め・開いた端が読む。T-0777・T-0774)
 
         // --- 圧力 → 面の力 → 上限と当てる → 運動量を運ぶ → エネルギーを熱へ → 帳簿 → 書き戻す(起こす)---
         step.kineticCarried = step.kinetic;
-        step.ComputePressure(report);
-        step.ApplyForces(report);
-        step.LimitAndApply(report);
+        step.ComputePressure();
+        step.ApplyForces();
+        step.LimitAndApply();
         if (m_options.advection)
-            step.AdvectMomentum(report);
+            step.AdvectMomentum();
 
-        step.SettleEnergy(report);
-        step.AddLedger(nest, m_fields, report);
+        step.SettleEnergy();
+        for (uint32_t slot = 0; slot < grid.LevelCount(); ++slot)
+            step.AddLedger(nest, m_fields, grid.coarsestLevel + (int32_t)slot, step.reports[slot], step.books[slot]);
+
+        MultiresLiquidStepReport report = MergeReports(step.reports);
         report.changedCells = (uint32_t)rng::count(step.changed, uint8_t{1});
         step.Write(nest, m_fields, changedSlots);
 
