@@ -511,6 +511,9 @@ add_test(NAME field_owner COMMAND field_owner_test)
 add_executable(placement_refine_test placement_refine_test.cpp)  # 細かくする時の置かれ方で配る・wt3 の T-1106 と同じ答え(T-1157)
 target_link_libraries(placement_refine_test PRIVATE bicameral_multires bicameral_core)
 add_test(NAME placement_refine COMMAND placement_refine_test)
+add_executable(cell_plane_layout_test cell_plane_layout_test.cpp)  # 新しいセルの欄の型と頁の面の並び(T-1407 = C-0)
+target_link_libraries(cell_plane_layout_test PRIVATE bicameral_multires bicameral_core)
+add_test(NAME cell_plane_layout COMMAND cell_plane_layout_test)
 add_executable(tree_refine_placement_test tree_refine_placement_test.cpp)  # 木を細かくする時のセルの中身を置かれ方で(T-1176)
 target_link_libraries(tree_refine_placement_test PRIVATE bicameral_multires bicameral_core)
 add_test(NAME tree_refine_placement COMMAND tree_refine_placement_test)
@@ -834,6 +837,10 @@ bicameral_add_gpu_test_case(gpu_physics_stack_max_gravity gpu_physics_test gpu -
 # 整数のルーチンの費用の計測(T-0010、04 §6)。合否の無い計測なので ctest には登録しない。
 # 走らせ方: job.py run -Preset release -Exe gpu_fixed_bench
 bicameral_add_gpu_test(gpu_fixed_bench)
+
+# 新しい 48 B のセルの頁の 温度だけ / 液体だけ の ns/セル(T-1408 = C-1a・C-1b。捨てる試作)。合否の無い計測なので ctest には登録しない。
+# 走らせ方: job.py run -Preset release -Exe gpu_cell_page_bench [-- --pages 32 32 16]
+bicameral_add_gpu_test(gpu_cell_page_bench)
 
 bicameral_add_gpu_test(gpu_work_graph_test)
 bicameral_add_gpu_test_case(gpu_work_graph_direct gpu_work_graph_test gpu --queue direct)

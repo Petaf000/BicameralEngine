@@ -6,7 +6,8 @@
 // 1 行の登録(SfFieldDesc)で、置き場・型・付く相・保存量か・細かく/粗くする時の規則・ハッシュに入るかを決め、
 // 保存点・写し・ハッシュ・細かく/粗くするは登録を回るだけにする(欄を足しても 2〜3 か所を直さない)。
 //
-// 値はどれも 64bit の符号付き整数で持つ(型は範囲の約束。I32 / U32 は 64bit の中の範囲を書く側が守る)。
+// 疎な欄の置き場(pageOf・欄の頁)では値はどれも 64bit の符号付き整数で持つ(型は範囲の約束。I32 / U32 / U8 / U16 は 64bit の中の
+// 範囲を書く側が守る)。頁の面に置く欄(SF_FLAG_PAGE_PLANE。T-1407・design-cells §1)は型の大きさのまま、頁(8³)の面の SoA に置く。
 // 量の単位はセルと同じくレベル k で 8^-k(細かくすると子は親と同じ数 = 和が 8 倍の単位で保たれる)。
 //
 // 欄の種類(T-0854。20 §10・ADR-0373・ADR-0399): 真実(状態そのもの。既定)/ 導かれる値(真実から計算できる。SF_FLAG_DERIVED)/
@@ -36,11 +37,17 @@ FX_CONST uint32_t SF_PLACE_BLOCK = 2;  // ブロックごと(見出しの枠と�
 FX_CONST uint32_t SF_PLACE_WORLD = 3;  // 世界に 1 つ
 FX_CONST uint32_t SF_PLACE_COUNT = 4;
 
-// --- 型(値の範囲の約束。持ち方はどれも 64bit の符号付き)------------------------------------------
+// --- 型(値の範囲の約束。疎な欄の持ち方は 64bit の符号付き・頁の面の欄は型の大きさ)----------------------
 FX_CONST uint32_t SF_TYPE_I64 = 0;
 FX_CONST uint32_t SF_TYPE_I32 = 1;
 FX_CONST uint32_t SF_TYPE_U32 = 2;
-FX_CONST uint32_t SF_TYPE_COUNT = 3;
+// 新しいセルの型(T-1407。D-709・design-cells §1.1): 物質 ID(u8)・量と温度と印(u16)・面の速さと圧のずれ(f16)。
+// F16 は IEEE の半精度のビット(0〜65535)として持つ。共通のコード(ここ・sim)は値を読まず並びと範囲だけ扱う
+// (変換 f32tof16 / f16tof32 は浮動小数点の検査の外 = 使う段の側。tools/float_check)。F16 は頁の面だけ・保存量にしない
+FX_CONST uint32_t SF_TYPE_U8 = 3;
+FX_CONST uint32_t SF_TYPE_U16 = 4;
+FX_CONST uint32_t SF_TYPE_F16 = 5;
+FX_CONST uint32_t SF_TYPE_COUNT = 6;
 
 // --- 付く相(欄が物質に付く: 前の相の質量と比べて合わせ直す相。段 2〜3 で使う)-----------------------
 FX_CONST uint32_t SF_PHASE_NONE = 0;
@@ -92,7 +99,11 @@ FX_CONST uint32_t SF_FLAG_BREAKDOWN = 128u;
 // ハッシュ・保存点・保存量に入らない。刻みの境目では全部 0(使い終わったら nest_fields::EndTickOnly で 0 に・頁を返す)。
 // セル・面の欄・SAME だけ(細かく/粗く・畳む・眠るは刻みの境目にしか起きないので 0 を扱うだけ)。HASHED・導かれる値の印を持たない
 FX_CONST uint32_t SF_FLAG_TICK_ONLY = 256u;
-FX_CONST uint32_t SF_FLAG_MASK = 511u;
+// 頁の面に置く(密。T-1407・design-cells §1.2): セルの 48 B の欄。疎な欄の置き場(pageOf)ではなく、頁(8³)の面の SoA に
+// 型の大きさで置く。面の並びは登録の順から SfPlaceOnPage が計算する(手で書かない)。真実のセル・面の欄・U8 / U16 / F16 だけ。
+// 内訳・配り手・この刻みだけ・導かれる値の印を持たない(どれも疎な欄の器の決まり)
+FX_CONST uint32_t SF_FLAG_PAGE_PLANE = 512u;
+FX_CONST uint32_t SF_FLAG_MASK = 1023u;
 
 FX_CONST uint32_t SF_NO_PARENT = 0xFFFFFFFFu;  // 内訳でない欄の親(SfFieldDesc::parent)
 
@@ -185,6 +196,116 @@ FX_FN bool SfSameDesc(SfFieldDesc a, SfFieldDesc b) {
            a.components == b.components && a.parent == b.parent && a.owner == b.owner;
 }
 
+// --- 頁の面(T-1407・design-cells §1.2)-------------------------------------------------------------
+FX_CONST uint32_t SF_PAGE_CELLS = 512;        // 頁 = 8³ セル(MR_PAGE_CELLS と同じ)
+FX_CONST uint32_t SF_PLANE_SMALL_BYTES = 8;   // 面の 1 セルの大きさ(uint2 で揃って読む)
+FX_CONST uint32_t SF_PLANE_LARGE_BYTES = 16;  // 面の 1 セルの大きさ(uint4 で揃って読む)
+FX_CONST uint32_t SF_PLANE_UNIT_BYTES = 2;    // 欄を積む単位(U8 の欄は 2 B に切り上げ)
+
+// 型の 1 値の大きさ(バイト)
+FX_FN uint32_t SfTypeBytes(uint32_t type) {
+    if (type == SF_TYPE_I64)
+        return 8u;
+
+    if (type == SF_TYPE_I32 || type == SF_TYPE_U32)
+        return 4u;
+
+    return type == SF_TYPE_U8 ? 1u : 2u;
+}
+
+// 頁の面の欄の 1 セルの大きさ(値の数 × 型の大きさを 2 B に切り上げ)
+FX_FN uint32_t SfPlaneFieldBytes(SfFieldDesc desc) {
+    const uint32_t bytes = SfTypeBytes(desc.type) * desc.components;
+    return (bytes + SF_PLANE_UNIT_BYTES - 1u) & ~(SF_PLANE_UNIT_BYTES - 1u);
+}
+
+// 頁の面に置ける欄か(SfDescValid が SF_FLAG_PAGE_PLANE の欄に呼ぶ)
+FX_FN bool SfPagePlaneDescValid(SfFieldDesc desc) {
+    const bool smallType = desc.type == SF_TYPE_U8 || desc.type == SF_TYPE_U16 || desc.type == SF_TYPE_F16;
+    const uint32_t notWithPlane = SF_FLAG_DERIVED | SF_FLAG_WARM_START | SF_FLAG_SLEEP_DISCARD | SF_FLAG_BREAKDOWN |
+                                  SF_FLAG_TICK_ONLY;
+    if (!smallType || (desc.flags & notWithPlane) != 0u || desc.scale == SF_SCALE_OWNER)
+        return false;
+
+    if (desc.place != SF_PLACE_CELL && desc.place != SF_PLACE_FACE)
+        return false;
+
+    return (desc.flags & SF_FLAG_HASHED) != 0u && SfPlaneFieldBytes(desc) <= SF_PLANE_LARGE_BYTES;
+}
+
+// 面の並びを登録の順に積む途中の形(SfPlaceOnPage で 1 欄ずつ進める。HLSL でも配列なしで回せるように値で受けて値で返す)
+// 規則: 欄は今の面に収まれば続けて置き、収まらなければ面を閉じて新しい面を開く。面の 1 セルの大きさは開いた時に決まる
+// (最初の欄が 8 B 以下なら 8 B・超えれば 16 B)。閉じた面の残りは詰め物(新しい欄は前の面に戻らない = 登録の順が並びの順)
+struct SfPlaneCursor {
+    uint32_t planeCount;       // 開いた面の数(今の面 = planeCount − 1)
+    uint32_t used;             // 今の面の 1 セルの使ったバイト
+    uint32_t capacity;         // 今の面の 1 セルの大きさ(0 = まだ面が無い)
+    uint32_t closedCellBytes;  // 閉じた面の 1 セルの大きさの和
+};
+
+// 1 つの欄の置き場
+struct SfPlaneSlot {
+    uint32_t plane;            // 面の番号(0 から)
+    uint32_t pageOffsetBytes;  // 頁の先頭から面の先頭まで(= 前の面の 1 セルの大きさの和 × 512)
+    uint32_t strideBytes;      // 面の 1 セルの大きさ(8 / 16)
+    uint32_t cellOffsetBytes;  // 面の 1 セルの中の欄の始まり
+};
+
+FX_FN SfPlaneCursor SfMakePlaneCursor() {
+    SfPlaneCursor cursor;
+    cursor.planeCount = 0u;
+    cursor.used = 0u;
+    cursor.capacity = 0u;
+    cursor.closedCellBytes = 0u;
+
+    return cursor;
+}
+
+FX_FN bool SfPlaneOpens(SfPlaneCursor cursor, uint32_t bytes) {
+    return cursor.capacity == 0u || cursor.used + bytes > cursor.capacity;
+}
+
+// 欄を今の並びに置いた時の置き場(欄は SfPagePlaneDescValid を通ったもの)
+FX_FN SfPlaneSlot SfPlaneSlotOf(SfPlaneCursor cursor, SfFieldDesc desc) {
+    const uint32_t bytes = SfPlaneFieldBytes(desc);
+    const bool opens = SfPlaneOpens(cursor, bytes);
+    const uint32_t before = opens ? cursor.closedCellBytes + cursor.capacity : cursor.closedCellBytes;
+
+    SfPlaneSlot slot;
+    slot.plane = opens ? cursor.planeCount : cursor.planeCount - 1u;
+    slot.pageOffsetBytes = before * SF_PAGE_CELLS;
+    slot.strideBytes = opens ? (bytes > SF_PLANE_SMALL_BYTES ? SF_PLANE_LARGE_BYTES : SF_PLANE_SMALL_BYTES)
+                             : cursor.capacity;
+    slot.cellOffsetBytes = opens ? 0u : cursor.used;
+
+    return slot;
+}
+
+// 欄を置いた後の並び
+FX_FN SfPlaneCursor SfPlaceOnPage(SfPlaneCursor cursor, SfFieldDesc desc) {
+    const uint32_t bytes = SfPlaneFieldBytes(desc);
+    if (!SfPlaneOpens(cursor, bytes)) {
+        cursor.used += bytes;
+        return cursor;
+    }
+
+    cursor.closedCellBytes += cursor.capacity;
+    cursor.planeCount += 1u;
+    cursor.capacity = bytes > SF_PLANE_SMALL_BYTES ? SF_PLANE_LARGE_BYTES : SF_PLANE_SMALL_BYTES;
+    cursor.used = bytes;
+
+    return cursor;
+}
+
+// 並べ終えた 1 セルの大きさ(全部の面)と頁の大きさ
+FX_FN uint32_t SfPlaneCellBytes(SfPlaneCursor cursor) {
+    return cursor.closedCellBytes + cursor.capacity;
+}
+
+FX_FN uint32_t SfPlanePageBytes(SfPlaneCursor cursor) {
+    return SfPlaneCellBytes(cursor) * SF_PAGE_CELLS;
+}
+
 FX_FN bool SfDescValid(SfFieldDesc desc) {
     if (desc.place >= SF_PLACE_COUNT || desc.type >= SF_TYPE_COUNT || desc.phase >= SF_PHASE_COUNT ||
         desc.scale >= SF_SCALE_COUNT || (desc.flags & ~SF_FLAG_MASK) != 0u)
@@ -246,6 +367,19 @@ FX_FN bool SfDescValid(SfFieldDesc desc) {
 
     if (breakdown && (derived || desc.scale != SF_SCALE_SAME || (desc.flags & SF_FLAG_HASHED) == 0u ||
                       (desc.place != SF_PLACE_CELL && desc.place != SF_PLACE_FACE)))
+        return false;
+
+    // 新しいセルの型(T-1407): 保存量は U16 か整数の型(U8 は ID・F16 は帳簿に載らない量)。
+    // F16 は頁の面だけ(疎な欄の SAME の平均はビットの平均になり意味を持たない)・保存量でない・真実ならハッシュに入る
+    const bool plane = (desc.flags & SF_FLAG_PAGE_PLANE) != 0u;
+    if (conserved && (desc.type == SF_TYPE_U8 || desc.type == SF_TYPE_F16))
+        return false;
+
+    if (desc.type == SF_TYPE_F16 && (!plane || desc.scale != SF_SCALE_SAME))
+        return false;
+
+    // 頁の面の欄(T-1407): 真実のセル・面の欄・小さい型・1 セルの大きさが面の大きい方(16 B)に収まる
+    if (plane && !SfPagePlaneDescValid(desc))
         return false;
 
     // ブロック・世界の欄は細かく/粗くで和を取らない
@@ -322,6 +456,12 @@ FX_FN bool SfValueFits(SfFieldDesc desc, int64_t value) {
 
     if (desc.type == SF_TYPE_U32)
         return value >= 0 && value <= (int64_t)0xFFFFFFFFu;
+
+    if (desc.type == SF_TYPE_U8)
+        return value >= 0 && value <= (int64_t)0xFFu;
+
+    if (desc.type == SF_TYPE_U16 || desc.type == SF_TYPE_F16)  // F16 は半精度のビット
+        return value >= 0 && value <= (int64_t)0xFFFFu;
 
     return true;
 }
