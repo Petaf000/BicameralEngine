@@ -1200,10 +1200,12 @@ set_tests_properties(window_place_tick0_record PROPERTIES LABELS gpu FIXTURES_SE
 set_tests_properties(window_place_tick0_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_place_tick0 TIMEOUT 240
   PASS_REGULAR_EXPRESSION "再生: OK")
 # エディタは UE と同じ形(T-0497・D-491): 起動は止まった編集の状態。置く → 元に戻す・やり直す → プレイ → プレイ中に置く → やめると
-# プレイ前の世界に戻る(2 回のプレイのハッシュ列が同じ)。記録(最後の流れ)を別の起動で再生して同じハッシュ列
+# プレイ前の世界に戻る(2 回のプレイのハッシュ列が同じ)。記録(最後の流れ)を別の起動で再生して同じハッシュ列。
+# --frames は上限(--auto-play が終わればそこで閉じる)。debug は 1 刻みが約 1 秒になり、3 回のプレイの約 270 刻みに 1200 フレームでは
+# 足りなかった(T-1423)ので、表の手順(window_play_table_record)と同じ 2400 にした
 set(WINDOW_PLAY_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_play.bcreplay)
 add_test(NAME window_play_record
-         COMMAND bicameral --world sample --editor --auto-play --frames 1200 --record ${WINDOW_PLAY_FILE})
+         COMMAND bicameral --world sample --editor --auto-play --frames 2400 --record ${WINDOW_PLAY_FILE})
 add_test(NAME window_play_play COMMAND bicameral --replay ${WINDOW_PLAY_FILE} --target-fps 30)
 set_tests_properties(window_play_record PROPERTIES LABELS gpu FIXTURES_SETUP window_play TIMEOUT 600
   PASS_REGULAR_EXPRESSION "--auto-play: .*OK")

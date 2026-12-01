@@ -93,6 +93,8 @@ namespace bicameral::sim {
         [[nodiscard]] virtual uint32_t SavePointCount() const = 0;
         [[nodiscard]] virtual uint64_t SavePointTick(uint32_t index) const = 0;  // まだ写していなければ UINT64_MAX
         virtual void DiscardSavePointsAfter(uint64_t tick) = 0;
+        // 保存点 1 個の VRAM の大きさ(バイト。ログ用)。0 = 分からない(T-1422)
+        [[nodiscard]] virtual uint64_t SavePointBytes() const { return 0; }
 
         // --- 反応表 ---
         [[nodiscard]] virtual const BakedReactionTable& Table() const = 0;  // GPU が今使っている表(最後の差し替えの後)

@@ -4,7 +4,7 @@
 //   Poll(数フレームごと): script::ReactionTableHotReload がファイルの変更を見て読み直す(型検査 → ベイク → 物質の一覧が同じか)
 //   → 読めたら「当てたい表」として待つ。落ちたら古い表のまま、誤りをエディタに出す(LastMessage)
 //   → TakeSwaps(シミュのリストを記録するフレーム): 適用の単位があるフレームなら、その刻みに差し替えの印のコマンド
-//     (sim::MakeTableCommand。版を持つ)を足し、表を sim::ProbeFrameInput::tableSwaps で渡す
+//     (sim::MakeTableCommand。版を持つ)を足し、表を世界の口の sim::WorldFrameInput::tableSwaps で渡す
 //   → 記録(--record)はコマンドの列に印が入り、表の中身は再生ファイルに残る(Find で引く。T-0193)。再生(--replay)は印の版の表を、
 //     知っている表(起動時の表・読み直した表・再生ファイルの表〔AddKnown〕)から探して同じ刻みに当てる(持っていなければ止まる)。
 // 巻き戻し(T-0548・ADR-0246): 世界を保存点へ戻したら NoteRewound。戻した刻み以降の差し替えは忘れ(当てた表も戻す)、
@@ -28,6 +28,7 @@
 #include "script/reaction_hot_reload.h"
 #include "script/reaction_table_loader.h"
 #include "sim/probe_sim.h"
+#include "sim/world_port.h"
 
 namespace bicameral::frame {
 
@@ -65,7 +66,7 @@ namespace bicameral::frame {
         // (sequence は nextSequence から。commands は (targetTick, sequence) の順に並べ直す。canAddCommand でなければ次のフレームへ)。
         // 再生: commands の中の印を予定に積む(版を知らなければ error)。返す差し替えはこのフレームの分だけ
         // 足し直す印(生の操作は今の流れの控えから、再生は再生ファイルから)は、どちらも commands の中の印を予定に積む。
-        [[nodiscard]] std::expected<std::vector<sim::ProbeTableSwap>, std::string> TakeSwaps(
+        [[nodiscard]] std::expected<std::vector<sim::WorldTableSwap>, std::string> TakeSwaps(
             uint64_t firstUnit, uint32_t unitCount, uint32_t unitsPerTick, bool replaying, bool canAddCommand,
             uint32_t& nextSequence, std::vector<sim::ProbeCommand>& commands);
 

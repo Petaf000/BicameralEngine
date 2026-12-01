@@ -11,7 +11,10 @@
 // インクルードガードは付けない: 読む側が DEBUG_FORMAT を定義してから読み、読んだら #undef する(debug_ring.hlsli・debug_ring.cpp)。
 
 // --- 共通 ---
-DEBUG_FORMAT(FxAssert, Gpu, "fixed.hlsli", "FX_ASSERT に失敗(桁あふれ・範囲外の引数)")
+// 場所は FX_ASSERT とだけ書く: 行は FX_ASSERT を書いたファイルの __LINE__ で、fixed.hlsli とは限らない
+// (reaction.hlsli・gas_flow.hlsli なども使う。前は「fixed.hlsli:493」と出て reaction.hlsli の 493 行を指していた。T-1423)
+DEBUG_FORMAT(FxAssert, Gpu, "FX_ASSERT",
+             "FX_ASSERT に失敗(桁あふれ・範囲外の引数。行は FX_ASSERT を書いたファイルの行: fixed / reaction / gas_flow などの .hlsli)")
 
 // --- テスト(tests/gpu_debug_ring_test.cpp)---
 DEBUG_FORMAT(DebugRingProbe, Gpu, "debug_ring_probe/Main", "thread={} negative={} large={:#x} signed64={}")
