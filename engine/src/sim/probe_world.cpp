@@ -2,6 +2,10 @@
 
 #include "sim/probe_world.h"
 
+#include <algorithm>
+#include <array>
+#include <optional>
+
 #include "core/log.h"
 
 namespace bicameral::sim {
@@ -13,6 +17,43 @@ namespace bicameral::sim {
         // 仮の世界の場所の語(x | y << 8 | z << 16。セルの番号)→ セルの中心(mm)
         WorldPointMm ProbePlaceCenter(uint32_t place) {
             return ProbeViewVolume().CellCenter(place & 0xFFu, (place >> 8) & 0xFFu, (place >> 16) & 0xFFu);
+        }
+
+        // 世界の点 → 入るセル(格子の外は PROBE_GRID_SIZE = 当てないコマンドになる値)
+        std::array<uint32_t, 3> ProbeCellOf(const WorldPointMm& point) {
+            const std::optional<std::array<uint32_t, 3>> cell = ProbeViewVolume().CellOf(point);
+            return cell ? *cell : std::array<uint32_t, 3>{PROBE_GRID_SIZE, PROBE_GRID_SIZE, PROBE_GRID_SIZE};
+        }
+
+        // 長さ(mm)→ セルの数(近い方へ丸める)
+        uint32_t ProbeCells(uint32_t lengthMm) {
+            return (lengthMm + (PROBE_CELL_SIZE_MM / 2)) / PROBE_CELL_SIZE_MM;
+        }
+
+        ProbeCommand ToProbePlaceCommand(const Command& command, const WorldPlaceDecoded& decoded) {
+            const WorldPlace& place = decoded.place;
+            const std::array<uint32_t, 3> cell = ProbeCellOf(place.center);
+            const bool cylinder = place.kind == WorldPlaceKind::Cylinder;
+            const ProbePlaceShape shape{.x = cell[0],
+                                        .y = cell[1],
+                                        .z = cell[2],
+                                        .radius = ProbeCells(place.size1Mm),
+                                        .replace = place.replace,
+                                        .temperatureMilliKelvin = place.temperatureMilliKelvin,
+                                        .kind = static_cast<uint32_t>(place.kind),
+                                        .size2 = ProbeCells(place.size2Mm),
+                                        .size3 = cylinder ? place.axis : ProbeCells(place.size3Mm)};
+
+            // 材料の数は書いたまま(上限を超えたコマンドは仮の世界でも断られる。超えた行の中身は使われない)
+            std::vector<SpeciesAmount> contents(decoded.count);
+            const uint32_t read = std::min(decoded.count, WORLD_PLACE_MAX_SPECIES);
+            for (uint32_t i = 0; i < read; ++i) {
+                contents[i] = {
+                    .species = decoded.amounts[i].species,
+                    .amount = CellAmountFromDensity(decoded.amounts[i].micromolesPerCubicMeter, PROBE_CELL_SIZE_MM)};
+            }
+
+            return MakePlaceCommand(command.targetTick, command.sequence, shape, contents);
         }
     }  // namespace
 
@@ -82,6 +123,26 @@ namespace bicameral::sim {
         return storage;
     }
 
+    ProbeCommand ToProbeCommand(const Command& command) {
+        if (const std::optional<WorldPointMm> point = DecodeWorldPoke(command)) {
+            const std::array<uint32_t, 3> cell = ProbeCellOf(*point);
+            return MakePokeCommand(command.targetTick, command.sequence, cell[0], cell[1], cell[2]);
+        }
+
+        if (const std::optional<WorldPlaceDecoded> place = DecodeWorldPlace(command))
+            return ToProbePlaceCommand(command, *place);
+
+        return command;
+    }
+
+    std::span<const ProbeCommand> ToProbeCommands(std::span<const Command> commands,
+                                                  std::vector<ProbeCommand>& storage) {
+        storage.clear();
+        for (const Command& command : commands)
+            storage.push_back(ToProbeCommand(command));
+        return storage;
+    }
+
     ID3D12CommandList* ProbeWorld::RecordFrame(uint32_t slot, const WorldFrameInput& input) {
         const ProbeSim* adoptFrom = nullptr;
         if (input.adoptFrom != nullptr) {
@@ -99,7 +160,7 @@ namespace bicameral::sim {
             .unitCount = input.unitCount,
             .extract = input.extract,
             .extractionTarget = input.extractionTarget,
-            .commands = input.commands,
+            .commands = ToProbeCommands(input.commands, m_commandStorage),
             .readPhysics = input.readBodies,
             .saveTo = input.saveTo,
             .restoreFrom = input.restoreFrom,

@@ -59,6 +59,7 @@
 #include "sim/reaction_table.h"
 #include "sim/tick_cost.h"
 #include "sim/world.h"
+#include "sim/world_command.h"
 #include "sim/world_physics.h"
 
 namespace bicameral::frame {
@@ -392,14 +393,13 @@ namespace bicameral::frame {
             void UpdateSurfacePicker();
             void ApplyPeekChange();
             void QueuePushes();
-            [[nodiscard]] std::vector<sim::ProbeCommand> TakeCommands(SimCursor start);
-            [[nodiscard]] std::vector<sim::ProbeCommand> TakeClickCommands(uint64_t applyTick, uint32_t limit);
-            void TakeTableSwaps(SimCursor start, uint32_t limit, std::vector<sim::ProbeCommand>& commands);
-            void RemapLivePlaceCommands(std::vector<sim::ProbeCommand>& commands);
+            [[nodiscard]] std::vector<sim::Command> TakeCommands(SimCursor start);
+            [[nodiscard]] std::vector<sim::Command> TakeClickCommands(uint64_t applyTick, uint32_t limit);
+            void TakeTableSwaps(SimCursor start, uint32_t limit, std::vector<sim::Command>& commands);
+            void RemapLivePlaceCommands(std::vector<sim::Command>& commands);
             void RemapCommandsFrom(uint64_t tick, uint64_t fromVersion, uint64_t toVersion,
-                                   std::vector<sim::ProbeCommand>& commands,
-                                   std::vector<sim::ProbeCommand>* extra = nullptr);
-            void NoteQueuedPlaces(std::span<const sim::ProbeCommand> commands);
+                                   std::vector<sim::Command>& commands, std::vector<sim::Command>* extra = nullptr);
+            void NoteQueuedPlaces(std::span<const sim::Command> commands);
             [[nodiscard]] bool FinishReplay();
             bool SubmitSim();
 
@@ -438,8 +438,8 @@ namespace bicameral::frame {
             void RequestRewind(uint64_t tick);
             [[nodiscard]] uint32_t PrepareRewind();
             [[nodiscard]] uint32_t SaveSlotFor(SimCursor start, uint32_t unitCount, uint32_t restoreFrom) const;
-            [[nodiscard]] std::vector<sim::ProbeCommand> TakeLiveCommands(uint64_t applyTick, uint64_t endApplyTick,
-                                                                          uint32_t limit);
+            [[nodiscard]] std::vector<sim::Command> TakeLiveCommands(uint64_t applyTick, uint64_t endApplyTick,
+                                                                     uint32_t limit);
             void CheckAutoRewind();
             void UndoBrushStroke();
             void RedoBrushStroke();
@@ -534,13 +534,13 @@ namespace bicameral::frame {
 
             // --- CPU の物理との突き合わせ(--check-physics。T-0098)---
             std::unique_ptr<sim::PhysicsWorld> m_physicsCheck;
-            std::vector<sim::ProbeCommand> m_physicsCheckPushes;  // 投げた押すコマンド(刻みの順)
-            sim::WorldPhysics m_physicsCheckEnvironment;          // 今の表の環境の値(差し替えで替わる。T-0444)
+            std::vector<sim::Command> m_physicsCheckPushes;  // 投げた押すコマンド(刻みの順)
+            sim::WorldPhysics m_physicsCheckEnvironment;     // 今の表の環境の値(差し替えで替わる。T-0444)
             std::vector<std::pair<uint64_t, int64_t>> m_physicsCheckGravity;  // (刻み, その刻みからの重力 2^-20 m/s²)
             uint64_t m_physicsCheckMismatches = 0;
 
             // --- コマンド ---
-            std::vector<sim::ProbeCommand> m_pendingCommands;
+            std::vector<sim::Command> m_pendingCommands;
             std::vector<PendingClick> m_clicks;
             uint32_t m_nextSequence = 0;
 
@@ -557,8 +557,8 @@ namespace bicameral::frame {
             uint32_t m_rewindCount = 0;
             bool m_extractAfterRewind = false;  // 止めている間に戻したら、戻した状態を抽出だけのリストで見せる
             // 今の流れで GPU のキューへ足したコマンド(刻みの順。再生ファイルを流していない時)と、巻き戻した後に足し直すコマンド
-            std::vector<sim::ProbeCommand> m_commandHistory;
-            std::deque<sim::ProbeCommand> m_rewindFeed;
+            std::vector<sim::Command> m_commandHistory;
+            std::deque<sim::Command> m_rewindFeed;
             bool m_catchUpAfterRewind = false;            // 筆の元に戻す: 戻した後、元の刻みまで流し直す(T-0278)
             std::optional<uint64_t> m_lastTableSwapTick;  // 最後に反応表を差し替えた刻み(それより前へは元に戻さない)
             // 戻した後にこの刻みまで流し直す(プレイをやめて、プレイを始めた刻みより前の保存点へ戻った時。0 = しない。T-0497)
@@ -1089,7 +1089,7 @@ namespace bicameral::frame {
         }
 
         // 押すコマンド(probe_sim.hlsli の PROBE_COMMAND_TYPE_PUSH の payload)を CPU の物理へ
-        void PushFromCommand(sim::PhysicsWorld& world, const sim::ProbeCommand& command) {
+        void PushFromCommand(sim::PhysicsWorld& world, const sim::Command& command) {
             const auto word64 = [&](size_t index) {
                 return static_cast<int64_t>(uint64_t{command.payload[index]} |
                                             (uint64_t{command.payload[index + 1]} << 32));
@@ -1111,7 +1111,7 @@ namespace bicameral::frame {
                         m_physicsCheck->SetGravity(gravity);
                 }
 
-                for (const sim::ProbeCommand& command : m_physicsCheckPushes) {
+                for (const sim::Command& command : m_physicsCheckPushes) {
                     if (command.targetTick == tick)
                         PushFromCommand(*m_physicsCheck, command);
                 }
@@ -1274,7 +1274,8 @@ namespace bicameral::frame {
 
             const auto now = Clock::now();
             for (const render::CellCoordinate& cell : cells) {
-                m_pendingCommands.push_back(sim::MakePokeCommand(0, m_nextSequence++, cell.x, cell.y, cell.z));
+                m_pendingCommands.push_back(sim::MakeWorldPokeCommand(
+                    0, m_nextSequence++, m_world->ViewVolume().CellCenter(cell.x, cell.y, cell.z)));
                 m_clicks.push_back({.cell = cell, .time = now});
                 m_lastPokedCell = cell;
             }
@@ -1327,18 +1328,17 @@ namespace bicameral::frame {
         // このフレームに GPU のキューへ足すコマンド(クリックか再生ファイルから)。記録するならここで控える。
         // 適用する刻みは「まだ記録していない最初の適用の単位の刻み」以上(06 §3)。コマンドはそこまで GPU のキューで待つので、
         // このフレームに適用の単位が無くてもよい。キューの空きを超える分は次のフレームへ
-        std::vector<sim::ProbeCommand> FrameLoop::TakeCommands(SimCursor start) {
+        std::vector<sim::Command> FrameLoop::TakeCommands(SimCursor start) {
             const uint64_t applyTick = m_world->NextApplyTick(start.tick, start.unit);
             const uint32_t limit = std::min(m_world->FreeCommandSlots(), sim::PROBE_MAX_COMMANDS);
 
             // このフレームの単位が記録する最後の適用の次の刻み(巻き戻した後のコマンドは、ここより前の分だけ足す)
             const uint64_t endApplyTick = m_world->NextApplyTick(m_scheduler.Cursor().tick, m_scheduler.Cursor().unit);
-            std::vector<sim::ProbeCommand> commands = m_replay.empty()
-                                                          ? TakeLiveCommands(applyTick, endApplyTick, limit)
-                                                          : m_replay.front().TakeCommands(applyTick, limit);
+            std::vector<sim::Command> commands = m_replay.empty() ? TakeLiveCommands(applyTick, endApplyTick, limit)
+                                                                  : m_replay.front().TakeCommands(applyTick, limit);
 
             TakeTableSwaps(start, limit, commands);
-            for (const sim::ProbeCommand& command : commands) {
+            for (const sim::Command& command : commands) {
                 if (command.type == sim::PROBE_COMMAND_TYPE_TABLE)
                     m_lastTableSwapTick = std::max(m_lastTableSwapTick.value_or(0), command.targetTick);
             }
@@ -1351,9 +1351,8 @@ namespace bicameral::frame {
                 m_recorder.AddCommands(commands);
 
             if (m_physicsCheck) {
-                rng::copy_if(commands, std::back_inserter(m_physicsCheckPushes), [](const sim::ProbeCommand& command) {
-                    return command.type == sim::PROBE_COMMAND_TYPE_PUSH;
-                });
+                rng::copy_if(commands, std::back_inserter(m_physicsCheckPushes),
+                             [](const sim::Command& command) { return command.type == sim::PROBE_COMMAND_TYPE_PUSH; });
             }
 
             return commands;
@@ -1361,7 +1360,7 @@ namespace bicameral::frame {
 
         // 反応表の差し替え(T-0139・ADR-0047): 読み直した表を、このフレームの最初の適用の単位の刻みへ(印のコマンドを足すので
         // 記録にも残る)。再生は印の版の表を探す。当てる差し替えは m_frameTableSwaps(SubmitSim が RecordFrame に渡す)
-        void FrameLoop::TakeTableSwaps(SimCursor start, uint32_t limit, std::vector<sim::ProbeCommand>& commands) {
+        void FrameLoop::TakeTableSwaps(SimCursor start, uint32_t limit, std::vector<sim::Command>& commands) {
             const uint32_t unitsPerTick = m_world->UnitsPerTick();
             const uint64_t firstUnit = (start.tick * unitsPerTick) + start.unit;
             const uint64_t endUnit = (m_scheduler.Cursor().tick * unitsPerTick) + m_scheduler.Cursor().unit;
@@ -1416,7 +1415,7 @@ namespace bicameral::frame {
         // もう付け替えてあるので除く。T-0548)の刻み以降に当たる置くコマンド(物質 ID を持つ)を、名前で新しい表の ID にする
         // (世界は差し替えの刻みの始めにセルを付け替えてからコマンドを当てる)。記録はこの後なので、再生ファイルには付け替えた後の
         // コマンドが残る(再生では付け替えない)
-        void FrameLoop::RemapLivePlaceCommands(std::vector<sim::ProbeCommand>& commands) {
+        void FrameLoop::RemapLivePlaceCommands(std::vector<sim::Command>& commands) {
             const std::optional<TableHotReload::NewSwap>& swap = m_tableReload.LastNewSwap();
             if (!swap)
                 return;
@@ -1428,8 +1427,7 @@ namespace bicameral::frame {
         // 刻み tick 以降に当たる置くコマンド(commands・足し直す列・送った履歴)を、表 from の ID から表 to の ID へ。
         // extra には刻みを問わず付け替える列も渡せる(まだ刻みの決まっていない待っているコマンド)
         void FrameLoop::RemapCommandsFrom(uint64_t tick, uint64_t fromVersion, uint64_t toVersion,
-                                          std::vector<sim::ProbeCommand>& commands,
-                                          std::vector<sim::ProbeCommand>* extra) {
+                                          std::vector<sim::Command>& commands, std::vector<sim::Command>* extra) {
             const auto from = m_tableReload.Find(fromVersion);
             const auto to = m_tableReload.Find(toVersion);
             if (from == nullptr || to == nullptr || fromVersion == toVersion)
@@ -1439,40 +1437,44 @@ namespace bicameral::frame {
             if (!remap || remap->identity)
                 return;
 
-            const auto remapFrom = [&](sim::ProbeCommand& command) {
+            const auto remapFrom = [&](sim::Command& command) {
                 if (command.targetTick >= tick)
-                    command = sim::RemapPlaceCommand(command, *remap);
+                    command = sim::RemapWorldPlaceCommand(command, *remap);
             };
             rng::for_each(commands, remapFrom);
             rng::for_each(m_rewindFeed, remapFrom);
             rng::for_each(m_commandHistory, remapFrom);
             if (extra != nullptr)
                 rng::for_each(*extra,
-                              [&](sim::ProbeCommand& command) { command = sim::RemapPlaceCommand(command, *remap); });
+                              [&](sim::Command& command) { command = sim::RemapWorldPlaceCommand(command, *remap); });
         }
 
         // GPU のキューへ足した生の置くコマンドの最後の刻みを覚える(TakeTableSwaps が差し替えをそれより後へ回す。T-0266)
-        void FrameLoop::NoteQueuedPlaces(std::span<const sim::ProbeCommand> commands) {
-            for (const sim::ProbeCommand& command : commands) {
-                if (command.type == sim::PROBE_COMMAND_TYPE_PLACE)
+        void FrameLoop::NoteQueuedPlaces(std::span<const sim::Command> commands) {
+            for (const sim::Command& command : commands) {
+                if (command.type == sim::WORLD_COMMAND_TYPE_PLACE_AT)
                     m_queuedPlaceTickEnd = std::max(m_queuedPlaceTickEnd, command.targetTick + 1);
             }
         }
 
-        std::vector<sim::ProbeCommand> FrameLoop::TakeClickCommands(uint64_t applyTick, uint32_t limit) {
+        std::vector<sim::Command> FrameLoop::TakeClickCommands(uint64_t applyTick, uint32_t limit) {
             const size_t count = std::min<size_t>(m_pendingCommands.size(), limit);
-            std::vector<sim::ProbeCommand> commands(m_pendingCommands.begin(),
-                                                    m_pendingCommands.begin() + static_cast<std::ptrdiff_t>(count));
+            std::vector<sim::Command> commands(m_pendingCommands.begin(),
+                                               m_pendingCommands.begin() + static_cast<std::ptrdiff_t>(count));
             m_pendingCommands.erase(m_pendingCommands.begin(),
                                     m_pendingCommands.begin() + static_cast<std::ptrdiff_t>(count));
 
-            for (sim::ProbeCommand& command : commands) {
+            for (sim::Command& command : commands) {
                 command.targetTick = applyTick;
-                if (command.type != sim::PROBE_COMMAND_TYPE_POKE)
+                const std::optional<sim::WorldPointMm> point = sim::DecodeWorldPoke(command);
+                if (!point)
                     continue;  // クリックから戻るまでの時間を測るのはつつきだけ
 
-                const render::CellCoordinate cell{
-                    .x = command.payload[0], .y = command.payload[1], .z = command.payload[2]};
+                const std::optional<std::array<uint32_t, 3>> poked = m_world->ViewVolume().CellOf(*point);
+                if (!poked)
+                    continue;
+
+                const render::CellCoordinate cell{.x = (*poked)[0], .y = (*poked)[1], .z = (*poked)[2]};
                 const auto click = rng::find_if(m_clicks, [&](const PendingClick& pending) {
                     return pending.tick == UINT64_MAX && pending.cell == cell;
                 });
@@ -1531,8 +1533,8 @@ namespace bicameral::frame {
             if (!extract)
                 ++m_interval.skippedExtractions;
 
-            const std::vector<sim::ProbeCommand> commands = initializeOnly ? std::vector<sim::ProbeCommand>()
-                                                                           : TakeCommands(start);
+            const std::vector<sim::Command> commands = initializeOnly ? std::vector<sim::Command>()
+                                                                      : TakeCommands(start);
             if (m_tableSwapFailed)
                 return false;
 
@@ -1684,6 +1686,8 @@ namespace bicameral::frame {
             }
 
             m_editor = std::move(*overlay);
+            m_editor->Brush().SetWorldVolume(
+                m_world->ViewVolume());  // 筆は見る体積のセルを世界の mm に直して置く(R-4a)
             if (m_options.autoLab)
                 m_editor->Lab().StartAuto();
 
@@ -2093,7 +2097,7 @@ namespace bicameral::frame {
             if (!cell)
                 return {};
 
-            const sim::ProbeCommand command = sim::MakePlaceCommand(0, 0, m_editor->Brush().PreviewShape(*cell), {});
+            const sim::Command command = sim::MakePlaceCommand(0, 0, m_editor->Brush().PreviewShape(*cell), {});
             const render::DebugViewSettings& settings = m_viewController.Settings();
             uint32_t axis = settings.sliceAxis;
             uint32_t plane = settings.slicePosition;
@@ -2259,9 +2263,9 @@ namespace bicameral::frame {
                 m_editor->Brush().NoteRewound(tick);
 
             // 今の流れで足したコマンドのうち、戻した刻み以降のものを足し直す(まだ足していなかった分の後ろに)
-            const auto kept = rng::find_if(
-                m_commandHistory, [&](const sim::ProbeCommand& command) { return command.targetTick >= tick; });
-            std::deque<sim::ProbeCommand> feed(kept, m_commandHistory.end());
+            const auto kept = rng::find_if(m_commandHistory,
+                                           [&](const sim::Command& command) { return command.targetTick >= tick; });
+            std::deque<sim::Command> feed(kept, m_commandHistory.end());
             feed.insert(feed.end(), m_rewindFeed.begin(), m_rewindFeed.end());
             m_rewindFeed = std::move(feed);
             m_commandHistory.erase(kept, m_commandHistory.end());
@@ -2311,13 +2315,13 @@ namespace bicameral::frame {
         }
 
         // 窓のクリックと、巻き戻した後に足し直すコマンド(endApplyTick より前の分)を、刻み・番号の順に混ぜる
-        std::vector<sim::ProbeCommand> FrameLoop::TakeLiveCommands(uint64_t applyTick, uint64_t endApplyTick,
-                                                                   uint32_t limit) {
-            std::vector<sim::ProbeCommand> commands = TakeClickCommands(applyTick, limit);
+        std::vector<sim::Command> FrameLoop::TakeLiveCommands(uint64_t applyTick, uint64_t endApplyTick,
+                                                              uint32_t limit) {
+            std::vector<sim::Command> commands = TakeClickCommands(applyTick, limit);
             // クリックを足すなら、同じ刻みの足し直しも一緒に(後のフレームで、番号の小さいものを同じ刻みに足せなくなるので)
             const uint64_t feedEnd = commands.empty() ? endApplyTick : std::max(endApplyTick, applyTick + 1);
             while (!m_rewindFeed.empty() && m_rewindFeed.front().targetTick < feedEnd && commands.size() < limit) {
-                const sim::ProbeCommand command = m_rewindFeed.front();
+                const sim::Command command = m_rewindFeed.front();
                 m_rewindFeed.pop_front();
                 if (command.targetTick < applyTick) {
                     Log(Channel::Sim, Level::Error, "巻き戻し: 刻み {} のコマンドが足し直しに間に合わなかった(捨てた)",
@@ -2328,7 +2332,7 @@ namespace bicameral::frame {
                 commands.push_back(command);
             }
 
-            rng::sort(commands, [](const sim::ProbeCommand& a, const sim::ProbeCommand& b) {
+            rng::sort(commands, [](const sim::Command& a, const sim::Command& b) {
                 return a.targetTick != b.targetTick ? a.targetTick < b.targetTick : a.sequence < b.sequence;
             });
 
@@ -2412,7 +2416,7 @@ namespace bicameral::frame {
 
             uint64_t rewindTick = UINT64_MAX;
             if (!undone->sent.empty()) {
-                const uint64_t firstTick = rng::min(undone->sent, {}, &sim::ProbeCommand::targetTick).targetTick;
+                const uint64_t firstTick = rng::min(undone->sent, {}, &sim::Command::targetTick).targetTick;
                 const auto plan = PlanStrokeRewind(firstTick);
                 if (!plan) {
                     brush.NoteRedoFailed(plan.error());
@@ -2421,10 +2425,10 @@ namespace bicameral::frame {
 
                 rewindTick = *plan;
                 // 今の流れの控えは (刻み, 番号) の順(PrepareRewind が戻した刻みから先を足し直す)
-                const auto order = [](const sim::ProbeCommand& a, const sim::ProbeCommand& b) {
+                const auto order = [](const sim::Command& a, const sim::Command& b) {
                     return a.targetTick != b.targetTick ? a.targetTick < b.targetTick : a.sequence < b.sequence;
                 };
-                for (const sim::ProbeCommand& command : undone->sent)
+                for (const sim::Command& command : undone->sent)
                     m_commandHistory.insert(rng::upper_bound(m_commandHistory, command, order), command);
 
                 m_rewindRequest = rewindTick;
@@ -2462,7 +2466,7 @@ namespace bicameral::frame {
 
         void FrameLoop::StopPlay() {
             // プレイ中に作ったコマンド(番号が m_playStartSequence 以降)と、その運びを捨てる
-            const auto madeInPlay = [&](const sim::ProbeCommand& command) {
+            const auto madeInPlay = [&](const sim::Command& command) {
                 return command.sequence >= m_playStartSequence;
             };
             std::erase_if(m_pendingCommands, madeInPlay);
@@ -2568,10 +2572,10 @@ namespace bicameral::frame {
                 return;  // もう同じ表
 
             editor::RemoveTableMarkersAt(tick, m_commandHistory, m_rewindFeed);
-            std::vector<sim::ProbeCommand> none;
+            std::vector<sim::Command> none;
             RemapCommandsFrom(tick, plan.currentVersion, table->tableVersion, none, &m_pendingCommands);
             if (table->tableVersion != plan.beforeVersion) {
-                const sim::ProbeCommand marker = sim::MakeTableCommand(tick, m_nextSequence++, table->tableVersion);
+                const sim::Command marker = sim::MakeTableCommand(tick, m_nextSequence++, table->tableVersion);
                 if (sent)
                     editor::InsertInOrder(m_commandHistory, marker);
                 else
@@ -2602,7 +2606,7 @@ namespace bicameral::frame {
             if (cursor.unit == 1)
                 return;  // E の適用の単位を走らせた所(当て直す時は ApplyEditCommands が戻す)
 
-            const auto atBoundary = [&](const sim::ProbeCommand& command) {
+            const auto atBoundary = [&](const sim::Command& command) {
                 return command.targetTick == cursor.tick;
             };
             const bool edits = !m_pendingCommands.empty() || rng::any_of(m_rewindFeed, atBoundary) ||
@@ -3132,7 +3136,7 @@ namespace bicameral::frame {
         // 中身(TableBytes)があるので、再生はパッケージのフォルダが無くても同じ表で世界を進められる
         void AttachReplayTables(save::ReplayFile& replay, const TableHotReload& tables) {
             std::set<uint64_t> versions{tables.InitialVersion()};
-            for (const sim::ProbeCommand& command : replay.commands) {
+            for (const sim::Command& command : replay.commands) {
                 if (command.type == sim::PROBE_COMMAND_TYPE_TABLE)
                     versions.insert(sim::TableCommandVersion(command));
             }

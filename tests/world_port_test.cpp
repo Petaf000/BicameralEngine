@@ -1,6 +1,7 @@
 // world_port_test.cpp — 世界の口(sim/world_port・sim/probe_world。R-1・T-1405・ADR-0547)の型の写し替えを CPU だけで確かめる。
 // 仮の世界の要約・出来事・読み戻しが口の型へ欠けずに写る(世界のハッシュ = 再生ファイルに入れる値が同じ)・場所はセルの中心の mm・
 // 見る体積の点 ↔ セル・表の差し替えの写し替え。失敗すると条件と行を表示して 1 を返す(ctest が落ちる)。
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -156,6 +157,94 @@ namespace {
         EXPECT(sim::ToProbeTableSwaps({}, storage).empty());
     }
 
+    // --- 世界の長さのコマンド(R-4a・T-1440)---
+
+    // 見る体積のセルの形 → 世界の長さの置くコマンド(editor/brush_panel の PlaceCommand と同じ写し方)
+    sim::Command WorldPlaceFromCells(const sim::ProbePlaceShape& shape, std::span<const sim::SpeciesAmount> contents) {
+        const sim::WorldViewVolume volume = sim::ProbeViewVolume();
+        const uint32_t cell = volume.cellSizeMm;
+        sim::WorldPlace place{.center = volume.CellCenter(shape.x, shape.y, shape.z),
+                              .size1Mm = shape.radius * cell,
+                              .size2Mm = shape.size2 * cell,
+                              .replace = shape.replace,
+                              .temperatureMilliKelvin = shape.temperatureMilliKelvin};
+        if (shape.kind == sim::PROBE_PLACE_SHAPE_CYLINDER) {
+            place.kind = sim::WorldPlaceKind::Cylinder;
+            place.axis = shape.size3;
+        } else {
+            place.kind = static_cast<sim::WorldPlaceKind>(shape.kind);
+            place.size3Mm = shape.size3 * cell;
+        }
+
+        std::vector<sim::WorldPlaceAmount> amounts;
+        for (const sim::SpeciesAmount& amount : contents)
+            amounts.push_back({.species = amount.species,
+                               .micromolesPerCubicMeter = sim::DensityFromCellAmount(amount.amount, cell)});
+
+        return sim::MakeWorldPlaceCommand(7, 3, place, amounts);
+    }
+
+    void TestWorldCommands() {
+        // 量の単位: 0.5 m のセル 1 個 = 1/8 m³(行き来で同じ)
+        EXPECT(sim::DensityFromCellAmount(1000, 500) == 8000);
+        EXPECT(sim::CellAmountFromDensity(8000, 500) == 1000);
+        EXPECT(sim::CellAmountFromDensity(sim::DensityFromCellAmount(123456789, 500), 500) == 123456789);
+        EXPECT(sim::DensityFromCellAmount(5, 1000) == 5);
+        EXPECT(sim::DensityFromCellAmount(UINT64_MAX, 500) == UINT64_MAX);  // 飽和
+
+        // つつく: 点 → 入るセル(格子の外は当てない値)
+        const sim::Command poke = sim::MakeWorldPokeCommand(4, 2, {.x = 10250, .y = 16250, .z = 16749});
+        EXPECT(sim::DecodeWorldPoke(poke) == (WorldPointMm{.x = 10250, .y = 16250, .z = 16749}));
+        EXPECT(!sim::DecodeWorldPlace(poke));
+        EXPECT(sim::ToProbeCommand(poke) == sim::MakePokeCommand(4, 2, 20, 32, 33));
+        EXPECT(sim::ToProbeCommand(sim::MakeWorldPokeCommand(0, 0, {.x = -1})) ==
+               sim::MakePokeCommand(0, 0, sim::PROBE_GRID_SIZE, sim::PROBE_GRID_SIZE, sim::PROBE_GRID_SIZE));
+
+        // 置く: セルの形から作った世界の長さのコマンドが、仮の世界で前と同じ語になる(当たらない値も当たらないまま)
+        const std::array<sim::SpeciesAmount, 2> two = {
+            {{.species = 3, .amount = 1500000}, {.species = 7, .amount = 1}}};
+        const std::array<sim::SpeciesAmount, 4> four = {{{.species = 1, .amount = 1},
+                                                         {.species = 2, .amount = 2},
+                                                         {.species = 3, .amount = 3},
+                                                         {.species = 4, .amount = 4}}};
+        const std::array<sim::ProbePlaceShape, 8> shapes = {{
+            {.x = 20, .y = 32, .z = 32, .radius = 3},
+            {.x = 20, .y = 32, .z = 32, .radius = 1, .replace = false, .temperatureMilliKelvin = 900000},
+            {.x = 0, .y = 0, .z = 0, .radius = 0},
+            {.x = 63, .y = 63, .z = 40, .radius = sim::PROBE_PLACE_MAX_RADIUS},
+            {.x = 20, .y = 32, .z = 32, .radius = sim::PROBE_PLACE_MAX_RADIUS + 1},  // 半径が上限を超える
+            {.x = 10, .y = 11, .z = 12, .radius = 2, .kind = sim::PROBE_PLACE_SHAPE_BOX, .size2 = 4, .size3 = 1},
+            {.x = 10, .y = 11, .z = 12, .radius = 2, .kind = sim::PROBE_PLACE_SHAPE_CYLINDER, .size2 = 5, .size3 = 2},
+            {.x = sim::PROBE_GRID_SIZE, .y = 0, .z = 0, .radius = 1},  // 格子の外
+        }};
+        for (const sim::ProbePlaceShape& shape : shapes) {
+            EXPECT(sim::ToProbeCommand(WorldPlaceFromCells(shape, two)) == sim::MakePlaceCommand(7, 3, shape, two));
+            EXPECT(sim::ToProbeCommand(WorldPlaceFromCells(shape, four)) == sim::MakePlaceCommand(7, 3, shape, four));
+        }
+
+        const auto decoded = sim::DecodeWorldPlace(WorldPlaceFromCells(shapes[5], two));
+        EXPECT(decoded.has_value());
+        EXPECT(decoded && decoded->count == 2 && decoded->place.kind == sim::WorldPlaceKind::Box);
+        EXPECT(decoded && decoded->place.center == (WorldPointMm{.x = 5250, .y = 5750, .z = 6250}));
+        EXPECT(decoded && decoded->place.size2Mm == 2000 && decoded->place.size3Mm == 500);
+        EXPECT(decoded && decoded->amounts[0].micromolesPerCubicMeter == 12000000);
+
+        // ほかの型(押す・表の印・古い型)はそのまま
+        const sim::Command table = sim::MakeTableCommand(9, 1, 0x123456789ull);
+        EXPECT(sim::ToProbeCommand(table) == table);
+        const sim::Command old = sim::MakePlaceCommand(1, 1, shapes[0], two);
+        EXPECT(sim::ToProbeCommand(old) == old);
+
+        // 物質の付け替え: 消えた物質の行は落とし、残りを詰める
+        sim::SpeciesRemap remap;
+        remap.newIds = {0, 0, 0, 5, 0, 0, 0, 0};  // 3 → 5・7 は消える
+        const sim::Command remapped = sim::RemapWorldPlaceCommand(WorldPlaceFromCells(shapes[0], two), remap);
+        const auto after = sim::DecodeWorldPlace(remapped);
+        EXPECT(after && after->count == 1 && after->amounts[0].species == 5 &&
+               after->amounts[0].micromolesPerCubicMeter == 12000000);
+        EXPECT(sim::RemapWorldPlaceCommand(table, remap) == table);
+    }
+
 }  // namespace
 
 int main() {
@@ -164,6 +253,7 @@ int main() {
     TestReadback();
     TestViewVolume();
     TestTableSwaps();
+    TestWorldCommands();
 
     if (failureCount > 0) {
         std::printf("world_port: %d 件失敗\n", failureCount);
