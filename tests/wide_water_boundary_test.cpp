@@ -16,6 +16,8 @@
 //   --full = 基準の表(release で数分)/ --boundary = W-2 の表(release で十数分)/
 //   --case <根のレベル> <波長 m> <摩擦の段> [溢れのばね] = 1 つだけ / --cross <波長 m> <0|1 中心の間の距離> = W-2 の 1 行 /
 //   --series = 水位計の時系列も出す(15 刻みごと)。
+//   --mode <レベル> <λ m> <深さ m> [溢れのばね] [振れ幅 m] [移流 0|1] = 閉じた水路の定在波の周期・減り方を線形の水の波の理論と比べる(T-1417)/
+//   --depth <m> = 静かな水の深さ(既定 2 m = 0.5 m と 1 m のどちらでも水面がセルの境に乗る。T-1417)。
 // 液体は多重解像度の 1 段の CPU(sim/multires_liquid。芯は common/liquid_flow.hlsli)。測る側だけ浮動小数点を使う(試験なので float_check の外)。
 #include <algorithm>
 #include <array>
@@ -59,6 +61,7 @@ namespace {
     constexpr uint64_t OXYGEN = 1000000;
     constexpr int32_t TEMPERATURE = 300000;
     constexpr double TICK_SECONDS = 1.0 / 60.0;
+    double restDepthDefault = 2;  // --depth <m> で替える(静かな水面がセルの境に乗るか。T-1417)
 
     BakedReactionTable MakeTable() {
         ReactionTableDefinition definition = MakeCombustionTestTable();
@@ -83,18 +86,21 @@ namespace {
     // --- 水路の形(W-2 はここに境目の作り方を足す)---
 
     struct ChannelLayout {
-        int32_t rootLevel = 0;         // 根のレベル(0 = 0.5 m・−1 = 1 m)
-        double lengthMeters = 96;      // 水路の長さ(下流の端は閉じた壁)
-        double heightMeters = 4;       // 世界の高さ(ブロック 1 つ以上)
-        double restDepthMeters = 2;    // 静かな水の深さ
-        double boundaryMeters = 64;    // 境目の位置(W-1 は印だけ)
-        double gaugeOffsetMeters = 8;  // 水位計 A = 境目 − これ・B = 境目 + これ
-        double wavelengthMeters = 8;   // 波長 λ(山の幅)
-        double humpMeters = 0.2;       // 山の高さ a(入る波は a/2)
-        uint32_t frictionShift = 14;   // 液体の摩擦の段(既定の 7 は波を約 2 秒で 1/e にするので、境目の測りは弱くする)
-        double refinedMeters = 0;      // > 0 = 根の上流のこの長さ(根のブロックの倍数)を 1 段細かくする(境目。W-2)
-        bool centerDistance = true;    // 境目の面の距離 = 中心の間(false = 細かいセルの 1 辺。MultiresLiquidOptions)
+        int32_t rootLevel = 0;                      // 根のレベル(0 = 0.5 m・−1 = 1 m)
+        double lengthMeters = 96;                   // 水路の長さ(下流の端は閉じた壁)
+        double heightMeters = 4;                    // 世界の高さ(ブロック 1 つ以上)
+        double restDepthMeters = restDepthDefault;  // 静かな水の深さ
+        double boundaryMeters = 64;                 // 境目の位置(W-1 は印だけ)
+        double gaugeOffsetMeters = 8;               // 水位計 A = 境目 − これ・B = 境目 + これ
+        double wavelengthMeters = 8;                // 波長 λ(山の幅)
+        double humpMeters = 0.2;                    // 山の高さ a(入る波は a/2)
+        uint32_t frictionShift = 14;  // 液体の摩擦の段(既定の 7 は波を約 2 秒で 1/e にするので、境目の測りは弱くする)
+        double refinedMeters = 0;     // > 0 = 根の上流のこの長さ(根のブロックの倍数)を 1 段細かくする(境目。W-2)
+        bool centerDistance = true;   // 境目の面の距離 = 中心の間(false = 細かいセルの 1 辺。MultiresLiquidOptions)
         uint32_t overfillStiffness = 16;  // 溢れのばね(MultiresLiquidOptions の既定。T-1417 の測り)
+        double modeAmplitudeMeters =
+            0;                  // > 0 = 山の代わりに水路全体に定在波 η = これ × cos(2π x ÷ λ)(固有の振動の測り。T-1417)
+        bool advection = true;  // 面の運動量の移流(MultiresLiquidOptions。T-1417 の測り)
     };
 
     struct Channel {
@@ -138,6 +144,10 @@ namespace {
 
     // 沿う位置 along(セルの中心 m)の水の深さ(上げた余弦の山を壁に置いた初めの形)
     double InitialDepthMeters(const ChannelLayout& layout, double along) {
+        if (layout.modeAmplitudeMeters > 0)
+            return layout.restDepthMeters +
+                   (layout.modeAmplitudeMeters * std::cos(2 * std::numbers::pi * along / layout.wavelengthMeters));
+
         const double half = layout.wavelengthMeters / 2;
         if (along >= half)
             return layout.restDepthMeters;
@@ -267,6 +277,7 @@ namespace {
         auto liquid = MultiresLiquid::Create(channel->nest, table,
                                              {.frictionShift = layout.frictionShift,
                                               .overfillStiffness = layout.overfillStiffness,
+                                              .advection = layout.advection,
                                               .crossFaceCenterDistance = layout.centerDistance});
         if (!liquid) {
             std::printf("液体を作れない: %s\n", liquid.error().c_str());
@@ -571,6 +582,192 @@ namespace {
         }
     }
 
+    // --- 固有の振動(T-1417: レベルで水の性質が違う根を探す)---
+    // 閉じた水路(長さ L・両端が壁)に定在波 η = a × cos(2π x ÷ λ)(λ = 2L ÷ n)を置いて離し、その形への射影(セルの中心の離散余弦。
+    // 他の形と直交する)a(t) の周期と減り方を読む。理論(線形の水の波): ω² = g k tanh(k h)。
+    // 粗いセルと細かいセルで同じ λ の周期・減り方が違えば、境目の両側は「別の性質の水」(跳ね返りの根)。
+    struct ModeResult {
+        double period = 0;          // 測った周期(上向きの 0 を切る間隔の平均。s)
+        double theory = 0;          // 線形の水の波の周期(s)
+        double shallow = 0;         // 浅い水(λ ÷ √(g h))の周期(s)
+        double decayPerPeriod = 0;  // 1 周期で振れ幅が残る割合(山の高さの比の幾何平均)
+        double firstPeak = 0;       // 初めの半周期の |a| の最大 ÷ a0
+        double others = 0;          // 終わりの 1 周期の、射影の外の水面の揺れ(rms)÷ a0
+        double jitter = 0;          // a(t) の刻みごとのぎざぎざ(2 階差の rms)÷ a0
+        uint64_t crossings = 0;
+        double spectralPeriod = 0;  // a(t) のスペクトルの一番の山の周期(s)
+        double nearTheory = 0;      // スペクトルのうち理論の周波数 ±10 % にある割合
+    };
+
+    ModeResult RunMode(const BakedReactionTable& table, const ChannelLayout& layout, bool series) {
+        auto channel = MakeChannel(table, layout);
+        const double gravity = (double)table.environment.gravityMicrometersPerSecond2 / 1e6;
+        const double depth = layout.restDepthMeters;
+        const double k = 2 * std::numbers::pi / layout.wavelengthMeters;
+        ModeResult result;
+        result.theory = 2 * std::numbers::pi / std::sqrt(gravity * k * std::tanh(k * depth));
+        result.shallow = layout.wavelengthMeters / std::sqrt(gravity * depth);
+        const double edge = channel->edgeMeters;
+        const auto columns = (int64_t)channel->cells[0];
+        const uint32_t rows = channel->cells[1];
+        const double amplitude = layout.modeAmplitudeMeters;
+        const auto ticks = (uint64_t)(8 * result.theory / TICK_SECONDS);
+
+        std::vector<double> basis((size_t)columns);
+        double norm = 0;
+        for (int64_t c = 0; c < columns; ++c) {
+            basis[(size_t)c] = std::cos(k * ((double)c + 0.5) * edge);
+            norm += basis[(size_t)c] * basis[(size_t)c];
+        }
+
+        std::vector<double> eta((size_t)columns);
+        const auto project = [&]() {
+            double sum = 0;
+            for (int64_t c = 0; c < columns; ++c) {
+                double water = 0;
+                for (uint32_t up = 0; up < rows; ++up)
+                    water += (double)WaterAmount(*channel, LoadChannelCell(*channel, layout.rootLevel, c, up, 0));
+
+                eta[(size_t)c] = (water / (double)channel->fullWater * edge) - depth;
+                sum += eta[(size_t)c] * basis[(size_t)c];
+            }
+
+            return sum / norm;
+        };
+
+        std::vector<double> modal;
+        modal.push_back(project());
+        double othersSum = 0;
+        uint64_t othersCount = 0;
+        const auto lastPeriodTicks = (uint64_t)(result.theory / TICK_SECONDS);
+        for (uint64_t tick = 0; tick < ticks; ++tick) {
+            std::vector<uint32_t> changedSlots;
+            (void)channel->liquid.Step(channel->nest, table, tick, changedSlots);
+            const double a = project();
+            modal.push_back(a);
+            if (tick + lastPeriodTicks >= ticks) {
+                for (int64_t c = 0; c < columns; ++c) {
+                    const double residual = eta[(size_t)c] - (a * basis[(size_t)c]);
+                    othersSum += residual * residual;
+                    ++othersCount;
+                }
+            }
+
+            if (series && tick % 5 == 0)
+                std::printf("    t %6.3f s  a %+8.3f mm  η0 %+8.3f mm\n", (double)(tick + 1) * TICK_SECONDS, a * 1000,
+                            eta[0] * 1000);
+        }
+
+        // 上向きの 0 を切る時刻(線形の内挿)
+        std::vector<double> ups;
+        for (size_t i = 1; i < modal.size(); ++i) {
+            if (modal[i - 1] < 0 && modal[i] >= 0)
+                ups.push_back(((double)i - 1 + (modal[i - 1] / (modal[i - 1] - modal[i]))) * TICK_SECONDS);
+        }
+
+        result.crossings = ups.size();
+        if (ups.size() >= 2)
+            result.period = (ups.back() - ups.front()) / (double)(ups.size() - 1);
+
+        // 上向きの 0 を切る間ごとの |a| の最大(1 周期ごとの振れ幅)
+        std::vector<double> peaks;
+        for (size_t j = 1; j < ups.size(); ++j) {
+            double peak = 0;
+            for (auto i = (size_t)(ups[j - 1] / TICK_SECONDS); i <= (size_t)(ups[j] / TICK_SECONDS) && i < modal.size();
+                 ++i)
+                peak = std::max(peak, std::abs(modal[i]));
+
+            peaks.push_back(peak);
+        }
+
+        if (peaks.size() >= 2)
+            result.decayPerPeriod = std::pow(peaks.back() / peaks.front(), 1.0 / (double)(peaks.size() - 1));
+
+        double first = 0;
+        for (size_t i = 0; i < modal.size() && (double)i * TICK_SECONDS < result.theory / 2; ++i)
+            first = std::max(first, std::abs(modal[i]));
+
+        result.firstPeak = first / amplitude;
+        result.others = std::sqrt(othersSum / (double)std::max<uint64_t>(othersCount, 1)) / amplitude;
+        double jitter = 0;
+        for (size_t i = 2; i < modal.size(); ++i) {
+            const double second = modal[i] - (2 * modal[i - 1]) + modal[i - 2];
+            jitter += second * second;
+        }
+
+        result.jitter = std::sqrt(jitter / (double)std::max<size_t>(modal.size() - 2, 1)) / amplitude;
+
+        // スペクトル(平均を引いた a(t) の DFT の大きさ²。0.02〜6 Hz)
+        double mean = 0;
+        for (const double value : modal)
+            mean += value;
+
+        mean /= (double)modal.size();
+        const double theoryHertz = 1 / result.theory;
+        double total = 0;
+        double nearPower = 0;
+        double best = 0;
+        for (double hertz = 0.02; hertz < 6; hertz += 0.002) {
+            double re = 0;
+            double im = 0;
+            for (size_t i = 0; i < modal.size(); ++i) {
+                const double phase = 2 * std::numbers::pi * hertz * (double)i * TICK_SECONDS;
+                re += (modal[i] - mean) * std::cos(phase);
+                im += (modal[i] - mean) * std::sin(phase);
+            }
+
+            const double power = (re * re) + (im * im);
+            total += power;
+            if (std::abs(hertz - theoryHertz) < 0.1 * theoryHertz)
+                nearPower += power;
+
+            if (power > best) {
+                best = power;
+                result.spectralPeriod = 1 / hertz;
+            }
+        }
+
+        result.nearTheory = nearPower / std::max(total, 1e-30);
+
+        return result;
+    }
+
+    void PrintModeHeader() {
+        std::printf(
+            "  | セル | 深さ(縦のセル)| λ(セル)| ばね | 移流 | 周期 測り / 理論 / 浅い水 (s) | 測り ÷ 理論 | 1 "
+            "周期で残る | "
+            "初めの半周期 | 射影の外 | ぎざぎざ | スペクトルの山の周期 ÷ 理論 | 理論 ±10 %% の割合 |\n");
+        std::printf("  |---|---|---|---|---|---|---|---|---|---|---|---|---|\n");
+    }
+
+    void PrintModeRow(const ChannelLayout& layout, const ModeResult& result) {
+        const double edge = (double)LiquidCellEdgeMillimeters(layout.rootLevel) / 1000;
+        std::printf(
+            "  | %.2f m | %.2f m(%.1f)| %.0f m(%.0f)| %u | %s | %.3f / %.3f / %.3f | %.3f | %.3f | %.2f | %.3f | %.4f "
+            "| %.3f | %.2f |%s\n",
+            edge, layout.restDepthMeters, layout.restDepthMeters / edge, layout.wavelengthMeters,
+            layout.wavelengthMeters / edge, layout.overfillStiffness, layout.advection ? "あり" : "なし", result.period,
+            result.theory, result.shallow, result.period / result.theory, result.decayPerPeriod, result.firstPeak,
+            result.others, result.jitter, result.spectralPeriod / result.theory, result.nearTheory,
+            result.crossings < 3 ? " 0 を切る数が足りない" : "");
+    }
+
+    // 1 行: 水路の長さ = λ(n = 2。根のブロックの倍数に丸める)・高さ = 深さ + 2 m
+    ChannelLayout ModeLayout(int32_t level, double wavelength, double depth, uint32_t stiffness, double amplitude) {
+        const double edge = (double)LiquidCellEdgeMillimeters(level) / 1000;
+        const double block = 8 * edge;
+        const double length = std::max(block, std::ceil(wavelength / block) * block);
+        return {.rootLevel = level,
+                .lengthMeters = length,
+                .heightMeters = depth + 2,
+                .restDepthMeters = depth,
+                .boundaryMeters = length,
+                .wavelengthMeters = wavelength,
+                .frictionShift = 14,
+                .overfillStiffness = stiffness,
+                .modeAmplitudeMeters = amplitude};
+    }
+
     // --- 基準の表(一様な格子。W-2 の境目と比べる元)---
     void RunFull(const BakedReactionTable& table, bool series) {
         std::printf("基準の表(一様な格子・水路 96 m・深さ 2 m・境目の印 64 m・水位計 56 m / 72 m・山の高さ 0.2 m)\n");
@@ -595,6 +792,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--series") == 0)
             series = true;
+
+        if (std::strcmp(argv[i], "--depth") == 0 && i + 1 < argc)
+            restDepthDefault = std::atof(argv[i + 1]);
     }
 
     for (int i = 1; i < argc; ++i) {
@@ -618,6 +818,19 @@ int main(int argc, char** argv) {
             PrintBoundaryRow(layout, RunBench(table, {.rootLevel = 0, .wavelengthMeters = wavelength}, false),
                              RunBench(table, {.rootLevel = -1, .wavelengthMeters = wavelength}, false),
                              RunBench(table, layout, series));
+            return 0;
+        }
+
+        // --mode <レベル> <λ m> <深さ m> [ばね] [振れ幅 m] [移流 0|1] = 固有の振動 1 行(T-1417)
+        if (std::strcmp(argv[i], "--mode") == 0 && i + 3 < argc) {
+            const auto optional = [&](int offset, double fallback) {
+                return i + offset < argc && argv[i + offset][0] != '-' ? std::atof(argv[i + offset]) : fallback;
+            };
+            ChannelLayout layout = ModeLayout(std::atoi(argv[i + 1]), std::atof(argv[i + 2]), std::atof(argv[i + 3]),
+                                              (uint32_t)optional(4, 16), optional(5, 0.05));
+            layout.advection = optional(6, 1) != 0;
+            PrintModeHeader();
+            PrintModeRow(layout, RunMode(table, layout, series));
             return 0;
         }
 
