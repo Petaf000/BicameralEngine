@@ -75,7 +75,13 @@ namespace bicameral::lab {
             return column.back().second;
         }
 
+        ObjectCapture* g_capture = nullptr;
+
     }  // namespace
+
+    void SetObjectCapture(ObjectCapture* capture) {
+        g_capture = capture;
+    }
 
     // 物を作り直す(つなぎ目の切れ・塊の動きが変わった時だけ)。消す順は最小の次数の順
     void AvbdSolver::BuildObjects() {
@@ -285,9 +291,42 @@ namespace bicameral::lab {
             }
         }
 
+        // 写し取り(T-1425)と整数の解き(T-1425)
+        const bool capturing = g_capture != nullptr && g_capture->wanted && !g_capture->captured && refactor;
+        const bool integer = m_parameters.objectIntegerSolve;
+        if (refactor && (capturing || integer)) {
+            ObjectMatrix matrix{.n = n, .diagonal = diagonal, .offDiagonal = {}};
+            std::vector<std::pair<int, int>> edges;
+            for (int k = 0; k < n; ++k) {
+                for (const auto& [row, block] : lower[k]) {
+                    matrix.offDiagonal.push_back({.row = row, .column = k, .block = block});
+                    edges.emplace_back(row, k);
+                }
+            }
+
+            if (capturing) {
+                g_capture->matrix = matrix;
+                g_capture->rhs = gradient;
+            }
+
+            if (integer) {
+                object.fixedPlan = std::make_shared<ObjectPlan>(
+                    BuildObjectPlan(n, edges, m_parameters.objectIntegerOrder));
+                object.fixed = std::make_shared<FixedObject>();
+                LoadFixedMatrix(*object.fixedPlan, matrix, *object.fixed);
+                FactorFixed(*object.fixedPlan, object.fixed->words.data());
+            }
+        }
+
+        if (integer) {
+            LoadFixedRhs(*object.fixedPlan, gradient, *object.fixed);
+            SolveFixed(*object.fixedPlan, object.fixed->words.data());
+            gradient = ReadFixedSolution(*object.fixedPlan, *object.fixed);
+        }
+
         // 分解: 列 k ごとに L_kk、L_jk = A_jk L_kk⁻ᵀ、残りから L_ik L_jkᵀ を引く(無いブロックは埋まりとして作る)
         int fill = 0;
-        for (int k = 0; refactor && k < n; ++k) {
+        for (int k = 0; refactor && !integer && k < n; ++k) {
             diagonal[k] = Cholesky6(diagonal[k]);
             for (auto& [row, block] : lower[k]) {
                 for (int r = 0; r < 6; ++r)
@@ -316,7 +355,7 @@ namespace bicameral::lab {
         }
 
         // 前から L y = g、後ろから Lᵀ x = y
-        for (int k = 0; k < n; ++k) {
+        for (int k = 0; !integer && k < n; ++k) {
             gradient[k] = SolveLower(diagonal[k], gradient[k]);
             for (const auto& [row, block] : lower[k]) {
                 for (int i = 0; i < 6; ++i) {
@@ -326,7 +365,7 @@ namespace bicameral::lab {
             }
         }
 
-        for (int k = n - 1; k >= 0; --k) {
+        for (int k = n - 1; !integer && k >= 0; --k) {
             for (const auto& [row, block] : lower[k]) {
                 for (int i = 0; i < 6; ++i) {
                     for (int j = 0; j < 6; ++j)
@@ -335,6 +374,11 @@ namespace bicameral::lab {
             }
 
             gradient[k] = SolveUpper(diagonal[k], gradient[k]);
+        }
+
+        if (capturing) {
+            g_capture->solution = gradient;
+            g_capture->captured = true;
         }
 
         for (int k = 0; k < n; ++k) {
