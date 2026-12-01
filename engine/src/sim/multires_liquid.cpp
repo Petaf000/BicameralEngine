@@ -565,7 +565,7 @@ namespace bicameral::sim {
             const uint64_t pairMass = 2 * coarse.mass;
             const uint64_t lowerVolume = std::min(pairVolume, coarse.room);
             const uint64_t lowerMass = liquid::LqMulDiv(pairMass, lowerVolume, pairVolume);
-            const auto half = [&](uint64_t mass, uint64_t volume) {
+            const auto makeSide = [&](uint64_t mass, uint64_t volume) {
                 LqCellView view = coarse;
                 view.mass = mass;
                 view.volume = volume;
@@ -576,7 +576,7 @@ namespace bicameral::sim {
                 return view;
             };
 
-            return {half(lowerMass, lowerVolume), half(pairMass - lowerMass, pairVolume - lowerVolume)};
+            return {makeSide(lowerMass, lowerVolume), makeSide(pairMass - lowerMass, pairVolume - lowerVolume)};
         }
 
         // 粗い柱(一番上 top)の置き直した細かい単位の柱を上から(LqColumnPressure を細かいレベルの値で。ComputePressure と同じ形)
@@ -606,10 +606,10 @@ namespace bicameral::sim {
 
         // 細かいセル cell の高さの、粗いセル coarse を置き直した細かい単位の見立て(縦の座標の偶奇で下か上)
         const GhostCell& LiquidStep::GhostOf(uint32_t cell, uint32_t coarse) const {
-            const int64_t half = grid.UpOf(cell) - (2 * grid.UpOf(coarse));
-            FX_ASSERT(half == 0 || half == 1);
+            const int64_t upperSide = grid.UpOf(cell) - (2 * grid.UpOf(coarse));
+            FX_ASSERT(upperSide == 0 || upperSide == 1);
 
-            return half == 0 ? ghostLower[coarse] : ghostUpper[coarse];
+            return upperSide == 0 ? ghostLower[coarse] : ghostUpper[coarse];
         }
 
         // 境目の面の圧力(細かい単位)を面の係数で: 押しは「差 ÷ 中心の間の距離」なので、細かいセルの 1 辺の式に

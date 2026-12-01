@@ -10,6 +10,7 @@
 - **入れた**: t-1375-w1(wt5 e919bb83。T-1398 W-1 Done・release ビルド OK・wide_water_boundary 合格)。基準の数字は docs/perf.md 2026-12-01。測り方の一旦の決定は T-1375 の作業ログ。T-1399(研究)を分けた。
 - **入れた**: t-1404-r0-r1(wt2 d9f4105f。R-0・R-1 Done・release ビルド OK・world_port・wide_water_boundary・窓の試験 9 本〔window_replay_* 6・window_blank_* 3〕合格)。判断 = 表面の細かい形の試験 3 本も止める(25 §5.2・R-2 で)・気体の箱と別の木の試験は残す・止めた実行ファイルをビルドから外すのは一旦の決定のまま。O-3(t-1413-o3-impact-split・wt6)は画像をユーザーに見せた = 目視待ち・マージは目視の後(同じブランチに O-4 を積む)。
 - **入れた**: t-1407-c0-c1(wt3 16b4d469。C-0・C-1 Done)・t-1410-o1-o2(wt4 7c866e72。O-1 Done・O-2 不合格 → T-1412 を wt4 へ)。release ビルド OK・CPU と GPU の組 15 本(cell_plane_layout・field_*・placement_refine・multires_*・world_port・float_check 系・dxil_alloca_check)合格。docs/perf.md は両方の行を残した。
+- **入れた**: t-1416-w2-boundary(wt5 f91639bb。W-2 区切り = 不合格・T-1417 を wt5 へ)。マージ後 release の float_check が multires_liquid.cpp の変数名 `half` で落ちた → 司令塔が `makeSide`・`upperSide` に改名。release ビルド OK・multires_liquid・wide_water_boundary・multires_state・float_check 系 合格。
 - **ユーザーの頼み(12:00)**: 割れ方は動きで見たい → GIF を wt3 で作っている(t-1413-o3-anim・wt6 のブランチから切った・司令塔がユーザーへ送る)。
 - **運用の注意**: device_bash の背景プロセスは残らない(背景で投げた job.py は消えることがある)。同じ秒に投げたジョブは名前がぶつかる。投げるだけ ~/jsub.py・待つだけ ~/jwait.py(このセッションの家の中。リポジトリには無い)。
 - **第 2 の配り(実装)**: wt2 R-0・R-1(T-1404〜1406)/ wt3 C-0・C-1(T-1407〜1409)/ wt4 O-1・O-2(T-1410〜1412)/ wt5 W-1 作業中。wt2・wt4 の止めた作業は各ブランチに WIP として控えた(マージしない)。
