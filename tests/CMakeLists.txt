@@ -1432,7 +1432,9 @@ set(BICAMERAL_STOPPED_TESTS
   time_step_choose_dump_coupling_fire_2 time_step_choose_dump_coupling_fire_4 time_step_choose_dump_coupling_night_4
   gpu_time_step_span gpu_time_step_event gpu_time_step_event_cost gpu_time_step_choose gpu_time_step_choose_none
   gpu_time_step_choose_coupling_night gpu_time_step_choose_coupling_fire_2 gpu_time_step_choose_coupling_fire_4
-  gpu_time_step_choose_coupling_night_4)
+  gpu_time_step_choose_coupling_night_4
+  # 表面の細かい形(I4。放射の面の崖のための 3 段 = D-703 の例。25 §5.2・D-726。T-1406 で足した = 55 本)
+  surface_detail gpu_surface_detail gpu_surface_detail_warp)
 set_tests_properties(${BICAMERAL_STOPPED_TESTS} PROPERTIES DISABLED TRUE)
 
 # 止めた試験だけが使う実行ファイルは既定のビルド(ALL)から外す(GPU の試験は 1 つ PCH 約 212 MB・ビルドの重さ T-1376)。
@@ -1448,5 +1450,6 @@ if(NOT BICAMERAL_BUILD_STOPPED_TESTS)
     phase_layer_world_test gpu_phase_layer_test probe_phase_test
     object_shell_test gpu_object_shell_flow_test grass_wake_test
     time_step_lab_test time_step_tree_test gpu_time_step_span_test gpu_time_step_choose_test
+    surface_detail_test gpu_surface_detail_test
     PROPERTIES EXCLUDE_FROM_ALL TRUE)
 endif()

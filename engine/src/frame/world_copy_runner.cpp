@@ -279,7 +279,7 @@ namespace bicameral::frame {
 
     // --- 人がいない確かめ(--auto-copy)---
 
-    void WorldCopyRunner::NoteWorldHash(const sim::ProbeTickHash& hash) {
+    void WorldCopyRunner::NoteWorldHash(const sim::WorldTickSummary& hash) {
         if (m_auto == AutoStage::Off || hash.tick <= AUTO_START_TICK)
             return;
 

@@ -207,11 +207,10 @@ namespace bicameral::editor {
         return commands;
     }
 
-    void BrushPanel::NotePlaced(const sim::ProbeEvent& event) {
+    void BrushPanel::NotePlaced(uint64_t tick, const render::CellCoordinate& cell) {
         m_placedCount += 1;
-        m_placedTicks.push_back(event.tick);
-        m_lastPlaced = std::format("刻み {} に ({}, {}, {}) を中心に置いた", event.tick, event.PokeX(), event.PokeY(),
-                                   event.PokeZ());
+        m_placedTicks.push_back(tick);
+        m_lastPlaced = std::format("刻み {} に ({}, {}, {}) を中心に置いた", tick, cell.x, cell.y, cell.z);
         Log(Channel::Sim, Level::Info, "筆: {}", m_lastPlaced);
     }
 
@@ -235,7 +234,7 @@ namespace bicameral::editor {
         return m_strokes.back();
     }
 
-    void BrushPanel::NoteUndone(uint64_t firstTick, uint64_t rewindTick, const sim::ProbeTickHash& latest,
+    void BrushPanel::NoteUndone(uint64_t firstTick, uint64_t rewindTick, const sim::WorldTickSummary& latest,
                                 UndoneStroke undone) {
         const size_t count = m_strokes.empty() ? 0 : m_strokes.back().size();
         if (!m_strokes.empty()) {

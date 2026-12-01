@@ -121,7 +121,7 @@ namespace {
 
     // --- 集め方 ---
 
-    sim::ProbeTickHash Hash(uint64_t tick, uint32_t blocks) {
+    sim::WorldTickSummary Hash(uint64_t tick, uint32_t blocks) {
         return {.tick = tick, .scheduledBlocks = blocks};
     }
 
@@ -136,7 +136,7 @@ namespace {
 
         // 刻み 0 の単位 2・刻み 1 の単位 0〜2・刻み 2 の単位 0 → S(1)・S(2)
         const std::vector<uint64_t> second = {3, 10, 20, 30, 100};
-        const std::vector<sim::ProbeTickHash> hashes = {Hash(1, 4), Hash(2, 5)};
+        const std::vector<sim::WorldTickSummary> hashes = {Hash(1, 4), Hash(2, 5)};
         EXPECT(accumulator.Add(2, second, hashes, costs));
         EXPECT(costs.size() == 2);
         EXPECT(costs[0].tick == 1 && costs[0].gpuTimestampTicks == 6 && costs[0].scheduledBlocks == 4);
@@ -145,7 +145,7 @@ namespace {
         // 刻み 2 の単位 1 から始まるはずが単位 2 から届いた(読み落とし)→ 刻み 2 は数えない。刻み 3 は数える
         costs.clear();
         const std::vector<uint64_t> third = {7, 1, 1, 1};
-        const std::vector<sim::ProbeTickHash> hashes3 = {Hash(3, 6), Hash(4, 7)};
+        const std::vector<sim::WorldTickSummary> hashes3 = {Hash(3, 6), Hash(4, 7)};
         EXPECT(accumulator.Add(2, third, hashes3, costs));
         EXPECT(costs.size() == 1 && costs[0].tick == 4 && costs[0].gpuTimestampTicks == 3);
 
@@ -156,7 +156,7 @@ namespace {
 
         // 戻した後は刻みの始めから
         accumulator.Reset();
-        const std::vector<sim::ProbeTickHash> hashes5 = {Hash(9, 1)};
+        const std::vector<sim::WorldTickSummary> hashes5 = {Hash(9, 1)};
         EXPECT(accumulator.Add(0, fourth, hashes5, costs) && costs.size() == 1 && costs[0].gpuTimestampTicks == 3);
     }
 

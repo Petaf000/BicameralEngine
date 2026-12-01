@@ -32,6 +32,7 @@
 #include "frame/weight_check.h"
 #include "gpu/queue.h"
 #include "sim/world_copy.h"
+#include "sim/world_port.h"
 
 namespace bicameral::frame {
 
@@ -59,7 +60,7 @@ namespace bicameral::frame {
 
         // --- 人がいない確かめ(--auto-copy)---
         void StartAuto() { m_auto = AutoStage::Waiting; }
-        void NoteWorldHash(const sim::ProbeTickHash& hash);  // 本物の読み戻した刻みの要約
+        void NoteWorldHash(const sim::WorldTickSummary& hash);  // 本物の読み戻した刻みの要約
         [[nodiscard]] bool AutoPassed() const { return m_auto == AutoStage::Passed; }
         [[nodiscard]] bool AutoFinished() const { return m_auto == AutoStage::Passed || m_auto == AutoStage::Failed; }
         [[nodiscard]] const std::string& AutoSummary() const { return m_autoSummary; }

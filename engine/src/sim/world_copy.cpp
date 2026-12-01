@@ -11,6 +11,7 @@
 #include "core/aliases.h"
 #include "core/log.h"
 #include "gpu/resources.h"
+#include "sim/probe_world.h"
 
 namespace bicameral::sim {
     namespace {
@@ -256,7 +257,7 @@ namespace bicameral::sim {
 
         // 刻みごとの GPU の時間(写しのリストはいつも刻みの境界から刻みの境界まで。数えられない刻みは 0)
         std::vector<TickCost> costs;
-        (void)m_costs.Add(readback, costs);
+        (void)m_costs.Add(ToWorldReadback(readback), costs);  // 重さは口の型で集める(写しを口へ移すのは R-8b)
         auto cost = costs.begin();
         for (const ProbeTickHash& hash : readback.hashes) {
             while (cost != costs.end() && cost->tick < hash.tick)
