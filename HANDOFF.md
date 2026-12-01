@@ -12,6 +12,7 @@
 - **入れた**: t-1407-c0-c1(wt3 16b4d469。C-0・C-1 Done)・t-1410-o1-o2(wt4 7c866e72。O-1 Done・O-2 不合格 → T-1412 を wt4 へ)。release ビルド OK・CPU と GPU の組 15 本(cell_plane_layout・field_*・placement_refine・multires_*・world_port・float_check 系・dxil_alloca_check)合格。docs/perf.md は両方の行を残した。
 - **入れた**: t-1416-w2-boundary(wt5 f91639bb。W-2 区切り = 不合格・T-1417 を wt5 へ)。マージ後 release の float_check が multires_liquid.cpp の変数名 `half` で落ちた → 司令塔が `makeSide`・`upperSide` に改名。release ビルド OK・multires_liquid・wide_water_boundary・multires_state・float_check 系 合格。
 - **入れた**: t-1413-o3-impact-split(wt6 2914ac83。O-3・O-4 Done = 合格)・t-1413-o3-anim(wt3 4fdc20ed。GIF の道具。CMake の衝突を解いた)。GIF 9 本はユーザーへ送った(目視待ち)。release ビルド OK。判断: 整数の原子の足し算はよい(design-objects §2 の注)。
+- **入れた**: t-1406-r2(wt2 309dcdd3。R-2 Done)。release ビルド OK・window_replay/blank/place の 14 本・world_port・gpu_world_copy 合格。前からの落ち(window_play_record が debug で終わらない・replay の再生で GPU の assert fixed.hlsli:161・493)は R-3 と一緒に wt2 が切り分け中。
 - **ユーザーの頼み(12:00)**: 割れ方は動きで見たい → GIF を wt3 で作っている(t-1413-o3-anim・wt6 のブランチから切った・司令塔がユーザーへ送る)。
 - **運用の注意**: device_bash の背景プロセスは残らない(背景で投げた job.py は消えることがある)。同じ秒に投げたジョブは名前がぶつかる。投げるだけ ~/jsub.py・待つだけ ~/jwait.py(このセッションの家の中。リポジトリには無い)。
 - **第 2 の配り(実装)**: wt2 R-0・R-1(T-1404〜1406)/ wt3 C-0・C-1(T-1407〜1409)/ wt4 O-1・O-2(T-1410〜1412)/ wt5 W-1 作業中。wt2・wt4 の止めた作業は各ブランチに WIP として控えた(マージしない)。
