@@ -12,7 +12,8 @@
 //   - 大きい格子(32 × 32 × 16 頁)で 1 刻みの ns/セル(タイムスタンプ・30
 //   刻みの中央値)
 // p' の減らし方は 3 つ(β: p' を 0 へ / α: 発散の減衰 / γ: u
-// の抵抗)を組で比べる(チケット T-1431)。 ctest
+// の抵抗)を組で比べる(チケット T-1431)。T-1433(C-2b)で 4 つ目 η(揺れの成分 q = p' − p̄ を 0 へ。
+// p̄ は p' を時定数 τ で追う)と、小刻みを分けて α を強める形を足した。 ctest
 // には登録しない(合否の無い計測が主)。走らせ方: `job.py run -Preset release
 // -Exe gpu_soft_pressure_bench -- --out <フォルダ>`。
 #include <algorithm>
@@ -65,6 +66,9 @@ namespace {
     constexpr uint32_t ROOM_PAGES[3] = {6, 1, 2};
     constexpr uint32_t FAR_WALL_X = 41;  // 部屋 B の奥の壁の内側のセル(扉 x 21 から 20 セル = 10 m)
     constexpr float DOOR_TO_FAR_METERS = 10.0f;
+    constexpr uint32_t MID_X = 31;          // 部屋 B の中ほど(扉から 5 m)
+    constexpr float DOOR_HEIGHT = 2.0f;     // m
+    constexpr float DOOR_DISCHARGE = 0.6f;  // 扉の流れの縮み(流量係数 Cd)
 
     struct GpuConstants {
         uint32_t pagesX = 0;
@@ -91,7 +95,9 @@ namespace {
         float blastZ = 0;
         float blastRadius = 0;
         uint32_t seed = 0x1234567u;
-        uint32_t padding[3] = {};
+        float oscillationRelax = 0;  // η × dt
+        float memoryRate = 0;        // dt ÷ τ
+        uint32_t padding = 0;
     };
     static_assert(sizeof(GpuConstants) == 96);
     constexpr uint32_t ROOT_CONSTANTS = sizeof(GpuConstants) / 4;
@@ -104,6 +110,8 @@ namespace {
         float relaxPerSecond = 0;     // β(1/s)
         float divergenceDamping = 0;  // α
         float dragPerSecond = 0;      // γ(1/s)
+        float oscillationPerSecond = 0;  // η(1/s。揺れの成分 q = p' − p̄ を 0 へ。T-1433)
+        float memorySeconds = 0;         // τ(p̄ が p' を追う時定数)
     };
 
     GpuConstants MakeConstants(const Variant& variant, uint32_t scene, const uint32_t pages[3]) {
@@ -118,6 +126,8 @@ namespace {
         constants.pressureRelax = variant.relaxPerSecond * dt;
         constants.divergenceDamping = variant.divergenceDamping;
         constants.velocityDrag = variant.dragPerSecond * dt;
+        constants.oscillationRelax = variant.oscillationPerSecond * dt;
+        constants.memoryRate = variant.memorySeconds > 0 ? dt / variant.memorySeconds : 0.0f;
         constants.gravityDt = GRAVITY * dt;
         constants.restSpeed = REST_SPEED;
         constants.speedCap = std::min(2.0f * variant.soundSpeed, CELL_METERS / dt);
@@ -428,6 +438,7 @@ namespace {
     struct Sample {
         float farPressure = 0;      // 部屋 B の奥の壁のセルの |p'| の平均
         uint32_t farSmoke = 0;      // 部屋 B の奥の壁のセルの煙の最大
+        uint32_t midSmoke = 0;      // 部屋 B の中ほど(扉から 5 m)の天井のセルの煙の最大
         float amplitude = 0;        // 開いたセルの |p' − 平均| の最大(揺れの振幅)
         float meanPressure = 0;     // 開いたセルの p' の平均
         float maxAbsPressure = 0;   // |p'| の最大
@@ -436,6 +447,7 @@ namespace {
         float doorTop = 0;          // 扉の上 2 段の +x の面の u の平均(A → B が +)
         float doorBottom = 0;       // 扉の下 2 段
         float checker = 0;          // 市松の模様の度合い(|p' − 隣 6 つの平均| の最大 ÷ p' の幅)
+        float slosh = 0;            // |部屋 A の p' の平均 − 部屋 B の p' の平均|(部屋の大きさの揺れ。渦の局所の圧を含まない)
     };
 
     Sample Measure(const Snapshot& snapshot, std::vector<float>& previousPressure) {
@@ -450,6 +462,8 @@ namespace {
         };
 
         double sum = 0;
+        double roomSum[2] = {};
+        uint32_t roomCount[2] = {};
         uint32_t openCount = 0;
         uint32_t farCount = 0;
         for (uint32_t z = 0; z < sizeZ; ++z) {
@@ -463,12 +477,18 @@ namespace {
                     open[index(x, y, z)] = 1;
                     sum += p;
                     ++openCount;
+                    if (x != 21) {
+                        roomSum[x < 21 ? 0 : 1] += p;
+                        ++roomCount[x < 21 ? 0 : 1];
+                    }
                     sample.maxAbsPressure = std::max(sample.maxAbsPressure, std::abs(p));
                     for (uint32_t axis = 0; axis < 3; ++axis)
                         sample.maxSpeed = std::max(sample.maxSpeed, std::abs(FaceSpeedAt(snapshot, x, y, z, axis)));
                     if (!previousPressure.empty())
                         sample.maxPressureStep = std::max(sample.maxPressureStep,
                                                           std::abs(p - previousPressure[index(x, y, z)]));
+                    if (x == MID_X && y == 6)
+                        sample.midSmoke = std::max(sample.midSmoke, AmountOf(snapshot, x, y, z, SMOKE_ID));
                     if (x == FAR_WALL_X) {
                         sample.farPressure += std::abs(p);
                         sample.farSmoke = std::max(sample.farSmoke, AmountOf(snapshot, x, y, z, SMOKE_ID));
@@ -479,6 +499,8 @@ namespace {
         }
 
         sample.meanPressure = openCount == 0 ? 0.0f : static_cast<float>(sum / openCount);
+        if (roomCount[0] != 0 && roomCount[1] != 0)
+            sample.slosh = static_cast<float>(std::abs(roomSum[0] / roomCount[0] - roomSum[1] / roomCount[1]));
         sample.farPressure = farCount == 0 ? 0.0f : sample.farPressure / static_cast<float>(farCount);
         float lowest = 0;
         float highest = 0;
@@ -630,6 +652,7 @@ namespace {
         uint64_t smokeStart = 0;
         uint64_t smokeEnd = 0;
         uint32_t dropped = 0;
+        Snapshot first;
         Snapshot last;
     };
 
@@ -668,8 +691,10 @@ namespace {
                 return std::unexpected(snapshot.error());
 
             result.samples.push_back(Measure(*snapshot, previous));
-            if (tick == 0)
+            if (tick == 0) {
                 result.smokeStart = TotalSmoke(*snapshot);
+                result.first = *snapshot;
+            }
             if (!run.imageLabel.empty() && nextFrame < run.frameSeconds.size() &&
                 tick == static_cast<uint32_t>(std::lround(run.frameSeconds[nextFrame] / TICK_SECONDS))) {
                 const fs::path path = paths.imageFolder / std::format("{}_{:02}_t{:05.2f}s.ppm", run.imageLabel,
@@ -720,6 +745,19 @@ namespace {
     float TenthSeconds(const std::vector<Sample>& samples, float peak) {
         for (size_t tick = samples.size(); tick-- > 0;) {
             if (samples[tick].amplitude >= peak / 10.0f)
+                return tick + 1 == samples.size() ? -1.0f : TickToSeconds(tick + 1);
+        }
+
+        return 0.0f;
+    }
+
+    // 部屋の大きさの揺れ(A と B の平均の差)が最大の 1/10 を下回ったまま戻らない時間
+    float SloshTenthSeconds(const std::vector<Sample>& samples) {
+        float peak = 0;
+        for (const Sample& sample : samples)
+            peak = std::max(peak, sample.slosh);
+        for (size_t tick = samples.size(); tick-- > 0;) {
+            if (samples[tick].slosh >= peak / 10.0f)
                 return tick + 1 == samples.size() ? -1.0f : TickToSeconds(tick + 1);
         }
 
@@ -795,12 +833,12 @@ namespace {
         Log(Channel::Gpu, Level::Info,
             "| {} | 圧の高い空気 | 渡る {:.2f} s(10 m ÷ c̃ = {:.2f} s・{:+.0f} %)| "
             "煙の先 {:.2f} s | 揺れ 最大 {:.2f} → 3 s {:.3f}・10 s {:.4f} "
-            "m²/s²・1/10 まで {:.2f} s | 静まる {:.2f} s | 20 s の p' 平均 {:.3f}・最大 {:.3f}・|u| "
+            "m²/s²・1/10 まで {:.2f} s | A − B の平均の差が 1/10 まで {:.2f} s | 静まる {:.2f} s | 20 s の p' 平均 {:.3f}・最大 {:.3f}・|u| "
             "{:.4f} |",
             variant.name, arrival, expected, (arrival / expected - 1.0f) * 100.0f, smoke, peak,
             samples[std::min<size_t>(180, samples.size() - 1)].amplitude,
             samples[std::min<size_t>(600, samples.size() - 1)].amplitude, TenthSeconds(samples, peak),
-            SettleSeconds(samples), end.meanPressure, end.maxAbsPressure, end.maxSpeed);
+            SloshTenthSeconds(samples), SettleSeconds(samples), end.meanPressure, end.maxAbsPressure, end.maxSpeed);
         ExpectConserved(*result, std::format("{} 圧の高い空気", variant.name));
         return {};
     }
@@ -810,7 +848,8 @@ namespace {
                                                 const Paths& paths, bool images) {
         RoomRun run{.scene = 1, .seconds = 20.0f, .pressureRange = 4.0f};
         if (images) {
-            run.frameSeconds = Frames({0.0f, 0.5f, 1.0f, 2.0f, 3.0f, 5.0f, 8.0f, 12.0f, 20.0f});
+            for (uint32_t frame = 0; frame <= 40; ++frame)
+                run.frameSeconds.push_back(0.5f * static_cast<float>(frame));  // GIF 用に 0.5 s ごと
             run.imageLabel = std::format("smoke_{}", variant.name);
         }
 
@@ -826,15 +865,24 @@ namespace {
             bottom += samples[tick].doorBottom / 151.0f;
         }
 
+        float lateTop = 0;
+        for (size_t tick = 60; tick <= 300 && tick < samples.size(); ++tick)
+            lateTop += samples[tick].doorTop / 241.0f;
+
         const float smoke = FirstSeconds(samples, [](const Sample& s) { return s.farSmoke >= SMOKE_START / 100; });
+        const float mid = FirstSeconds(samples, [](const Sample& s) { return s.midSmoke >= SMOKE_START / 100; });
         const auto [ceilingShare, floorShare] = RoomBLayers(result->last);
         const Sample& end = samples.back();
+        // 扉の入れ替わりの流れの簡単な理論: 中立面が扉の中ほどなら上半分の平均の速さ = Cd × (2/3) × √(g' H)・
+        // g' = g (1 − T基準 / T)(400 K と 293 K)・H = 扉の高さ
+        const float reduced = GRAVITY * (1.0f - static_cast<float>(REFERENCE_TEMPERATURE) / HOT_TEMPERATURE);
+        const float theory = DOOR_DISCHARGE * (2.0f / 3.0f) * std::sqrt(reduced * DOOR_HEIGHT);
         Log(Channel::Gpu, Level::Info,
-            "| {} | 熱い煙 | 煙の先が奥の壁 {:.2f} s | 扉の上 {:+.2f}・下 {:+.2f} "
-            "m/s(0.5〜3 s の平均)| 20 s の部屋 B 天井 {:.3f}・床 {:.3f} | "
-            "市松 {:.3f} | 静まる {:.2f} s | 20 s の |u| {:.3f}・p' 最大 {:.2f} |",
-            variant.name, smoke, top, bottom, ceilingShare, floorShare, end.checker, SettleSeconds(samples),
-            end.maxSpeed, end.maxAbsPressure);
+            "| {} | 熱い煙 | 煙の先が 5 m {:.2f} s・奥の壁 {:.2f} s | 扉の上 {:+.2f}・下 {:+.2f} "
+            "m/s(0.5〜3 s の平均)・上 {:+.2f}(1〜5 s)| 理論 {:.2f} m/s・比 {:.2f}(0.5〜3 s)/ {:.2f}(1〜5 s)| "
+            "20 s の部屋 B 天井 {:.3f}・床 {:.3f} | 市松 {:.3f} | 静まる {:.2f} s | 20 s の |u| {:.3f}・p' 最大 {:.2f} |",
+            variant.name, mid, smoke, top, bottom, lateTop, theory, top / theory, lateTop / theory, ceilingShare,
+            floorShare, end.checker, SettleSeconds(samples), end.maxSpeed, end.maxAbsPressure);
         ExpectConserved(*result, std::format("{} 熱い煙", variant.name));
         return {};
     }
@@ -860,6 +908,8 @@ namespace {
             "最後の |Δp'| {:.5f} | p' 最大 {:.2f}(初め {:.2f})| 静まる {:.2f} s |",
             variant.name, peakSpeed, lastSecondSpeed, samples.back().maxPressureStep, samples.back().maxAbsPressure,
             samples.front().maxAbsPressure, SettleSeconds(samples));
+        Log(Channel::Gpu, Level::Info, "| {} | 閉じた熱い部屋 30 s | 初めと終わりがビット単位で同じ: {} |", variant.name,
+            result->first.bytes == result->last.bytes ? "はい" : "いいえ");
         return {};
     }
 
@@ -978,26 +1028,120 @@ namespace {
     // --- 組 ---
     // β(p' を 0 へ。design-cells §3.1 の形)/ α(発散の減衰。3D の市松の揺れを消す)/ γ(u の抵抗。部屋の大きさの揺れと渦を消す)を
     // c̃ 15・30 で。α は c̃ dt / dx = 0.5 では α ≤ 1/6 で安定(λ(1 + 2α) ≤ 4・λ = 3。1 回目の α 0.3 は市松が育った。T-1431)
+    // T-1433(C-2b): γ = 0 で「圧の揺れだけを静める」形を比べる。
+    //   osc = η(揺れの成分 q = p' − p̄ を 0 へ・p̄ は時定数 τ で p' を追う。止まった状態は q = 0 なので触らない)
+    //   s2 / s3 = 小刻みを分けて α を強める(c̃ dt / dx が小さいほど α の上限 (4/λ − 1)/2 が上がる。s2: α ≤ 2.2・s3: α ≤ 5.5)
     constexpr Variant VARIANTS[] = {
         {.name = "c15-beta", .soundSpeed = 15.0f, .substeps = 1, .relaxPerSecond = 1.0f},
         {.name = "c15-alpha", .soundSpeed = 15.0f, .substeps = 1, .divergenceDamping = 0.12f},
-        {.name = "c15-drag1", .soundSpeed = 15.0f, .substeps = 1, .divergenceDamping = 0.12f, .dragPerSecond = 1.0f},
         {.name = "c15-drag", .soundSpeed = 15.0f, .substeps = 1, .divergenceDamping = 0.12f, .dragPerSecond = 1.5f},
-        {.name = "c15-beta-drag",
+        {.name = "c15-osc3",
+         .soundSpeed = 15.0f,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 3.0f,
+         .memorySeconds = 1.0f},
+        {.name = "c15-osc4",
+         .soundSpeed = 15.0f,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 4.0f,
+         .memorySeconds = 1.0f},
+        {.name = "c15-osc6",
+         .soundSpeed = 15.0f,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 6.0f,
+         .memorySeconds = 0.5f},
+        {.name = "c15-osc8",
+         .soundSpeed = 15.0f,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 8.0f,
+         .memorySeconds = 1.0f},
+        {.name = "c15-osc2-t1",
          .soundSpeed = 15.0f,
          .substeps = 1,
-         .relaxPerSecond = 0.5f,
          .divergenceDamping = 0.12f,
-         .dragPerSecond = 1.0f},
-        {.name = "c30-beta", .soundSpeed = 30.0f, .substeps = 2, .relaxPerSecond = 1.0f},
-        {.name = "c30-drag", .soundSpeed = 30.0f, .substeps = 2, .divergenceDamping = 0.12f, .dragPerSecond = 1.5f},
+         .oscillationPerSecond = 2.0f,
+         .memorySeconds = 1.0f},
+        {.name = "c15-osc2-t07",
+         .soundSpeed = 15.0f,
+         .substeps = 1,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 2.0f,
+         .memorySeconds = 0.7f},
+        {.name = "c15-osc3-t07",
+         .soundSpeed = 15.0f,
+         .substeps = 1,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 3.0f,
+         .memorySeconds = 0.7f},
+        {.name = "c15-osc4-t06",
+         .soundSpeed = 15.0f,
+         .substeps = 1,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 4.0f,
+         .memorySeconds = 0.6f},
+        {.name = "c15-osc2-t15",
+         .soundSpeed = 15.0f,
+         .substeps = 1,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 2.0f,
+         .memorySeconds = 1.5f},
+        {.name = "c15-osc15-t2",
+         .soundSpeed = 15.0f,
+         .substeps = 1,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 1.5f,
+         .memorySeconds = 2.0f},
+        {.name = "c30-osc3-t05",
+         .soundSpeed = 30.0f,
+         .substeps = 2,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 3.0f,
+         .memorySeconds = 0.5f},
+        {.name = "c30-osc2-t1",
+         .soundSpeed = 30.0f,
+         .substeps = 2,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 2.0f,
+         .memorySeconds = 1.0f},
+        {.name = "c30-osc4-t07",
+         .soundSpeed = 30.0f,
+         .substeps = 2,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 4.0f,
+         .memorySeconds = 0.7f},
+        {.name = "c15-s2a15", .soundSpeed = 15.0f, .substeps = 2, .divergenceDamping = 1.5f},
+        {.name = "c15-s3a3", .soundSpeed = 15.0f, .substeps = 3, .divergenceDamping = 3.0f},
+        {.name = "c30-osc4",
+         .soundSpeed = 30.0f,
+         .substeps = 2,
+         .divergenceDamping = 0.12f,
+         .oscillationPerSecond = 4.0f,
+         .memorySeconds = 1.0f},
     };
-    constexpr const Variant& BASE_VARIANT = VARIANTS[0];
-    constexpr const Variant& DRAG_VARIANT = VARIANTS[3];
+
+    bool Listed(const std::vector<std::string>& names, std::string_view name) {
+        return rng::find(names, name) != names.end();
+    }
+
+    std::vector<std::string> SplitNames(std::string_view text) {
+        std::vector<std::string> names;
+        size_t start = 0;
+        while (start <= text.size()) {
+            const size_t end = std::min(text.find(',', start), text.size());
+            if (end > start)
+                names.emplace_back(text.substr(start, end - start));
+            start = end + 1;
+        }
+
+        return names;
+    }
 
     struct BenchArguments {
         uint32_t pages[3] = {32, 32, 16};
         fs::path out = "c2_images";
+        std::vector<std::string> only;    // 空なら全部の組
+        std::vector<std::string> images;  // 画像を出す組
+        std::vector<std::string> cost;    // 費用を測る組(空なら c15-drag)
         bool skipRooms = false;
         bool skipCost = false;
     };
@@ -1015,6 +1159,11 @@ namespace {
                 bench.out = arguments[index + 1];
                 arguments.erase(arguments.begin() + (std::ptrdiff_t)index,
                                 arguments.begin() + (std::ptrdiff_t)index + 2);
+            } else if ((name == "--only" || name == "--images" || name == "--cost") && index + 1 < arguments.size()) {
+                (name == "--only" ? bench.only : (name == "--images" ? bench.images : bench.cost)) =
+                    SplitNames(arguments[index + 1]);
+                arguments.erase(arguments.begin() + (std::ptrdiff_t)index,
+                                arguments.begin() + (std::ptrdiff_t)index + 2);
             } else if (name == "--skip-rooms" || name == "--skip-cost") {
                 (name == "--skip-rooms" ? bench.skipRooms : bench.skipCost) = true;
                 arguments.erase(arguments.begin() + (std::ptrdiff_t)index);
@@ -1026,14 +1175,17 @@ namespace {
         return bench;
     }
 
-    std::expected<void, std::string> RunRooms(Context& context, const Paths& paths) {
+    std::expected<void, std::string> RunRooms(Context& context, const Paths& paths, const BenchArguments& bench) {
         auto world = CreateWorld(context, ROOM_PAGES, true);
         if (!world)
             return std::unexpected(world.error());
 
         Log(Channel::Gpu, Level::Info, "部屋 2 つ(各 10 × 3 × 5 m)と扉(1 × 2 m)・dx 0.5 m・1 刻み 1/60 s");
         for (const Variant& variant : VARIANTS) {
-            const bool images = &variant == &BASE_VARIANT || &variant == &DRAG_VARIANT;
+            if (!bench.only.empty() && !Listed(bench.only, variant.name))
+                continue;
+
+            const bool images = Listed(bench.images, variant.name);
             if (auto done = PressureScene(context, *world, variant, paths, images); !done)
                 return done;
             if (auto done = SmokeScene(context, *world, variant, paths, images); !done)
@@ -1044,10 +1196,12 @@ namespace {
                 return done;
         }
 
-        for (const Variant* variant : {&BASE_VARIANT, &DRAG_VARIANT}) {
-            if (auto done = QuietRoom(context, *world, *variant); !done)
+        for (const Variant& variant : VARIANTS) {
+            if (!bench.only.empty() && !Listed(bench.only, variant.name))
+                continue;
+            if (auto done = QuietRoom(context, *world, variant); !done)
                 return done;
-            if (auto done = Repeatable(context, *world, *variant, paths); !done)
+            if (auto done = Repeatable(context, *world, variant, paths); !done)
                 return done;
         }
 
@@ -1061,7 +1215,7 @@ namespace {
             Log(Channel::Gpu, Level::Error,
                 "使い方: gpu_soft_pressure_bench [--warp] [--queue direct|compute] "
                 "[--pages x y z] [--out フォルダ] "
-                "[--skip-rooms] [--skip-cost]");
+                "[--only 組,..] [--images 組,..] [--cost 組,..] [--skip-rooms] [--skip-cost]");
             return 2;
         }
 
@@ -1085,7 +1239,7 @@ namespace {
         fs::create_directories(bench.out, error);
         const Paths paths{.imageFolder = bench.out};
         if (!bench.skipRooms) {
-            if (auto rooms = RunRooms(*context, paths); !rooms) {
+            if (auto rooms = RunRooms(*context, paths, bench); !rooms) {
                 Log(Channel::Gpu, Level::Error, "gpu_soft_pressure_bench: {}", rooms.error());
                 return 1;
             }
@@ -1102,8 +1256,14 @@ namespace {
                 "| 組 | 音速 | 格子 | ms/刻み(中央値) | ns/セル/刻み | ② / ③ / ④ の "
                 "ns/セル |");
             Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|");
-            for (const Variant* variant : {&BASE_VARIANT, &DRAG_VARIANT, &VARIANTS[6]}) {
-                if (auto measured = MeasureCost(*context, *world, *variant); !measured) {
+            std::vector<std::string> costNames = bench.cost;
+            if (costNames.empty())
+                costNames.emplace_back("c15-drag");
+
+            for (const Variant& variant : VARIANTS) {
+                if (!Listed(costNames, variant.name))
+                    continue;
+                if (auto measured = MeasureCost(*context, *world, variant); !measured) {
                     Log(Channel::Gpu, Level::Error, "gpu_soft_pressure_bench: {}", measured.error());
                     return 1;
                 }
