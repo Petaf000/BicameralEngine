@@ -100,6 +100,8 @@
 
 ## 6. 止めると要らなくなる試験(ctest)
 
+**2026-12-01 の注(R-0 = T-1404)**: 実際に外したのは 52 本(刻みの長さの組で dump 8・gpu 9)。表面の細かい形 surface_detail 系 3 本は R-2(T-1406)で外す。
+
 - 登録 約 324 本・試験の行 約 9.6 万(GPU の試験 約 3.2 万)。
 - **止める候補(I2〜I4・L2・M・N)で要らなくなる: 48 本・試験の行 約 2.0 万**:
   radiation_reference・radiation_lines・radiation_scene・radiation_scene_spread・probe_radiation・gpu_probe_physics_radiation・gpu_radiation_cost /

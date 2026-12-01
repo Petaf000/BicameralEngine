@@ -127,7 +127,7 @@
 - コメントと文書は日本語。公開予定のもの(README・英語ブログ用)は英語で別に書く。
 - 新しいサブシステムは engine/src/<subsystem>/ に置き、docs/design/ に設計メモを 1 枚書く。
 - シェーダーは shaders/sim/(シミュ)か shaders/render/(描画)に置き、shaders/CMakeLists.txt の `bicameral_add_shader()` で足す。
-  **シミュのコード(shaders/sim・shaders/common・engine/src/sim)に浮動小数点があるとビルドが落ちる**(tools/float_check、04 §4)。
+  **シミュのコード(shaders/sim・shaders/common・engine/src/sim)に浮動小数点があるとビルドが落ちる**(tools/float_check、04 §4。変数名の `half` も拒まれる。D-709 で緩めたが、ツールは実装の段で変えるまで今のまま)。
 - **ルートの SRV / UAV に GetDimensions を使わない**(大きさを持たないので値が未定義。NVIDIA で読めない。大きさはルート定数か定数バッファで渡す。T-0024)。
 - **シェーダーが毎段読む大きい SRV をアップロードのヒープから直接読まない**(既定のヒープへ写す。PCIe 越しの読みでセルの数に対して超線形に遅くなる。T-0374)。
 - **シミュの共通のコード(reaction.hlsli・multires.hlsli など)で、書き換えた構造体の配列を動的な添字で読まない**(GPU でローカルの配列になり、
