@@ -160,6 +160,10 @@ views:
           code: "engine/src/sim/probe_world.cpp::ProbeWorld::RecordFrame", ticket: T-1405,
           doc: docs/design/25-reset/design-rehome.md,
           note: "窓・写し・指標・重さの見張りが世界の作りを知らずに使う口(R-1)。今は仮の世界の包み ProbeWorld だけ(中身は変えない)。frame_loop を口へ組み替えるのは R-2〜R-5(窓の試験のハッシュ不変で確かめる)。場所は世界の mm。world_port" }
+      - { id: gpuworld, group: simlib, label: "GpuWorld(仮の名前)<br/>新しい世界の骨組み: 世界の口を GpuLabBox を育てて実装",
+          code: "engine/src/sim/gpu_world.cpp::GpuWorld::RecordFrame", ticket: T-1434,
+          doc: docs/design/25-reset/design-rehome.md,
+          note: "1 フレーム = 1 本のリストに数刻み(毎刻み待たない)。刻みごとにコマンドを当てて刻む(GpuLabBox::RecordTickFromBuffer)→ 要約の段(gpu_world.hlsl の SummarizeWorld: ハッシュ・エネルギーの合計を 32bit の原子的な足し算で)→ 頼まれたら見る体積(ExtractWorldView)。読むのは枠ごとの要約とタイムスタンプだけ(フェンスで遅れて)。保存点・写しは R-8。gpu_world" }
       - { id: probetick, group: simlib, label: "probe_tick.hlsl<br/>EnqueueCommands / ApplyCommands / Busy / HashCells / FlushEvents / Extract",
           code: "shaders/sim/probe_tick.hlsl::BeginTick", ticket: T-0012 }
       - { id: probeconduct, group: simlib, label: "probe_conduct.hlsl(Work Graph)<br/>WakeBlocks → ConductBlock。熱が広がる所・反応が進む所だけ",
@@ -762,6 +766,9 @@ views:
       - [gpuphysicstest, physicsworld, "ビット一致"]
       - [probesim, probephysics, "単位"]
       - [worldport, probesim, "包む(R-1。中身は変えない)"]
+      - [gpuworld, worldport, "実装する(R-6)"]
+      - [gpuworld, labsession, "GpuLabBox を育てる(実験室は R-12 で載せ替え)"]
+      - [gpuworld, gpumultires, "要約・見る体積の段を同じルート署名で"]
       - [probephysics, gpuphysics, "RecordStep"]
       - [probetick, physicspush, "押すコマンド"]
       - [physicsworld, physicspush, "Push"]

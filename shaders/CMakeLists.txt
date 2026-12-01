@@ -262,6 +262,9 @@ bicameral_add_shader(sim/object_heat_nest.hlsl PROFILE cs_6_8 ENTRY OhNestFill N
 bicameral_add_shader(sim/object_heat_nest.hlsl PROFILE cs_6_8 ENTRY OhNestScatter NAME object_heat_nest_scatter)
 bicameral_add_shader(sim/lab_box.hlsl PROFILE cs_6_8 ENTRY ApplyLabCommands NAME lab_box_apply)  # 実験室の箱のコマンドを当てる(T-0142)
 bicameral_add_shader(sim/lab_box.hlsl PROFILE cs_6_8 ENTRY RemapLabSpecies NAME lab_box_remap)  # 実験室の箱の物質の付け替え(T-0242)
+# 新しい世界の骨組み GpuWorld の刻みの要約と見る体積(多重解像度のルート署名 + 外の u4。R-6・T-1434)
+bicameral_add_shader(sim/gpu_world.hlsl PROFILE cs_6_8 ENTRY SummarizeWorld NAME gpu_world_summarize)
+bicameral_add_shader(sim/gpu_world.hlsl PROFILE cs_6_8 ENTRY ExtractWorldView NAME gpu_world_extract)
 bicameral_add_shader(render/probe_view.hlsl PROFILE vs_6_8 ENTRY VSMain NAME probe_view_vs)
 bicameral_add_shader(render/probe_view.hlsl PROFILE ps_6_8 ENTRY PSMain NAME probe_view_ps)
 
