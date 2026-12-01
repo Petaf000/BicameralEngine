@@ -796,6 +796,12 @@ target_link_libraries(gpu_world_test PRIVATE bicameral_sim bicameral_test_reacti
 bicameral_add_gpu_test_case(gpu_world gpu_world_test gpu --queue compute --no-gbv)
 set_tests_properties(gpu_world PROPERTIES TIMEOUT 900)  # debug のパイプラインの作成に数分
 
+# GpuWorld を CPU の参照と許容誤差で比べる(R-6a・T-1436・ADR-0561・D-709): 組み立ての世界・GPU のコマンドのリング・256 スレッドで当てる。HW だけ
+bicameral_add_gpu_test(gpu_world_reference_test)
+target_link_libraries(gpu_world_reference_test PRIVATE bicameral_sim bicameral_test_reaction_table)
+bicameral_add_gpu_test_case(gpu_world_reference gpu_world_reference_test gpu --queue compute --no-gbv)
+set_tests_properties(gpu_world_reference PROPERTIES TIMEOUT 900)  # debug のパイプラインの作成に数分
+
 bicameral_add_gpu_test(gpu_gas_test)  # 気体の流れの GPU と CPU の毎刻みのビット一致・G1・G2 の合格の条件(T-0185)
 target_link_libraries(gpu_gas_test PRIVATE bicameral_sim)
 # GPU の順番待ち(D-460)に合わせて場面を 3 組に分ける(T-0426。1 本 10 分以内。比べ方は同じ)。release の WARP の目安(2026-10-12):

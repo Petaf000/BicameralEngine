@@ -1,4 +1,4 @@
-// gpu_world.cpp — 新しい世界の骨組み GpuWorld(gpu_world.h。R-6・T-1434・ADR-0557)。段は shaders/sim/gpu_world.hlsl。
+// gpu_world.cpp — 新しい世界の骨組み GpuWorld(gpu_world.h。R-6・T-1434・T-1436・ADR-0557・ADR-0561)。段は shaders/sim/gpu_world.hlsl。
 #include "sim/gpu_world.h"
 
 #include <algorithm>
@@ -7,6 +7,8 @@
 
 #include "core/log.h"
 #include "gpu/resources.h"
+#include "sim/multires_nest_internal.h"
+#include "sim/world_layout.h"
 
 namespace bicameral::sim {
 
@@ -17,6 +19,10 @@ namespace bicameral::sim {
         constexpr uint64_t FRAME_COMMAND_BYTES = uint64_t{GpuWorld::COMMAND_CAPACITY} * COMMAND_BYTES;
         constexpr uint32_t TIMESTAMPS_PER_SLOT = GpuWorld::MAX_UNITS_PER_FRAME + 2;  // 始め・単位ごと・終わり
         constexpr uint32_t MAX_LOGGED_DEBUG_MESSAGES = 32;
+        constexpr uint64_t RING_BYTES = uint64_t{gpuworld::GW_RING_WORDS} * 4;
+        constexpr uint64_t RING_HEADER_BYTES = uint64_t{gpuworld::GW_RING_HEADER_WORDS} * 4;
+        static_assert(gpuworld::GW_COMMAND_WORDS * 4 == COMMAND_BYTES);
+        static_assert(RING_HEADER_BYTES <= FRAME_SUMMARY_BYTES);  // 見出しを 0 にする元は要約の 0 の写しを使う
 
         [[nodiscard]] constexpr uint32_t DivideUp(uint32_t value, uint32_t divisor) {
             return (value + divisor - 1) / divisor;
@@ -32,6 +38,53 @@ namespace bicameral::sim {
         }
 
     }  // namespace
+
+    // --- 初めの世界 ---
+
+    namespace {
+
+        // 組み立ての格子から箱の根を置く(根のセル 1 つ = 格子のセル 1 つ。sim::PlaceLayoutRootBlock と同じ LayoutCellAt の読み方)。
+        // コマンドは頁のセルにだけ当たるので、どの根も頁を持たせる: 1 つだけ違うセルで置いてすぐ戻す(MakeLabBoxNest と同じ)
+        MultiresNest MakeLayoutBoxNest(const BakedReactionTable& table, lab::LabBoxShape shape) {
+            MultiresNest nest = MakeMultiresNest(LabBoxCapacity(table, shape));
+            std::vector<reaction::RxCell> cells(multires::MR_BLOCK_CELLS);
+            for (uint32_t rootZ = 0; rootZ < shape.rootsZ; ++rootZ) {
+                for (uint32_t rootY = 0; rootY < shape.rootsY; ++rootY) {
+                    for (uint32_t rootX = 0; rootX < shape.rootsX; ++rootX) {
+                        const uint32_t originX = rootX * LAB_BOX_EDGE;
+                        const uint32_t originY = rootY * LAB_BOX_EDGE;
+                        const uint32_t originZ = rootZ * LAB_BOX_EDGE;
+                        for (uint32_t index = 0; index < multires::MR_BLOCK_CELLS; ++index) {
+                            cells[index] = LayoutCellAt(table.worldLayout, originX + multires::MrCellX(index),
+                                                        originY + multires::MrCellY(index),
+                                                        originZ + multires::MrCellZ(index))
+                                               .cell;
+                        }
+
+                        const reaction::RxCell first = cells[0];
+                        const reaction::RxCell empty = reaction::RxMakeEmptyCell(0);
+                        cells[0] = multires::MrSameCell(first, empty) ? reaction::RxMakeEmptyCell(1) : empty;
+                        const uint32_t slot = PlaceRootBlock(nest, originX, originY, originZ, cells);
+                        FX_ASSERT(slot == lab::LabRootSlot(shape, rootX, rootY, rootZ) &&
+                                  !multires::MrIsUniform(nest.blocks[slot]));
+                        nest_detail::StoreCellAt(nest, slot, 0, first);
+                    }
+                }
+            }
+
+            EnableRefineCellPlacement(nest, table);  // MakeLabBoxNest と同じ(細かくする時の寄せ方。T-1188)
+
+            return nest;
+        }
+
+    }  // namespace
+
+    MultiresNest MakeGpuWorldNest(const BakedReactionTable& table, const GpuWorldOptions& options) {
+        if (options.start == GpuWorldStart::Layout)
+            return MakeLayoutBoxNest(table, options.shape);
+
+        return MakeLabBoxNest(table, options.shape);
+    }
 
     // --- 作る ---
 
@@ -59,7 +112,7 @@ namespace bicameral::sim {
             return std::unexpected(ring.error());
 
         std::unique_ptr<GpuWorld> world(
-            new GpuWorld(table, std::move(*box), std::move(*ring), MakeLabBoxNest(table, shape), options));
+            new GpuWorld(table, std::move(*box), std::move(*ring), MakeGpuWorldNest(table, options), options));
         if (!world->CreateResources(device))
             return std::unexpected("GpuWorld のバッファ・段を作れない");
 
@@ -67,15 +120,23 @@ namespace bicameral::sim {
     }
 
     bool GpuWorld::CreateResources(ID3D12Device5* device) {
+        const auto enqueue = gpu::LoadShader("sim/gpu_world_enqueue.cso");
+        const auto apply = gpu::LoadShader("sim/gpu_world_apply.cso");
         const auto summarize = gpu::LoadShader("sim/gpu_world_summarize.cso");
         const auto extract = gpu::LoadShader("sim/gpu_world_extract.cso");
-        if (!summarize || !extract)
+        if (!enqueue || !apply || !summarize || !extract)
             return false;
 
         ID3D12RootSignature* root = m_box.Nest().RootSignature();
+        m_enqueuePipeline = gpu::CreateComputePipeline(device, root, *enqueue);
+        m_applyPipeline = gpu::CreateComputePipeline(device, root, *apply);
         m_summarizePipeline = gpu::CreateComputePipeline(device, root, *summarize);
         m_extractPipeline = gpu::CreateComputePipeline(device, root, *extract);
-        if (!m_summarizePipeline || !m_extractPipeline)
+        if (!m_enqueuePipeline || !m_applyPipeline || !m_summarizePipeline || !m_extractPipeline)
+            return false;
+
+        m_commandRing = gpu::CreateBuffer(device, RING_BYTES, gpu::BufferKind::UnorderedAccess);
+        if (!m_commandRing)
             return false;
 
         // --- 枠 ---
@@ -181,36 +242,45 @@ namespace bicameral::sim {
         return true;
     }
 
-    void GpuWorld::TakeFrameCommands(FrameSlot& frame, const WorldFrameInput& input) {
-        m_pending.insert(m_pending.end(), input.commands.begin(), input.commands.end());
-        std::ranges::stable_sort(m_pending, CommandPrecedes);
-
-        // --- 刻みを過ぎたコマンド(CPU の約束違反)は捨てて出来事に ---
+    bool GpuWorld::TakeFrameCommands(FrameSlot& frame, const WorldFrameInput& input) {
+        // --- 刻みを過ぎたコマンド(CPU の約束違反)はリングへ足さず、出来事に ---
         frame.cpuEvents.clear();
-        auto late = m_pending.begin();
-        while (late != m_pending.end() && late->targetTick < input.firstTick) {
-            frame.cpuEvents.push_back({.tick = input.firstTick,
-                                       .type = WorldEventType::CommandLate,
-                                       .rawType = late->type,
-                                       .detail = late->type});
-            ++late;
+        frame.newCommands.clear();
+        const uint64_t nextApplyTick = NextApplyTick(input.firstTick, input.firstUnit);
+        std::optional<Command> previous = m_lastEnqueued;
+        for (const Command& command : input.commands) {
+            if (command.targetTick < nextApplyTick) {
+                frame.cpuEvents.push_back({.tick = input.firstTick,
+                                           .type = WorldEventType::CommandLate,
+                                           .rawType = command.type,
+                                           .detail = command.type});
+                continue;
+            }
+
+            // --- リングは (targetTick, sequence) の昇順(GPU は先頭から順に当て、刻みを超えたら止まる)---
+            if (previous && !CommandPrecedes(*previous, command)) {
+                Log(Channel::Sim, Level::Error,
+                    "GpuWorld のコマンドの並びが不正: 刻み {} 番号 {}(前のコマンド {} / {})", command.targetTick,
+                    command.sequence, previous->targetTick, previous->sequence);
+                frame.cpuEvents.clear();
+                frame.newCommands.clear();
+                return false;
+            }
+
+            frame.newCommands.push_back(command);
+            previous = command;
         }
 
-        m_pending.erase(m_pending.begin(), late);
+        return true;
+    }
 
-        // --- このフレームの刻みの分を移す ---
-        frame.frameCommands.clear();
-        frame.commandBegin.assign(1, 0);
-        auto next = m_pending.begin();
-        for (uint32_t unit = 0; unit < input.unitCount; ++unit) {
-            const uint64_t tick = input.firstTick + unit;
-            while (next != m_pending.end() && next->targetTick == tick)
-                frame.frameCommands.push_back(*next++);
+    void GpuWorld::RetireQueuedTicks(uint64_t endTick) {
+        const auto applied = std::ranges::find_if(
+            m_queuedTicks, [&](const QueuedTick& queued) { return queued.targetTick >= endTick; });
+        for (auto queued = m_queuedTicks.begin(); queued != applied; ++queued)
+            m_queuedCommandCount -= queued->count;
 
-            frame.commandBegin.push_back(static_cast<uint32_t>(frame.frameCommands.size()));
-        }
-
-        m_pending.erase(m_pending.begin(), next);
+        m_queuedTicks.erase(m_queuedTicks.begin(), applied);
     }
 
     ID3D12CommandList* GpuWorld::RecordFrame(uint32_t slot, const WorldFrameInput& input) {
@@ -219,9 +289,11 @@ namespace bicameral::sim {
 
         FrameSlot& frame = m_slots[slot];
         frame.keepAlive.clear();  // この枠の前のリストは GPU が終えている(呼ぶ側の約束)
+        if (!TakeFrameCommands(frame, input))
+            return nullptr;
+
         frame.firstTick = input.firstTick;
         frame.tickCount = input.unitCount;
-        TakeFrameCommands(frame, input);
 
         if (FAILED(frame.allocator->Reset()) || FAILED(frame.list->Reset(frame.allocator.Get(), nullptr))) {
             Log(Channel::Sim, Level::Error, "GpuWorld のリストを記録し直せない(slot {})", slot);
@@ -237,19 +309,27 @@ namespace bicameral::sim {
             if (!m_box.RecordUpload(list, m_initial))
                 return nullptr;
 
+            RecordRingClear(list);
             m_uploaded = true;
             GlobalUavBarrier(list);
         }
 
-        if (!RecordCommandUpload(list, frame))
+        if (!RecordEnqueue(list, frame))
             return nullptr;
 
         RecordSummaryClear(list, frame);
         if (!RecordUnits(list, slot, input))
             return nullptr;
 
+        RetireQueuedTicks(input.firstTick + input.unitCount);
         if (input.extract)
             RecordExtract(list, slot, input);
+
+        // --- 試験用: 世界の木を読み戻す(ReadState)---
+        if (input.readBodies) {
+            GlobalUavBarrier(list);
+            m_box.RecordReadback(list);
+        }
 
         m_box.Nest().SetExternalViews(0, 0);  // 枠のバッファを次のフレームの段に結んだままにしない
         RecordReadbacks(list, slot);
@@ -261,8 +341,17 @@ namespace bicameral::sim {
         return list;
     }
 
-    bool GpuWorld::RecordCommandUpload(ID3D12GraphicsCommandList10* list, FrameSlot& frame) {
-        if (frame.frameCommands.empty())
+    // 最初のフレーム: リングの見出し(先頭・末尾)を 0 に
+    void GpuWorld::RecordRingClear(ID3D12GraphicsCommandList10* list) {
+        list->CopyBufferRegion(m_commandRing.Get(), 0, m_summaryZeros.Get(), 0, RING_HEADER_BYTES);
+        const D3D12_RESOURCE_BARRIER toUav = gpu::Transition(m_commandRing.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &toUav);
+    }
+
+    // 新しいコマンドを枠の写しへ書き、GPU のリングの末尾へ足す(EnqueueWorldCommands)
+    bool GpuWorld::RecordEnqueue(ID3D12GraphicsCommandList10* list, FrameSlot& frame) {
+        if (frame.newCommands.empty())
             return true;
 
         void* mapped = nullptr;
@@ -270,7 +359,7 @@ namespace bicameral::sim {
         if (FAILED(frame.commandUpload->Map(0, &noRead, &mapped)))
             return false;
 
-        const std::span<const Command> commands = frame.frameCommands;
+        const std::span<const Command> commands = frame.newCommands;
         std::memcpy(mapped, commands.data(), commands.size_bytes());
         frame.commandUpload->Unmap(0, nullptr);
 
@@ -280,7 +369,39 @@ namespace bicameral::sim {
                                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         list->ResourceBarrier(1, &toUav);
 
+        const auto count = static_cast<uint32_t>(commands.size());
+        GpuMultires& nest = m_box.Nest();
+        nest.SetExternalViews(m_commandRing->GetGPUVirtualAddress(), frame.commands->GetGPUVirtualAddress());
+        nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_enqueuePipeline.Get(),
+                                    DivideUp(count, gpuworld::GW_GROUP_THREADS), {count, m_ringTail, 0, 0});
+
+        // --- CPU の側: 末尾・刻みごとの数・最後のコマンド ---
+        m_ringTail += count;
+        for (const Command& command : commands) {
+            if (m_queuedTicks.empty() || m_queuedTicks.back().targetTick != command.targetTick)
+                m_queuedTicks.push_back({.targetTick = command.targetTick});
+
+            ++m_queuedTicks.back().count;
+        }
+
+        m_queuedCommandCount += count;
+        m_lastEnqueued = commands.back();
+
         return true;
+    }
+
+    // 刻み tick のコマンドをリングの先頭から当てる(1 グループ 256 スレッド。ApplyWorldCommands)
+    void GpuWorld::RecordApply(ID3D12GraphicsCommandList10* list, uint64_t tick) {
+        GlobalUavBarrier(list);  // 前の段(Enqueue・前の刻みの要約)がリングとセルを読み書きし終える
+
+        GpuMultires& nest = m_box.Nest();
+        nest.SetExternalViews(m_commandRing->GetGPUVirtualAddress(), 0);
+        nest.RecordExternalDispatch(
+            list, m_ring.GpuAddress(), m_applyPipeline.Get(), 1,
+            {static_cast<uint32_t>(tick), static_cast<uint32_t>(tick >> 32), lab::LabPackShape(m_options.shape),
+             static_cast<uint32_t>(m_table.species.size())});
+
+        GlobalUavBarrier(list);  // 刻みの段が当てたセルを読む
     }
 
     void GpuWorld::RecordSummaryClear(ID3D12GraphicsCommandList10* list, FrameSlot& frame) {
@@ -290,10 +411,9 @@ namespace bicameral::sim {
         list->ResourceBarrier(1, &toUav);
     }
 
-    // 刻みごと: 表の差し替え → コマンドを当てて刻む → 要約 → タイムスタンプ
+    // 刻みごと: 表の差し替え → リングからコマンドを当てる → 刻む → 要約 → タイムスタンプ
     bool GpuWorld::RecordUnits(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input) {
         FrameSlot& frame = m_slots[slot];
-        const D3D12_GPU_VIRTUAL_ADDRESS commandBase = frame.commands->GetGPUVirtualAddress();
         for (uint32_t unit = 0; unit < input.unitCount; ++unit) {
             const uint64_t tick = input.firstTick + unit;
             for (const WorldTableSwap& swap : input.tableSwaps) {
@@ -310,12 +430,9 @@ namespace bicameral::sim {
                 m_table = *swap.table;
             }
 
-            const uint32_t begin = frame.commandBegin[unit];
-            const uint32_t end = frame.commandBegin[unit + 1];
-            const std::span<const Command> commands = std::span<const Command>(frame.frameCommands)
-                                                          .subspan(begin, end - begin);
-            const D3D12_GPU_VIRTUAL_ADDRESS address = commandBase + (uint64_t{begin} * COMMAND_BYTES);
-            if (!m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, commands, address)) {
+            // コマンドは当てる段が当てたので、箱の刻みにはコマンドなしで(細かくする印も無い = 細かくする枠を持たない箱)
+            RecordApply(list, tick);
+            if (!m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, {}, 0)) {
                 Log(Channel::Sim, Level::Error, "GpuWorld の刻み {} を記録できない", tick);
                 return false;
             }
