@@ -23,6 +23,7 @@
 - **入れた**: t-1428-liquid-uniform-stiffness(wt5 0e4bceba。差分は文書だけ = 試しの芯とその戻し)。T-1452(液体だけの陰の圧力の試作と費用)を wt5 へ。wt5 のランナーに前の役の全体の ctest が残る・止めた git ジョブは wt5 の runner/_held/t1428/。
 - **入れた**: t-1437-direct-joints-throughput(wt4 6ea5db3a。T-1437 合格 = 塊 32 × 1000 個 0.87 ms・ADR-0560 Proposed = 1 物の塊は 64 までの目安・T-1443・T-1444 を分けた)。
 - **入れた(止め所の後)**: t-1440-r4-r5(wt2 373b8bc0。release ビルド OK・window_place/replay/blank・world_port・brush_・replay_file 18 本合格。R-4a = つつく・置くを世界の長さの型 16・17 に・古い型も流れる・新しいビルドで記録した再生は古いビルドで読めない)。R-4b・R-5 は T-1442・T-1441。
+- **入れた(止め所の後)**: t-1436-r6a-gpuworld(wt6 bc536d04。T-1436 Done = コマンドの GPU のリング・256 スレッドで当てる・初めの世界の選び・CPU と許容誤差の試験 gpu_world_reference〔初回はパイプラインの作成で約 5 分〕・ADR-0561)。release ビルド OK・gpu_world・gpu_world_reference(release 約 3.5 分)・world_port 合格。口に足りないもの = 状態を読む口・初めの世界の選び方(T-1435・R-7)。
 - **止め所**: チャットが長くなったので、新しい作業役を起こさずに止めた。引き継ぎはプロジェクトの claude/55-stop-point-2026-12-01.md。走っている作業役 = wt2 R-4・R-5 / wt3 C-4 / wt5 T-1452 / wt6 T-1436。
 - **ユーザーの頼み(12:00)**: 割れ方は動きで見たい → GIF を wt3 で作っている(t-1413-o3-anim・wt6 のブランチから切った・司令塔がユーザーへ送る)。
 - **運用の注意**: device_bash の背景プロセスは残らない(背景で投げた job.py は消えることがある)。同じ秒に投げたジョブは名前がぶつかる。投げるだけ ~/jsub.py・待つだけ ~/jwait.py(このセッションの家の中。リポジトリには無い)。
