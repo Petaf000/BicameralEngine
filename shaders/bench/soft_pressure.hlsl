@@ -19,6 +19,9 @@
 //   β(p' を 0 へ戻す。design-cells §3.1 の形)/ α(発散の減衰: ② の p' に α ×
 //   前の小刻みの Δp' を足す。音の揺れだけを減らす)/ γ(u の抵抗)
 // Δp'(前の小刻みの p' の変わり)は面 C の余り(温度の上の 16 bit)に f16 で持つ。
+// T-1433(C-2b): 4 つ目の η(圧の揺れの成分だけを戻す): p̄ = p' をゆっくり(時定数 τ)追う値、q = p' − p̄ として
+//   ④ で p' −= η dt q。止まった状態(静水圧の釣り合い・閉じた部屋の一様な圧・定常の流れ)は q = 0 なので何もしない。
+//   q は面 C の余りの 2 語目の下 16 bit に f16 で持つ(q を持てば p̄ の f16 の丸めで p̄ が p' の手前で止まらない)。
 // 計測専用なので浮動小数点を使ってよい(shaders/bench/。シミュのコードではない =
 // tools/float_check の外)。 簡単にした所(試作): 面の開きは 0 か
 // 1(両側に空きがあり印が無い)・液体と固い物の割合の変化の項(§3.1 の 2
@@ -59,8 +62,8 @@ cbuffer SpConstants : register(b0) {
   float blastZ;
   float blastRadius; // m
   uint seed;
-  uint padding0;
-  uint padding1;
+  float oscillationRelax; // η × dt(圧の揺れの成分 q = p' − p̄ を 0 へ。T-1433)
+  float memoryRate;       // dt ÷ τ(p̄ が p' を追う速さ)
   uint padding2;
 };
 
@@ -611,21 +614,29 @@ void PackCell(SpCell result, out uint2 ids, out uint4 amounts) {
   // 温度: 入る面の Courant の和が 1 を超えたら和で割る(風上の混ぜ。振動しない)
   const int nextTemperature = temperature + heatIn / (int)max(courantIn, 4096u);
 
-  // 圧のずれ: p' −= c̃² dt div(u)/dx − β dt p'(壁のセルは 0)
+  // 圧のずれ: p' −= c̃² dt div(u)/dx − β dt p' − η dt q(壁のセルは 0)
+  // q = p' − p̄(揺れの成分)の次: q ← (q + Δp')(1 − dt/τ)
   const float pressure =
       PressureOf(pagesRead.Load2(PlaneAddress(slot, SP_PLANE_D, 8u)));
+  const float oscillation = f16tof32(c.y & 0xFFFFu);
   float nextPressure = 0.0f;
   if (IsOpen(me))
-    nextPressure =
-        pressure - soundSquaredDtOverDx * divergence - pressureRelax * pressure;
+    nextPressure = pressure - soundSquaredDtOverDx * divergence -
+                   pressureRelax * pressure - oscillationRelax * oscillation;
   const uint pressureBits = f32tof16(nextPressure);
-  const uint deltaBits = f32tof16(f16tof32(pressureBits) - pressure);
+  const float change = f16tof32(pressureBits) - pressure;
+  const uint deltaBits = f32tof16(change);
+  float nextOscillation = 0.0f;
+  if (IsOpen(me))
+    nextOscillation = (oscillation + change) * (1.0f - memoryRate);
+  const uint oscillationBits = f32tof16(nextOscillation);
 
   pagesWrite.Store2(PlaneAddress(slot, SP_PLANE_A, 8u), newIds);
   pagesWrite.Store4(PlaneAddress(slot, SP_PLANE_B, 16u), newAmounts);
   pagesWrite.Store2(
       PlaneAddress(slot, SP_PLANE_C, 8u),
-      uint2((uint)clamp(nextTemperature, 0, 65535) | (deltaBits << 16u), c.y));
+      uint2((uint)clamp(nextTemperature, 0, 65535) | (deltaBits << 16u),
+            (c.y & 0xFFFF0000u) | oscillationBits));
   pagesWrite.Store(PlaneAddress(slot, SP_PLANE_D, 8u) + 4u,
                    (own.y & 0xFFFFu) | (pressureBits << 16u));
   pagesWrite.Store2(PlaneAddress(slot, SP_PLANE_E, 8u),
