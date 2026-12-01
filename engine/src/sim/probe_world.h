@@ -64,6 +64,7 @@ namespace bicameral::sim {
         [[nodiscard]] uint32_t SavePointCount() const override { return m_sim.SavePointCount(); }
         [[nodiscard]] uint64_t SavePointTick(uint32_t index) const override { return m_sim.SavePointTick(index); }
         void DiscardSavePointsAfter(uint64_t tick) override { m_sim.DiscardSavePointsAfter(tick); }
+        [[nodiscard]] uint64_t SavePointBytes() const override { return m_sim.SavePointBytes(); }
 
         [[nodiscard]] const BakedReactionTable& Table() const override { return m_sim.Table(); }
         [[nodiscard]] std::expected<void, std::string> CheckTableSwap(const BakedReactionTable& table) const override {

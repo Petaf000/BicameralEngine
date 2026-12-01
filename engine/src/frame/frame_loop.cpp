@@ -498,7 +498,7 @@ namespace bicameral::frame {
             save::ReplayRecorder m_recorder;           // --record のときだけ使う
             TableHotReload
                 m_tableReload;  // 反応表のホットリロード(--editor でファイルを見る。再生は印の表を当てる。T-0139)
-            std::vector<sim::ProbeTableSwap> m_frameTableSwaps;  // 次に記録するフレームで当てる差し替え
+            std::vector<sim::WorldTableSwap> m_frameTableSwaps;  // 次に記録するフレームで当てる差し替え
             // 前のフレームまでに GPU のキューへ足した生の置くコマンドの最後の刻み + 1(物質 ID を持つ。この刻みより前の差し替えは
             // そのコマンドを付け替えられないので、ここまで待つ。T-0266)
             uint64_t m_queuedPlaceTickEnd = 0;
@@ -568,9 +568,10 @@ namespace bicameral::frame {
             uint64_t m_playStartTick = 0;      // プレイを始めた刻み P(やめるとここへ戻る。エディタなし・再生は 0)
             bool m_playStartPending = false;   // プレイを押したが、まだ最初の刻みを投げていない(P が決まっていない)
             uint32_t m_playStartSequence = 0;  // プレイを押した時のコマンドの番号(これ以降はプレイ中に作ったもの)
-            uint32_t m_playStartSlot = sim::NO_SAVE_POINT;  // プレイを始めた刻みの保存点の番号(--editor の生の起動だけ)
-            bool m_editApplyWarned = false;                 // 編集の状態で当て直せない(保存点なし)と知らせた(T-0509)
-            AutoPlay m_autoPlay;                            // --auto-play
+            // プレイを始めた刻みの保存点の番号(--editor の生の起動だけ)
+            uint32_t m_playStartSlot = sim::WORLD_NO_SAVE_POINT;
+            bool m_editApplyWarned = false;         // 編集の状態で当て直せない(保存点なし)と知らせた(T-0509)
+            AutoPlay m_autoPlay;                    // --auto-play
             editor::TimeRequest m_autoPlayRequest;  // --auto-play のプレイ・やめる(BuildEditor でボタンと同じ道へ)
 
             // --- 計測 ---
@@ -1385,7 +1386,7 @@ namespace bicameral::frame {
             }
 
             // 覗き窓も同じ表へ(世界がその刻みを過ぎた境界を抽出する時に替える。T-0194)
-            for (const sim::ProbeTableSwap& swap : m_frameTableSwaps) {
+            for (const sim::WorldTableSwap& swap : m_frameTableSwaps) {
                 if (swap.table != nullptr)
                     m_peek.QueueTableSwap(swap.tick, *swap.table);
             }
@@ -1397,9 +1398,9 @@ namespace bicameral::frame {
         // --check-physics: 差し替えで表の重力が変わる刻みを控える(CPU の物理もその刻みの Step から新しい重力。GPU は
         // ProbeSim::ApplyEnvironment が同じ決まりで替える。T-0444)
         void FrameLoop::NotePhysicsCheckGravity() {
-            std::vector<sim::ProbeTableSwap> swaps = m_frameTableSwaps;
-            rng::sort(swaps, {}, &sim::ProbeTableSwap::tick);
-            for (const sim::ProbeTableSwap& swap : swaps) {
+            std::vector<sim::WorldTableSwap> swaps = m_frameTableSwaps;
+            rng::sort(swaps, {}, &sim::WorldTableSwap::tick);
+            for (const sim::WorldTableSwap& swap : swaps) {
                 if (swap.table == nullptr || swap.table->environment == m_physicsCheckEnvironment)
                     continue;
 
@@ -1496,8 +1497,8 @@ namespace bicameral::frame {
             }
 
             // 巻き戻し(T-0143): GPU を待って読み戻しを全部読んでから、カーソルを保存点の刻みへ戻す。このフレームの先頭で世界を戻す
-            const uint32_t restoreFrom = m_rewindRequest != UINT64_MAX ? PrepareRewind() : sim::NO_SAVE_POINT;
-            const bool restoring = restoreFrom != sim::NO_SAVE_POINT;
+            const uint32_t restoreFrom = m_rewindRequest != UINT64_MAX ? PrepareRewind() : sim::WORLD_NO_SAVE_POINT;
+            const bool restoring = restoreFrom != sim::WORLD_NO_SAVE_POINT;
 
             // 刻み 0 の保存点(T-0411): 保存点を使うなら、最初のリストは世界の初期化だけにする(単位もコマンドも足さない)。
             // 初期化と同じリストでは写せない(写すのはリストの先頭で、バッファが COMMON の時。ProbeSim::RecordSave)ので、
@@ -1546,10 +1547,6 @@ namespace bicameral::frame {
             const bool brushOnSurface = m_editor && m_editor->Brush().Holding() && m_editor->Brush().OnSurface();
             m_surface.SetEnabled(brushOnSurface || (m_editor && m_options.autoPlace));
             // 覗き窓と面に沿っての印は、見る体積を書いた後に仮の世界のフックが記録する(作る時に付けた。口の外)
-            // 表の差し替えは口の型へ(差し替えを作る側を口の型にするのは R-3)
-            std::vector<sim::WorldTableSwap> tableSwaps;
-            for (const sim::ProbeTableSwap& swap : m_frameTableSwaps)
-                tableSwaps.push_back({.tick = swap.tick, .table = swap.table});
 
             ID3D12CommandList* list = m_world->RecordFrame(slot, {.firstTick = start.tick,
                                                                   .firstUnit = start.unit,
@@ -1559,7 +1556,7 @@ namespace bicameral::frame {
                                                                   .commands = commands,
                                                                   .saveTo = SaveSlotFor(start, unitCount, restoreFrom),
                                                                   .restoreFrom = restoreFrom,
-                                                                  .tableSwaps = tableSwaps});
+                                                                  .tableSwaps = m_frameTableSwaps});
 
             if (list == nullptr)
                 return false;
@@ -2162,13 +2159,13 @@ namespace bicameral::frame {
             }
 
             m_savePointCount = total;
-            m_playStartSlot = playSlot ? total - 1 : sim::NO_SAVE_POINT;
+            m_playStartSlot = playSlot ? total - 1 : sim::WORLD_NO_SAVE_POINT;
             m_scheduler.SetBreakInterval(m_options.saveIntervalTicks);
             Log(Channel::Sim, Level::Info,
                 "巻き戻し: 保存点 {} 個(刻み 0 の 1 個 + プレイを始めた刻みの {} 個 + {} 刻みごとに回す {} 個)× {:.1f} "
                 "MiB",
                 total, playSlot ? 1 : 0, m_options.saveIntervalTicks, requested,
-                static_cast<double>(m_probe->Probe().SavePointBytes()) / (1024.0 * 1024.0));
+                static_cast<double>(m_world->SavePointBytes()) / (1024.0 * 1024.0));
 
             return true;
         }
@@ -2209,7 +2206,7 @@ namespace bicameral::frame {
                 return;
             }
 
-            // 反応表の差し替えをまたいでも戻せる: 保存点はその境界の表も持ち(ProbeSim)、差し替えの印は控えか再生ファイルから
+            // 反応表の差し替えをまたいでも戻せる: 保存点はその境界の表も持ち(世界の口の約束)、差し替えの印は控えか再生ファイルから
             // 足し直す(T-0548・ADR-0246。ADR-0047 §6 の「差し替えより前へは戻さない」を置き換え)
 
             m_rewindRequest = tick;
@@ -2221,22 +2218,23 @@ namespace bicameral::frame {
             const bool catchUp = std::exchange(m_catchUpAfterRewind, false);
             const uint64_t catchUpTick = std::exchange(m_rewindCatchUpTick, 0);
             if (!m_compute.WaitIdle())
-                return sim::NO_SAVE_POINT;
+                return sim::WORLD_NO_SAVE_POINT;
 
             CollectSimSubmissions();
             m_autoPlay.NoteRewound();  // これより後に届くハッシュは戻した世界のもの
-            uint32_t index = sim::NO_SAVE_POINT;
+            uint32_t index = sim::WORLD_NO_SAVE_POINT;
             for (uint32_t candidate = 0; candidate < m_savePointCount; ++candidate) {
                 if (m_world->SavePointTick(candidate) == tick)
                     index = candidate;
             }
 
-            if (index == sim::NO_SAVE_POINT) {
+            if (index == sim::WORLD_NO_SAVE_POINT) {
                 Log(Channel::Sim, Level::Error, "巻き戻し: 刻み {} の保存点がもう無い(戻さなかった)", tick);
                 return index;
             }
 
             // 表も保存点の境界の表へ(T-0548): 刻み tick 以降の差し替えは足し直す印でまた当てる。覗き窓も同じ表へ
+            // (覗き窓は仮の世界だけの道具で口の外。D-724 で止め、R-13b で消える。保存点の境界の表は口に足さない。T-1422)
             m_tableReload.NoteRewound(tick);
             m_peek.RewindTables(tick, m_probe->Probe().SavePointChangesTable(index)
                                           ? &m_probe->Probe().SavePointTable(index)
@@ -2281,12 +2279,12 @@ namespace bicameral::frame {
         // プレイを始めた刻みは m_playStartSlot(T-0497)、ほかは残りの保存点を 刻み / 間隔 で回す(いちばん古いものから上書きする。T-0411)
         uint32_t FrameLoop::SaveSlotFor(SimCursor start, uint32_t unitCount, uint32_t restoreFrom) const {
             const uint64_t interval = m_options.saveIntervalTicks;
-            const bool boundary = m_savePointCount > 0 && restoreFrom == sim::NO_SAVE_POINT && unitCount > 0 &&
+            const bool boundary = m_savePointCount > 0 && restoreFrom == sim::WORLD_NO_SAVE_POINT && unitCount > 0 &&
                                   start.unit == 0 &&
                                   m_simSubmissionCount >
                                       0;  // 最初のリストは世界を初期化する(写すのはその後。SubmitSim)
             if (!boundary)
-                return sim::NO_SAVE_POINT;
+                return sim::WORLD_NO_SAVE_POINT;
 
             if (start.tick == 0)
                 return TICK_ZERO_SAVE_SLOT;
@@ -2294,18 +2292,20 @@ namespace bicameral::frame {
             // 編集の境界 E(T-0509): 置いたものを当てる前の S(E) を、プレイを始めた保存点へ(置き直す・元に戻すたびにここへ戻して
             // 当て直す。プレイを押すと E がプレイを始めた刻み)。刻み 0 は上の刻み 0 の保存点
             const std::optional<SimCursor> hold = m_scheduler.Hold();
-            if (m_timeControl.Editing() && m_playStartSlot != sim::NO_SAVE_POINT && hold && hold->tick == start.tick)
-                return m_world->SavePointTick(m_playStartSlot) != start.tick ? m_playStartSlot : sim::NO_SAVE_POINT;
+            if (m_timeControl.Editing() && m_playStartSlot != sim::WORLD_NO_SAVE_POINT && hold &&
+                hold->tick == start.tick)
+                return m_world->SavePointTick(m_playStartSlot) != start.tick ? m_playStartSlot
+                                                                             : sim::WORLD_NO_SAVE_POINT;
 
-            const bool playStart = m_playStartSlot != sim::NO_SAVE_POINT && !m_playStartPending &&
+            const bool playStart = m_playStartSlot != sim::WORLD_NO_SAVE_POINT && !m_playStartPending &&
                                    !m_timeControl.Editing() && start.tick == m_playStartTick;
             if (playStart && m_world->SavePointTick(m_playStartSlot) != start.tick)
                 return m_playStartSlot;
 
             if (start.tick % interval != 0)
-                return sim::NO_SAVE_POINT;
+                return sim::WORLD_NO_SAVE_POINT;
 
-            const uint64_t rotating = m_savePointCount - 1 - (m_playStartSlot != sim::NO_SAVE_POINT ? 1 : 0);
+            const uint64_t rotating = m_savePointCount - 1 - (m_playStartSlot != sim::WORLD_NO_SAVE_POINT ? 1 : 0);
 
             return static_cast<uint32_t>(1 + (start.tick / interval - 1) % rotating);
         }
