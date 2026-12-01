@@ -3,6 +3,8 @@
 add_executable(physics_lab
   physics_lab.cpp
   avbd_solver.cpp
+  avbd_joints.cpp
+  beam_lab.cpp
   box_collision.cpp
 )
 target_link_libraries(physics_lab PRIVATE bicameral_physics bicameral_core)

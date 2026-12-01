@@ -2,6 +2,7 @@
 // 使い方: physics_lab [--integer] [--scene stack|mass_ratio|pile|all] [--out フォルダ] [--iterations n] [--beta x] [--start-penalty x]
 //                      [--alpha x] [--gamma x] [--margin m] [--no-post-stabilize] [--seed n]
 //                      [--recollide n(-1 = しない)] [--recollide-min-motion m] [--slop m] [--proximity m](T-0091)
+//        physics_lab --beam [--seconds s]: たわむつなぎ目の測り(T-1411。beam_lab.cpp)
 // 書き出し(--out があるとき): <場面>_bodies.csv(0.1 s ごとの位置と向き)・<場面>_stats.csv(刻みごとの量)。
 // 画像にするのは Linux 側の tools/physics_lab/plot_lab.py。
 #include <chrono>
@@ -10,11 +11,13 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <span>
 #include <string>
 #include <type_traits>
 #include <vector>
 
 #include "avbd_solver.h"
+#include "beam_lab.h"
 #include "core/aliases.h"
 #include "core/log.h"
 #include "core/singleton.h"
@@ -370,6 +373,12 @@ namespace {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--beam") {
+        const int beamExit = RunBeamLab(std::span(argv, (size_t)argc));
+        SingletonFinalizer::Finalize();
+        return beamExit;
+    }
+
     LabOptions options;
     if (!ParseOptions(argc, argv, options)) {
         Log(Channel::Physics, Level::Error, "引数が読めない(先頭のコメントを見る)");

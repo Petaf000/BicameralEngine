@@ -2,6 +2,7 @@
 // 接触の生成 → λ と硬さの引き継ぎ → 物の慣性の目標 → [物ごとの 6×6 の解(色の順)→ λ と硬さの更新] × 反復 → 速度 → 位置の仕上げ。
 // T-0091 で足したこと: 反復の途中で今の推定の姿勢で接触を探し直す / 硬さの増え方を組に触れている一番重い物で決める /
 // 本反復は 1 mm 以下の隙間を触れているとみなす / 特徴の番号が合わない点は近くの前の点から λ を引き継ぐ。
+// T-1411(O-2・捨てる試作): つなぎ目(柔らかさと傷み)。つながった物どうしは接触を取らない(切れたら取る)。
 #include "avbd_solver.h"
 
 #include <algorithm>
@@ -90,14 +91,17 @@ namespace bicameral::lab {
         for (int i = 0; i < m_parameters.substeps; ++i)
             Substep();
 
+        UpdateJointDamage();
         ++m_tick;
     }
 
     void AvbdSolver::Substep() {
         UpdateContacts();
         WarmStart();
+        WarmStartJoints();
         InitializeBodies();
         Linearize();
+        LinearizeJoints();
         ColorBodies();
 
         const int iterations = m_parameters.iterations;
@@ -117,8 +121,10 @@ namespace bicameral::lab {
                 }
             }
 
-            if (iteration < iterations)
+            if (iteration < iterations) {
                 UpdateDuals(alpha);
+                UpdateJointDuals(alpha);
+            }
 
             if (iteration != iterations - 1)
                 continue;
@@ -142,6 +148,7 @@ namespace bicameral::lab {
             }
         }
 
+        MeasureJointForces();
         Finish();
     }
 
@@ -162,6 +169,9 @@ namespace bicameral::lab {
                 const LabBody& bodyA = m_bodies[a];
                 const LabBody& bodyB = m_bodies[b];
                 if (!bodyA.active || !bodyB.active || (!bodyA.IsDynamic() && !bodyB.IsDynamic()))
+                    continue;
+
+                if (IsJoined(a, b))
                     continue;
 
                 // 速さぶん広げた余裕(先読みの接触。速い物が 1 刻みで食い込まないように)
@@ -400,7 +410,7 @@ namespace bicameral::lab {
             const Mat3 inertia{
                 {Vec3{body.inertiaLocal.x, 0, 0}, Vec3{0, body.inertiaLocal.y, 0}, Vec3{0, 0, body.inertiaLocal.z}}};
             body.inertiaWorld = rotation * inertia * Transpose(rotation);
-            body.inertialLinear = body.velocity * h + gravity * (h * h);
+            body.inertialLinear = body.velocity * h + gravity * (h * h) + body.externalForce * (h * h / body.mass);
             body.inertialAngular = body.angularVelocity * h;
 
             // 初めの推定: 前の刻みで重力の向きに加速していた割合だけ重力を入れる(AVBD の適応的なウォームスタート)
@@ -464,6 +474,14 @@ namespace bicameral::lab {
 
             neighbors[manifold.bodyA].push_back(manifold.bodyB);
             neighbors[manifold.bodyB].push_back(manifold.bodyA);
+        }
+
+        for (const Joint& joint : m_joints) {
+            if (joint.broken || !m_bodies[joint.bodyA].IsDynamic() || !m_bodies[joint.bodyB].IsDynamic())
+                continue;
+
+            neighbors[joint.bodyA].push_back(joint.bodyB);
+            neighbors[joint.bodyB].push_back(joint.bodyA);
         }
 
         const auto priority = [](int index) {
@@ -545,6 +563,7 @@ namespace bicameral::lab {
             }
         }
 
+        AddJointTerms(index, alpha, lhs, rhs);
         const Vec6 step = SolveSymmetric6(lhs, rhs);
         body.deltaLinear -= Vec3{step[0], step[1], step[2]};
         body.deltaAngular -= Vec3{step[3], step[4], step[5]};
