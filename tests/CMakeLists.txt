@@ -788,6 +788,14 @@ bicameral_add_gpu_test_case(gpu_lab_box gpu_lab_box_test gpu --queue compute)
 bicameral_add_gpu_test_case(gpu_lab_box_warp gpu_lab_box_test warp --warp --queue compute)
 set_tests_properties(gpu_lab_box gpu_lab_box_warp PROPERTIES TIMEOUT 900)  # 並走中は debug のパイプラインの作成に数分
 
+# 新しい世界の骨組み GpuWorld(R-6・T-1434・ADR-0557): コマンドで置いて数刻みずつ待たずに刻み、要約と見る体積が読める・同じ機械で 2 回同じ。
+# HW だけ(D-709: HW と WARP は別の機械。WARP は煙の試験だけに減らす = design-rehome §3.1)
+bicameral_add_gpu_test(gpu_world_test)
+target_link_libraries(gpu_world_test PRIVATE bicameral_sim bicameral_test_reaction_table)
+# GBV を切る(debug で GBV ありは 856 s = TIMEOUT の際。ほとんどが Work Graph の作成。debug layer と FX_ASSERT は残る)
+bicameral_add_gpu_test_case(gpu_world gpu_world_test gpu --queue compute --no-gbv)
+set_tests_properties(gpu_world PROPERTIES TIMEOUT 900)  # debug のパイプラインの作成に数分
+
 bicameral_add_gpu_test(gpu_gas_test)  # 気体の流れの GPU と CPU の毎刻みのビット一致・G1・G2 の合格の条件(T-0185)
 target_link_libraries(gpu_gas_test PRIVATE bicameral_sim)
 # GPU の順番待ち(D-460)に合わせて場面を 3 組に分ける(T-0426。1 本 10 分以内。比べ方は同じ)。release の WARP の目安(2026-10-12):

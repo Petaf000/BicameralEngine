@@ -37,6 +37,17 @@ namespace bicameral::sim {
         [[nodiscard]] bool RecordTick(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                       uint64_t tick, std::span<const Command> commands);
 
+        // 刻み tick: 呼ぶ側が GPU のバッファに置いたコマンドの列(address から commands.size() 個。UAV の状態)を当てて、1 刻み。
+        // commands は同じ列の CPU の写し(細かくする印の組を作るため)。新しい世界の骨組み GpuWorld が 1 本のリストに数刻みを
+        // 記録する形(R-6・T-1434)。RecordTick はこれの前にコマンドを自分の置き場へ写すだけ
+        [[nodiscard]] bool RecordTickFromBuffer(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
+                                                uint64_t tick, std::span<const Command> commands,
+                                                D3D12_GPU_VIRTUAL_ADDRESS address);
+
+        // 箱の木(GpuWorld が同じルート署名で刻みの要約・見る体積の段を投げる。R-6・T-1434)
+        [[nodiscard]] GpuMultires& Nest() { return m_nest; }
+        [[nodiscard]] const GpuMultires& Nest() const { return m_nest; }
+
         // 反応表を替える(T-0194。GpuMultires::ReplaceTable。返す前の表は、それを読んだリストが終わるまで呼ぶ側が持つ)。
         // 物質の一覧が変わる表なら、続けて RecordSpeciesRemap で箱のセルを付け替える(T-0242)
         [[nodiscard]] std::expected<std::vector<ComPtr<ID3D12Resource>>, std::string> ReplaceTable(

@@ -77,6 +77,15 @@ namespace bicameral::sim {
         if (commands.size() > LAB_MAX_COMMANDS_PER_TICK)
             return false;
 
+        if (!commands.empty() && !RecordCommandUpload(list, commands))
+            return false;
+
+        return RecordTickFromBuffer(list, debugRing, tick, commands, m_commands->GetGPUVirtualAddress());
+    }
+
+    bool GpuLabBox::RecordTickFromBuffer(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
+                                         uint64_t tick, std::span<const Command> commands,
+                                         D3D12_GPU_VIRTUAL_ADDRESS address) {
         // --- 細かくする(T-0314。CPU の ApplyLabRefines と同じ組を同じ順に。組ごとに要求の写しの枠を 1 つ使う)---
         const std::vector<std::vector<multires::MrRequest>> rounds = LabRefineRounds(commands, m_shape);
         if (rounds.size() > GpuMultires::REQUEST_UPLOAD_SLOTS)
@@ -91,11 +100,7 @@ namespace bicameral::sim {
 
         // --- コマンドを当てる(無ければ投げない。CPU の ApplyLabCommands も何もしない)---
         if (!commands.empty()) {
-            if (!RecordCommandUpload(list, commands))
-                return false;
-
-            const D3D12_GPU_VIRTUAL_ADDRESS commandAddress = m_commands->GetGPUVirtualAddress();
-            m_nest.SetExternalViews(commandAddress, 0);
+            m_nest.SetExternalViews(address, 0);
             m_nest.RecordExternalDispatch(
                 list, debugRing, m_applyPipeline.Get(), 1,
                 {static_cast<uint32_t>(commands.size()), lab::LabPackShape(m_shape), m_speciesCount, 0});
