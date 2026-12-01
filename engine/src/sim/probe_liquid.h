@@ -68,8 +68,7 @@ namespace bicameral::sim {
         // --- 模型の値(仮。作り手から見た違いはチケット T-0609 の判断待ち)---
         uint32_t frictionShift =
             7;  // 面の運動量を毎刻み 1/2^frictionShift 減らす(底と粘りの摩擦。帳簿へ。T-0610 で 4 → 7。T-0628)
-        uint32_t overfillStiffness =
-            16;  // 体積が空きとずれたぶんの圧力の倍率(0.5 m のセルでの値。閉じた洞窟で圧力を伝える。T-1428)
+        uint32_t overfillStiffness = 16;  // 体積がセルを超えたぶんの圧力の倍率(閉じた洞窟で圧力を伝える)
 
         // --- 運動量の移流と速さ(T-0610。仮)---
         bool advection = true;                          // 運動量を液体と一緒に運ぶ(false は T-0609 の形。比べるため)

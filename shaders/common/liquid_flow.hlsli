@@ -44,17 +44,12 @@ FX_CONST uint64_t LQ_KINETIC_DENOMINATOR = (uint64_t)144 * 100000000 * 100000000
 // 位置のエネルギー(mJ)= 質量(mg)× 高さ(mm)× 重力加速度(µm/s²)÷ 1e12
 FX_CONST uint64_t LQ_POTENTIAL_DENOMINATOR = (uint64_t)1000000 * 1000000;
 
-// 溢れのばねの倍率(LqParams.overfillStiffness)を決めるセルの 1 辺(mm)。倍率はこの大きさのセルでの値で、使う時にセルの 1 辺に反比例させる
-// (長さあたりのばね。T-1428・ADR-0555)。ばねはセルあたりの縮みに掛かるので、倍率が一定だと水の固さ(体積弾性率)がセルの大きさに比例し、
-// 同じ水がレベルで別の固さになった(音の速さ ∝ √(倍率 × 1 辺)。T-1417)
-FX_CONST uint64_t LQ_STIFFNESS_EDGE_MILLIMETERS = 500;
-
 // --- 見立ての値(環境・レベル・模型。刻みの中は変わらない)---
 struct LqParams {
     uint64_t gravityMicrometersPerSecond2;  // 0 でないこと(無重力の液体は断る)
     uint64_t cellEdgeMillimeters;           // セルの 1 辺(仮の世界は 500。多重解像度ではレベルの関数)
     uint32_t frictionShift;                 // 面の運動量を毎刻み 1/2^frictionShift 減らす(底と粘りの摩擦)
-    uint32_t overfillStiffness;             // 体積が空きとずれたぶんの圧力の倍率(0.5 m のセルでの値)
+    uint32_t overfillStiffness;             // 体積が空きを超えたぶんの圧力の倍率
     uint32_t maxSpeedMillimetersPerSecond;  // 面の速さの上限
     uint32_t advection;                     // 1 = 運動量を液体と一緒に運ぶ
 };
@@ -104,20 +99,6 @@ FX_FN int64_t LqDivideDown(int64_t value, uint64_t divisor) {
         return (int64_t)quotient;
 
     return -(int64_t)(quotient + (magnitude % divisor != 0 ? 1 : 0));
-}
-
-// max(a − b, 0)(a・b < 2^63)。64bit の引き算と同じ値どうしの比べを並べない(CLAUDE.md §4・T-1159)ので、32bit の 2 つに分けて借りを
-// 手で回し、差の一番上のビットで負を見分ける(state_field の SfOpenVolume と同じ形)
-FX_FN uint64_t LqSubtractToZero(uint64_t a, uint64_t b) {
-    const uint32_t aLow = (uint32_t)(a & 0xFFFFFFFFu);
-    const uint32_t bLow = (uint32_t)(b & 0xFFFFFFFFu);
-    const uint32_t borrow = aLow < bLow ? 1u : 0u;
-    const uint32_t low = aLow - bLow;
-    const uint32_t high = (uint32_t)(a >> 32) - (uint32_t)(b >> 32) - borrow;
-    if ((high & 0x80000000u) != 0u)
-        return 0;
-
-    return ((uint64_t)high << 32) | (uint64_t)low;
 }
 
 // --- 見立てを作る(液体と固体の体積から)---
@@ -174,22 +155,10 @@ struct LqColumnStep {
     uint32_t overfilled;  // 1 = 液体の体積が空きを超えた
 };
 
-// 溢れ・空きのばねの圧力(質量の単位)= 等価の質量 × 倍率 × ずれ ÷ 基準の体積 × (LQ_STIFFNESS_EDGE_MILLIMETERS ÷ セルの 1 辺)。
-// 倍率をセルの 1 辺に反比例させるので、体積弾性率(圧力 ÷ 縮みの割合)はセルの大きさに依らない(T-1428・ADR-0555)
-FX_FN uint64_t LqSpringPressure(uint64_t equivalent, uint64_t gap, uint64_t reference, LqParams params) {
-    const uint64_t perCell = LqMulDiv(equivalent * params.overfillStiffness, gap, reference);
-
-    return LqMulDiv(perCell, LQ_STIFFNESS_EDGE_MILLIMETERS, params.cellEdgeMillimeters);
-}
-
 // 列を上から 1 セルずつ。above は上のセルが返した値(列の一番上は 0)。hasBelow = 0 は区画の床(全部支える)。
 // 満ちていないセルは上の液体を満ち具合の分だけ支え(残りは落ちてくる力になる)、下に支えられている分だけ圧力になる
 // (固体で満ちたセル・床は全部・液体は空きの満ち具合・空は 0。落ちている水は横へ押し広げない)。
-// 孔の中の水の圧力 = 開けた水と同じ高さの圧力(空きの体積と「セル全部の液体に直した質量」で書く)。
-// 水の中のセル(下が満ちている・床・固体で、上に液体がある)は、空いても上の液体を全部支え、空いた分を溢れと同じばねで引く(0 で止める。
-// T-1428・ADR-0555)。縮む時だけ固く、空く時は上の水の重さの分しか押し返さない非対称だと、水面のすぐ下のセルの固さが水面のセルの
-// 満ち具合 φ で変わり、同じ水がセルの大きさで別の波になった(T-1417)。下が満ちていないセル(落ちてくる水・飛沫・溜まる途中の水)は
-// 今までどおり満ち具合の分だけ支える(落ちる水の重さを下の水の圧力に足さない)
+// 孔の中の水の圧力 = 開けた水と同じ高さの圧力(空きの体積と「セル全部の液体に直した質量」で書く)
 FX_FN LqColumnStep LqColumnPressure(LqCellView self, uint64_t above, uint32_t hasBelow, LqCellView below,
                                     LqParams params) {
     LqColumnStep result;
@@ -204,7 +173,7 @@ FX_FN LqColumnStep LqColumnPressure(LqCellView self, uint64_t above, uint32_t ha
     const int64_t excess = (int64_t)self.volume - (int64_t)self.room;
     if (excess > 0) {
         result.overfilled = 1;
-        overfill = LqSpringPressure(self.equivalent, (uint64_t)excess, self.volume, params);
+        overfill = LqMulDiv(self.equivalent * params.overfillStiffness, (uint64_t)excess, self.volume);
     }
 
     const uint64_t filled = self.volume < self.room ? self.volume : self.room;
@@ -218,16 +187,6 @@ FX_FN LqColumnStep LqColumnPressure(LqCellView self, uint64_t above, uint32_t ha
     }
 
     const uint64_t weight = LqWeight(self);
-
-    // 水の中のセル(下が全部支える = 床・固体・満ちた液体。上に液体がある)が空いた: 上の液体を全部支え、溢れと同じばねで引く
-    if (supportNumerator == supportDenominator && above != 0 && self.volume < self.room) {
-        const uint64_t spring = LqSpringPressure(self.equivalent, LqSubtractToZero(self.room, self.volume), self.room,
-                                                 params);
-        result.pressure = (int64_t)LqSubtractToZero((2 * above) + weight, spring);
-        result.above = above + weight;
-        return result;
-    }
-
     result.pressure = (int64_t)LqMulDiv((2 * supported) + weight + overfill, supportNumerator, supportDenominator);
     result.above = supported + weight;
 
