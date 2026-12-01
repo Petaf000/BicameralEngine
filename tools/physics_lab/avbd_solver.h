@@ -3,10 +3,12 @@
 // 物ごとに 6×6 の連立方程式を解いて位置を直す(彩色した Gauss-Seidel)。整数版(shaders/common/physics_*.hlsli)の手本。
 //
 // データの流れ: sim::PhysicsScene(整数の場面)→ double に直す → Step() を繰り返す → bodies() と StepStats を読む
+// T-1411(O-2・捨てる試作): 塊どうしのつなぎ目(Joint。柔らかさと傷み。design-objects §3.1)を足した。つなぎ目を足さなければ前と同じ。
 #pragma once
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <utility>
 #include <vector>
@@ -35,6 +37,12 @@ namespace bicameral::lab {
                               << 20;  // 硬さの上限その 2: 組の軽い方(動く物)の M/h² × これ(整数の 6×6 の条件数を抑える)
         bool activeHessianOnly = false;  // 力が上下限に張り付いた行(離れた先読みの接触など)の k J Jᵀ を足さない
         double startPenaltyScale = 1;  // 組の硬さの下限 = これ × 組の質量 / h²(新しい接触もここから。0 なら penaltyMin)
+        double jointDampingSeconds =
+            0;  // つなぎ目の柔らかい行の減衰(Rayleigh の硬さに比べる形。f = k(C + μ/h (C − C0))。T-1411)
+        // 柔らかい行の解き方(T-1411 の直し 3): 1 = 力 = 硬さ × C(λ なし・AVBD の論文の形)。
+        // 1 未満 = 硬さ × これ を罰則に、λ を刻みをまたいで持ち、λ ← λ + ρ(C − λ/k)(釣り合いで λ = kC)。力を λ が覚える
+        double jointSoftPenaltyFraction = 1;
+        bool jointGeometricStiffness = true;  // つなぎ目の 2 階の項を対角で近づけて足す(AVBD の論文の安定化。T-1411)
 
         // --- 接触 ---
         double collisionMargin = 0.03;  // この距離まで離れていても接触を作る(m。これに相対速度 × h を足す)
@@ -61,6 +69,7 @@ namespace bicameral::lab {
         Vec3 velocity;
         Vec3 angularVelocity;
         bool active = false;
+        Vec3 externalForce;  // 重力の外の決まった力(N。場面の重り。T-1411)
 
         // --- 刻みの中 ---
         Vec3 previousVelocity;
@@ -106,6 +115,54 @@ namespace bicameral::lab {
         int count = 0;
     };
 
+    constexpr double HARD_STIFFNESS = std::numeric_limits<double>::infinity();
+
+    // つなぎ目(T-1411・design-objects §3.1)。行は A の局所の軸 e0〜e2 に沿って 6 本:
+    // 0〜2 = 留める点のずれ(e0 が引き・押し、e1・e2 がずれ)/ 3〜5 = 回りの差(e3 がねじれ、e4・e5 が曲げ)。
+    // 硬さが有限の行は弾性(力 = 硬さ × (1 − 傷み)² × C、λ なし。AVBD の有限の硬さの行・VBD の弾性と同じ)。
+    // 硬さが無限の行は接触と同じ拡張ラグランジュ(λ あり・硬さを増やす)。硬さ 0 の行は無い(ピンの回りなど)。
+    struct Joint {
+        int bodyA = 0;
+        int bodyB = 0;
+        Vec3 localA;                        // 留める点(A の局所)
+        Vec3 localB;                        // 留める点(B の局所)
+        Quat restRelative;                  // 休む時の conj(qA) × qB(AddJoint が入れる)
+        std::array<double, 6> stiffness{};  // 健全な時の硬さ(N/m・N·m/rad)
+
+        // --- 強さと傷み(design-objects §3.1)---
+        double area = 0;               // 断面積(m²)
+        double sectionModulus = 0;     // 曲げの断面係数(m³)
+        double strength = 0;           // 強さ(Pa)。0 = 切れない
+        double strengthScale = 1;      // 外から下げる割合(燃える代わり。場面 D)
+        double damageThreshold = 0.5;  // 傷み始めの力の比 θ
+        double damageRate = 1;         // 傷みの速さ(1/s。力の比が θ を 1 超えた時の 1 秒の傷み)
+        double damage = 0;             // 0〜1
+        double loadRatio = 0;          // 最後の力の比(力 ÷ 今の強さ)
+        bool broken = false;
+
+        // --- 刻みの中 ---
+        std::array<double, 6> lambda{};
+        std::array<double, 6> penalty{};
+        std::array<double, 6> c0{};     // 刻みの初めの値(硬い行の誤差を α で弱める元)
+        std::array<double, 6> force{};  // 最後の力(N・N·m)
+        double minPenalty = 0;          // 硬い行の硬さの下限と上限(接触と同じ決め方)
+        double maxPenalty = 0;
+        double beta = 0;
+
+        [[nodiscard]] double EffectiveStiffness(int row) const { return stiffness[row] * (1 - damage) * (1 - damage); }
+        [[nodiscard]] static bool IsHard(double value) { return value == HARD_STIFFNESS; }
+    };
+
+    // つなぎ目の 6 行の今の値と向き(今の姿勢で毎回求める。AVBD のつなぎ目と同じく線形化しない)
+    struct JointRows {
+        std::array<double, 6> value{};
+        std::array<Vec3, 6> direction{};  // ずれの行: 線の向き(B の線の ∂C/∂xB)/ 回りの行: 回りの軸
+        std::array<Vec3, 6> angularA{};   // ∂C/∂θA
+        std::array<Vec3, 6> angularB{};   // ∂C/∂θB
+        double armA = 0;                  // 留める点までの腕の長さ(m。2 階の項の大きさ)
+        double armB = 0;
+    };
+
     struct StepStats {
         double maxPenetration = 0;  // 刻みの初めの接触の最大の食い込み(m)
         double maxSpeed = 0;        // 刻みの終わりの最大の速さ(m/s、重心の速さ + 角速度 × 外接球の半径)
@@ -136,6 +193,12 @@ namespace bicameral::lab {
         [[nodiscard]] uint64_t Tick() const { return m_tick; }
         [[nodiscard]] const std::map<std::pair<int, int>, Manifold>& Manifolds() const { return m_manifolds; }
 
+        // --- つなぎ目(T-1411)---
+        int AddJoint(Joint joint);  // 休む時の回りの差を今の姿勢から入れる
+        [[nodiscard]] std::vector<Joint>& Joints() { return m_joints; }
+        [[nodiscard]] const std::vector<Joint>& Joints() const { return m_joints; }
+        void SetExternalForce(int body, Vec3 force) { m_bodies[body].externalForce = force; }
+
     private:
         void Substep();
         void UpdateActivity();
@@ -152,6 +215,18 @@ namespace bicameral::lab {
         void UpdateDuals(double alpha);
         void Finish();
 
+        // --- つなぎ目(T-1411)---
+        void WarmStartJoints();
+        void LinearizeJoints();
+        void AddJointTerms(int index, double alpha, Mat6& lhs, Vec6& rhs) const;
+        void UpdateJointDuals(double alpha);
+        void MeasureJointForces();
+        void UpdateJointDamage();
+        [[nodiscard]] JointRows EvaluateJoint(const Joint& joint, bool atStart) const;
+        [[nodiscard]] static double RowValue(const Joint& joint, const JointRows& rows, int row, double alpha);
+        [[nodiscard]] bool IsJoined(int a, int b) const;
+        [[nodiscard]] bool SoftRowsKeepForce() const { return m_parameters.jointSoftPenaltyFraction < 1; }
+
         [[nodiscard]] double SubstepTime() const;
         [[nodiscard]] BoxShape ShapeOf(const LabBody& body) const;
         [[nodiscard]] double ConstraintValue(const Manifold& manifold, const ContactPoint& point, int row,
@@ -162,6 +237,8 @@ namespace bicameral::lab {
         std::vector<LabBody> m_bodies;
         std::map<std::pair<int, int>, Manifold> m_manifolds;
         std::vector<std::vector<std::pair<Manifold*, bool>>> m_bodyManifolds;  // 物ごとの接触(true = 物が A)
+        std::vector<Joint> m_joints;
+        std::vector<std::vector<int>> m_bodyJoints;  // 物ごとの切れていないつなぎ目
         int m_colorCount = 0;
         uint64_t m_tick = 0;
         StepStats m_stats;
