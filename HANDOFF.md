@@ -20,6 +20,7 @@
 - **入れた**: t-1425-direct-joints-gpu(wt4 bcaabd2c)・t-1434-r6-gpuworld(wt6 dd958d4f)。その前に R-3 の後の release で窓の試験 41 本(DISABLED を除く)が全部合格。T-1437 を wt4・T-1436 を wt6 へ。R-7 で窓に繋ぐ時の注意: GpuWorld の CreateSavePoints は count > 0 で false。
 - **試験**: t-1425・t-1434 の後の release ビルド OK(1 回目はファイルの使用中で 2 本の link が落ちた・流し直しで OK)・gpu_world(155 秒)・gpu_lab_box(161 秒)・world_port 合格。
 - **入れた**: t-1433-c2b-damping(wt3 b8fbb554。C-2b Done・煙の GIF をユーザーへ)。C-4 を wt3 へ。
+- **入れた**: t-1428-liquid-uniform-stiffness(wt5 0e4bceba。差分は文書だけ = 試しの芯とその戻し)。T-1452(液体だけの陰の圧力の試作と費用)を wt5 へ。wt5 のランナーに前の役の全体の ctest が残る・止めた git ジョブは wt5 の runner/_held/t1428/。
 - **ユーザーの頼み(12:00)**: 割れ方は動きで見たい → GIF を wt3 で作っている(t-1413-o3-anim・wt6 のブランチから切った・司令塔がユーザーへ送る)。
 - **運用の注意**: device_bash の背景プロセスは残らない(背景で投げた job.py は消えることがある)。同じ秒に投げたジョブは名前がぶつかる。投げるだけ ~/jsub.py・待つだけ ~/jwait.py(このセッションの家の中。リポジトリには無い)。
 - **第 2 の配り(実装)**: wt2 R-0・R-1(T-1404〜1406)/ wt3 C-0・C-1(T-1407〜1409)/ wt4 O-1・O-2(T-1410〜1412)/ wt5 W-1 作業中。wt2・wt4 の止めた作業は各ブランチに WIP として控えた(マージしない)。
