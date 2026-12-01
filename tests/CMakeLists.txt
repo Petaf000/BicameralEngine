@@ -842,6 +842,10 @@ bicameral_add_gpu_test(gpu_fixed_bench)
 # 走らせ方: job.py run -Preset release -Exe gpu_cell_page_bench [-- --pages 32 32 16]
 bicameral_add_gpu_test(gpu_cell_page_bench)
 
+# 空気の柔らかい圧(部屋 2 つと扉・爆風の口・ns/セル。T-1431 = C-2。捨てる試作)。合否の無い計測が主なので ctest には登録しない。
+# 走らせ方: job.py run -Preset release -Exe gpu_soft_pressure_bench [-- --out <画像のフォルダ>]
+bicameral_add_gpu_test(gpu_soft_pressure_bench)
+
 bicameral_add_gpu_test(gpu_work_graph_test)
 bicameral_add_gpu_test_case(gpu_work_graph_direct gpu_work_graph_test gpu --queue direct)
 bicameral_add_gpu_test_case(gpu_work_graph_compute gpu_work_graph_test gpu --queue compute)
