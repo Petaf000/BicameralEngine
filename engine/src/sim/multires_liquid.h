@@ -54,7 +54,7 @@ namespace bicameral::sim {
     // 模型の値(仮の世界の ProbeLiquidOptions の区画を除いた分。値の意味と既定は同じ)
     struct MultiresLiquidOptions {
         uint32_t frictionShift = 7;
-        uint32_t overfillStiffness = 16;
+        uint32_t overfillStiffness = 16;  // 0.5 m のセルでの値(セルの 1 辺に反比例させて使う。T-1428)
         bool advection = true;
         uint32_t maxSpeedMillimetersPerSecond = 15000;
         uint32_t
