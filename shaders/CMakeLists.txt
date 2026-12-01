@@ -283,6 +283,20 @@ foreach(operation IN LISTS BICAMERAL_BENCH_OPERATIONS)
   math(EXPR benchIndex "${benchIndex} + 1")
 endforeach()
 
+# 新しい 48 B のセルの頁(8³・5 枚の面の SoA)の 温度だけ / 液体だけ の費用の測り(T-1408 = C-1a・C-1b。捨てる試作。
+# 呼ぶ順は tests/gpu_cell_page_bench.cpp)。_scan は柱の圧を毎刻み全体の列で走査する比べの形
+bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpInit NAME cell_page_init)
+bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpInitBottom NAME cell_page_init_bottom)
+bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpHeat NAME cell_page_heat)
+bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpLiquidFace NAME cell_page_liquid_face)
+bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpLiquidFace NAME cell_page_liquid_face_scan
+                     DEFINES CP_COLUMN_SCAN=1)
+bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpLiquidLimit NAME cell_page_liquid_limit)
+bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpLiquidApply NAME cell_page_liquid_apply)
+bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpLiquidApply NAME cell_page_liquid_apply_scan
+                     DEFINES CP_COLUMN_SCAN=1)
+bicameral_add_shader(bench/cell_page.hlsl PROFILE cs_6_8 ENTRY CpColumnScan NAME cell_page_column_scan)
+
 # 気体の流れの 1 小刻みの Compute の段(T-0185 G3 の第 1 段。呼ぶ順は engine/src/sim/gpu_gas.cpp)
 foreach(_entry IN ITEMS GasDerive GasFaceForce GasApplyForce GasFaceFlow GasOutflow GasFaceMoved GasMovedSum GasFaceFinal GasTransfer
                       GasViscosity GasViscosityApply)
