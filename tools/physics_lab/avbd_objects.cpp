@@ -79,6 +79,46 @@ namespace bicameral::lab {
 
     }  // namespace
 
+    ObjectFactorCounter& GetObjectFactorCounter() {
+        static ObjectFactorCounter counter;
+        return counter;
+    }
+
+    namespace {
+
+        // 左辺の変わり: 成分の差 ÷ √(対角 i × 対角 j) の最大(T-1437)。前に無かったブロックがあれば大きな値
+        double MatrixChange(const ObjectSystem& object, const std::vector<Mat6>& diagonal,
+                            const std::vector<std::vector<std::pair<int, Mat6>>>& lower) {
+            const int n = (int)diagonal.size();
+            const auto scale = [&](int a, int i, int b, int j) {
+                return std::sqrt(std::max(diagonal[a][i][i] * diagonal[b][j][j], 1e-300));
+            };
+            double change = 0;
+            for (int k = 0; k < n; ++k) {
+                for (int i = 0; i < 6; ++i) {
+                    for (int j = 0; j < 6; ++j)
+                        change = std::max(
+                            change, std::abs(diagonal[k][i][j] - object.matrixDiagonal[k][i][j]) / scale(k, i, k, j));
+                }
+
+                for (const auto& [row, block] : lower[k]) {
+                    const auto old = std::ranges::find_if(object.matrixLower[k],
+                                                          [&](const auto& entry) { return entry.first == row; });
+                    if (old == object.matrixLower[k].end())
+                        return 1e300;
+
+                    for (int i = 0; i < 6; ++i) {
+                        for (int j = 0; j < 6; ++j)
+                            change = std::max(change, std::abs(block[i][j] - old->second[i][j]) / scale(row, i, k, j));
+                    }
+                }
+            }
+
+            return change;
+        }
+
+    }  // namespace
+
     void SetObjectCapture(ObjectCapture* capture) {
         g_capture = capture;
     }
@@ -215,6 +255,16 @@ namespace bicameral::lab {
         refactor = refactor || (int)object.factorDiagonal.size() != n;
         std::vector<Mat6>& diagonal = object.factorDiagonal;
         std::vector<std::vector<std::pair<int, Mat6>>>& lower = object.factorLower;  // 列 k の下(位置 > k)のブロック
+        // T-1437: 変わりが小さければ前の分解を使うので、組み立てる前に今の分解を取っておく
+        const double threshold = m_parameters.objectRefactorThreshold;
+        const bool checkChange = refactor && threshold > 0 && (int)object.matrixDiagonal.size() == n;
+        std::vector<Mat6> keptDiagonal;
+        std::vector<std::vector<std::pair<int, Mat6>>> keptLower;
+        if (checkChange) {
+            keptDiagonal = diagonal;
+            keptLower = lower;
+        }
+
         std::vector<Vec6> gradient(n);
         if (refactor) {
             diagonal.assign(n, Mat6{});
@@ -290,6 +340,22 @@ namespace bicameral::lab {
                 }
             }
         }
+
+        // 左辺の変わりが閾値より小さければ、前の分解に戻して代入だけ(T-1437)
+        if (refactor && threshold > 0) {
+            if (checkChange && MatrixChange(object, diagonal, lower) < threshold) {
+                diagonal = std::move(keptDiagonal);
+                lower = std::move(keptLower);
+                refactor = false;
+            } else {
+                object.matrixDiagonal = diagonal;
+                object.matrixLower = lower;
+            }
+        }
+
+        ++GetObjectFactorCounter().solves;
+        if (refactor)
+            ++GetObjectFactorCounter().factors;
 
         // 写し取り(T-1425)と整数の解き(T-1425)
         const bool capturing = g_capture != nullptr && g_capture->wanted && !g_capture->captured && refactor;

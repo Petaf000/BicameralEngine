@@ -20,21 +20,38 @@ target_link_libraries(physics_lab PRIVATE physics_lab_core)
 # シェーダーはここで DXC にかける(shaders/ の共通部分に足さない)。出力は bin/shaders/object_direct/<入口>.cso。
 # 走らせ方: job.py run -Preset release -Exe object_direct_gpu
 set(OBJECT_DIRECT_ENTRIES FactorPass SolvePass)
+# 形の違い(T-1437): <入口>_<形>.cso。v2 = T-1425 の形(段取りを groupshared 30 KB へ・64 スレッド)
+set(OBJECT_DIRECT_VARIANTS v2 dev64 dev32 lanes64 lanes128 pack16x64 pack16x128 pack32x128 pack8x64 lanes64x128 lanes96 pack16x96)
+set(OBJECT_DIRECT_DEFINES_v2 -D THREADS=64)
+set(OBJECT_DIRECT_DEFINES_dev64 -D THREADS=64 -D SCHEDULE_IN_GROUPSHARED=0)
+set(OBJECT_DIRECT_DEFINES_dev32 -D THREADS=32 -D SCHEDULE_IN_GROUPSHARED=0)
+set(OBJECT_DIRECT_DEFINES_lanes64 -D THREADS=64 -D SCHEDULE_IN_GROUPSHARED=0 -D DIAG_LANES=1)
+set(OBJECT_DIRECT_DEFINES_lanes128 -D THREADS=128 -D SCHEDULE_IN_GROUPSHARED=0 -D DIAG_LANES=1)
+# packN x T: 1 物 N スレッド・グループ T スレッド(T / N 個の物を詰める)。対角は 1 列 6 スレッド(N ≥ 12)
+set(OBJECT_DIRECT_DEFINES_pack16x64 -D THREADS=64 -D OBJECT_LANES=16 -D SCHEDULE_IN_GROUPSHARED=0 -D DIAG_LANES=1)
+set(OBJECT_DIRECT_DEFINES_pack16x128 -D THREADS=128 -D OBJECT_LANES=16 -D SCHEDULE_IN_GROUPSHARED=0 -D DIAG_LANES=1)
+set(OBJECT_DIRECT_DEFINES_pack32x128 -D THREADS=128 -D OBJECT_LANES=32 -D SCHEDULE_IN_GROUPSHARED=0 -D DIAG_LANES=1)
+set(OBJECT_DIRECT_DEFINES_pack8x64 -D THREADS=64 -D OBJECT_LANES=8 -D SCHEDULE_IN_GROUPSHARED=0)
+set(OBJECT_DIRECT_DEFINES_lanes64x128 -D THREADS=128 -D OBJECT_LANES=64 -D SCHEDULE_IN_GROUPSHARED=0 -D DIAG_LANES=1)
+set(OBJECT_DIRECT_DEFINES_lanes96 -D THREADS=96 -D SCHEDULE_IN_GROUPSHARED=0 -D DIAG_LANES=1)
+set(OBJECT_DIRECT_DEFINES_pack16x96 -D THREADS=96 -D OBJECT_LANES=16 -D SCHEDULE_IN_GROUPSHARED=0 -D DIAG_LANES=1)
 set(OBJECT_DIRECT_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/object_direct_gpu.hlsl)
 set(OBJECT_DIRECT_OUT ${CMAKE_BINARY_DIR}/bin/shaders/object_direct)
 set(OBJECT_DIRECT_CSO "")
-foreach(entry IN LISTS OBJECT_DIRECT_ENTRIES)
-  set(cso ${OBJECT_DIRECT_OUT}/${entry}.cso)
-  add_custom_command(
-    OUTPUT ${cso}
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${OBJECT_DIRECT_OUT}
-    COMMAND ${DIRECTX_DXC_TOOL} -HV 2021 -T cs_6_6 -E ${entry} -O3 -WX -I ${PROJECT_SOURCE_DIR}/shaders
-            -I ${CMAKE_CURRENT_SOURCE_DIR} -Fo ${cso} ${OBJECT_DIRECT_SOURCE}
-    DEPENDS ${OBJECT_DIRECT_SOURCE} ${CMAKE_CURRENT_SOURCE_DIR}/object_ldlt.hlsli
-            ${PROJECT_SOURCE_DIR}/shaders/common/fixed.hlsli
-    COMMENT "object_direct_gpu: ${entry}"
-    VERBATIM)
-  list(APPEND OBJECT_DIRECT_CSO ${cso})
+foreach(variant IN LISTS OBJECT_DIRECT_VARIANTS)
+  foreach(entry IN LISTS OBJECT_DIRECT_ENTRIES)
+    set(cso ${OBJECT_DIRECT_OUT}/${entry}_${variant}.cso)
+    add_custom_command(
+      OUTPUT ${cso}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${OBJECT_DIRECT_OUT}
+      COMMAND ${DIRECTX_DXC_TOOL} -HV 2021 -T cs_6_6 -E ${entry} -O3 -WX ${OBJECT_DIRECT_DEFINES_${variant}}
+              -I ${PROJECT_SOURCE_DIR}/shaders -I ${CMAKE_CURRENT_SOURCE_DIR} -Fo ${cso} ${OBJECT_DIRECT_SOURCE}
+      DEPENDS ${OBJECT_DIRECT_SOURCE} ${CMAKE_CURRENT_SOURCE_DIR}/object_ldlt.hlsli
+              ${PROJECT_SOURCE_DIR}/shaders/common/fixed.hlsli
+      COMMENT "object_direct_gpu: ${entry}_${variant}"
+      VERBATIM)
+    list(APPEND OBJECT_DIRECT_CSO ${cso})
+  endforeach()
 endforeach()
 add_custom_target(object_direct_gpu_shaders DEPENDS ${OBJECT_DIRECT_CSO})
 

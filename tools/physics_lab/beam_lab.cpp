@@ -60,6 +60,7 @@ namespace bicameral::lab {
             bool factorOnce = true;   // 直接の解きの左辺を小刻みに 1 回だけ分解する
             bool integer = false;     // 物の連立を整数で解く(T-1425)
             ObjectOrder integerOrder = ObjectOrder::Sequential;
+            double refactorThreshold = 0;  // 左辺の変わりがこれより小さければ分解し直さない(T-1437)
         };
 
         struct Beam {
@@ -148,6 +149,7 @@ namespace bicameral::lab {
             parameters.objectFactorOnce = setup.factorOnce;
             parameters.objectIntegerSolve = setup.integer;
             parameters.objectIntegerOrder = setup.integerOrder;
+            parameters.objectRefactorThreshold = setup.refactorThreshold;
             Beam beam{.solver = AvbdSolver(MakeBeamScene(setup), parameters), .firstBlock = 2, .blocks = setup.blocks};
             AvbdSolver& solver = beam.solver;
             const double half = BEAM_LENGTH / 2;
@@ -299,6 +301,7 @@ namespace bicameral::lab {
             bool factorOnce = true;
             bool integer = false;
             ObjectOrder integerOrder = ObjectOrder::Sequential;
+            double refactorThreshold = 0;
             std::array<int, 3> iterations{5, 10, 20};  // 比べる反復の数
             double seconds = 10;
         };
@@ -306,6 +309,7 @@ namespace bicameral::lab {
         void RunSagTable(const BeamMaterial& material, Support support, const std::vector<int>& blockCounts,
                          const SolveSettings& settings) {
             for (const int blocks : blockCounts) {
+                GetObjectFactorCounter() = {};
                 std::array<SagReport, 3> reports;
                 const std::array<int, 3>& iterations = settings.iterations;
                 for (int k = 0; k < 3; ++k) {
@@ -321,7 +325,8 @@ namespace bicameral::lab {
                                          .direct = settings.direct,
                                          .factorOnce = settings.factorOnce,
                                          .integer = settings.integer,
-                                         .integerOrder = settings.integerOrder});
+                                         .integerOrder = settings.integerOrder,
+                                         .refactorThreshold = settings.refactorThreshold});
                 }
 
                 const BeamSetup reference{.material = material, .support = support, .blocks = blocks};
@@ -342,6 +347,9 @@ namespace bicameral::lab {
                     reports[2].settleTick, reports[0].stepMicroseconds, reports[1].stepMicroseconds,
                     reports[2].stepMicroseconds, reports[0].objectMicroseconds, reports[1].objectMicroseconds,
                     reports[2].objectMicroseconds);
+                if (settings.refactorThreshold > 0)
+                    Log(Channel::Physics, Level::Info, "  分解 {} 回 / 解き {} 回", GetObjectFactorCounter().factors,
+                        GetObjectFactorCounter().solves);
             }
         }
 
@@ -377,7 +385,9 @@ namespace bicameral::lab {
                                   .direct = damage.settings.direct,
                                   .factorOnce = damage.settings.factorOnce,
                                   .integer = damage.settings.integer,
-                                  .integerOrder = damage.settings.integerOrder});
+                                  .integerOrder = damage.settings.integerOrder,
+                                  .refactorThreshold = damage.settings.refactorThreshold});
+            GetObjectFactorCounter() = {};
             const int center = beam.interfaceJoints[BLOCKS / 2 - 1];
             const double sectionModulus = std::pow(BEAM_SIDE, 3) / 6;
             const double strength = CenterMoment(BLOCKS) / (sectionModulus * damage.startRatio);
@@ -450,6 +460,9 @@ namespace bicameral::lab {
             Log(Channel::Physics, Level::Info, "  形(つなぎ目の点の垂れ mm・左端 → 右端)健全: {}", healthyShape);
             Log(Channel::Physics, Level::Info, "  形 1 % を超えた時: {}", visibleShape);
             Log(Channel::Physics, Level::Info, "  形 切れる直前: {}", lastShape);
+            if (damage.settings.refactorThreshold > 0)
+                Log(Channel::Physics, Level::Info, "  分解 {} 回 / 解き {} 回", GetObjectFactorCounter().factors,
+                    GetObjectFactorCounter().solves);
         }
 
         // 1 つの場面の垂れを 0.1 s ごとに出す(調べる用)
@@ -521,7 +534,8 @@ namespace bicameral::lab {
             else if (name == "--int-levels") {
                 settings.integer = true;
                 settings.integerOrder = ObjectOrder::Levels;
-            }
+            } else if (name == "--refactor-threshold" && hasValue)
+                settings.refactorThreshold = std::stod(arguments[++i]);
             else if (name == "--soft-fraction" && hasValue)
                 settings.softFraction = std::stod(arguments[++i]);
             else if (name == "--trace" && i + 4 < arguments.size()) {
