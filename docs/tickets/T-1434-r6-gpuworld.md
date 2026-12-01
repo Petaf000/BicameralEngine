@@ -25,6 +25,8 @@
   保存点・戻す・写しの早送りは断る(ログ + nullptr)。表の差し替えは物質の一覧が同じ表だけ。
 - 2026-12-01(wt6): gpu_world(debug・HW RTX 3070 Ti・--no-gbv)OK: 64 刻み・2 回で要約と見る体積が同じ(最後のハッシュ e1b51368411e1ff2)。
   実行 229 s のほぼ全部が Work Graph の作成(世界 1 つ目 約 210 s。2 つ目はドライバのキャッシュで数秒)。GpuLabBox::Create に PipelineCache を渡す口は無い(R-12 で)。
+- 2026-12-01(wt6): main(R-2 入り 9386a68c)へ rebase。gpu_lab_box(--no-gbv)OK = RecordTick の組み替えで結果は同じ。ctest gpu_world(GBV あり)も Passed だが 856 s
+  (TIMEOUT 900 の際)→ 登録に --no-gbv を付けた(重い組と同じ扱い)。
 
 ## 口に足りないもの(R-2 のマージ後に司令塔が合わせる。world.h には足していない)
 1. **見る物質の選び方**: 見る体積に量を書く物質 3 つを口から選ぶ欄が無い(仮の世界は表の見出しから自分で選ぶ)。今は `GpuWorldOptions::viewSpecies`。

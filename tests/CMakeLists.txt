@@ -792,7 +792,8 @@ set_tests_properties(gpu_lab_box gpu_lab_box_warp PROPERTIES TIMEOUT 900)  # 並
 # HW だけ(D-709: HW と WARP は別の機械。WARP は煙の試験だけに減らす = design-rehome §3.1)
 bicameral_add_gpu_test(gpu_world_test)
 target_link_libraries(gpu_world_test PRIVATE bicameral_sim bicameral_test_reaction_table)
-bicameral_add_gpu_test_case(gpu_world gpu_world_test gpu --queue compute)
+# GBV を切る(debug で GBV ありは 856 s = TIMEOUT の際。ほとんどが Work Graph の作成。debug layer と FX_ASSERT は残る)
+bicameral_add_gpu_test_case(gpu_world gpu_world_test gpu --queue compute --no-gbv)
 set_tests_properties(gpu_world PROPERTIES TIMEOUT 900)  # debug のパイプラインの作成に数分
 
 bicameral_add_gpu_test(gpu_gas_test)  # 気体の流れの GPU と CPU の毎刻みのビット一致・G1・G2 の合格の条件(T-0185)
