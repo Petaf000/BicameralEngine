@@ -359,6 +359,10 @@ target_precompile_headers(face_opening_test PRIVATE ${PROJECT_SOURCE_DIR}/engine
 target_link_libraries(face_opening_test PRIVATE bicameral_test_reaction_table bicameral_sim bicameral_core)
 add_test(NAME face_opening COMMAND face_opening_test)
 set_tests_properties(face_opening PROPERTIES TIMEOUT 900)
+add_executable(wide_water_boundary_test wide_water_boundary_test.cpp)  # 輪の境目の測り場(広い水の試作 W-1。T-1398。--full で基準の表)
+target_precompile_headers(wide_water_boundary_test PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/pch.h)
+target_link_libraries(wide_water_boundary_test PRIVATE bicameral_test_reaction_table bicameral_sim bicameral_core)
+add_test(NAME wide_water_boundary COMMAND wide_water_boundary_test)
 add_executable(face_open_gas_test face_open_gas_test.cpp)  # 気体が面の開き具合の欄を読む(陽解法・陰の圧力・溝に沿って煙と熱。T-0976)
 target_precompile_headers(face_open_gas_test PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/pch.h)  # probe_gas.h が D3D12 の型を使う
 target_link_libraries(face_open_gas_test PRIVATE bicameral_test_reaction_table bicameral_sim bicameral_core)
