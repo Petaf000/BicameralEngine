@@ -25,7 +25,7 @@
   止まっていたら起動だけを頼む。heartbeat はジョブの最中は更新されない(runner/running とログの時刻で見る)。
 - 作業ツリーを足す: `job.py git worktree add .worktrees/wtN -b <branch> main` → `.bicameral-runner/start-runner.cmd` を wt4 から写す → ユーザーに起動を頼む。最初のビルドは vcpkg で 30 分ほど。
 - **GPU の順番待ち**(D-460): scripts/jobs/test.ps1・run.ps1 は GPU を使う仕事を全部のランナーで 1 本ずつにする(名前付きミューテックス)。
-  ビルドと CPU だけのテストは並走のまま。1 本が長い(release の GPU 40 本で約 1 時間)と全員が待つので、GPU の大きい組は分けて投げ、上限は短めに。
+  CPU だけのテストは並走のまま。**ビルド(build の configure + ビルド)と tidy は全部のランナーで同時に 2 本まで**(scripts/jobs/_buildlock.ps1・値は `$BuildSlots` の 1 か所。T-1376。待つ時は log に「[build] ビルドの順番待ち」。待ちはランナーの上限に数えない)。1 本が長い(release の GPU 40 本で約 1 時間)と全員が待つので、GPU の大きい組は分けて投げ、上限は短めに。
   `raw` は待たないので GPU を使う確かめは run か test で。
 - GBV(GPU-based validation)は **debug のビルドだけ**に付く(BICAMERAL_GPU_VALIDATION。release には付かない)。`--no-gbv` は **GPU の試験の実行ファイル(gpu_*_test。tests/gpu_test_options.h)の引数**で、bicameral(エンジン本体)には無い(bicameral は物理を入れると自分で GBV を切る。T-0098)。debug で多重解像度・溢れの HW を `run -Exe gpu_multires_test -- ... --no-gbv` のように流す時は付ける(付けないと極端に遅く、止まったように見える。T-0384)。ctest の重い組(gpu_multires_wide_*・gpu_probe_sim など)は登録で付けてある(T-0384 は前の巡目の 85 分の止まり)。
 - 待ち時間の目安(2026-10-12 その 3): 1 本の GPU の試験に、ほかの作業ツリーの組の後ろで 8〜21 分待った。GPU の組は 4〜8 本ずつに分けて積む。
