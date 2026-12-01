@@ -1,0 +1,83 @@
+// probe_world.h — 仮の世界(ProbeSim・64³)を世界の口 sim::World の裏に入れる包み(R-1・T-1405・ADR-0547。design-rehome §3)。
+//
+// 中身は変えない: 包みは ProbeSim を呼ぶだけで、口の型と仮の世界の型を写し替える(下の自由関数。GPU なしで試せる)。
+// 窓の試験(window_*)のハッシュ列が変わらないことで、frame_loop を口へ組み替えた所(R-2〜R-5)を確かめる。
+// 仮の世界を退かせる時(R-13b・D-513)に、この包みごと消す。
+// 口に載らない仮の世界だけの道具(覗き窓〔D-724 で止める〕・面に沿っての印〔R-5 で見る体積へ〕・トレース・物理の突き合わせ・
+// 伝導のグラフのカウンタ)は、移る間だけ Probe() と LastProbeReadback() と SetProbeExtractHook() から使う。
+// 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <span>
+#include <utility>
+#include <vector>
+
+#include "sim/probe_sim.h"
+#include "sim/world.h"
+
+namespace bicameral::sim {
+
+    // 仮の世界のセル 1 辺(0.5 m。物理の格子 = 物理の座標 / 0.5 m・原点は同じ。probe_sim.hlsli の PROBE_PHYSICS_CELL_SHIFT)
+    inline constexpr uint32_t PROBE_CELL_SIZE_MM = 500;
+
+    // --- 型の写し替え(GPU なしで試せる。tests/world_port_test)---
+    [[nodiscard]] WorldTickSummary ToWorldSummary(const ProbeTickHash& hash);
+    [[nodiscard]] WorldEvent ToWorldEvent(const ProbeEvent& event);
+    [[nodiscard]] WorldFrameReadback ToWorldReadback(const ProbeFrameReadback& readback);
+    [[nodiscard]] WorldViewVolume ProbeViewVolume();
+    // 表の差し替えの写し替え(storage に並べて、その span を返す)
+    [[nodiscard]] std::span<const ProbeTableSwap> ToProbeTableSwaps(std::span<const WorldTableSwap> swaps,
+                                                                    std::vector<ProbeTableSwap>& storage);
+
+    class ProbeWorld final : public World {
+    public:
+        explicit ProbeWorld(ProbeSim&& sim) : m_sim(std::move(sim)) {}
+
+        // --- 移る間だけ(口に載らない仮の世界の道具)---
+        [[nodiscard]] ProbeSim& Probe() { return m_sim; }
+        [[nodiscard]] const ProbeSim& Probe() const { return m_sim; }
+        // 最後に読んだフレームの仮の世界の読み戻しの全部(伝導のグラフのカウンタ・トレース・放射の置き場)
+        [[nodiscard]] const ProbeFrameReadback& LastProbeReadback() const { return m_lastReadback; }
+        // 抽出の後に、口のフックより前に呼ぶ仮の世界のフック(世界のセルを読むもの: 覗き窓・面に沿っての印)。次の記録から効く
+        void SetProbeExtractHook(
+            std::function<void(ID3D12GraphicsCommandList10* list, const ProbeExtractContext& context)> hook) {
+            m_probeExtractHook = std::move(hook);
+        }
+
+        // --- World ---
+        [[nodiscard]] uint32_t FrameSlotCount() const override { return ProbeSim::FRAME_SLOT_COUNT; }
+        [[nodiscard]] uint32_t MaxUnitsPerFrame() const override { return ProbeSim::MAX_UNITS_PER_FRAME; }
+        [[nodiscard]] uint32_t UnitsPerTick() const override { return m_sim.UnitsPerTick(); }
+        [[nodiscard]] uint64_t NextApplyTick(uint64_t tick, uint32_t unit) const override {
+            return ProbeSim::NextApplyTick(tick, unit);
+        }
+        [[nodiscard]] uint32_t FreeCommandSlots() const override { return m_sim.FreeCommandSlots(); }
+
+        [[nodiscard]] ID3D12CommandList* RecordFrame(uint32_t slot, const WorldFrameInput& input) override;
+        [[nodiscard]] WorldFrameReadback ReadFrame(uint32_t slot) override;
+
+        [[nodiscard]] bool CreateSavePoints(ID3D12Device5* device, uint32_t count) override {
+            return m_sim.CreateSavePoints(device, count);
+        }
+        [[nodiscard]] uint32_t SavePointCount() const override { return m_sim.SavePointCount(); }
+        [[nodiscard]] uint64_t SavePointTick(uint32_t index) const override { return m_sim.SavePointTick(index); }
+        void DiscardSavePointsAfter(uint64_t tick) override { m_sim.DiscardSavePointsAfter(tick); }
+
+        [[nodiscard]] const BakedReactionTable& Table() const override { return m_sim.Table(); }
+        [[nodiscard]] std::expected<void, std::string> CheckTableSwap(const BakedReactionTable& table) const override {
+            return m_sim.CheckRegionTableSwap(table);
+        }
+
+        [[nodiscard]] WorldViewVolume ViewVolume() const override { return ProbeViewVolume(); }
+        [[nodiscard]] ID3D12Resource* ViewTarget(uint32_t target) const override { return m_sim.Extraction(target); }
+
+    private:
+        ProbeSim m_sim;
+        ProbeFrameReadback m_lastReadback;
+        std::function<void(ID3D12GraphicsCommandList10*, const ProbeExtractContext&)> m_probeExtractHook;
+        std::vector<ProbeTableSwap> m_swapStorage;  // RecordFrame の中だけ使う(割り当てを使い回す)
+    };
+
+}  // namespace bicameral::sim

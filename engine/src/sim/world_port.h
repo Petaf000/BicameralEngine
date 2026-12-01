@@ -1,0 +1,128 @@
+// world_port.h — 世界の口(sim::World)が受け渡す値の型(R-1・T-1405・ADR-0547。設計 docs/design/25-reset/design-rehome.md §2)。
+//
+// 窓・エディタ・再生・写し・指標は、世界の作り(仮の世界 64³ / 新しい世界)を知らずにこの型だけを見る。
+//   - 書く = コマンドの列(sim::Command。CPU は世界のバッファへ書く手段を持たない。D-107)
+//   - 読む = 刻みの要約・出来事・見る体積・問い合わせ
+//   - 場所は世界の座標の整数(mm・y が上。D-518)。セルの番号は口の外へ出さない(輪でセルの大きさが変わるため。D-706・D-721)
+// ここは GPU を知らない(save・editor・試験からも使う)。GPU を使う口そのものは sim/world.h。
+// 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+namespace bicameral::sim {
+
+    struct BakedReactionTable;
+
+    // 世界の座標の点(mm。y が上)
+    struct WorldPointMm {
+        int64_t x = 0;
+        int64_t y = 0;
+        int64_t z = 0;
+
+        friend bool operator==(const WorldPointMm&, const WorldPointMm&) = default;
+    };
+
+    // --- 刻みの要約(刻みごと。今の ProbeTickHash の一般の形)---
+
+    // 刻み tick の始めの状態 S(tick) の要約。「S(tick) を作った刻み」= tick − 1
+    struct WorldTickSummary {
+        uint64_t tick = 0;
+        uint64_t cellHash = 0;  // セルの状態のハッシュ
+        uint64_t bodyHash = 0;  // 物の状態のハッシュ(物が無ければ 0)
+
+        // --- 帳簿(D-709 で守る量。世界が持たない量は 0)---
+        uint64_t energy = 0;         // エネルギーの合計(mJ の和の mod 2^64)
+        uint64_t sourceEnergy = 0;   // S(tick) を作った刻みに、つつきが足したエネルギー(mJ)
+        int64_t bodyHeatEnergy = 0;  // S(tick) を作った刻みに、物の熱としてセルへ足したエネルギー(mJ)
+
+        // --- 費用と上限(S(tick) を作った刻み)---
+        uint32_t scheduledBlocks = 0;    // 計算したブロックの数
+        uint32_t productsHeld = 0;       // 9 種目の生成物を作る規則を待たせたセルの数
+        uint32_t candidatesLimited = 0;  // 進む規則が多すぎて選んだセルの数
+
+        // 世界全体の要約(セル + 物。再生ファイルに入れて突き合わせる値)
+        [[nodiscard]] uint64_t WorldHash() const { return cellHash ^ bodyHash; }
+
+        friend bool operator==(const WorldTickSummary&, const WorldTickSummary&) = default;
+    };
+
+    // --- 出来事(刻みの最後に GPU が並べる。分け方に依存しない)---
+
+    enum class WorldEventType : uint32_t {
+        Unknown = 0,
+        PokeApplied,   // つつきを当てた(place = 当てたセルの中心)
+        CommandLate,   // 刻みを過ぎて届いたコマンドを捨てた(CPU の約束違反。detail = コマンドの種類)
+        BodyPushed,    // 押すコマンドを当てた(detail = 押した物の番号。何も押さなかった = UINT32_MAX)
+        PlaceApplied,  // 置くコマンドを当てた(place = 形の中心のセルの中心)
+    };
+
+    struct WorldEvent {
+        uint64_t tick = 0;
+        WorldEventType type = WorldEventType::Unknown;
+        uint32_t rawType = 0;               // 世界の作りの中の種類の番号(ログと移る間の突き合わせ用)
+        uint32_t detail = 0;                // 種類ごと(上の enum)。場所の種類は世界の作りの中の場所の語(移る間のログ用)
+        std::optional<WorldPointMm> place;  // 場所のある出来事だけ
+
+        friend bool operator==(const WorldEvent&, const WorldEvent&) = default;
+    };
+
+    // --- 1 フレームの読み戻し ---
+
+    struct WorldFrameReadback {
+        // --- 世界の結果 ---
+        std::vector<WorldEvent> events;           // (刻み, 種類, 場所) の順
+        uint32_t droppedEventCount = 0;           // 容量を超えて書けなかった数
+        std::vector<WorldTickSummary> summaries;  // このフレームで終えた刻みの要約(刻みの順)
+
+        // --- GPU の時間 ---
+        std::vector<uint64_t> unitGpuTicks;  // 投げた i 番目の単位の GPU 時間(タイムスタンプの刻み)
+        uint32_t firstUnit = 0;              // unitGpuTicks[0] の単位の、刻みの中の番号
+        uint64_t gpuBeginTimestamp = 0;      // リスト全体の始めと終わり
+        uint64_t gpuEndTimestamp = 0;
+
+        // --- デバッグ ---
+        uint32_t debugAssertCount = 0;  // シェーダーの assert の数(中身はログに出る)
+    };
+
+    // --- 反応表の差し替え(刻み tick の適用の単位の前。今の ProbeTableSwap と同じ約束)---
+    struct WorldTableSwap {
+        uint64_t tick = 0;
+        const BakedReactionTable* table = nullptr;  // nullptr なら差し替えない
+    };
+
+    // --- 見る体積(描画が読む N³ の密なセル)---
+    // 最初は 1 つ(一様なレベル)。輪ごとの入れ子は R-11。中身の並びは世界の作りの抽出の並び(今は probe_sim.hlsli)
+    struct WorldViewVolume {
+        WorldPointMm originMm;      // セル (0, 0, 0) の最小の角
+        uint32_t cellSizeMm = 0;    // セル 1 辺(mm)
+        uint32_t cellsPerSide = 0;  // N(N³ のセル)
+        uint32_t targetCount = 0;   // 書き先の数(描画と書く側が別の書き先を使う)
+
+        // 世界の点が入るセル(体積の外なら無し)
+        [[nodiscard]] std::optional<std::array<uint32_t, 3>> CellOf(const WorldPointMm& point) const;
+        // セルの中心(mm)
+        [[nodiscard]] WorldPointMm CellCenter(uint32_t x, uint32_t y, uint32_t z) const;
+
+        friend bool operator==(const WorldViewVolume&, const WorldViewVolume&) = default;
+    };
+
+    // --- 問い合わせ(エディタ・計器・指標用。頼んだ時だけ。答えは整数の帳簿の量。R-8b・R-9 で中身を作る)---
+    // 箱の中の量は、セルの大きさが違っても体積で重みを付けた和(輪の中でも意味が変わらない)
+    struct WorldBoxQuery {
+        WorldPointMm minMm;            // 含む
+        WorldPointMm maxMm;            // 含まない
+        uint32_t species = 0;          // 量を足す物質(表の ID)
+        uint64_t thresholdAmount = 0;  // この量以上のセルを数える(0 なら数えない)
+    };
+
+    struct WorldBoxAnswer {
+        uint64_t amount = 0;            // 物質の量の和(体積の重み付き)
+        uint64_t maxTemperatureMk = 0;  // 最高温度(mK)
+        uint64_t cellsOverThreshold = 0;
+    };
+
+}  // namespace bicameral::sim

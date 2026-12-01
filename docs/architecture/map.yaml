@@ -156,6 +156,10 @@ views:
       - { id: probesim, group: simlib, label: "ProbeSim<br/>1 刻み = 単位の列。フレームの枠ごとのリストに毎フレーム記録",
           code: "engine/src/sim/probe_sim.cpp::ProbeSim::RecordFrame", ticket: T-0012,
           note: "適用 → 伝導と反応(Work Graph。T-0005・T-0089)→ 重さ × k → 検査と出力。コマンドは GPU のキューで自分の刻みまで待つ(T-0086)。単位ごとのタイムスタンプ・刻みごとのハッシュ・エネルギーの合計とつつきの分・計算したブロックの数・イベントを読み戻す。初めの世界(空気の中の木箱)と反応の表は最初のフレームで写す" }
+      - { id: worldport, group: simlib, label: "sim::World(仮の名前)<br/>世界の口: 書く = コマンドの列・読む = 刻みの要約・出来事・見る体積",
+          code: "engine/src/sim/probe_world.cpp::ProbeWorld::RecordFrame", ticket: T-1405,
+          doc: docs/design/25-reset/design-rehome.md,
+          note: "窓・写し・指標・重さの見張りが世界の作りを知らずに使う口(R-1)。今は仮の世界の包み ProbeWorld だけ(中身は変えない)。frame_loop を口へ組み替えるのは R-2〜R-5(窓の試験のハッシュ不変で確かめる)。場所は世界の mm。world_port" }
       - { id: probetick, group: simlib, label: "probe_tick.hlsl<br/>EnqueueCommands / ApplyCommands / Busy / HashCells / FlushEvents / Extract",
           code: "shaders/sim/probe_tick.hlsl::BeginTick", ticket: T-0012 }
       - { id: probeconduct, group: simlib, label: "probe_conduct.hlsl(Work Graph)<br/>WakeBlocks → ConductBlock。熱が広がる所・反応が進む所だけ",
@@ -757,6 +761,7 @@ views:
       - [gpuphysicstest, gpuphysics]
       - [gpuphysicstest, physicsworld, "ビット一致"]
       - [probesim, probephysics, "単位"]
+      - [worldport, probesim, "包む(R-1。中身は変えない)"]
       - [probephysics, gpuphysics, "RecordStep"]
       - [probetick, physicspush, "押すコマンド"]
       - [physicsworld, physicspush, "Push"]
