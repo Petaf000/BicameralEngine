@@ -868,6 +868,10 @@ bicameral_add_gpu_test(gpu_liquid_pressure_bench)
 # 走らせ方: job.py run -Preset release -Exe gpu_liquid_levels_bench
 bicameral_add_gpu_test(gpu_liquid_levels_bench)
 
+# セルのページのスリープ(静か・預かり・ウェイク・日の熱・コスト。T-1470 = C-5。捨てる試作)。確かめを含む計測なので ctest には登録しない。
+# 走らせ方: job.py run -Preset release -Exe gpu_cell_sleep_bench [-- --only rooms,wind,sun,blast,cost] [--pages 32 8 32]
+bicameral_add_gpu_test(gpu_cell_sleep_bench)
+
 bicameral_add_gpu_test(gpu_work_graph_test)
 bicameral_add_gpu_test_case(gpu_work_graph_direct gpu_work_graph_test gpu --queue direct)
 bicameral_add_gpu_test_case(gpu_work_graph_compute gpu_work_graph_test gpu --queue compute)
