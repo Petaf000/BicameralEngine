@@ -43,6 +43,7 @@
 #include "gpu/queue.h"
 #include "gpu/resources.h"
 #include "gpu/swap_chain.h"
+#include "gpu/video_memory.h"
 #include "platform/window.h"
 #include "render/debug_view_controller.h"
 #include "render/probe_view.h"
@@ -134,6 +135,30 @@ namespace bicameral::frame {
 
         // 押す力積(T-0098): 5000 N·s(積み木の 500 kg の箱に 10 m/s)。押された箱はその上の段の摩擦に抗って抜ける
         constexpr uint32_t PUSH_IMPULSE_MILLINEWTON_SECONDS = 5'000'000;
+
+        // エディタのツールが別の世界(スナップショットの早送り・遊びの指標)を作る時に、VRAM の budget のこの割合を空けたままにする(T-1479)。
+        // VRAM が足りなくなると本物の世界のティックが桁で遅くなる(D-468)。budget の手前でも起きる: RTX 3070 Ti(8 GB)で使用 5951 MiB /
+        // budget 6745 MiB(88 %)でティックが 63 ms → 0.9 s になり、3950 MiB では起きなかった(2026-12-02)ので 20 % 空ける
+        constexpr uint32_t VRAM_HEADROOM_PERCENT = 20;
+        constexpr uint64_t MIB = 1024 * 1024;
+
+        // 作った後の確かめ(T-1479): このプロセスの VRAM の使用量が budget の (100 − VRAM_HEADROOM_PERCENT)% を超えていたら理由。
+        // 前もっての見積もり(FrameLoop::VramShortage)は本物の世界から測った量なので、作った物の実際の量はこちらでも見る
+        std::optional<std::string> VramOverBudget(ID3D12Device* device, std::string_view what) {
+            const std::optional<gpu::VideoMemoryInfo> memory = gpu::QueryLocalVideoMemory(device);
+            if (!memory)
+                return std::nullopt;
+
+            Log(Channel::Gpu, Level::Info, "VRAM: 使用 {} MiB / budget {} MiB({}を作った後)", memory->usageBytes / MIB,
+                memory->budgetBytes / MIB, what);
+            if (memory->AvailableBytes(VRAM_HEADROOM_PERCENT) > 0)
+                return std::nullopt;
+
+            return std::format(
+                "VRAM が budget を超えるので{}を捨てた(作った後の使用 {} MiB / budget {} MiB。"
+                "セーブポイントを減らすか、ほかのアプリを閉じる)",
+                what, memory->usageBytes / MIB, memory->budgetBytes / MIB);
+        }
 
         // 見る体積のセルの座標 cells(1 軸)→ 物理の座標(2^-20 m)。世界の mm = 原点 + cells × セルの大きさ に 2^20 / 1000 を掛けて
         // 近い整数へ(セル 0.5 m・原点 0 なら cells × 2^19 で、前の固定の式〔PROBE_PHYSICS_CELL_SHIFT〕と同じ値)
@@ -432,6 +457,8 @@ namespace bicameral::frame {
             [[nodiscard]] WorldCopyRunner::CreateCopy WorldCopyFactory() const;
             void UpdatePlayMetrics();
             [[nodiscard]] PlayMetricRunner::CreateMeasurer PlayMetricFactory() const;
+            // 本物の世界 worldCount 個ぶんの VRAM を足すと budget を超えるなら理由(T-1479)
+            [[nodiscard]] std::optional<std::string> VramShortage(uint32_t worldCount, std::string_view what) const;
             [[nodiscard]] bool SubmitEditor();
             void ApplyTimeRequest(const editor::TimeRequest& request);
             void CheckAutoTime();
@@ -576,6 +603,8 @@ namespace bicameral::frame {
             uint32_t m_playStartSequence = 0;  // プレイを押した時のコマンドの番号(これ以降はプレイ中に作ったもの)
             // プレイを始めた刻みの保存点の番号(--editor の生の起動だけ)
             uint32_t m_playStartSlot = sim::WORLD_NO_SAVE_POINT;
+            // 本物の世界 1 つが実際に使う VRAM(セーブポイントを作った後の使用量 − セーブポイントの合計。描画なども含む見積もり。T-1479)
+            uint64_t m_worldVramBytes = 0;
             bool m_editApplyWarned = false;         // 編集の状態で当て直せない(保存点なし)と知らせた(T-0509)
             AutoPlay m_autoPlay;                    // --auto-play
             editor::TimeRequest m_autoPlayRequest;  // --auto-play のプレイ・やめる(BuildEditor でボタンと同じ道へ)
@@ -1966,8 +1995,16 @@ namespace bicameral::frame {
         // 指標を測る物を作る関数(別のスレッドで呼ぶので、今の表はここで写して持つ)。場面は今の表の世界の組み立て
         // (元の世界と写しは同じ表から作るので、物の数は本物と違ってもよい)
         PlayMetricRunner::CreateMeasurer FrameLoop::PlayMetricFactory() const {
+            // 測る物は元の世界とスナップショットの 2 つの世界(sim::PlayMetricMeasurer::VramBytes)
+            if (auto shortage = VramShortage(2, "遊びの指標の世界")) {
+                return [message = std::move(*shortage)]() -> std::expected<sim::PlayMetricMeasurer, std::string> {
+                    return std::unexpected(message);
+                };
+            }
+
             return [device = m_device.Get(), table = m_world->Table(), physics = m_options.physics,
-                    broadphaseGraph = !m_options.physicsComputeBroadphase]() {
+                    broadphaseGraph = !m_options.physicsComputeBroadphase]()
+                       -> std::expected<sim::PlayMetricMeasurer, std::string> {
                 const sim::PhysicsScene scene = sim::MakeLayoutPhysicsScene(table.worldLayout);
                 const bool stack = physics && !table.worldLayout.bodies.empty();
                 sim::ProbeSimOptions simOptions{.physicsScene = stack ? &scene : nullptr,
@@ -1975,26 +2012,67 @@ namespace bicameral::frame {
                                                 .physicsParameters = sim::PhysicsParametersFor(table.environment)};
                 sim::SetLayoutRegions(table.worldLayout, simOptions);  // 流れる区画(T-0671)
 
-                return sim::PlayMetricMeasurer::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, table, simOptions);
+                auto created = sim::PlayMetricMeasurer::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, table,
+                                                               simOptions);
+                if (created) {
+                    if (auto over = VramOverBudget(device, "遊びの指標の世界"))
+                        return std::unexpected(std::move(*over));  // 作った物はここで捨てる(VRAM を返す)
+                }
+
+                return created;
             };
+        }
+
+        // VRAM の budget の確かめ(T-1479): 本物の世界 1 つの VRAM(セーブポイントを作った時に測った量。無ければ既定のヒープ)× worldCount を足して、budget の VRAM_HEADROOM_PERCENT % を
+        // 空けたままでいられるか。超えるなら作らない(作ると OS が追い出して本物のティックが桁で遅くなる = D-468)。測れない GPU では確かめない
+        std::optional<std::string> FrameLoop::VramShortage(uint32_t worldCount, std::string_view what) const {
+            const std::optional<gpu::VideoMemoryInfo> memory = gpu::QueryLocalVideoMemory(m_device.Get());
+            if (!memory)
+                return std::nullopt;
+
+            const uint64_t worldBytes = std::max(m_probe->Probe().DefaultHeapBytes(), m_worldVramBytes);
+            const uint64_t needed = worldBytes * worldCount;
+            const uint64_t available = memory->AvailableBytes(VRAM_HEADROOM_PERCENT);
+            if (needed <= available)
+                return std::nullopt;
+
+            std::string message = std::format(
+                "VRAM が足りないので{}を作らない(要 {} MiB・空き {} MiB = budget {} MiB の {}% を残して・使用 {} MiB。"
+                "セーブポイントを減らすか、ほかのアプリを閉じる)",
+                what, needed / MIB, available / MIB, memory->budgetBytes / MIB, VRAM_HEADROOM_PERCENT,
+                memory->usageBytes / MIB);
+            Log(Channel::Sim, Level::Warning, "{}", message);
+            return message;
         }
 
         // 写しの世界を作る関数(別のスレッドで呼ぶので、今の表と場面はここで写して持つ): GPU が今使っている表と、
         // 世界を作った時と同じ物理の場面(物の数が同じでないと写せない)
         WorldCopyRunner::CreateCopy FrameLoop::WorldCopyFactory() const {
+            if (auto shortage = VramShortage(1, "スナップショットの世界")) {
+                return [message = std::move(*shortage)]() -> std::expected<sim::WorldCopy, std::string> {
+                    return std::unexpected(message);
+                };
+            }
+
             const sim::BakedReactionTable& initial = m_tableReload.Find(m_tableReload.InitialVersion())->table;
 
-            return
-                [device = m_device.Get(), table = m_world->Table(), layout = initial.worldLayout,
-                 stack = HasStackScene(m_options, initial), broadphaseGraph = !m_options.physicsComputeBroadphase]() {
-                    const sim::PhysicsScene scene = sim::MakeLayoutPhysicsScene(layout);
-                    sim::ProbeSimOptions simOptions{.physicsScene = stack ? &scene : nullptr,
-                                                    .physicsOptions = {.broadphaseGraph = broadphaseGraph},
-                                                    .physicsParameters = sim::PhysicsParametersFor(table.environment)};
-                    sim::SetLayoutRegions(layout, simOptions);  // 世界を作った時と同じ区画(T-0671)
+            return [device = m_device.Get(), table = m_world->Table(), layout = initial.worldLayout,
+                    stack = HasStackScene(m_options, initial), broadphaseGraph = !m_options.physicsComputeBroadphase]()
+                       -> std::expected<sim::WorldCopy, std::string> {
+                const sim::PhysicsScene scene = sim::MakeLayoutPhysicsScene(layout);
+                sim::ProbeSimOptions simOptions{.physicsScene = stack ? &scene : nullptr,
+                                                .physicsOptions = {.broadphaseGraph = broadphaseGraph},
+                                                .physicsParameters = sim::PhysicsParametersFor(table.environment)};
+                sim::SetLayoutRegions(layout, simOptions);  // 世界を作った時と同じ区画(T-0671)
 
-                    return sim::WorldCopy::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, table, simOptions);
-                };
+                auto created = sim::WorldCopy::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, table, simOptions);
+                if (created) {
+                    if (auto over = VramOverBudget(device, "スナップショットの世界"))
+                        return std::unexpected(std::move(*over));  // 作った物はここで捨てる(VRAM を返す)
+                }
+
+                return created;
+            };
         }
 
         // --auto-time: 止めている間は刻みが進まず、1 刻みを 3 回押したらちょうど 3 刻み進んだか
@@ -2180,6 +2258,13 @@ namespace bicameral::frame {
                 "MiB",
                 total, playSlot ? 1 : 0, m_options.saveIntervalTicks, requested,
                 static_cast<double>(m_world->SavePointBytes()) / (1024.0 * 1024.0));
+            if (const auto memory = gpu::QueryLocalVideoMemory(m_device.Get())) {
+                const uint64_t savePoints = m_world->SavePointBytes() * total;
+                m_worldVramBytes = memory->usageBytes > savePoints ? memory->usageBytes - savePoints : 0;
+                Log(Channel::Gpu, Level::Info,
+                    "VRAM: 使用 {} MiB / budget {} MiB(セーブポイントを作った後。本物の世界とその他 約 {} MiB)",
+                    memory->usageBytes / MIB, memory->budgetBytes / MIB, m_worldVramBytes / MIB);
+            }
 
             return true;
         }
