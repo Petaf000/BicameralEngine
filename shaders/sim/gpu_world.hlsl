@@ -375,6 +375,7 @@ groupshared uint32_t gs_gwTouched[2];  // グループで当てた根の印(下�
 
         if (order == 0) {
             LabCommand command;
+            FX_UNROLL
             for (uint32_t word = 0; word < LAB_COMMAND_WORDS; ++word)
                 command.words[word] = g_worldOut[base + word];
 

@@ -267,20 +267,25 @@ FX_FN bool LabContentsValid(LabCommand command, uint32_t speciesCount) {
     if (count > LAB_MAX_FILL_SPECIES)
         return false;
 
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t species = LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i));
-        const uint64_t amount = FX_U64(LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i) + 2),
-                                       LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i) + 1));
-        if (species == 0 || species >= speciesCount || amount == 0)
-            return false;
+    // コマンドの語は決まった数だけ回して読む(動的な添字で読むと GPU でローカルの配列 = alloca になる。CLAUDE.md §4・T-1482)
+    bool valid = true;
+    FX_UNROLL
+    for (uint32_t i = 0; i < LAB_MAX_FILL_SPECIES; ++i) {
+        if (i < count) {
+            const uint32_t species = LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i));
+            const uint64_t amount = FX_U64(LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i) + 2),
+                                           LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i) + 1));
+            valid = valid && species != 0 && species < speciesCount && amount != 0;
 
-        for (uint32_t j = 0; j < i; ++j) {
-            if (LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * j)) == species)
-                return false;
+            FX_UNROLL
+            for (uint32_t j = 0; j < LAB_MAX_FILL_SPECIES; ++j) {
+                if (j < i)
+                    valid = valid && LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * j)) != species;
+            }
         }
     }
 
-    return true;
+    return valid;
 }
 
 // コマンドが当たるセルの語(LabFineCellWord。レベル 0 なら LabCellIndex)。当てられないコマンド(1 セルの種類でない・箱の外・温度が範囲外・物質の誤り)なら LAB_NO_CELL
@@ -424,14 +429,15 @@ FX_FN uint32_t LabSubtreeSlot(Blocks blocks, uint32_t root, uint32_t ordinal) {
     if (ordinal == 0)
         return root;
 
+    // 子は 8 つから選ぶ(動的な添字で読むと GPU でローカルの配列 = alloca になる。MR_CHILD_OF・T-1266・T-1482)
     if (ordinal <= 8)
-        return blocks.Block(root).children[ordinal - 1];
+        return MR_CHILD_OF(blocks.Block(root), ordinal - 1);
 
-    const uint32_t child = blocks.Block(root).children[(ordinal - 9) / 8];
+    const uint32_t child = MR_CHILD_OF(blocks.Block(root), (ordinal - 9) / 8);
     if (child == MR_NO_BLOCK)
         return MR_NO_BLOCK;
 
-    return blocks.Block(child).children[(ordinal - 9) % 8];
+    return MR_CHILD_OF(blocks.Block(child), (ordinal - 9) % 8);
 }
 
 // 当てる空間の葉のセル全部にコマンドを当てる(根の枠の順 → 根の木の中の順 → セルの番号の順)。覆われたセルには書かない。
@@ -496,14 +502,38 @@ FX_FN RxCell LabApplyCommand(Table table, RxCell cell, LabCommand command) {
     if (LabSetsTemperatureOnly(command))
         return LabSetTemperature(table, cell, temperature);
 
-    RxCell filled = RxMakeEmptyCell(0);
+    // 中身の物質(LAB_MAX_FILL_SPECIES まで・重ならない = LabContentsValid)を ID の順に置く。空のセルへ RxAddSpecies で 1 つずつ足すのと
+    // 同じ並び(ID の昇順)を、決まった数の比べで作る(動的な添字の差し込みは GPU でローカルの配列 = alloca になる。CLAUDE.md §4・T-1482)
     const uint32_t count = LabPayload(command, LAB_PAYLOAD_COUNT);
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t species = LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i));
-        const uint64_t amount = FX_U64(LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i) + 2),
-                                       LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i) + 1));
-        filled = RxAddSpecies(filled, species, amount);
+    uint32_t species[LAB_MAX_FILL_SPECIES];
+    uint64_t amounts[LAB_MAX_FILL_SPECIES];
+    FX_UNROLL
+    for (uint32_t i = 0; i < LAB_MAX_FILL_SPECIES; ++i) {
+        species[i] = i < count ? LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i)) : 0xFFFFFFFFu;
+        amounts[i] = FX_U64(LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i) + 2),
+                            LabPayload(command, LAB_PAYLOAD_ENTRIES + (3 * i) + 1));
     }
+
+    // --- 入力 i の置き場 = ID が i より小さい物質の数(ID は重ならない)。出す位置 k ごとに全部の入力と比べて選ぶ(添字は全部決まった数)---
+    RxCell filled = RxMakeEmptyCell(0);
+    FX_UNROLL
+    for (uint32_t i = 0; i < LAB_MAX_FILL_SPECIES; ++i) {
+        uint32_t rank = 0;
+
+        FX_UNROLL
+        for (uint32_t j = 0; j < LAB_MAX_FILL_SPECIES; ++j)
+            rank += species[j] < species[i] ? 1u : 0u;
+
+        FX_UNROLL
+        for (uint32_t k = 0; k < LAB_MAX_FILL_SPECIES; ++k) {
+            if (i < count && rank == k) {
+                filled.species[k] = species[i];
+                filled.amounts[k] = amounts[i];
+            }
+        }
+    }
+
+    filled.speciesCount = count;
 
     return LabSetTemperature(table, filled, temperature);
 }
