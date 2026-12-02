@@ -231,6 +231,13 @@ namespace {
         "hydrogen = { composition = { H = 2 }, formation_enthalpy_j_per_mol = 0, heat_capacity_mj_per_mol_k = 28836, "
         "thermal_conductivity_mw_per_m_k = 900000 }";
     constexpr std::string_view RATE = "rate = { a = \"1e8\", activation_energy_j_per_mol = 200000 }";
+    // 透明な気体(光の値を書かない)の見え方(T-1451)
+    constexpr std::string_view HYDROGEN_LOOK_EMPTY =
+        "hydrogen = { composition = { H = 2 }, formation_enthalpy_j_per_mol = 0, heat_capacity_mj_per_mol_k = 28836, "
+        "thermal_conductivity_mw_per_m_k = 900000, look = {} }";
+    constexpr std::string_view HYDROGEN_LOOK_GLOW =
+        "hydrogen = { composition = { H = 2 }, formation_enthalpy_j_per_mol = 0, heat_capacity_mj_per_mol_k = 28836, "
+        "thermal_conductivity_mw_per_m_k = 900000, look = { glow_cd_per_m2 = 1 } }";
 
     std::string WaterGas(std::string_view products, std::string_view extra) {
         return "water_gas = { reactants = { carbon = 1, water_vapor = 1 }, products = { " + std::string(products) +
@@ -683,6 +690,81 @@ namespace {
                        "", "packing_percent");
     }
 
+    // --- 見え方と押す物質の印(T-1451。sim/species_look.h)---
+
+    // 試験のパッケージの値(試験の値)・書いた値の読み方・GPU の表は変わらない・書き方の誤り
+    void TestLookAndPushed() {
+        const auto shipped = BakePackages(BasePackages());
+        EXPECT(shipped.has_value());
+        if (shipped) {
+            const auto look = [&](std::string_view name) {
+                return shipped->speciesLook[shipped->SpeciesId(name)];
+            };
+            const auto pushed = [&](std::string_view name) {
+                return shipped->speciesPushed[shipped->SpeciesId(name)];
+            };
+
+            // ID 0 は何も無い。全部の物質に見え方が書いてある(検査 ② の誤り 0 の前提)
+            EXPECT(shipped->speciesLook.size() == shipped->species.size() && shipped->speciesLook[0].flags == 0);
+            for (size_t id = 1; id < shipped->speciesLook.size(); ++id)
+                EXPECT(shipped->speciesLook[id].Written());
+
+            // 押す物質は仮の魔素だけ。透明な気体に光りを付けたのでそれ自体が見える
+            EXPECT(pushed("mana_test") == 1 && pushed("cellulose") == 0 && pushed("oxygen") == 0);
+            EXPECT(look("mana_test").SelfVisible() && look("mana_test").glowCdPerM2 == 20 &&
+                   look("mana_test").tintRgb == 0x8060ff);
+
+            // 凝縮相は光の値(短い帯を吸う・水は屈折)でそれ自体が見える。透明な気体は何で見えるかを書いた
+            EXPECT(look("cellulose").SelfVisible() && look("cellulose").tintRgb == 0xb08850 &&
+                   look("cellulose").Seen() == SeenBy::Itself);
+            EXPECT(look("water").SelfVisible() && look("ice").SelfVisible());
+            EXPECT(!look("water_vapor").SelfVisible() && look("water_vapor").Seen() == SeenBy::Reaction);
+            EXPECT(!look("oxygen").SelfVisible() && look("oxygen").Seen() == SeenBy::Flame);
+            EXPECT(!look("nitrogen").SelfVisible() && look("nitrogen").Seen() == SeenBy::HeatHaze &&
+                   look("nitrogen").tintRgb == LOOK_NEUTRAL_TINT_RGB);
+        }
+
+        // 書いた値(16 進は大文字も読む)。固体は光の値を書かなくても灰色で通さない(D-610)のでそれ自体が見える
+        const auto written = BakeWithSpecies(
+            Stone("phase = \"solid\", pushed = true, look = { tint = \"#FFaa01\", glow_cd_per_m2 = 5, seen_by = "
+                  "\"flame\" }"));
+        const auto unwritten = BakeWithSpecies(Stone("phase = \"solid\""));
+        EXPECT(written && unwritten);
+        if (written && unwritten) {
+            const SpeciesLook look = written->speciesLook[written->SpeciesId("test_stone")];
+            EXPECT(look.tintRgb == 0xffaa01 && look.glowCdPerM2 == 5 && look.Seen() == SeenBy::Flame &&
+                   look.flags == (LOOK_FLAG_WRITTEN | LOOK_FLAG_SELF_VISIBLE));
+            EXPECT(written->speciesPushed[written->SpeciesId("test_stone")] == 1);
+
+            // 書かない物質: 書いた印は無い(検査 ② の誤り)が、それ自体が見えるかは光の値から決める
+            EXPECT(unwritten->speciesLook[unwritten->SpeciesId("test_stone")].flags == LOOK_FLAG_SELF_VISIBLE);
+            EXPECT(unwritten->speciesPushed[unwritten->SpeciesId("test_stone")] == 0);
+
+            // 見え方と印は描画と検査だけが読む(GPU の反応の表は同じ)
+            EXPECT(SameTable(*written, *unwritten));
+        }
+
+        // 透明な気体: 空の look = 書いた・それ自体は見えない。光りを付ければ見える
+        const auto clearGas = BakeWithSpecies(std::string(HYDROGEN_LOOK_EMPTY));
+        const auto glowingGas = BakeWithSpecies(std::string(HYDROGEN_LOOK_GLOW));
+        EXPECT(clearGas && glowingGas);
+        if (clearGas && glowingGas) {
+            EXPECT(clearGas->speciesLook[clearGas->SpeciesId("hydrogen")].flags == LOOK_FLAG_WRITTEN);
+            EXPECT(glowingGas->speciesLook[glowingGas->SpeciesId("hydrogen")].SelfVisible());
+        }
+
+        // 書き方の誤り(場所と欄の名前が出る)
+        ExpectModFails("色合いの形", Stone("look = { tint = \"red\" }"), "", "#rrggbb");
+        ExpectModFails("色合いの桁", Stone("look = { tint = \"#12345\" }"), "", "#rrggbb");
+        ExpectModFails("色合いの字", Stone("look = { tint = \"#12345g\" }"), "", "#rrggbb");
+        ExpectModFails("色合いに黒", Stone("look = { tint = \"#000000\" }"), "", "light_reflectance_short_permille");
+        ExpectModFails("光りが負", Stone("look = { glow_cd_per_m2 = -1 }"), "", "glow_cd_per_m2");
+        ExpectModFails("知らない見え方", Stone("look = { seen_by = \"smell\" }"), "", "seen_by");
+        ExpectModFails("知らない欄", Stone("look = { color = \"#ffffff\" }"), "", "color");
+        ExpectModFails("見え方が表でない", Stone("look = 1"), "", "look");
+        ExpectModFails("押す物質の印が数", Stone("pushed = 1"), "", "pushed");
+    }
+
     void TestSlopeWarnings() {
         ReactionTableDefinition definition = MakeCombustionTestTable();
         const auto with = BakeReactionTable(definition);
@@ -852,6 +934,7 @@ int main() {
     TestTransportFields();
     TestSolidMotionRead();
     TestSolidMotionChecks();
+    TestLookAndPushed();
     TestSlopeWarnings();
     TestParseDecimal();
     TestLoaderReadsShippedTable();

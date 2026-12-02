@@ -7,7 +7,9 @@
 // 検査(結果は Finding の一覧。表 1 枚の報告は ReportTable):
 //   0 形: 知らない物質・係数・温度の範囲・速さが 0・隣の条件の面など(誤り)
 //   1 押す物質 × 各量(D-701): 相 4 つ・温度・物・ほかの押す物質に行か引きずりが 1 つ以上(抜けは誤り。物の口は wt4 まで注意)
-//   2 見え方の欄(物差しの ①): 全部の物質に見え方。見えない気体は「何で見えるか」の理由が要る(誤り)
+//   2 見え方の欄(物差しの ①): 全部の物質に見え方。それ自体では見えない物質は「何で見えるか」が要り、その決まりが効くこと(誤り)。
+//     見え方は描画と同じ値(sim::SpeciesLook。それ自体が見えるかは光の値から。sim::BakeSpeciesLook。T-1451)。
+//     押す物質がそれ自体では見えない(注意。D-701 の芯の案)
 //   3 体積と明滅: 出る固い・粒・液体の体積 > 入る物の体積(注意 = 空きが要る)/ 行き来する 2 行の温度が重なる(注意 = 明滅)
 //   4 9 種目が出来うる組: 置かれうる組から行で出来る物を足し切って 8 を超える組(注意 = §1.4 の溢れが常に起きる表)
 // 浮動小数点は使わない。
@@ -17,13 +19,13 @@
 #include <expected>
 #include <format>
 #include <map>
-#include <optional>
 #include <set>
 #include <string>
 #include <vector>
 
 #include "bench/cell_rows.hlsli"
 #include "core/aliases.h"
+#include "sim/species_look.h"
 
 namespace bicameral::cell_rows_test {
 
@@ -48,19 +50,12 @@ namespace bicameral::cell_rows_test {
         return "";
     }
 
-    // 見え方(物差しの ①)。中身は描画の設計で決める(ここでは有る / 無いと見えない理由だけを見る)
-    struct LookDefinition {
-        uint32_t colorRgb = 0;
-        uint32_t glowPermille = 0;
-        uint32_t transparencyPermille = 0;  // 1000 = 見えない
-        std::string visibleThrough;         // 見えない気体が何で見えるか(炎・陽炎の決まりの参照)
-    };
-
     struct SpeciesDefinition {
         std::string name;
         Phase phase = Phase::Gas;
-        bool pushed = false;  // 押す物質(D-701)
-        std::optional<LookDefinition> look;
+        bool pushed = false;  // 押す物質(D-701。パッケージの pushed)
+        // 見え方(物差しの ①)。描画と同じベイクした値(パッケージの look → sim::BakeSpeciesLook)。flags = 0 = 書いていない
+        sim::SpeciesLook look;
         uint32_t conductivityQ16 = 0;
     };
 
@@ -271,16 +266,66 @@ namespace bicameral::cell_rows_test {
         }
 
         // --- 2 見え方 ---
-        inline void CheckLooks(std::vector<Finding>& findings, const TableDefinition& table) {
+        // name が入る物か相手になる行があるか(visibleOutput なら、その行が帳簿でない「それ自体が見える」物を出すこと)
+        inline bool SeenThroughRow(const TableDefinition& table,
+                                   const std::map<std::string, const SpeciesDefinition*>& known,
+                                   const std::string& name, bool visibleOutput) {
+            return rng::any_of(table.rows, [&](const RowDefinition& row) {
+                if (!RowTouches(row, name))
+                    return false;
+                if (!visibleOutput)
+                    return true;
+
+                return rng::any_of(row.outputs, [&](const TermDefinition& term) {
+                    const auto found = known.find(term.species);
+                    return !term.ledger && found != known.end() && found->second->look.SelfVisible();
+                });
+            });
+        }
+
+        inline void CheckLook(std::vector<Finding>& findings, const TableDefinition& table,
+                              const std::map<std::string, const SpeciesDefinition*>& known,
+                              const SpeciesDefinition& species) {
+            const sim::SpeciesLook& look = species.look;
+            switch (look.Seen()) {
+                case sim::SeenBy::Itself:
+                    if (!look.SelfVisible())
+                        Add(findings, Severity::Error, 2,
+                            std::format("{}({}): それ自体は見えない(光の値で短い帯を吸わず・曲げず、光らない)のに、"
+                                        "何で見えるか(seen_by)が無い",
+                                        species.name, PhaseName(species.phase)));
+                    break;
+                case sim::SeenBy::Flame:
+                    if (!SeenThroughRow(table, known, species.name, false))
+                        Add(findings, Severity::Error, 2,
+                            std::format("{}: 炎で見えるとしたが、入る物・相手になる行が無い(燃えない)", species.name));
+                    break;
+                case sim::SeenBy::Reaction:
+                    if (!SeenThroughRow(table, known, species.name, true))
+                        Add(findings, Severity::Error, 2,
+                            std::format(
+                                "{}: 行で出来る物で見えるとしたが、入る物・相手になる行がそれ自体の見える物を出さない",
+                                species.name));
+                    break;
+                case sim::SeenBy::HeatHaze: break;
+            }
+
+            if (species.pushed && !look.SelfVisible())
+                Add(findings, Severity::Warning, 2,
+                    std::format(
+                        "押す物質 {} がそれ自体では見えない(D-701 の芯の案は「押す物質はいつも見える」。未確認)",
+                        species.name));
+        }
+
+        inline void CheckLooks(std::vector<Finding>& findings, const TableDefinition& table,
+                               const std::map<std::string, const SpeciesDefinition*>& known) {
             for (const SpeciesDefinition& species : table.species) {
-                if (!species.look) {
-                    Add(findings, Severity::Error, 2, std::format("{}: 見え方の欄が無い", species.name));
+                if (!species.look.Written()) {
+                    Add(findings, Severity::Error, 2, std::format("{}: 見え方の欄(look)が無い", species.name));
                     continue;
                 }
 
-                if (species.look->transparencyPermille >= 1000 && species.look->visibleThrough.empty())
-                    Add(findings, Severity::Error, 2,
-                        std::format("{}: 見えない({})のに何で見えるかが無い", species.name, PhaseName(species.phase)));
+                CheckLook(findings, table, known, species);
             }
         }
 
@@ -431,7 +476,7 @@ namespace bicameral::cell_rows_test {
             detail::CheckRowShape(findings, known, row);
 
         detail::CheckPushed(findings, table, known);
-        detail::CheckLooks(findings, table);
+        detail::CheckLooks(findings, table, known);
         detail::CheckVolumeAndFlicker(findings, table, known);
         detail::CheckNinth(findings, table, known);
         if (rng::any_of(findings, [](const Finding& finding) { return finding.severity == Severity::Error; }))

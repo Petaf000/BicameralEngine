@@ -30,6 +30,7 @@
 #include "sim/play_metric.h"
 #include "sim/reaction_slope.h"
 #include "sim/reaction_wide_cell.h"
+#include "sim/species_look.h"
 #include "sim/world_atmosphere.h"
 #include "sim/world_layout.h"
 #include "sim/world_physics.h"
@@ -122,6 +123,11 @@ namespace bicameral::sim {
         uint32_t density = 0;
         // 動き方の任意の値(粘り・混ざる速さ・孔・吸い上げ。T-0710)
         SpeciesTransport transport;
+
+        // --- 見え方と押す物質の印(T-1451。表の網羅の検査 ①・② が読む。GPU の反応の表には入らない)---
+        // 見え方(パッケージの look。任意。書かない物質は検査 ② の誤り)。中身と光の値との分け方は sim/species_look.h
+        std::optional<SpeciesLookDefinition> look;
+        bool pushed = false;  // 押す物質(パッケージの pushed。D-701。検査 ① が押す物質 × 各量を調べる)
     };
 
     struct RuleTerm {
@@ -241,6 +247,10 @@ namespace bicameral::sim {
         // 屈折の値(Q16。1.0 = 65536。書かなければ 65536)。日の光を集める(sim/sun_lens。T-0878)が読む。添字 = 物質 ID
         std::vector<uint32_t> speciesRefractionQ16;
 
+        // --- CPU だけ: 見え方と押す物質の印(T-1451。描画と表の網羅の検査が読む。描画はそのまま GPU へ写せる)---
+        std::vector<SpeciesLook> speciesLook;  // 添字 = 物質 ID(ID 0 と look を書かない物質は flags = 0)
+        std::vector<uint8_t> speciesPushed;    // 1 = 押す物質(D-701)。添字 = 物質 ID
+
         // --- CPU だけ(GPU は T-0612 の後): 液体(sim/probe_liquid。T-0609・ADR-0266)---
         std::vector<uint8_t> speciesLiquid;  // 1 = 液体(流れる。凝縮相でもある)。添字 = 物質 ID
         std::vector<uint64_t>
@@ -268,6 +278,10 @@ namespace bicameral::sim {
 
     // 物質 1 つの光の値(書かない値の決め方は SpeciesDefinition の光の値の注。D-610・T-0910)
     [[nodiscard]] reaction::LtSpeciesLight BakeSpeciesLight(const SpeciesDefinition& definition);
+
+    // 物質 1 つの見え方(sim/species_look.h)。それ自体が見えるか(LOOK_FLAG_SELF_VISIBLE)は光の値(BakeSpeciesLight の
+    // 短い帯の吸い込み・屈折)と光りから決める: 短い帯を吸う・屈折が 1 より大きい・光る のどれか。look を書かなくても決める
+    [[nodiscard]] SpeciesLook BakeSpeciesLook(const SpeciesDefinition& definition);
 
     // 光の値の書き忘れの警告の文の頭(固体・液体で光の値を 1 つも書かない・片方の帯だけ書いた。表は当たる。T-0942・D-610)。
     // 標準パッケージの凝縮相は光の値を書いてある(現実の値。2026-10-22)。試験とパネルがほかの警告と見分けるのに使う
