@@ -333,6 +333,15 @@ foreach(_entry IN ITEMS Clear:clear Settle:settle Hydrostatic:hydrostatic Predic
                        DEFINES LP_INT64=1)
 endforeach()
 
+# セルのページのスリープの捨てる試作(T-1470 = C-5。design-cells §5。呼ぶ順は tests/gpu_cell_sleep_bench.cpp)
+foreach(_entry IN ITEMS Init:init ListBuild:list_build Wake:wake Events:events Face:face Limit:limit Apply:apply
+                        Sleep:sleep TickEnd:tick_end)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  bicameral_add_shader(bench/cell_sleep.hlsl PROFILE cs_6_8 ENTRY Sl${_function} NAME cell_sleep_${_name})
+endforeach()
+
 # 気体の流れの 1 小刻みの Compute の段(T-0185 G3 の第 1 段。呼ぶ順は engine/src/sim/gpu_gas.cpp)
 foreach(_entry IN ITEMS GasDerive GasFaceForce GasApplyForce GasFaceFlow GasOutflow GasFaceMoved GasMovedSum GasFaceFinal GasTransfer
                       GasViscosity GasViscosityApply)
