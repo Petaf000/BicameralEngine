@@ -23,8 +23,8 @@ T-1434 の要約(セルを混ぜた整数の和)を、状態の区画の一覧(m
   混ぜ方は common/gpu_world.hlsli の FX_FN で CPU の `SummarizeGpuWorldNest` と共有 = 読み戻した木の summary と GPU の summary はビット単位で同じ(gpu_world_reference で確認)。
 - 2026-12-02(wt6): WorldTickSummary に保存量の台帳の欄 liquidAmount・pushedAmount・bodyEnergy(既定 0)。GpuWorld は液体(表の相が Liquid の物質の µmol)だけ埋める。
   イベント: 当てる段のスレッド 0 がコマンドの順にフレームの枠のリストへ(置いた = PlaceApplied・温度を決めた = PokeApplied。場所は形の真ん中のセルの中心の mm・detail = sequence)。
-  summary の段は wave の中で先に整数の和(原子的な足し算は 1 セル 5 回 → wave ごとに数回)。費用は docs/perf.md(65〜120 µs/ティック。測り方に疑い → T-1467)。
-- 2026-12-02(wt6): gpu_world(HW・--no-gbv)・gpu_world_reference・world_port・window_place_*・window_blank_*・window_replay_*(結果は下)・release のビルド。
+  summary の段は wave の中で先に整数の和(原子的な足し算は 1 セル 5 回 → wave ごとに数回)。費用は docs/perf.md(8³ で release 16 µs/ティック・debug 65〜120 µs。広い世界の伸びは T-1467)。
+- 2026-12-02(wt6): gpu_world(HW・--no-gbv)・gpu_world_reference・world_port・window_place_*・window_blank_*・window_replay_* 合格・release のビルドと gpu_world(release)合格。
 
 ## R-7 に要るもの(インターフェースに足りないもの。T-1435 の後)
 1. **初めの世界の選び方**: 今は `GpuWorldOptions::start`(インターフェースの外)。窓の起動 `--world new` から LabFill / Layout と箱の形を選ぶ口(作る関数の引数で足りる。World には足さない案がおすすめ)。
@@ -38,7 +38,7 @@ T-1434 の要約(セルを混ぜた整数の和)を、状態の区画の一覧(m
 - なし(一旦の決定は ADR-0568: state hash は区画ごとの和を CPU で順に混ぜる・液体 = 表の相・押す物質と体のエネルギーは欄だけ 0・イベントの場所は形の真ん中のセルの中心)。
 
 ## 分けたもの
-- T-1467: summary の段を 1 回の起動にまとめる・費用を GPU のクロックを固定して測り直す(今の 65〜120 µs/ティックは測り方に疑い)。
+- T-1467: 広い世界での summary の段の費用を測り、固定費が主なら 1 回の起動にまとめる(急がない)。
 
 ## 土台に足りないもの
 - 押す物質の印が表に無い(pushedAmount を埋められない)。押す物質を表で印にする欄は見立て・表の共通部分なので足していない。

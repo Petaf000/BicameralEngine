@@ -37,4 +37,4 @@ design-rehome §2.3 は「保存点・写し・GPU の hash はこの一覧か�
 
 ## 結果
 - gpu_world_reference: 区画 7 つの GPU の summary と、読み戻した木を同じ関数で要約した値がビット単位で同じ・台帳の量が CPU の参照と許容の内。
-- 費用は docs/perf.md(65〜120 µs/ティック。測り方に疑い → T-1467)。
+- 費用は docs/perf.md(8³ の箱で release 16 µs/ティック・debug 65〜120 µs。広い世界での伸びと 1 回の起動にまとめるのは T-1467)。
