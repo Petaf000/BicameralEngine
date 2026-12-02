@@ -13,6 +13,9 @@
 #include "gpu/resources.h"
 #include "sim/multires_nest_internal.h"
 #include "sim/multires_state.h"
+#include "sim/probe_sim.h"
+#include "sim/probe_world.h"
+#include "sim/world_command.h"
 #include "sim/world_layout.h"
 
 namespace bicameral::sim {
@@ -28,6 +31,14 @@ namespace bicameral::sim {
         constexpr uint64_t EVENT_LIST_BYTES = uint64_t{gpuworld::GW_EVENT_LIST_WORDS} * 4;
         constexpr uint64_t EVENT_HEADER_BYTES = uint64_t{gpuworld::GW_EVENT_HEADER_WORDS} * 4;
         constexpr uint64_t LIQUID_MASK_BYTES = uint64_t{gpuworld::GW_LIQUID_MASK_WORDS} * 4;
+
+        // 見る体積は描画の抽出の並び(T-1500): 1 辺 64 なら仮の世界の抽出と同じ語の並び = 窓の描画がそのまま読む
+        static_assert(gpuworld::GwViewBlockOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BLOCK_OFFSET);
+        static_assert(gpuworld::GwViewPeekOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_PEEK_OFFSET);
+        static_assert(gpuworld::GwViewBodyOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BODY_OFFSET);
+        static_assert(gpuworld::GwViewWords(PROBE_GRID_SIZE) == PROBE_EXTRACTION_WORDS);
+        static_assert(gpuworld::GW_VIEW_BLOCK_EDGE == PROBE_BLOCK_SIZE);
+        static_assert(GpuWorld::CELL_SIZE_MM == PROBE_CELL_SIZE_MM);  // 置く形の長さ → セルの丸めを仮の世界と同じにする
         constexpr uint32_t REGION_ITEMS_PER_GROUP = gpuworld::GW_GROUP_THREADS * gpuworld::GW_REGION_ITEMS_PER_THREAD;
         constexpr uint32_t MAX_REGION_ITEMS = 65535 * REGION_ITEMS_PER_GROUP;  // 1 回の起動のグループの数の上限
         constexpr uint32_t MAX_LOGGED_DEBUG_MESSAGES = 32;
@@ -189,7 +200,9 @@ namespace bicameral::sim {
 
         // 組み立ての格子から箱の根を置く(根のセル 1 つ = 格子のセル 1 つ。sim::PlaceLayoutRootBlock と同じ LayoutCellAt の読み方)。
         // コマンドは頁のセルにだけ当たるので、どの根も頁を持たせる: 1 つだけ違うセルで置いてすぐ戻す(MakeLabBoxNest と同じ)
-        MultiresNest MakeLayoutBoxNest(const BakedReactionTable& table, lab::LabBoxShape shape) {
+        MultiresNest MakeLayoutBoxNest(const BakedReactionTable& table, const GpuWorldOptions& options) {
+            const lab::LabBoxShape shape = options.shape;
+            const std::array<uint32_t, 3>& box = options.boxOriginCells;
             MultiresNest nest = MakeMultiresNest(LabBoxCapacity(table, shape));
             std::vector<reaction::RxCell> cells(multires::MR_BLOCK_CELLS);
             for (uint32_t rootZ = 0; rootZ < shape.rootsZ; ++rootZ) {
@@ -199,9 +212,9 @@ namespace bicameral::sim {
                         const uint32_t originY = rootY * LAB_BOX_EDGE;
                         const uint32_t originZ = rootZ * LAB_BOX_EDGE;
                         for (uint32_t index = 0; index < multires::MR_BLOCK_CELLS; ++index) {
-                            cells[index] = LayoutCellAt(table.worldLayout, originX + multires::MrCellX(index),
-                                                        originY + multires::MrCellY(index),
-                                                        originZ + multires::MrCellZ(index))
+                            cells[index] = LayoutCellAt(table.worldLayout, box[0] + originX + multires::MrCellX(index),
+                                                        box[1] + originY + multires::MrCellY(index),
+                                                        box[2] + originZ + multires::MrCellZ(index))
                                                .cell;
                         }
 
@@ -225,7 +238,7 @@ namespace bicameral::sim {
 
     MultiresNest MakeGpuWorldNest(const BakedReactionTable& table, const GpuWorldOptions& options) {
         if (options.start == GpuWorldStart::Layout)
-            return MakeLayoutBoxNest(table, options.shape);
+            return MakeLayoutBoxNest(table, options);
 
         return MakeLabBoxNest(table, options.shape);
     }
@@ -246,6 +259,18 @@ namespace bicameral::sim {
         const lab::LabBoxShape shape = options.shape;
         if (shape.rootsX != shape.rootsY || shape.rootsX != shape.rootsZ || shape.refineBlocks != 0)
             return std::unexpected("GpuWorld の箱は根が立方体に並び、細かくする枠を持たない形だけ(今は)");
+
+        // 見る体積(T-1500): 箱が入る・活性の印のブロックで割り切れる・段の定数の 8 bit に収まる
+        const uint32_t view = options.viewCellsPerSide;
+        const uint32_t boxSide = LAB_BOX_EDGE * shape.rootsX;
+        const bool boxInView = std::ranges::all_of(options.boxOriginCells,
+                                                   [&](uint32_t origin) { return origin + boxSide <= view; });
+        if (view != 0 &&
+            (view > gpuworld::GW_VIEW_MAX_SIDE || view % gpuworld::GW_VIEW_BLOCK_EDGE != 0 || !boxInView)) {
+            return std::unexpected(std::format("GpuWorld の見る体積 {}³ に箱(角 {}・{}・{}・1 辺 {})が入らない", view,
+                                               options.boxOriginCells[0], options.boxOriginCells[1],
+                                               options.boxOriginCells[2], boxSide));
+        }
 
         auto box = GpuLabBox::Create(device, table, shape);
         if (!box)
@@ -316,7 +341,7 @@ namespace bicameral::sim {
 
         // --- 見る体積の書き先・要約を 0 にする元・タイムスタンプ ---
         const uint32_t side = ViewCellsPerSide();
-        const uint64_t viewBytes = uint64_t{side} * side * side * gpuworld::GW_VIEW_CELL_WORDS * 4;
+        const uint64_t viewBytes = uint64_t{gpuworld::GwViewWords(side)} * 4;
         for (ComPtr<ID3D12Resource>& view : m_views) {
             view = gpu::CreateBuffer(device, viewBytes, gpu::BufferKind::UnorderedAccess);
             if (!view)
@@ -415,12 +440,26 @@ namespace bicameral::sim {
         return names;
     }
 
-    uint32_t GpuWorld::ViewCellsPerSide() const {
+    uint32_t GpuWorld::BoxCellsPerSide() const {
         return LAB_BOX_EDGE * m_options.shape.rootsX;
     }
 
+    uint32_t GpuWorld::ViewCellsPerSide() const {
+        return m_options.viewCellsPerSide != 0 ? m_options.viewCellsPerSide : BoxCellsPerSide();
+    }
+
+    std::array<uint32_t, 3> GpuWorld::BoxOffsetInView() const {
+        return m_options.viewCellsPerSide != 0 ? m_options.boxOriginCells : std::array<uint32_t, 3>{};
+    }
+
     WorldViewVolume GpuWorld::ViewVolume() const {
-        return {.originMm = {},
+        // 見る体積が箱と同じなら原点は箱の角、別に決めたなら世界の原点
+        const std::array<uint32_t, 3>& box = m_options.boxOriginCells;
+        const bool atBox = m_options.viewCellsPerSide == 0;
+        const auto mm = [&](uint32_t cell) {
+            return atBox ? int64_t{cell} * CELL_SIZE_MM : 0;
+        };
+        return {.originMm = {.x = mm(box[0]), .y = mm(box[1]), .z = mm(box[2])},
                 .cellSizeMm = CELL_SIZE_MM,
                 .cellsPerSide = ViewCellsPerSide(),
                 .targetCount = VIEW_TARGET_COUNT};
@@ -475,6 +514,11 @@ namespace bicameral::sim {
                 continue;
             }
 
+            // --- 世界の長さのコマンドは箱のセルの形へ(箱の外・押すは当てない = リングへ足さない。T-1500)---
+            const std::optional<Command> boxCommand = ToBoxCommand(command);
+            if (!boxCommand)
+                continue;
+
             // --- リングは (targetTick, sequence) の昇順(GPU は先頭から順に当て、刻みを超えたら止まる)---
             if (previous && !CommandPrecedes(*previous, command)) {
                 Log(Channel::Sim, Level::Error,
@@ -485,11 +529,83 @@ namespace bicameral::sim {
                 return false;
             }
 
-            frame.newCommands.push_back(command);
+            frame.newCommands.push_back(*boxCommand);
             previous = command;
         }
 
         return true;
+    }
+
+    std::optional<Command> GpuWorld::ToBoxCommand(const Command& command) const {
+        // 世界の点 → 箱のセル(箱の外は無し)
+        const int64_t boxSide = BoxCellsPerSide();
+        const auto boxCellOf = [&](const WorldPointMm& point) -> std::optional<std::array<uint32_t, 3>> {
+            const std::array<int64_t, 3> mm = {point.x, point.y, point.z};
+            std::array<uint32_t, 3> cell{};
+            for (size_t axis = 0; axis < 3; ++axis) {
+                const int64_t relative = mm[axis] - (int64_t{m_options.boxOriginCells[axis]} * CELL_SIZE_MM);
+                if (relative < 0 || relative / CELL_SIZE_MM >= boxSide)
+                    return std::nullopt;
+
+                cell[axis] = static_cast<uint32_t>(relative / CELL_SIZE_MM);
+            }
+
+            return cell;
+        };
+
+        // --- つつく: 箱のセル ---
+        if (const std::optional<WorldPointMm> point = DecodeWorldPoke(command)) {
+            const auto cell = boxCellOf(*point);
+            if (!cell)
+                return std::nullopt;
+
+            Command poke{.targetTick = command.targetTick,
+                         .sequence = command.sequence,
+                         .type = static_cast<uint16_t>(gpuworld::GW_COMMAND_TYPE_POKE_CELL),
+                         .size = 12};
+            std::ranges::copy(*cell, poke.payload.begin());
+            return poke;
+        }
+
+        // --- 置く: 仮の世界と同じ形(長さ → セルは近い方へ丸める・量は 1 セルあたり。sim/probe_world の ToProbePlaceCommand)---
+        if (const std::optional<WorldPlaceDecoded> decoded = DecodeWorldPlace(command)) {
+            const WorldPlace& place = decoded->place;
+            const auto cell = boxCellOf(place.center);
+            if (!cell)
+                return std::nullopt;
+
+            const auto cells = [](uint32_t lengthMm) {
+                return (lengthMm + (CELL_SIZE_MM / 2)) / CELL_SIZE_MM;
+            };
+            const bool cylinder = place.kind == WorldPlaceKind::Cylinder;
+            const ProbePlaceShape shape{.x = (*cell)[0],
+                                        .y = (*cell)[1],
+                                        .z = (*cell)[2],
+                                        .radius = cells(place.size1Mm),
+                                        .replace = place.replace,
+                                        .temperatureMilliKelvin = place.temperatureMilliKelvin,
+                                        .kind = static_cast<uint32_t>(place.kind),
+                                        .size2 = cells(place.size2Mm),
+                                        .size3 = cylinder ? place.axis : cells(place.size3Mm)};
+
+            std::vector<SpeciesAmount> contents(decoded->count);
+            const uint32_t read = std::min(decoded->count, WORLD_PLACE_MAX_SPECIES);
+            for (uint32_t i = 0; i < read; ++i) {
+                contents[i] = {
+                    .species = decoded->amounts[i].species,
+                    .amount = CellAmountFromDensity(decoded->amounts[i].micromolesPerCubicMeter, CELL_SIZE_MM)};
+            }
+
+            Command placed = MakePlaceCommand(command.targetTick, command.sequence, shape, contents);
+            placed.type = static_cast<uint16_t>(gpuworld::GW_COMMAND_TYPE_PLACE_CELLS);
+            return placed;
+        }
+
+        // --- 押す: 新しい世界はまだ物を持たない(当てない)---
+        if (command.type == PROBE_COMMAND_TYPE_PUSH)
+            return std::nullopt;
+
+        return command;
     }
 
     void GpuWorld::RetireQueuedTicks(uint64_t endTick) {
@@ -708,12 +824,13 @@ namespace bicameral::sim {
         GpuMultires& nest = m_box.Nest();
         ID3D12Resource* view = m_views[input.extractionTarget].Get();
         const uint32_t side = ViewCellsPerSide();
+        const std::array<uint32_t, 3> offset = BoxOffsetInView();
         const std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT>& species = m_options.viewSpecies;
         nest.SetExternalViews(view->GetGPUVirtualAddress(), 0);
-        nest.RecordExternalDispatch(
-            list, m_ring.GpuAddress(), m_extractPipeline.Get(),
-            DivideUp(side * side * side, gpuworld::GW_GROUP_THREADS),
-            {side, lab::LabPackShape(m_options.shape), species[0] | (species[1] << 16), species[2]});
+        nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_extractPipeline.Get(),
+                                    DivideUp(side * side * side, gpuworld::GW_GROUP_THREADS),
+                                    {side | (offset[0] << 8) | (offset[1] << 16) | (offset[2] << 24),
+                                     lab::LabPackShape(m_options.shape), species[0] | (species[1] << 16), species[2]});
 
         if (!input.afterExtract)
             return;
@@ -793,7 +910,19 @@ namespace bicameral::sim {
         result.events = frame.cpuEvents;
         std::vector<uint32_t> eventWords(gpuworld::GW_EVENT_LIST_WORDS);
         if (gpu::ReadBuffer(frame.eventReadback.Get(), std::as_writable_bytes(std::span(eventWords)))) {
-            const std::vector<WorldEvent> applied = ParseEvents(eventWords, result.droppedEventCount);
+            std::vector<WorldEvent> applied = ParseEvents(eventWords, result.droppedEventCount);
+
+            // 当てる段の場所は箱の角から(世界の mm へ)
+            const std::array<uint32_t, 3>& box = m_options.boxOriginCells;
+            for (WorldEvent& event : applied) {
+                if (!event.place)
+                    continue;
+
+                event.place->x += int64_t{box[0]} * CELL_SIZE_MM;
+                event.place->y += int64_t{box[1]} * CELL_SIZE_MM;
+                event.place->z += int64_t{box[2]} * CELL_SIZE_MM;
+            }
+
             result.events.insert(result.events.end(), applied.begin(), applied.end());
         }
 

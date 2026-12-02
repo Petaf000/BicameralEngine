@@ -51,6 +51,7 @@
 #include "save/replay_session.h"
 #include "script/reaction_table_loader.h"
 #include "script/standard_packages.h"
+#include "sim/gpu_world.h"
 #include "sim/physics_world.h"
 #include "sim/probe_peek.h"
 #include "sim/probe_sim.h"
@@ -73,6 +74,11 @@ namespace bicameral::frame {
         constexpr uint32_t MAX_SIM_SLOT_COUNT = 4;
         // 見る体積の書き先の数 = 抽出の 3 組の約束(ファイルの先頭。世界の ViewVolume().targetCount と同じ。CreateWorldParts が確かめる)
         constexpr uint32_t VIEW_TARGET_COUNT = 3;
+        // 新しい世界(--new-world。T-1500): 箱 32³ セル(16 m 角。今の箱の上限 = 1 軸 4 根)を、見る体積 64³(32 m 角 = 仮の世界と同じ・
+        // 窓の描画が読む大きさ)の真ん中に置く。サンプルの世界の木箱(中央 8³)は箱に入る
+        constexpr uint32_t NEW_WORLD_ROOTS_PER_AXIS = 4;
+        constexpr uint32_t NEW_WORLD_VIEW_CELLS = 64;
+        constexpr uint32_t NEW_WORLD_BOX_ORIGIN_CELLS = 16;
         constexpr uint32_t INITIAL_CLIENT_WIDTH = 1280;
         constexpr uint32_t INITIAL_CLIENT_HEIGHT = 720;
         constexpr uint32_t FRAME_WAIT_TIMEOUT_MS = 100;
@@ -317,8 +323,10 @@ namespace bicameral::frame {
             uint32_t rebuilds = 0;  // この世界の前に作り直した回数(RunFrameLoop が数える。T-0453)
 
             // --- シミュと表示 ---
-            // 世界(今は仮の世界の包み。FrameLoop は口 sim::World で使い、口に載らない道具だけ包みから。T-1406)
-            std::unique_ptr<sim::ProbeWorld> world;
+            // 世界(FrameLoop は口 sim::World で使う。T-1406)。仮の世界なら probe が同じもの(口に載らない道具だけ包みから)。
+            // 新しい世界(--new-world。T-1500)なら probe は nullptr で、仮の世界だけの道具は止まる
+            std::unique_ptr<sim::World> world;
+            sim::ProbeWorld* probe = nullptr;
             sim::ProbePeek peek;        // 覗き窓(T-0096)
             sim::ProbeSurface surface;  // 筆の面に沿って置く物の印(T-0332)
             render::ProbeView view;
@@ -351,7 +359,7 @@ namespace bicameral::frame {
                   m_direct(std::move(parts.loopDevice.direct)),
                   m_compute(std::move(parts.loopDevice.compute)),
                   m_swapChain(std::move(parts.loopDevice.swapChain)),
-                  m_probe(parts.world.get()),
+                  m_probe(parts.probe),
                   m_world(std::move(parts.world)),
                   m_peek(std::move(parts.peek)),
                   m_surface(std::move(parts.surface)),
@@ -391,11 +399,19 @@ namespace bicameral::frame {
                 m_tickCosts = sim::TickCostAccumulator(m_world->UnitsPerTick());
                 m_simSlotCount = m_world->FrameSlotCount();
 
-                // 覗き窓と面に沿っての印は仮の世界のセルを読む(口の外の道具。見る体積を書いた後の同じリストへ記録する)
-                m_probe->SetProbeExtractHook([this](auto* simList, const auto& context) {
-                    m_peek.RecordAfterExtract(simList, context);
-                    m_surface.RecordAfterExtract(simList, context);
-                });
+                // 覗き窓と面に沿っての印は仮の世界のセルを読む(口の外の道具。見る体積を書いた後の同じリストへ記録する)。
+                // 新しい世界では止まる(R-7・T-1500。面に沿っての印は見る体積から作る形へ = T-1441)
+                if (m_probe != nullptr) {
+                    m_probe->SetProbeExtractHook([this](auto* simList, const auto& context) {
+                        m_peek.RecordAfterExtract(simList, context);
+                        m_surface.RecordAfterExtract(simList, context);
+                    });
+                } else {
+                    Log(Channel::Sim, Level::Info,
+                        "新しい世界: "
+                        "覗き窓・面に沿っての印・写しの早送り・トレース・伝導のグラフのカウンタ・保存点は仮の世界だけ("
+                        "止めた。R-8 以降)");
+                }
                 if (options.autoCopy)
                     m_worldCopy.StartAuto();
 
@@ -535,7 +551,7 @@ namespace bicameral::frame {
             // --- シミュと表示 ---
             // 世界は口 sim::World で使う。口に載らない仮の世界の道具(覗き窓・面に沿って・保存点の表・写し・トレース・物理の
             // カウンタ)は、移る間だけ m_probe から(R-3〜R-13 で減らす。T-1406)
-            sim::ProbeWorld* m_probe = nullptr;  // m_world と同じもの(持たない)
+            sim::ProbeWorld* m_probe = nullptr;  // 仮の世界なら m_world と同じもの(持たない)。新しい世界なら nullptr
             std::unique_ptr<sim::World> m_world;
             sim::ProbePeek m_peek;
             sim::ProbeSurface m_surface;
@@ -717,6 +733,44 @@ namespace bicameral::frame {
             return sim::ProbeSim::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, reactionTable, simOptions);
         }
 
+        struct CreatedWorld {
+            std::unique_ptr<sim::World> world;
+            sim::ProbeWorld* probe = nullptr;  // 仮の世界なら world と同じもの
+        };
+
+        // 窓の世界: 既定は仮の世界、--new-world なら新しい世界(R-7・T-1500)。初めのセルはどちらも表の世界の組み立てから
+        std::expected<CreatedWorld, std::string> CreateWorld(ID3D12Device5* device, const FrameLoopOptions& options,
+                                                             const sim::BakedReactionTable& reactionTable) {
+            if (!options.newWorld) {
+                auto simulation = CreateSimulation(device, options, reactionTable);
+                if (!simulation)
+                    return std::unexpected(simulation.error());
+
+                auto probe = std::make_unique<sim::ProbeWorld>(std::move(*simulation));
+                sim::ProbeWorld* raw = probe.get();
+                return CreatedWorld{.world = std::move(probe), .probe = raw};
+            }
+
+            const sim::GpuWorldOptions worldOptions{
+                .shape = {.rootsX = NEW_WORLD_ROOTS_PER_AXIS,
+                          .rootsY = NEW_WORLD_ROOTS_PER_AXIS,
+                          .rootsZ = NEW_WORLD_ROOTS_PER_AXIS,
+                          .refineBlocks = 0},
+                .viewSpecies = sim::ProbeViewSpecies(reactionTable),
+                .start = sim::GpuWorldStart::Layout,
+                .boxOriginCells = {NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_BOX_ORIGIN_CELLS},
+                .viewCellsPerSide = NEW_WORLD_VIEW_CELLS};
+            auto world = sim::GpuWorld::Create(device, reactionTable, worldOptions);
+            if (!world)
+                return std::unexpected(std::format("新しい世界: {}", world.error()));
+
+            Log(Channel::Sim, Level::Info,
+                "新しい世界(GpuWorld・R-7): 箱 {}³ セル(角はセル {})を見る体積 {}³ の中に。反応 + "
+                "熱の伝導だけ(流れ・物はまだ)",
+                NEW_WORLD_ROOTS_PER_AXIS * sim::LAB_BOX_EDGE, NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_VIEW_CELLS);
+            return CreatedWorld{.world = std::move(*world)};
+        }
+
         // 世界の反応表: データのフォルダのパッケージ(既定は exe の横の data/packages)からベイクする(T-0157・ADR-0033)。
         // 読めない・形の誤り・検査で落ちたら、窓を開く前に起動を止める(半端な表で世界を動かさない)。
         // Mod が読めなかったとき・文献の反応熱と食い違うときは、警告をログに出して続ける(ADR-0031 の 3・02 §2 の 2)
@@ -862,12 +916,12 @@ namespace bicameral::frame {
                                                                     WorldReactionTables&& tables,
                                                                     std::vector<save::ReplayPlayer>&& replay) {
             ID3D12Device5* native = loopDevice.device.Get();
-            auto simulation = CreateSimulation(native, options, tables.initial->table);
-            if (!simulation)
-                return std::unexpected(simulation.error());
+            auto created = CreateWorld(native, options, tables.initial->table);
+            if (!created)
+                return std::unexpected(created.error());
 
-            // 窓は世界を口 sim::World で使う(今は仮の世界の包み。T-1406・ADR-0547)
-            auto world = std::make_unique<sim::ProbeWorld>(std::move(*simulation));
+            // 窓は世界を口 sim::World で使う(仮の世界の包みか新しい世界。T-1406・ADR-0547・T-1500)
+            std::unique_ptr<sim::World> world = std::move(created->world);
             if (world->FrameSlotCount() > MAX_SIM_SLOT_COUNT || world->ViewVolume().targetCount != VIEW_TARGET_COUNT) {
                 return std::unexpected(std::format(
                     "世界のリストの枠 {}(上限 {})か見る体積の書き先 {}(抽出の 3 組の約束は {})が窓に合わない",
@@ -888,6 +942,7 @@ namespace bicameral::frame {
 
             return FrameLoopParts{.loopDevice = std::move(loopDevice),
                                   .world = std::move(world),
+                                  .probe = created->probe,
                                   .peek = std::move(*peek),
                                   .surface = std::move(*surface),
                                   .view = std::move(*view),
@@ -1071,8 +1126,9 @@ namespace bicameral::frame {
             }
 
             // 伝導のグラフのカウンタとトレースは仮の世界だけの読み戻し(口の外。同じフレームの分)
-            const sim::ProbeFrameReadback& probeReadback = m_probe->LastProbeReadback();
-            gpu::AccumulateGraphStats(m_interval.conductGraph, probeReadback.graphStats);
+            if (m_probe != nullptr)
+                gpu::AccumulateGraphStats(m_interval.conductGraph, m_probe->LastProbeReadback().graphStats);
+
             m_interval.simGpuMilliseconds += TimestampMilliseconds(readback.gpuBeginTimestamp, readback.gpuEndTimestamp,
                                                                    m_computeFrequency);
             ++m_interval.simSubmissionsMeasured;
@@ -1101,7 +1157,8 @@ namespace bicameral::frame {
 
             WatchWeight(readback);
             ReportEvents(readback);
-            CollectTrace(probeReadback);
+            if (m_probe != nullptr)
+                CollectTrace(m_probe->LastProbeReadback());
         }
 
         // --- 重さの見張り(T-0413・ADR-0204・D-468・06 §6)---
@@ -1993,9 +2050,12 @@ namespace bicameral::frame {
                     m_worldCopy.Cancel();
             }
 
-            m_worldCopy.Update(m_compute, m_probe->Probe(), m_scheduler.Cursor(), m_tableReload.AppliedVersion(),
-                               m_scheduler.SpareMilliseconds(), m_scheduler.DroppedTicks(), TickBudgetMilliseconds(),
-                               [this] { return WorldCopyFactory(); });
+            if (m_probe != nullptr) {
+                m_worldCopy.Update(m_compute, m_probe->Probe(), m_scheduler.Cursor(), m_tableReload.AppliedVersion(),
+                                   m_scheduler.SpareMilliseconds(), m_scheduler.DroppedTicks(),
+                                   TickBudgetMilliseconds(), [this] { return WorldCopyFactory(); });
+            }
+
             UpdatePlayMetrics();
         }
 
@@ -2228,13 +2288,16 @@ namespace bicameral::frame {
         editor::GraphPanelStatus FrameLoop::MakeGraphPanelStatus() const {
             const Stats& last = m_lastInterval;
             editor::GraphPanelStatus status{
-                .layout = &m_probe->Probe().ConductStatsLayout(), .stats = last.conductGraph, .ticks = last.ticks};
+                .layout = m_probe != nullptr ? &m_probe->Probe().ConductStatsLayout() : nullptr,
+                .stats = last.conductGraph,
+                .ticks = last.ticks};
 
             const uint32_t unitsPerTick = m_world->UnitsPerTick();
             for (uint32_t unit = 0; unit < last.unitGpuMilliseconds.size(); ++unit) {
                 const double perTick = last.ticks > 0 ? last.unitGpuMilliseconds[unit] / static_cast<double>(last.ticks)
                                                       : 0.0;
-                const bool physics = m_probe->Probe().Physics() != nullptr && unit == sim::PROBE_UNIT_PHYSICS;
+                const bool physics = m_probe != nullptr && m_probe->Probe().Physics() != nullptr &&
+                                     unit == sim::PROBE_UNIT_PHYSICS;
                 const char* name = unit == sim::PROBE_UNIT_APPLY     ? "コマンドの適用"
                                    : unit == sim::PROBE_UNIT_CONDUCT ? "伝導と反応"
                                    : physics                         ? "物理"
@@ -2266,6 +2329,13 @@ namespace bicameral::frame {
             // 刻み 0 の保存点を 1 つ足す(T-0411)。--editor の生の起動は、プレイを始めた刻みの保存点も 1 つ(最後の番号。T-0497)
             const bool playSlot = m_options.editor && m_options.replayPath.empty();
             const uint32_t total = requested + 1 + (playSlot ? 1 : 0);
+            if (m_probe == nullptr) {
+                // 新しい世界の保存点は R-8a(T-1500 の時点ではまだ)。巻き戻し・元に戻す・プレイの止めは理由つきで使えない
+                Log(Channel::Sim, Level::Warning,
+                    "新しい世界はまだ保存点を持たない(R-8a)。巻き戻し・元に戻すは使えない");
+                return true;
+            }
+
             if (!m_world->CreateSavePoints(m_device.Get(), total)) {
                 Log(Channel::Sim, Level::Error, "保存点を作れない({} 個)", total);
                 return false;
@@ -2356,9 +2426,11 @@ namespace bicameral::frame {
             // 表も保存点の境界の表へ(T-0548): 刻み tick 以降の差し替えは足し直す印でまた当てる。覗き窓も同じ表へ
             // (覗き窓は仮の世界だけの道具で口の外。D-724 で止め、R-13b で消える。保存点の境界の表は口に足さない。T-1422)
             m_tableReload.NoteRewound(tick);
-            m_peek.RewindTables(tick, m_probe->Probe().SavePointChangesTable(index)
-                                          ? &m_probe->Probe().SavePointTable(index)
-                                          : nullptr);
+            if (m_probe != nullptr) {
+                m_peek.RewindTables(tick, m_probe->Probe().SavePointChangesTable(index)
+                                              ? &m_probe->Probe().SavePointTable(index)
+                                              : nullptr);
+            }
 
             const SimCursor from = m_scheduler.Cursor();
             m_scheduler.Rewind(tick);
@@ -2880,7 +2952,7 @@ namespace bicameral::frame {
                 stats.skippedSubmissions, stats.skippedExtractions, stats.cpuWaits, stats.events, m_latestHash.tick,
                 m_latestHash.cellHash, static_cast<int64_t>(m_latestHash.energy), m_latestHash.scheduledBlocks);
 
-            if (!stats.conductGraph.nodes.empty()) {
+            if (m_probe != nullptr && !stats.conductGraph.nodes.empty()) {
                 Log(Channel::WorkGraph, Level::Info, "{}: {}", label,
                     gpu::FormatGraphStats(m_probe->Probe().ConductStatsLayout(), stats.conductGraph));
             }
@@ -3215,6 +3287,11 @@ namespace bicameral::frame {
             const fs::path path = m_options.traceDirectory /
                                   std::format(L"trace-t{}-cell{}_{}_{}.txt", tickBegin, center.x, center.y, center.z);
 
+            if (m_probe == nullptr) {
+                Log(Channel::Sim, Level::Warning, "トレースは仮の世界だけ(新しい世界では止めた)");
+                return;
+            }
+
             m_probe->Probe().SetTraceFilter(filter);
             m_traceCapture.emplace_back(path, filter);
             Log(Channel::Sim, Level::Info, "トレースを始める: セル ({}, {}, {}) ±{}・刻み [{}, {}) → {}", center.x,
@@ -3239,7 +3316,8 @@ namespace bicameral::frame {
             }
 
             m_traceCapture.clear();
-            m_probe->Probe().SetTraceFilter({});
+            if (m_probe != nullptr)
+                m_probe->Probe().SetTraceFilter({});
         }
 
         // 終わるときに、集めている途中のトレース(--trace の終わりの無い範囲・終わっていない T)を書く

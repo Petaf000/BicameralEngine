@@ -140,6 +140,9 @@ namespace bicameral::frame {
         // どの世界で起動するか(--world。T-0371): 既定はブランクの世界(D-455。セルは全部空・積み木なし・表は --packages が無ければ空)。
         // サンプルの世界(D-456)は空気の中の木箱と積み木と試験の表(combustion_test)。--replay のときは再生ファイルの世界にする
         save::ReplayWorld world = save::ReplayWorld::Blank;
+        // 新しい世界(sim/gpu_world。--new-world・仮。R-7・T-1500)で動かす。中身(world)とは別の軸。
+        // 再生ファイルにはまだ残らない(R-10 の版 3)ので、新しい世界の記録を再生する時も付ける
+        bool newWorld = false;
         // 反応表のパッケージのフォルダ(直下のフォルダが 1 つずつパッケージ。--packages)。サンプルの世界は空なら exe の横の data/packages
         // (ゲーム本体が要る)。ブランクの世界は空なら何も読まない(空の表)、渡せば全部を読む。どちらもゲーム本体は
         // マニフェストに game = true と書いたパッケージ(ブランクでは無くてもよい = 全部 Mod。T-0557・ADR-0250)

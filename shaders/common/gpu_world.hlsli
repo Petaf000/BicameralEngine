@@ -17,8 +17,12 @@
 // 出来事のリスト(T-1435。フレームの枠ごと。当てる段 ApplyWorldCommands がコマンドの順に書く = 分け方に依らない):
 //   見出し GW_EVENT_HEADER_WORDS 語([0] 書こうとした数。容量を超えた分は書かずに数えるだけ)+ GW_EVENT_CAPACITY 個 × GW_EVENT_WORDS 語
 //   [0..1] 刻みの下位・上位 [2] 種類(GW_EVENT_*)[3] コマンドの種類 [4] コマンドの番号(sequence)[5..7] 場所 x・y・z(世界の mm。int32)
-// 見る体積(1 セル GW_VIEW_CELL_WORDS 語。セルの番号 = x + N × (y + N × z)。仮の世界の抽出の 1 セルと同じ意味):
-//   [0] 温度(mK)[1..3] 見る物質 3 つの量(µmol。uint32 で飽和)
+// 見る体積(描画の抽出の並び = common/probe_sim.hlsli の抽出の並びを 1 辺 N で書いたもの。N = 64 なら PROBE_EXTRACTION_WORDS と同じ = 今の描画がそのまま読む。T-1500):
+//   [0, N³ × 4) セルごと GW_VIEW_CELL_WORDS 語(セルの番号 = x + N × (y + N × z)): [0] 温度(mK)[1..3] 見る物質 3 つの量(µmol。uint32 で飽和)。箱の外のセルは 0
+//   → (N / 4)³ 語 ブロック(4³ セル)ごとの活性の印(箱に掛かるブロックは 1)→ 覗きの欄(段の数 0 だけ書く)→ 物の欄(物の数 0 だけ書く)
+// 世界の長さのコマンド(sim/world_command.h)は、GpuWorld が CPU で箱のセルの形へ直してリングへ足す(T-1500。中身は仮の世界と同じ形 = 同じ筆の運びで同じセル):
+//   GW_COMMAND_TYPE_POKE_CELL: payload [0..2] 箱のセル x・y・z(つつき = 約 2700 K 温める熱を足す。probe_world.hlsli の ProbePokeEnergy)
+//   GW_COMMAND_TYPE_PLACE_CELLS: payload = common/probe_place.hlsli の置く形(中心は箱のセル。量は 1 セルあたり)
 #ifndef BICAMERAL_GPU_WORLD_HLSLI
 #define BICAMERAL_GPU_WORLD_HLSLI
 
@@ -52,6 +56,15 @@ namespace bicameral::gpuworld {
 
     FX_CONST uint32_t GW_VIEW_CELL_WORDS = 4;
     FX_CONST uint32_t GW_VIEW_SPECIES_COUNT = 3;
+    FX_CONST uint32_t GW_VIEW_BLOCK_EDGE = 4;  // 活性の印のブロックの 1 辺(probe_sim.hlsli の PROBE_BLOCK_SIZE)
+    // 覗きの欄・物の欄の語の数(probe_sim.hlsli の PROBE_EXTRACTION_PEEK_WORDS・物の見出し + 物 64 個。gpu_world.cpp が同じかを確かめる)
+    FX_CONST uint32_t GW_VIEW_PEEK_WORDS = 64 + (9 * 512 * 4);
+    FX_CONST uint32_t GW_VIEW_BODY_WORDS = 16 + (64 * 16);
+    FX_CONST uint32_t GW_VIEW_MAX_SIDE = 255;  // 見る体積の 1 辺(段の定数の 8 bit)
+
+    // 世界の長さのコマンドを箱のセルへ直した型(sim::Command の type。仮の世界の型 1〜4・実験室の 0x4C01〜・世界の 16・17 と重ねない)
+    FX_CONST uint32_t GW_COMMAND_TYPE_POKE_CELL = 0x4701;
+    FX_CONST uint32_t GW_COMMAND_TYPE_PLACE_CELLS = 0x4702;
     FX_CONST uint32_t GW_CELL_SIZE_MM = 500;  // 箱のレベル 0 のセル(0.5 m)
 
     // 段の 1 グループのスレッドの数(shaders/sim/gpu_world.hlsl の numthreads と同じ)
@@ -75,6 +88,29 @@ namespace bicameral::gpuworld {
     FX_CONST uint32_t GW_EVENT_LIST_WORDS = GW_EVENT_HEADER_WORDS + (GW_EVENT_CAPACITY * GW_EVENT_WORDS);
     FX_CONST uint32_t GW_EVENT_PLACED = 1;  // 置くコマンドを当てた(場所 = 形の中心のセルの中心)
     FX_CONST uint32_t GW_EVENT_POKED = 2;   // 温度を決める(つつく)コマンドを当てた(場所 = 形の中心のセルの中心)
+
+    // 見る体積 1 辺 side の語の並び(上の見出しのコメント)
+    FX_FN uint32_t GwViewBlockOffset(uint32_t side) {
+        return side * side * side * GW_VIEW_CELL_WORDS;
+    }
+
+    FX_FN uint32_t GwViewBlocksPerSide(uint32_t side) {
+        return side / GW_VIEW_BLOCK_EDGE;
+    }
+
+    FX_FN uint32_t GwViewPeekOffset(uint32_t side) {
+        const uint32_t blocks = GwViewBlocksPerSide(side);
+
+        return GwViewBlockOffset(side) + (blocks * blocks * blocks);
+    }
+
+    FX_FN uint32_t GwViewBodyOffset(uint32_t side) {
+        return GwViewPeekOffset(side) + GW_VIEW_PEEK_WORDS;
+    }
+
+    FX_FN uint32_t GwViewWords(uint32_t side) {
+        return GwViewBodyOffset(side) + GW_VIEW_BODY_WORDS;
+    }
 
     // --- 区画の要約の混ぜ方(GPU の段と CPU の参照 sim::SummarizeGpuWorldNest が同じ関数を呼ぶ)---
 
