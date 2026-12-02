@@ -127,7 +127,7 @@ namespace bicameral::lab {
     void AvbdSolver::BuildObjects() {
         const int count = (int)m_bodies.size();
         const auto moving = [&](int index) {
-            return m_bodies[index].IsDynamic() && m_bodies[index].active;
+            return m_bodies[index].IsAwake();  // スリープした塊は物に入れない(T-1461)
         };
         std::vector<char> key;
         key.reserve(m_joints.size() + count + 1);

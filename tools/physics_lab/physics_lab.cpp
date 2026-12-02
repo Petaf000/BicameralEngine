@@ -3,6 +3,7 @@
 //                      [--alpha x] [--gamma x] [--margin m] [--no-post-stabilize] [--seed n]
 //                      [--recollide n(-1 = しない)] [--recollide-min-motion m] [--slop m] [--proximity m](T-0091)
 //        physics_lab --beam [--seconds s]: たわむつなぎ目の測り(T-1411。beam_lab.cpp)
+//        physics_lab --sleep [--sleep-speed v] [--sleep-ticks n]: 物のスリープの測り(T-1461。sleep_lab.cpp)
 // 書き出し(--out があるとき): <場面>_bodies.csv(0.1 s ごとの位置と向き)・<場面>_stats.csv(刻みごとの量)。
 // 画像にするのは Linux 側の tools/physics_lab/plot_lab.py。
 #include <chrono>
@@ -23,6 +24,7 @@
 #include "core/singleton.h"
 #include "integer_solver.h"
 #include "sim/physics_scene.h"
+#include "sleep_lab.h"
 
 using namespace bicameral;
 using namespace bicameral::lab;
@@ -373,6 +375,12 @@ namespace {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--sleep") {
+        const int sleepExit = RunSleepLab(std::span(argv, (size_t)argc));
+        SingletonFinalizer::Finalize();
+        return sleepExit;
+    }
+
     if (argc > 1 && std::string(argv[1]) == "--beam") {
         const int beamExit = RunBeamLab(std::span(argv, (size_t)argc));
         SingletonFinalizer::Finalize();

@@ -6,6 +6,8 @@
 // T-1411(O-2・捨てる試作): 塊どうしのつなぎ目(Joint。柔らかさと傷み。design-objects §3.1)を足した。つなぎ目を足さなければ前と同じ。
 // T-1412(O-2b・捨てる試作): objectDirectSolve なら、つなぎ目でつながった動く塊のまとまり(物)を、反復ごとに 1 つの連立として
 // 直接解く(ブロックの疎な Cholesky。avbd_objects.cpp)。接触は今のまま局所(物の連立の対角に入れる)。
+// T-1461(物のスリープ): sleep なら、静かな島(接触とジョイントでつながった塊の集まり)をスリープさせ、ウェイク中の塊が 0 の
+// ティックは解きの全部を飛ばす。ウェイクはティックの頭で状態だけから決める(avbd_sleep.cpp・design-objects §1.4)。
 #pragma once
 
 #include <array>
@@ -68,6 +70,11 @@ namespace bicameral::lab {
         double recollideMinMotion = 0.005;  // 組の 1 刻みの動きがこれ(m)を超える時だけ
         double gravity = 9.80665;           // m/s²(−y 向き)
         double timeStep = 1.0 / 60;
+
+        // --- スリープ(T-1461・design-objects §1.4)---
+        bool sleep = false;
+        double sleepSpeed = 0.02;  // 島の全部の塊の 速さ + 角速度 × 外接球の半径 がこれ(m/s)の下で
+        int sleepTicks = 30;       // これだけのティック続いたら島ごとスリープする
     };
 
     struct LabBody {
@@ -84,6 +91,11 @@ namespace bicameral::lab {
         bool active = false;
         Vec3 externalForce;  // 重力の外の決まった力(N。場面の重り。T-1411)
 
+        // --- スリープ(T-1461)---
+        bool asleep = false;
+        int quietTicks = 0;    // 速さが閾値の下で続いたティック
+        int sleepIsland = -1;  // スリープした時の島の番号(島の一番小さい塊の番号)
+
         // --- 刻みの中 ---
         Vec3 previousVelocity;
         Vec3 startPosition;
@@ -96,6 +108,7 @@ namespace bicameral::lab {
         int color = -1;
 
         [[nodiscard]] bool IsDynamic() const { return mass > 0; }
+        [[nodiscard]] bool IsAwake() const { return IsDynamic() && active && !asleep; }  // このティックに解く塊
     };
 
     // 接触点 1 つの 3 行(法線・接線 2 本)
@@ -201,6 +214,12 @@ namespace bicameral::lab {
         // --- 一番大きな速度の飛び(重力のぶんを除く。調べる用)---
         int kickBody = -1;
         double kick = 0;  // m/s(重心の速さ + 角速度 × 外接球の半径の変化)
+
+        // --- スリープ(T-1461)---
+        int awakeBodies = 0;     // このティックに解いた塊の数(0 なら解きの全部を飛ばした)
+        int sleepingBodies = 0;  // ティックの終わりにスリープしている塊の数
+        int wokenBodies = 0;     // このティックの頭にウェイクした塊の数
+        int fellAsleep = 0;      // このティックの終わりにスリープした塊の数
     };
 
     // つなぎ目の 1 行が 2 つの物に足す項(J f と k J Jᵀ と 2 階の項の対角)
@@ -265,6 +284,14 @@ namespace bicameral::lab {
         [[nodiscard]] const std::vector<Joint>& Joints() const { return m_joints; }
         void SetExternalForce(int body, Vec3 force) { m_bodies[body].externalForce = force; }
 
+        // --- スリープ(T-1461)---
+        // 押す命令: 次の Step の頭で塊の島をウェイクさせ、速さを足す(m/s)
+        void Push(int body, Vec3 deltaVelocity) { m_pushes.push_back({body, deltaVelocity}); }
+        // スリープした塊を含む接触(ウェイクした時の λ と硬さの引き継ぎに使う)
+        [[nodiscard]] const std::map<std::pair<int, int>, Manifold>& SleepingManifolds() const {
+            return m_sleepingManifolds;
+        }
+
     private:
         void Substep();
         void UpdateActivity();
@@ -290,6 +317,7 @@ namespace bicameral::lab {
         void MeasureJointForces();
         void UpdateJointDamage();
         [[nodiscard]] JointRows EvaluateJoint(const Joint& joint, bool atStart) const;
+        [[nodiscard]] static double LoadRatio(const Joint& joint);  // 力 ÷ 今の強さ(覚えた力でも使う。T-1461)
         [[nodiscard]] JointRowTerm EvaluateJointRow(const Joint& joint, const JointRows& rows, int row,
                                                     double alpha) const;
 
@@ -300,6 +328,13 @@ namespace bicameral::lab {
         [[nodiscard]] bool IsJoined(int a, int b) const;
         [[nodiscard]] bool SoftRowsKeepForce() const { return m_parameters.jointSoftPenaltyFraction < 1; }
 
+        // --- スリープ(T-1461・avbd_sleep.cpp)---
+        void WakeAtHead();   // ティックの頭: 支えが消えた・押された・ジョイントの力・触れた でウェイク
+        void UpdateSleep();  // ティックの終わり: 島を作り、静かな島をスリープさせる
+        void WakeIsland(int island);
+        [[nodiscard]] bool WouldTouch(int a, int b) const;  // 接触を作る時と同じ選別
+        [[nodiscard]] bool JointAsleep(const Joint& joint) const;
+
         [[nodiscard]] double SubstepTime() const;
         [[nodiscard]] BoxShape ShapeOf(const LabBody& body) const;
         [[nodiscard]] double ConstraintValue(const Manifold& manifold, const ContactPoint& point, int row,
@@ -309,6 +344,9 @@ namespace bicameral::lab {
         SolverParameters m_parameters;
         std::vector<LabBody> m_bodies;
         std::map<std::pair<int, int>, Manifold> m_manifolds;
+        std::map<std::pair<int, int>, Manifold> m_sleepingManifolds;  // スリープした塊の接触(解かない。ウェイクで戻す)
+        std::vector<std::pair<int, Vec3>> m_pushes;                   // 次のティックの頭の押す命令
+        std::vector<char> m_wasActive;                                // 前のティックの active(消えた支えを見る)
         std::vector<std::vector<std::pair<Manifold*, bool>>> m_bodyManifolds;  // 物ごとの接触(true = 物が A)
         std::vector<Joint> m_joints;
         std::vector<std::vector<int>> m_bodyJoints;  // 物ごとの切れていないつなぎ目

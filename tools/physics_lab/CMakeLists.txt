@@ -5,7 +5,9 @@ add_library(physics_lab_core STATIC
   avbd_solver.cpp
   avbd_joints.cpp
   avbd_objects.cpp
+  avbd_sleep.cpp
   beam_lab.cpp
+  sleep_lab.cpp
   box_collision.cpp
   object_fixed.cpp
 )

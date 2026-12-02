@@ -3,11 +3,14 @@
 // T-0091 で足したこと: 反復の途中で今の推定の姿勢で接触を探し直す / 硬さの増え方を組に触れている一番重い物で決める /
 // 本反復は 1 mm 以下の隙間を触れているとみなす / 特徴の番号が合わない点は近くの前の点から λ を引き継ぐ。
 // T-1411(O-2・捨てる試作): つなぎ目(柔らかさと傷み)。つながった物どうしは接触を取らない(切れたら取る)。
+// T-1461: スリープ(avbd_sleep.cpp)。解く塊は IsAwake() の塊だけ。ウェイク中の塊が 0 のティックは解きを全部飛ばす。
 #include "avbd_solver.h"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+
+#include "core/aliases.h"
 
 namespace bicameral::lab {
 
@@ -88,10 +91,26 @@ namespace bicameral::lab {
     void AvbdSolver::Step() {
         m_stats = {};
         UpdateActivity();
-        for (int i = 0; i < m_parameters.substeps; ++i)
-            Substep();
+        if (m_parameters.sleep)
+            WakeAtHead();
+
+        for (const auto& [index, deltaVelocity] : m_pushes)
+            m_bodies[index].velocity = m_bodies[index].velocity + deltaVelocity;
+
+        m_pushes.clear();
+
+        m_stats.awakeBodies = (int)rng::count_if(m_bodies, [](const LabBody& body) { return body.IsAwake(); });
+        if (!m_parameters.sleep || m_stats.awakeBodies > 0) {
+            for (int i = 0; i < m_parameters.substeps; ++i)
+                Substep();
+        } else {
+            Finish();  // 動かさない。力学的エネルギーだけ数える
+        }
 
         UpdateJointDamage();
+        if (m_parameters.sleep)
+            UpdateSleep();
+
         ++m_tick;
     }
 
@@ -135,7 +154,7 @@ namespace bicameral::lab {
                 continue;
 
             for (LabBody& body : m_bodies) {
-                if (!body.IsDynamic() || !body.active)
+                if (!body.IsAwake())
                     continue;
 
                 const Vec3 oldAngular = body.angularVelocity;
@@ -174,6 +193,10 @@ namespace bicameral::lab {
                 const LabBody& bodyA = m_bodies[a];
                 const LabBody& bodyB = m_bodies[b];
                 if (!bodyA.active || !bodyB.active || (!bodyA.IsDynamic() && !bodyB.IsDynamic()))
+                    continue;
+
+                // スリープした塊の接触は預けてある(m_sleepingManifolds)。ウェイク中の塊と触れる組はティックの頭でウェイクした
+                if (bodyA.asleep || bodyB.asleep)
                     continue;
 
                 if (IsJoined(a, b))
@@ -408,7 +431,7 @@ namespace bicameral::lab {
             body.deltaLinear = {};
             body.deltaAngular = {};
             body.color = -1;
-            if (!body.IsDynamic() || !body.active)
+            if (!body.IsAwake())
                 continue;
 
             const Mat3 rotation = RotationMatrix(body.rotation);
@@ -482,7 +505,8 @@ namespace bicameral::lab {
         }
 
         for (const Joint& joint : m_joints) {
-            if (joint.broken || !m_bodies[joint.bodyA].IsDynamic() || !m_bodies[joint.bodyB].IsDynamic())
+            if (joint.broken || JointAsleep(joint) || !m_bodies[joint.bodyA].IsDynamic() ||
+                !m_bodies[joint.bodyB].IsDynamic())
                 continue;
 
             neighbors[joint.bodyA].push_back(joint.bodyB);
@@ -499,7 +523,7 @@ namespace bicameral::lab {
             std::vector<int> chosen;
             for (int i = 0; i < count; ++i) {
                 const LabBody& body = m_bodies[i];
-                if (!body.IsDynamic() || !body.active || body.color >= 0)
+                if (!body.IsAwake() || body.color >= 0)
                     continue;
 
                 remaining = true;
@@ -605,15 +629,15 @@ namespace bicameral::lab {
     void AvbdSolver::Finish() {
         m_stats.energy = 0;
         for (LabBody& body : m_bodies) {
-            if (!body.IsDynamic() || !body.active)
-                continue;
+            if (body.IsAwake()) {
+                body.position = body.startPosition + body.deltaLinear;
+                body.rotation = Integrate(body.startRotation, body.deltaAngular);
 
-            body.position = body.startPosition + body.deltaLinear;
-            body.rotation = Integrate(body.startRotation, body.deltaAngular);
+                const double speed = Length(body.velocity) + Length(body.angularVelocity) * BoundingRadius(body);
+                m_stats.maxSpeed = std::max(m_stats.maxSpeed, speed);
+            }
 
-            const double speed = Length(body.velocity) + Length(body.angularVelocity) * BoundingRadius(body);
-            m_stats.maxSpeed = std::max(m_stats.maxSpeed, speed);
-            m_stats.energy += MechanicalEnergy(body, m_parameters.gravity);
+            m_stats.energy += MechanicalEnergy(body, m_parameters.gravity);  // スリープした塊も位置エネルギーを数える
         }
     }
 
