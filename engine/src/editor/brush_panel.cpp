@@ -15,58 +15,70 @@
 namespace bicameral::editor {
     namespace {
 
-        static_assert(lab::LAB_MAX_FILL_SPECIES == sim::PROBE_PLACE_MAX_SPECIES,
+        static_assert(lab::LAB_MAX_FILL_SPECIES == sim::WORLD_PLACE_MAX_SPECIES,
                       "材料の行の数 = 置くコマンドの物質の数");
 
         constexpr int MAX_TEMPERATURE_KELVIN = 6000;  // common/probe_place.hlsli の温度の上限
-        constexpr auto MAX_SIZE = static_cast<int>(sim::PROBE_PLACE_MAX_RADIUS);
+        // パネルの大きさの上限(セル)。当てる側の上限がもっと大きい世界でも、1 つの形が重くなりすぎない所で止める
+        constexpr uint32_t MAX_SIZE_CELLS = 64;
 
-        // --- --auto-place の 1 回ずつの筆の運び(フレーム・材料・形・当たるはずか)---
+        // --- --auto-place の 1 回ずつの筆の運び(フレーム・材料・形・当たるはずか。形は世界の mm。R-4b・T-1442)---
+        // 場所は試験のパッケージの初めの世界(仮の世界 64³・セル 0.5 m・原点 0)のセルの中心で、前のセルの形と同じコマンドになる値。
         // 木箱の左の空気に木の球を置く → その中心に木炭を足す → 木の球に仮の魔素を足す(材料の一覧に魔素がある確認。T-0225)
         // → 格子の角にはみ出す 1 セル → 格子の端からはみ出す大きな空気の足し → 半径が上限を超える(当たらない)
         // → 木の球に火を付ける(つつき)。当たるのは 5 つ
         struct AutoStroke {
             uint64_t frame;
             std::string_view material;  // 材料の鍵(サンプルのパッケージの material_templates。T-0399)
-            sim::ProbePlaceShape shape;
+            sim::WorldPlace place;
             bool expectApplied;
         };
 
-        constexpr uint32_t AUTO_CENTER_X = 20;
-        constexpr uint32_t AUTO_CENTER_Y = 32;
+        constexpr sim::WorldPointMm AUTO_CENTER = {.x = 10250, .y = 16250, .z = 16250};  // 前のセル (20, 32, 32)
         constexpr uint64_t AUTO_IGNITE_FRAME = 16;
 
         constexpr std::array<AutoStroke, 6> AUTO_STROKES = {{
-            {.frame = 6,
-             .material = "wood",
-             .shape = {.x = AUTO_CENTER_X, .y = AUTO_CENTER_Y, .z = sim::PROBE_VIEW_Z, .radius = 3},
-             .expectApplied = true},
+            {.frame = 6, .material = "wood", .place = {.center = AUTO_CENTER, .size1Mm = 1500}, .expectApplied = true},
             {.frame = 8,
              .material = "charcoal",
-             .shape = {.x = AUTO_CENTER_X, .y = AUTO_CENTER_Y, .z = sim::PROBE_VIEW_Z, .radius = 1, .replace = false},
+             .place = {.center = AUTO_CENTER, .size1Mm = 500, .replace = false},
              .expectApplied = true},
             {.frame = 9,
              .material = "mana_test",
-             .shape = {.x = AUTO_CENTER_X, .y = AUTO_CENTER_Y, .z = sim::PROBE_VIEW_Z, .radius = 2, .replace = false},
+             .place = {.center = AUTO_CENTER, .size1Mm = 1000, .replace = false},
              .expectApplied = true},
-            {.frame = 10,
+            {.frame = 10,  // 前のセル (0, 0, 0)
              .material = "carbon_dioxide",
-             .shape = {.x = 0, .y = 0, .z = 0, .radius = 0, .temperatureMilliKelvin = 900000},
+             .place = {.center = {.x = 250, .y = 250, .z = 250}, .temperatureMilliKelvin = 900000},
              .expectApplied = true},
-            {.frame = 12,
+            {.frame = 12,  // 前のセル (63, 63, 40)・半径 8 セル(仮の世界の上限)
              .material = "air",
-             .shape = {.x = 63, .y = 63, .z = 40, .radius = sim::PROBE_PLACE_MAX_RADIUS, .replace = false},
+             .place = {.center = {.x = 31750, .y = 31750, .z = 20250}, .size1Mm = 4000, .replace = false},
              .expectApplied = true},
-            {.frame = 14,
+            {.frame = 14,  // 前のセル (40, 10, 10)・半径 9 セル(仮の世界の上限を超える)
              .material = "wood",
-             .shape = {.x = 40, .y = 10, .z = 10, .radius = sim::PROBE_PLACE_MAX_RADIUS + 1},
+             .place = {.center = {.x = 20250, .y = 5250, .z = 5250}, .size1Mm = 4500},
              .expectApplied = false},
         }};
 
+        // つつく場所(フレーム 23。前のセル (44, 20, 32))
+        constexpr sim::WorldPointMm AUTO_AFTER_POKE_POINT = {.x = 22250, .y = 10250, .z = 16250};
+
         // --- --auto-place のドラッグ(T-0245)---
-        // フレーム 18: 木の直方体(半幅 1・2・0。置き換え)を (8, 44) で押し、(12, 44)・(20, 46) へ動かす。間隔 1 で 13 個のうち
+        // 押す・動かす場所は世界の mm(窓のカーソルと同じく、見る体積のセルへ直してから筆の道へ。前のセルの座標を括弧に)。
+        // フレーム 18: 木の直方体(半幅 1・2・0 セル。置き換え)を (8, 44) で押し、(12, 44)・(20, 46) へ動かす。間隔 1 で 13 個のうち
         //   1 フレームの上限の 8 個 → 19: 離す(残りの 5 個を続きから)。22: 自由に組んだ材料(木炭を g で・仮の魔素を mol で。900 K)の
         //   z の軸の円柱(半径 1・厚さ 1)を足すで (40, 48) から (52, 48) へ。重ならない間隔 3 で 5 個。合わせて 18 個が当たる
+        constexpr int64_t AUTO_PAINT_Z_MM = 16250;  // 前の断面 z = 32
+        constexpr std::array<sim::WorldPointMm, 3> AUTO_PAINT_BOX_POINTS = {{
+            {.x = 4250, .y = 22250, .z = AUTO_PAINT_Z_MM},   // (8, 44)
+            {.x = 6250, .y = 22250, .z = AUTO_PAINT_Z_MM},   // (12, 44)
+            {.x = 10250, .y = 23250, .z = AUTO_PAINT_Z_MM},  // (20, 46)
+        }};
+        constexpr std::array<sim::WorldPointMm, 2> AUTO_PAINT_CYLINDER_POINTS = {{
+            {.x = 20250, .y = 24250, .z = AUTO_PAINT_Z_MM},  // (40, 48)
+            {.x = 26250, .y = 24250, .z = AUTO_PAINT_Z_MM},  // (52, 48)
+        }};
         constexpr uint64_t AUTO_PAINT_BOX_FRAME = 18;
         constexpr uint64_t AUTO_PAINT_RELEASE_FRAME = 19;
         constexpr uint64_t AUTO_PAINT_CYLINDER_FRAME = 22;
@@ -95,8 +107,10 @@ namespace bicameral::editor {
 
         constexpr size_t MAX_UNDO_STROKES = 64;  // 控える運び(古いものから忘れる。保存点より古い運びはどうせ戻せない)
 
-        render::CellCoordinate AutoCell(uint32_t x, uint32_t y) {
-            return {.x = x, .y = y, .z = sim::PROBE_VIEW_Z};
+        // 世界の点 → 見る体積のセル(窓のカーソルが拾うセルの代わり。体積の外ならセル (0, 0, 0)。試験の場所は中にある)
+        render::CellCoordinate AutoCell(const sim::WorldViewVolume& volume, const sim::WorldPointMm& point) {
+            const auto cell = volume.CellOf(point).value_or(std::array<uint32_t, 3>{});
+            return {.x = cell[0], .y = cell[1], .z = cell[2]};
         }
 
         BrushCell ToBrushCell(const render::CellCoordinate& cell) {
@@ -139,57 +153,47 @@ namespace bicameral::editor {
         return static_cast<uint32_t>(std::clamp(m_temperatureKelvin, 1, MAX_TEMPERATURE_KELVIN)) * 1000u;
     }
 
-    sim::ProbePlaceShape BrushPanel::MakeShape(const BrushCell& center) const {
-        sim::ProbePlaceShape shape{.x = center[0],
-                                   .y = center[1],
-                                   .z = center[2],
-                                   .radius = static_cast<uint32_t>(m_radiusCells),
-                                   .replace = m_replace,
-                                   .temperatureMilliKelvin = TemperatureMilliKelvin()};
+    // パネルの大きさ(見る体積のセルの数)に見る体積のセルの大きさを掛けて世界の mm に。中心は見る体積のセルの中心
+    sim::WorldPlace BrushPanel::MakePlace(const BrushCell& center) const {
+        const uint32_t cell = m_volume.cellSizeMm;
+        sim::WorldPlace place{.center = m_volume.CellCenter(center[0], center[1], center[2]),
+                              .size1Mm = static_cast<uint32_t>(m_radiusCells) * cell,
+                              .replace = m_replace,
+                              .temperatureMilliKelvin = TemperatureMilliKelvin()};
         if (m_shape == ShapeKind::Box) {
-            shape.kind = sim::PROBE_PLACE_SHAPE_BOX;
-            shape.size2 = static_cast<uint32_t>(m_halfY);
-            shape.size3 = static_cast<uint32_t>(m_halfZ);
+            place.kind = sim::WorldPlaceKind::Box;
+            place.size2Mm = static_cast<uint32_t>(m_halfY) * cell;
+            place.size3Mm = static_cast<uint32_t>(m_halfZ) * cell;
         } else if (m_shape == ShapeKind::Cylinder) {
-            shape.kind = sim::PROBE_PLACE_SHAPE_CYLINDER;
-            shape.size2 = static_cast<uint32_t>(m_halfLength);
-            shape.size3 = static_cast<uint32_t>(m_axis);
+            place.kind = sim::WorldPlaceKind::Cylinder;
+            place.size2Mm = static_cast<uint32_t>(m_halfLength) * cell;
+            place.axis = static_cast<uint32_t>(m_axis);
         }
 
-        return shape;
+        return place;
     }
 
-    sim::Command BrushPanel::PlaceCommand(uint32_t sequence, const sim::ProbePlaceShape& shape,
+    // 材料はパネルと同じ 1 セルあたりの量(材料の行・ひな形)を、見る体積のセル 1 個の体積で体積あたりの量に直す
+    sim::Command BrushPanel::PlaceCommand(uint32_t sequence, const sim::WorldPlace& place,
                                           std::span<const sim::SpeciesAmount> contents) const {
-        const uint32_t cell = m_volume.cellSizeMm;
-        sim::WorldPlace place{.center = m_volume.CellCenter(shape.x, shape.y, shape.z),
-                              .size1Mm = shape.radius * cell,
-                              .size2Mm = shape.size2 * cell,
-                              .replace = shape.replace,
-                              .temperatureMilliKelvin = shape.temperatureMilliKelvin};
-        if (shape.kind == sim::PROBE_PLACE_SHAPE_CYLINDER) {
-            place.kind = sim::WorldPlaceKind::Cylinder;
-            place.axis = shape.size3;
-        } else {
-            place.kind = shape.kind == sim::PROBE_PLACE_SHAPE_BOX ? sim::WorldPlaceKind::Box
-                                                                  : static_cast<sim::WorldPlaceKind>(shape.kind);
-            place.size3Mm = shape.size3 * cell;
-        }
-
         std::vector<sim::WorldPlaceAmount> amounts;
         amounts.reserve(contents.size());
         for (const sim::SpeciesAmount& amount : contents)
-            amounts.push_back({.species = amount.species,
-                               .micromolesPerCubicMeter = sim::DensityFromCellAmount(amount.amount, cell)});
+            amounts.push_back(
+                {.species = amount.species,
+                 .micromolesPerCubicMeter = sim::DensityFromCellAmount(amount.amount, m_volume.cellSizeMm)});
 
         return sim::MakeWorldPlaceCommand(0, sequence, place, amounts);
     }
 
-    sim::Command BrushPanel::PokeCommand(uint32_t sequence, uint32_t x, uint32_t y, uint32_t z) const {
-        return sim::MakeWorldPokeCommand(0, sequence, m_volume.CellCenter(x, y, z));
+    int BrushPanel::MaxSizeCells() const {
+        if (m_volume.cellSizeMm == 0)
+            return 0;
+
+        return static_cast<int>(std::min<uint32_t>(m_maxPlaceSizeMm / m_volume.cellSizeMm, MAX_SIZE_CELLS));
     }
 
-    // 形を囲む箱の半幅(common/probe_place.hlsli の ProbeDecodePlace と同じ。ドラッグの間隔に使う)
+    // 形を囲む箱の半幅(見る体積のセル。置く形の大きさの読み方〔editor/brush_preview の ExtentsMm〕と同じ。ドラッグの間隔に使う)
     BrushExtents BrushPanel::Extents() const {
         const auto radius = static_cast<uint32_t>(m_radiusCells);
         if (m_shape == ShapeKind::Box)
@@ -229,7 +233,7 @@ namespace bicameral::editor {
             if (!m_strokes.empty())
                 m_strokes.back().push_back(sequence);
 
-            commands.push_back(PlaceCommand(sequence++, MakeShape(dab), contents));
+            commands.push_back(PlaceCommand(sequence++, MakePlace(dab), contents));
         }
 
         m_paintedCount += static_cast<uint32_t>(commands.size());
@@ -321,7 +325,7 @@ namespace bicameral::editor {
         std::erase_if(m_redo, [&](const UndoneStroke& undone) { return madeAfter(undone.sequences); });
     }
 
-    std::vector<sim::Command> BrushPanel::StrokeOnce(const sim::ProbePlaceShape& shape, std::string_view material,
+    std::vector<sim::Command> BrushPanel::StrokeOnce(const sim::WorldPlace& place, std::string_view material,
                                                      uint32_t& sequence) {
         const sim::LabMaterial* found = FindMaterial(material);
         if (found == nullptr) {
@@ -332,7 +336,7 @@ namespace bicameral::editor {
         BeginStroke();
         m_strokes.back().push_back(sequence);
 
-        return {PlaceCommand(sequence++, shape, found->contents)};
+        return {PlaceCommand(sequence++, place, found->contents)};
     }
 
     void BrushPanel::NoteRewound(uint64_t tick) {
@@ -441,16 +445,18 @@ namespace bicameral::editor {
         ImGui::RadioButton("円柱", &shape, static_cast<int>(ShapeKind::Cylinder));
         m_shape = static_cast<ShapeKind>(shape);
 
+        // 大きさはセルの数で選ぶ(世界へは見る体積のセルの大きさを掛けた mm で出す)。上限は当てる側が大きさで断らない値
+        const int maxSize = MaxSizeCells();
         switch (m_shape) {
-            case ShapeKind::Sphere: ImGui::SliderInt("半径(セル)", &m_radiusCells, 0, MAX_SIZE); break;
+            case ShapeKind::Sphere: ImGui::SliderInt("半径(セル)", &m_radiusCells, 0, maxSize); break;
             case ShapeKind::Box:
-                ImGui::SliderInt("x の半幅(セル)", &m_radiusCells, 0, MAX_SIZE);
-                ImGui::SliderInt("y の半幅(セル)", &m_halfY, 0, MAX_SIZE);
-                ImGui::SliderInt("z の半幅(セル)", &m_halfZ, 0, MAX_SIZE);
+                ImGui::SliderInt("x の半幅(セル)", &m_radiusCells, 0, maxSize);
+                ImGui::SliderInt("y の半幅(セル)", &m_halfY, 0, maxSize);
+                ImGui::SliderInt("z の半幅(セル)", &m_halfZ, 0, maxSize);
                 break;
             case ShapeKind::Cylinder:
-                ImGui::SliderInt("半径(セル)", &m_radiusCells, 0, MAX_SIZE);
-                ImGui::SliderInt("軸の向きの半幅(セル)", &m_halfLength, 0, MAX_SIZE);
+                ImGui::SliderInt("半径(セル)", &m_radiusCells, 0, maxSize);
+                ImGui::SliderInt("軸の向きの半幅(セル)", &m_halfLength, 0, maxSize);
                 ImGui::RadioButton("軸 x", &m_axis, 0);
                 ImGui::SameLine();
                 ImGui::RadioButton("軸 y(縦)", &m_axis, 1);
@@ -459,7 +465,10 @@ namespace bicameral::editor {
                 break;
         }
 
-        m_radiusCells = std::clamp(m_radiusCells, 0, MAX_SIZE);
+        m_radiusCells = std::clamp(m_radiusCells, 0, maxSize);
+        m_halfY = std::clamp(m_halfY, 0, maxSize);
+        m_halfZ = std::clamp(m_halfZ, 0, maxSize);
+        m_halfLength = std::clamp(m_halfLength, 0, maxSize);
     }
 
     void BrushPanel::BuildMaterial() {
@@ -495,11 +504,11 @@ namespace bicameral::editor {
 
         RunAutoStrokes(frame, sequence, commands);
         if (frame == AUTO_IGNITE_FRAME)
-            commands.push_back(PokeCommand(sequence++, AUTO_CENTER_X, AUTO_CENTER_Y, sim::PROBE_VIEW_Z));
+            commands.push_back(sim::MakeWorldPokeCommand(0, sequence++, AUTO_CENTER));
 
         RunAutoPaint(frame, waitingCommands, sequence, commands);
         if (frame == AUTO_AFTER_POKE_FRAME)
-            commands.push_back(PokeCommand(sequence++, 44, 20, sim::PROBE_VIEW_Z));
+            commands.push_back(sim::MakeWorldPokeCommand(0, sequence++, AUTO_AFTER_POKE_POINT));
 
         RunAutoUndo(frame);
         RunAutoSurface(frame, waitingCommands, surface, sequence, commands);
@@ -520,7 +529,7 @@ namespace bicameral::editor {
 
             BeginStroke();
             m_strokes.back().push_back(sequence);
-            commands.push_back(PlaceCommand(sequence++, stroke.shape, material->contents));
+            commands.push_back(PlaceCommand(sequence++, stroke.place, material->contents));
             m_autoSent += 1;
             m_autoExpected += stroke.expectApplied ? 1 : 0;
         }
@@ -544,8 +553,8 @@ namespace bicameral::editor {
             m_halfZ = 0;
             m_replace = true;
             m_temperatureKelvin = 300;
-            pressed = {AutoCell(8, 44)};
-            dragged = {AutoCell(12, 44), AutoCell(20, 46)};
+            pressed = {AutoCell(m_volume, AUTO_PAINT_BOX_POINTS[0])};
+            dragged = {AutoCell(m_volume, AUTO_PAINT_BOX_POINTS[1]), AutoCell(m_volume, AUTO_PAINT_BOX_POINTS[2])};
         } else if (frame == AUTO_PAINT_RELEASE_FRAME) {
             released = true;
         } else if (frame == AUTO_PAINT_CYLINDER_FRAME) {
@@ -566,8 +575,8 @@ namespace bicameral::editor {
             m_axis = 2;
             m_replace = false;
             m_temperatureKelvin = 900;
-            pressed = {AutoCell(40, 48)};
-            dragged = {AutoCell(52, 48)};
+            pressed = {AutoCell(m_volume, AUTO_PAINT_CYLINDER_POINTS[0])};
+            dragged = {AutoCell(m_volume, AUTO_PAINT_CYLINDER_POINTS[1])};
             released = true;
         } else {
             return;
@@ -625,7 +634,7 @@ namespace bicameral::editor {
             const render::CameraRay ray{.origin = {AUTO_SURFACE_ORIGIN_X, static_cast<float>(y) + 0.5f,
                                                    static_cast<float>(AUTO_SURFACE_Z) + 0.5f},
                                         .direction = {-1.0f, 0.0f, 0.0f}};
-            const auto hit = PickSurfaceCell(ray, surface, sim::PROBE_GRID_SIZE);
+            const auto hit = PickSurfaceCell(ray, surface, m_volume.cellsPerSide);
             if (!hit)
                 continue;
 

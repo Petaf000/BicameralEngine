@@ -1,6 +1,6 @@
 # T-1441 見る口: 見る体積で描画・面に沿っての印を一つに(付け替えの列 R-5)
 
-- Status: Open(wt2 の作業役が R-4a で区切ったので引き継ぎだけ。2026-12-01)
+- Status: Open(2026-12-02 wt2 が R-4b の後に frame_loop の分〔完了条件 2〕だけ済ませた。残りは描画と面に沿っての印)
 - 種類: 工学
 - PC: 必須
 - 見積もり: チャット 1 回分(未確認。render/probe_view・shaders/render/probe_view.hlsl の PROBE_GRID_SIZE 21 か所・sim/probe_surface)
@@ -13,7 +13,7 @@
 
 ## 完了条件(チェックできる形で)
 - [ ] render/probe_view(.h・.cpp・constants)と shaders/render/probe_view.hlsl が格子の大きさ・原点・セルの大きさを定数バッファの値で受ける(`PROBE_GRID_SIZE` を使わない)
-- [ ] render/debug_view_controller・editor/surface_pick・frame_loop の `m_viewController(sim::PROBE_GRID_SIZE, ...)`・`PickSurfaceCell(..., sim::PROBE_GRID_SIZE)` を `ViewVolume().cellsPerSide` に
+- [x] render/debug_view_controller・editor/surface_pick・frame_loop の `m_viewController(sim::PROBE_GRID_SIZE, ...)`・`PickSurfaceCell(..., sim::PROBE_GRID_SIZE)` を `ViewVolume().cellsPerSide` に
 - [ ] 面に沿っての印(sim/probe_surface・shaders/sim/probe_surface.hlsl: 64³ の固い物の印)を、見る体積の相/固い物の印から作る(口のフック `afterExtract` だけを使う。`SetProbeExtractHook` から外す)
 - [ ] **合格: image_* が同じ絵(差 0)・surface_pick の試験・window_place_* / window_hot_reload(--peek)が同じハッシュ列**
 
@@ -24,6 +24,19 @@
 - frame_loop の `m_lastPokedCell{PROBE_GRID_SIZE / 2 ...}`・自動のクリックの `PROBE_GRID_SIZE / 18`・`PROBE_VIEW_Z` も見る体積の値に(試験の場所が変わらないこと: N = 64 なら同じ値)。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
+- 2026-12-02(wt2・T-1442 の続き): frame_loop の `m_viewController` の格子の大きさ・`PickSurfaceCell` の 2 か所・自動のクリックの `/ 18` と面(`cellsPerSide / 2`)・
+  T の中心 `m_lastPokedCell`(optional。まだなら見る体積の真ん中)・筆の自動の面に沿っての光線を `ViewVolume().cellsPerSide` にした(N = 64 で前と同じ値)。
+  editor・frame・render(probe_view を除く)に `PROBE_GRID_SIZE` は残っていない。main.cpp の `--peek`・`--trace` の範囲の検査は仮の世界の道具なので残した。
+  確かめ: window_place・window_replay・window_blank・window_hot_reload(_game)の record / play が通った(debug)。
+
+## 引き継ぎ(2026-12-02 wt2 → 次の作業役。残りは完了条件 1・3・4)
+- probe_view.hlsl の格子の大きさの所: `MAX_STEPS`・`IntersectBox` / `OnBoxEdge` の箱・光線の DDA の clamp と外の判定・`location < N`・断面の `min(location, N-1)`・端からの距離。
+  **抽出の並び自体が仮の世界の形**(`ProbeCellIndex`・`ProbeBlockOfCell` + `PROBE_EXTRACTION_BLOCK_OFFSET`(活性の印)・覗き窓の段・物の表示〔`PROBE_EXTRACTION_BODY_OFFSET`・物理の座標 → セルに `PROBE_PHYSICS_CELL_SHIFT`〕)。
+  N を値にするなら、セルの番号(x + N(y + Nz))と区画の先頭(活性の印・物)も定数で受ける必要がある = 見る体積の並びの定義(WorldViewVolume のコメントの「中身の並び」)を決めること。
+  物の位置は「物理の座標 → 世界の mm → (mm − 原点)/ セルの大きさ」で、原点・セルの大きさを定数で受ければ PROBE_PHYSICS_CELL_SHIFT は要らない。
+- ProbeViewConstants は 112 バイトで static_assert と hlsl の LoadConstants が組(足すなら 16 バイトの組で: 格子の大きさ・原点 xyz(int32 の mm で足りる)・セルの大きさ)。
+- 面に沿っての印: shaders/sim/probe_surface.hlsl は世界のセル(RxCell)の物質量の合計がしきい値以上で 1。見る体積の抽出に「固い物の印」か「量の合計」があるか確かめてから、
+  `WorldFrameInput::afterExtract`(context.view)で見る体積から作る形にする(`SetProbeExtractHook` には覗き窓だけ残す)。印は CPU の editor/surface_pick が使う(64³ ビット)。
 
 ## 判断待ち(作り手から見た違い)
 - なし(今のところ)。

@@ -3,9 +3,9 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <optional>
-
-#include "common/probe_place.hlsli"
+#include <cstdlib>
+#include <tuple>
+#include <utility>
 
 namespace bicameral::editor {
     namespace {
@@ -23,38 +23,109 @@ namespace bicameral::editor {
             return {u, v, along};
         }
 
-        // 形の大きさが置くコマンドとして読める(物質は見ない。ProbeDecodePlace の形の検査と同じ範囲)
-        bool ShapeReadable(const sim::ProbePlace& place) {
-            const bool inside = place.x < sim::PROBE_GRID_SIZE && place.y < sim::PROBE_GRID_SIZE &&
-                                place.z < sim::PROBE_GRID_SIZE;
-            const bool extents = place.radius <= sim::PROBE_PLACE_MAX_RADIUS &&
-                                 place.extentX <= sim::PROBE_PLACE_MAX_RADIUS &&
-                                 place.extentY <= sim::PROBE_PLACE_MAX_RADIUS &&
-                                 place.extentZ <= sim::PROBE_PLACE_MAX_RADIUS;
+        // 形を囲む箱の半幅(mm。中心から各軸の端のセルの中心まで。sim/world_command.h の WorldPlace の大きさの読み方)
+        std::array<int64_t, 3> ExtentsMm(const sim::WorldPlace& place) {
+            const int64_t size1 = place.size1Mm;
+            if (place.kind == sim::WorldPlaceKind::Box)
+                return {size1, place.size2Mm, place.size3Mm};
 
-            return inside && extents && place.shape <= sim::PROBE_PLACE_SHAPE_CYLINDER && place.axis <= 2;
+            std::array<int64_t, 3> extents = {size1, size1, size1};
+            if (place.kind == sim::WorldPlaceKind::Cylinder)
+                extents[place.axis] = place.size2Mm;
+
+            return extents;
+        }
+
+        // --- 見る体積のセルの中心と中か(sim::WorldViewVolume の CellCenter・CellOf と同じ式。editor のライブラリは GPU を知らないので
+        //     bicameral_sim を結ばない = 写して持つ)---
+        sim::WorldPointMm CellCenterMm(const sim::WorldViewVolume& volume, const render::CellCoordinate& cell) {
+            const int64_t size = volume.cellSizeMm;
+            return {.x = volume.originMm.x + (cell.x * size) + (size / 2),
+                    .y = volume.originMm.y + (cell.y * size) + (size / 2),
+                    .z = volume.originMm.z + (cell.z * size) + (size / 2)};
+        }
+
+        bool InsideVolume(const sim::WorldViewVolume& volume, const sim::WorldPointMm& point) {
+            const int64_t extent = static_cast<int64_t>(volume.cellSizeMm) * volume.cellsPerSide;
+            const std::array<int64_t, 3> offset = {point.x - volume.originMm.x, point.y - volume.originMm.y,
+                                                   point.z - volume.originMm.z};
+
+            return extent > 0 &&
+                   std::ranges::all_of(offset, [&](int64_t value) { return value >= 0 && value < extent; });
+        }
+
+        // 置く形として描ける(物質は見ない): 中心が見る体積の中・大きさが上限以内・知っている形と軸
+        bool ShapeReadable(const sim::WorldPlace& place, const sim::WorldViewVolume& volume, uint32_t maxSizeMm) {
+            const bool inside = InsideVolume(volume, place.center);
+            const bool sizes = place.size1Mm <= maxSizeMm && place.size2Mm <= maxSizeMm && place.size3Mm <= maxSizeMm;
+            const bool kind = place.kind == sim::WorldPlaceKind::Sphere || place.kind == sim::WorldPlaceKind::Box ||
+                              place.kind == sim::WorldPlaceKind::Cylinder;
+
+            return inside && sizes && kind && place.axis <= 2;
+        }
+
+        // 点(mm)が形の中か。球: 中心からの距離の 2 乗 ≤ 半径の 2 乗。直方体: 各軸で半幅の中。
+        // 円柱: 軸に垂直な 2 方向の距離の 2 乗 ≤ 半径の 2 乗 かつ 軸の向きで半幅の中
+        bool Covers(const sim::WorldPlace& place, const std::array<int64_t, 3>& extents,
+                    const sim::WorldPointMm& point) {
+            const std::array<int64_t, 3> delta = {point.x - place.center.x, point.y - place.center.y,
+                                                  point.z - place.center.z};
+            for (size_t axis = 0; axis < 3; ++axis) {
+                if (std::abs(delta[axis]) > extents[axis])
+                    return false;
+            }
+
+            // ここから先の差は 16 bit の大きさ以内(2 乗の和は 64 bit に収まる)
+            const int64_t radius = place.size1Mm;
+            if (place.kind == sim::WorldPlaceKind::Box)
+                return true;
+
+            if (place.kind == sim::WorldPlaceKind::Cylinder) {
+                const int64_t across1 = place.axis == 0 ? delta[1] : delta[0];
+                const int64_t across2 = place.axis == 2 ? delta[1] : delta[2];
+
+                return (across1 * across1) + (across2 * across2) <= radius * radius;
+            }
+
+            return (delta[0] * delta[0]) + (delta[1] * delta[1]) + (delta[2] * delta[2]) <= radius * radius;
+        }
+
+        // 負へ丸める割り算
+        int64_t FloorDivide(int64_t value, int64_t divisor) {
+            const int64_t quotient = value / divisor;
+            return (value % divisor != 0 && value < 0) ? quotient - 1 : quotient;
+        }
+
+        // 1 軸で、セルの中心が [centerMm − extentMm, centerMm + extentMm] に入る見る体積のセルの範囲 [begin, end)(体積の中に切る)
+        std::pair<uint32_t, uint32_t> CellRange(const sim::WorldViewVolume& volume, int64_t originMm, int64_t centerMm,
+                                                int64_t extentMm) {
+            const int64_t size = volume.cellSizeMm;
+            const int64_t base = originMm + (size / 2);  // セル 0 の中心
+            const int64_t first = -FloorDivide(-(centerMm - extentMm - base), size);
+            const int64_t last = FloorDivide(centerMm + extentMm - base, size);
+            const int64_t cells = volume.cellsPerSide;
+            const int64_t begin = std::clamp<int64_t>(first, 0, cells);
+            const int64_t end = std::clamp<int64_t>(last + 1, begin, cells);
+
+            return {static_cast<uint32_t>(begin), static_cast<uint32_t>(end)};
         }
 
     }  // namespace
 
-    BrushPreview BuildBrushPreview(std::span<const uint32_t> placePayload, uint32_t sliceAxis, uint32_t slicePlane) {
+    BrushPreview BuildBrushPreview(const sim::WorldPlace& place, const sim::WorldViewVolume& volume, uint32_t maxSizeMm,
+                                   uint32_t sliceAxis, uint32_t slicePlane) {
         BrushPreview preview;
-        sim::ProbePlacePayload payload{};
-        const size_t words = std::min<size_t>(placePayload.size(), sim::PROBE_PLACE_PAYLOAD_WORDS);
-        std::copy_n(placePayload.begin(), words, std::begin(payload.words));
-        const sim::ProbePlace place = sim::ProbeDecodePlace(payload, UINT32_MAX);
-        if (!ShapeReadable(place) || sliceAxis > 2)
+        if (!ShapeReadable(place, volume, maxSizeMm) || sliceAxis > 2)
             return preview;
 
-        // --- 形を囲む箱(格子の中に切る。置くコマンドが触る範囲と同じ)---
-        const std::array<uint32_t, 3> center = {place.x, place.y, place.z};
-        const std::array<uint32_t, 3> extent = {place.extentX, place.extentY, place.extentZ};
+        // --- 形を囲む箱(見る体積の中に切る。置くコマンドが触る範囲と同じ)---
+        const std::array<int64_t, 3> extents = ExtentsMm(place);
+        const std::array<int64_t, 3> center = {place.center.x, place.center.y, place.center.z};
+        const std::array<int64_t, 3> origin = {volume.originMm.x, volume.originMm.y, volume.originMm.z};
         std::array<uint32_t, 3> begin{};
         std::array<uint32_t, 3> end{};
-        for (size_t axis = 0; axis < 3; ++axis) {
-            begin[axis] = sim::ProbePlaceBegin(center[axis], extent[axis]);
-            end[axis] = sim::ProbePlaceEnd(center[axis], extent[axis]);
-        }
+        for (size_t axis = 0; axis < 3; ++axis)
+            std::tie(begin[axis], end[axis]) = CellRange(volume, origin[axis], center[axis], extents[axis]);
 
         const auto corner = [&](uint32_t bits) {
             return Vector3(static_cast<float>((bits & 1u) != 0 ? end[0] : begin[0]),
@@ -69,18 +140,18 @@ namespace bicameral::editor {
         }
 
         // --- 断面の上で覆うセルの縁(隣が覆われていない辺)---
-        if (slicePlane < begin[sliceAxis] || slicePlane >= end[sliceAxis] || slicePlane >= sim::PROBE_GRID_SIZE)
+        if (slicePlane < begin[sliceAxis] || slicePlane >= end[sliceAxis] || slicePlane >= volume.cellsPerSide)
             return preview;
 
         const uint32_t axisU = sliceAxis == 0 ? 1 : 0;
         const uint32_t axisV = sliceAxis == 2 ? 1 : 2;
         const auto covers = [&](int64_t u, int64_t v) {
-            if (u < 0 || v < 0 || u >= sim::PROBE_GRID_SIZE || v >= sim::PROBE_GRID_SIZE)
+            if (u < 0 || v < 0 || u >= volume.cellsPerSide || v >= volume.cellsPerSide)
                 return false;
 
             const render::CellCoordinate cell = render::CellOnSlice(sliceAxis, slicePlane, static_cast<uint32_t>(u),
                                                                     static_cast<uint32_t>(v));
-            return sim::ProbePlaceCovers(place, cell.x, cell.y, cell.z);
+            return Covers(place, extents, CellCenterMm(volume, cell));
         };
 
         const float along = static_cast<float>(slicePlane) + 0.5f;

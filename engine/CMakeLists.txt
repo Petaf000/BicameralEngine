@@ -255,7 +255,7 @@ target_link_libraries(bicameral_view PUBLIC bicameral_core)
 # --- editor: エディタの時間の操作・筆の運び(GPU を知らない。CPU だけのテストがある。T-0023・T-0245)---
 # ImGui のパネル(src/editor/editor_overlay.cpp)は D3D12 を使うのでランタイムの方に入れる
 add_library(bicameral_editor STATIC
-  src/editor/brush_preview.cpp  # カーソルの下の筆の形の線(T-0279。common/probe_place.hlsli の形の読み方を使う)
+  src/editor/brush_preview.cpp  # カーソルの下の筆の形の線(T-0279。形は世界の mm = sim/world_command.h の WorldPlace。R-4b)
   src/editor/brush_stroke.cpp
   src/editor/brush_undo.cpp
   src/editor/edit_table.cpp  # 編集の境界に当てる反応表の印(T-0548)
