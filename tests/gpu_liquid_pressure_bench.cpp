@@ -1,4 +1,4 @@
-// gpu_liquid_pressure_bench.cpp — 液体のセルだけの陰の圧力(C3)の GPU の捨てる試作で、1 刻みの費用(ns/液体のセル)を測る
+// gpu_liquid_pressure_bench.cpp — 液体のセルだけの陰解法の圧力(C3)の GPU の捨てる試作で、1 ティックのコスト(ns/液体のセル)を測る
 // (T-1453・ADR-0563・D-728)。shaders/bench/liquid_pressure.hlsl の段を一様な 3 次元の格子で回し、タイムスタンプで段ごとの時間を取る。
 // 解きの数の形は 2 つ: 32bit の浮動小数点(D-728 の (c)。主)と 64bit の整数(比べの (b))。量はどちらも整数(1.0 = 60000)。
 //
@@ -270,7 +270,7 @@ namespace {
         recorder.Dispatch(Entry::Reduce, 1);
     }
 
-    // 段の区切り(時刻を取る所): 予測 + 組み立て / 残差 / 共役勾配 / 面の速さ / 移し + 溢れ
+    // 段の区切り(時刻を取る所): 予測 + 組み立て / 残差 / 共役勾配 / 面の速さ / 移し + オーバーフロー
     constexpr uint32_t STAGES = 5;
     constexpr const char* STAGE_NAMES[STAGES] = {"組み立て", "残差", "解き", "速さ", "移し"};
 
@@ -527,7 +527,7 @@ namespace {
                                                         : 0.0;
         const double ratio = measured / period;
         Expect(conserved,
-               std::format("{}: 定在波 {} 刻みの液体の総量が毎刻みビット単位で同じ", SolveName(solve), ticks));
+               std::format("{}: 定在波 {} ティックの液体の総量が毎ティックビット単位で同じ", SolveName(solve), ticks));
         Expect(
             std::abs(ratio - 1.0) < 0.1,
             std::format("{}: 定在波(0.5 m・深さ 2.25 m・λ 8 m)の周期 ÷ 理論 {:.3f}(±10 %)", SolveName(solve), ratio));
@@ -554,7 +554,7 @@ namespace {
         std::ofstream csv(out / std::format("pond_{}.csv", label));
         bool conserved = true;
         std::vector<uint64_t> sums;
-        // 初めの 1 秒は毎刻み、その後は毎秒(1 列目 = 刻み)
+        // 初めの 1 秒は毎ティック、その後は毎秒(1 列目 = ティック)
         for (uint32_t tick = 1; tick <= 1800; tick += tick < 60 ? 1 : 60) {
             if (auto run = RunTicks(context, *world, solve, tick <= 60 ? 1 : 60, false); !run)
                 return std::unexpected(run.error());
@@ -612,7 +612,7 @@ namespace {
                 return std::unexpected("読み戻せない");
 
             Expect(TotalAmount(*start) == TotalAmount(*end),
-                   std::format("{}: 3 次元の波(32×32×16)120 刻みの液体の総量がビット単位で同じ", SolveName(solve)));
+                   std::format("{}: 3 次元の波(32×32×16)120 ティックの液体の総量がビット単位で同じ", SolveName(solve)));
             run = std::move(*end);
         }
 
@@ -741,7 +741,8 @@ namespace {
             return {};
 
         Log(Channel::Gpu, Level::Info,
-            "| 解きの数の形 | 水 | 格子 | セル | 液体のセル | 解きの回数 | ms/刻み(中央値) | ns/液体のセル | 段ごとの "
+            "| 解きの数の形 | 水 | 格子 | セル | 液体のセル | 解きの回数 | ms/ティック(中央値) | ns/液体のセル | "
+            "段ごとの "
             "ms |");
         Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|---|");
         for (const Solve solve : solves) {

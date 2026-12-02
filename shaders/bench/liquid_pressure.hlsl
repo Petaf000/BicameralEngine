@@ -1,7 +1,7 @@
-// liquid_pressure.hlsl — 液体のセルだけの陰の圧力(C3)の捨てる試作(T-1453・ADR-0563・D-728)。
-// 一様な 3 次元の格子(x・上 y・z。添字 = x + nx × (z + nz × y))の上で、tools/liquid_implicit_proto/lip.py の 1 刻みを GPU に移したもの:
+// liquid_pressure.hlsl — 液体のセルだけの陰解法の圧力(C3)の捨てる試作(T-1453・ADR-0563・D-728)。
+// 一様な 3 次元の格子(x・上 y・z。添字 = x + nx × (z + nz × y))の上で、tools/liquid_implicit_proto/lip.py の 1 ティックを GPU に移したもの:
 //   予測(摩擦・圧の外の縦の面の重さ)→ 組み立て(液体のセルだけを未知数・水面は ghost fluid・ピエゾ水頭)→ 残差
-//   → 前処理付き共役勾配(Jacobi・回数は固定)→ 面の速さ → 体積の移し(整数の量・面の両側が同じ値を計算)→ 溢れを上へ・柱の水面。
+//   → 前処理付き共役勾配(Jacobi・回数は固定)→ 面の速さ → 体積の移し(整数の量・面の両側が同じ値を計算)→ オーバーフローを上へ・柱の水面。
 // 解きの数の形は 2 つ(LP_INT64 で選ぶ): 0 = 32bit の浮動小数点(D-728 の (c))・1 = 64bit の整数(比べの (b))。量はどちらも整数。
 // 決まった順の集め方だけを使う(原子的な浮動小数点の足し算なし。和はグループの中の木 → 1 グループで決まった順に)= 同じ機械で同じ結果(D-709)。
 // 呼ぶ順は tests/gpu_liquid_pressure_bench.cpp。shaders/bench/ は float_check の外(計測だけ。シミュからは使わない)。
@@ -40,12 +40,12 @@ cbuffer LpConstants : register(b0) {
     uint reduceMode;
 };
 
-RWStructuredBuffer<uint> amount : register(u0);         // 量(1.0 = LP_FULL)+ 固い物の印
-RWStructuredBuffer<uint> amountNext : register(u1);     // 移した後(溢れる前)
+RWStructuredBuffer<uint> amount : register(u0);         // 量(1.0 = LP_FULL)+ 固い物のフラグ
+RWStructuredBuffer<uint> amountNext : register(u1);     // 移した後(オーバーフローる前)
 RWByteAddressBuffer velocity : register(u2);            // 自分の +x・+y・+z の面の速さ(float × 3)
 RWStructuredBuffer<float> columnEta : register(u3);     // 柱の水面の高さ(m)
 RWStructuredBuffer<uint4> coefficients : register(u4);  // +x・+y・+z の面の係数 1/θ と対角(未知数でなければ 0)
-RWStructuredBuffer<LpVec> pressure : register(u5);      // 解(ピエゾ水頭 P)。前の刻みの値で始める
+RWStructuredBuffer<LpVec> pressure : register(u5);      // 解(ピエゾ水頭 P)。前のティックの値で始める
 RWStructuredBuffer<LpVec> residual : register(u6);
 RWStructuredBuffer<LpVec> directionOld : register(u7);
 RWStructuredBuffer<LpVec> directionNew : register(u8);
@@ -54,7 +54,7 @@ RWStructuredBuffer<LpVec> product : register(u10);
 RWStructuredBuffer<LpVec> partials : register(u11);  // グループごとの内積
 RWByteAddressBuffer scalars : register(u12);         // 浮動: rz・α・β / 整数: rz(i64)・α(Q16)・β(Q16)
 RWStructuredBuffer<uint> outflowTotal : register(u13);
-RWStructuredBuffer<uint> stats : register(u14);  // [0] 柱の上から溢れて失った量
+RWStructuredBuffer<uint> stats : register(u14);  // [0] 柱の上からオーバーフローて失った量
 
 groupshared LpVec s_sum[LP_REDUCE_GROUP];
 
@@ -294,7 +294,7 @@ void GroupSum(uint thread, uint group, LpVec value) {
         stats[0] = 0;
 }
 
-    // --- 溢れを上へ・柱の水面(刻みの終わりと初め。1 スレッド = 1 柱を下から)---
+    // --- オーバーフローを上へ・柱の水面(ティックの終わりと初め。1 スレッド = 1 柱を下から)---
     [numthreads(LP_COLUMN_GROUP, 1, 1)] void LpSettle(uint3 id : SV_DispatchThreadID) {
     const uint column = id.x;
     if (column >= nx * nz)
@@ -612,7 +612,7 @@ LpTransfer TransferOf(LpPair pair, uint axis) {
     transfer.upward = speed > 0;
     const uint donor = transfer.upward ? pair.cellA : pair.cellB;
     const uint have = AmountOf(donor);
-    // 量は最も近い整数へ(切り捨てだと流れが毎刻み 0.5 ずつ減り、波が遅れる = T-1453 の測りで周期 +0.3 %)
+    // 量は最も近い整数へ(切り捨てだと流れが毎ティック 0.5 ずつ減り、波が遅れる = T-1453 の測りで周期 +0.3 %)
     const float magnitude = abs(speed) * (LP_DT / cellEdge) * (float)LP_FULL;
     if (axis == 1) {
         // 縦: 上へは満ちたセルからだけ・下へは入っている分まで
