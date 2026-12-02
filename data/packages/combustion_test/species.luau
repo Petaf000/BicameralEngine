@@ -24,16 +24,35 @@ local species: { [string]: Species } = {
         formation_enthalpy_j_per_mol = 0,
         heat_capacity_mj_per_mol_k = 20786,
         thermal_conductivity_mw_per_m_k = units.gas_conductivity(20),
+        -- 押す物質の印と見え方(T-1451)。試験の値: 押す物質はそれ自体が見える(D-701 の芯の案)ので、透明な気体に光りを付けた
+        pushed = true,
+        look = { tint = "#8060ff", glow_cd_per_m2 = 20 },
     },
 }
 
--- 書き直す物質: 現実の物質を全部写し、熱伝導率だけに倍率を掛ける
+-- 現実の物質の見え方(T-1451。表の網羅の検査 ② を本物の表で流すための**試験の値**で、ゲームの中身ではない。D-006)。
+-- 明るさと透けは光の値(real_matter)のまま。ここで書くのは色合い・光り・透明な気体が何で見えるかだけ
+local LOOKS: { [string]: SpeciesLook } = {
+    cellulose = { tint = "#b08850" },
+    carbon = { tint = "#404040" },
+    ice = { tint = "#e0f0ff" },
+    water = { tint = "#a0d0ff" },
+    oxygen = { seen_by = "flame" }, -- 燃える所の炎の大きさで見える
+    nitrogen = { seen_by = "heat_haze" },
+    argon = { seen_by = "heat_haze" },
+    carbon_dioxide = { seen_by = "heat_haze" }, -- 熱い排気の陽炎
+    carbon_monoxide = { seen_by = "heat_haze" },
+    water_vapor = { seen_by = "reaction" }, -- 冷えて出来る水で見える(湯気)
+}
+
+-- 書き直す物質: 現実の物質を全部写し、熱伝導率に倍率を掛けて見え方(上の試験の値)を足す
 for name, real in realSpecies do
     local scaled = table.clone(real)
     local conductivity = real.thermal_conductivity_mw_per_m_k
     scaled.thermal_conductivity_mw_per_m_k = if SOLIDS[name]
         then units.solid_conductivity(conductivity)
         else units.gas_conductivity(conductivity)
+    scaled.look = LOOKS[name]
     species[name] = scaled
 end
 

@@ -42,9 +42,16 @@ namespace {
     constexpr uint32_t SPEED_HALF = 0x3800;  // f16 0.5 m/s
     constexpr uint32_t SPEED_ONE = 0x3C00;   // f16 1 m/s
 
+    // 見え方は書いてあり、それ自体が見える(気体も少し吸う)
     SpeciesDefinition Species(std::string name, Phase phase, bool pushed = false) {
-        LookDefinition look{.colorRgb = 0x808080, .transparencyPermille = phase == Phase::Gas ? 500u : 0u};
+        const sim::SpeciesLook look{.flags = sim::LOOK_FLAG_WRITTEN | sim::LOOK_FLAG_SELF_VISIBLE};
         return {.name = std::move(name), .phase = phase, .pushed = pushed, .look = look, .conductivityQ16 = 4000};
+    }
+
+    // それ自体では見えなくし、何で見えるかを by にする
+    void Hide(SpeciesDefinition& species, sim::SeenBy by) {
+        species.look.flags &= ~sim::LOOK_FLAG_SELF_VISIBLE;
+        species.look.seenBy = static_cast<uint32_t>(by);
     }
 
     TermDefinition Term(std::string species, uint32_t coefficient = CR_COEF_ONE, bool ledger = false) {
@@ -487,9 +494,23 @@ namespace {
         EXPECT(CountFindings(clean, 3, Severity::Warning) == 0 && CountFindings(clean, 4, Severity::Warning) == 0);
 
         TableDefinition noLook = MakeTestTable();
-        noLook.species[9].look.reset();                        // smoke
-        noLook.species[10].look->transparencyPermille = 1000;  // steam: 見えないのに理由が無い
+        noLook.species[9].look = {};                    // smoke: 見え方を書いていない
+        Hide(noLook.species[10], sim::SeenBy::Itself);  // steam: 見えないのに何で見えるかが無い
         EXPECT(CountFindings(FindingsOf(noLook), 2, Severity::Error) == 2);
+
+        // 何で見えるかの決まりが効く(T-1451): 炎 = 入る物か相手になる行がある・行 = それ自体が見える物を出す行がある・陽炎 = いつも
+        TableDefinition seen = MakeTestTable();
+        Hide(seen.species[5], sim::SeenBy::Flame);     // o2_deficit: 燃える行の相手
+        Hide(seen.species[9], sim::SeenBy::Reaction);  // smoke: 押されて fuel_gas(見える)になる
+        Hide(seen.species[6], sim::SeenBy::HeatHaze);  // push_x: 決まりは効くが、押す物質がそれ自体では見えない
+        const std::vector<Finding> seenFindings = FindingsOf(seen);
+        EXPECT(CountFindings(seenFindings, 2, Severity::Error) == 0);
+        EXPECT(CountFindings(seenFindings, 2, Severity::Warning) == 1);
+
+        TableDefinition unseen = MakeTestTable();
+        Hide(unseen.species[1], sim::SeenBy::Flame);      // fuel_gas: 入る物になる行が無い(燃えない)
+        Hide(unseen.species[10], sim::SeenBy::Reaction);  // steam: 行は帳簿へ消えるだけ
+        EXPECT(CountFindings(FindingsOf(unseen), 2, Severity::Error) == 2);
 
         TableDefinition noLiquid = MakeTestTable();
         std::erase_if(noLiquid.rows, [](const RowDefinition& row) { return row.name == "push_water"; });
@@ -519,7 +540,7 @@ namespace {
     // --- 4. 今のパッケージを新しい行の形に写して検査を流す ---
     // 写し方(試作。値の意味は近似で、作り手の値ではない):
     //   物質: 相はそのまま(ばらける固体は粒)。基準の大気の成分(酸素を除く)は持たない(空気は残り)。酸素は「酸素の不足」に替える。
-    //         見え方の欄はパッケージに無い(光の値はあるが見え方ではない)。押す物質の印も無い(pushMana で仮の魔素に付けて試す)
+    //         見え方と押す物質の印はパッケージの look・pushed(T-1451)を描画と同じ形にベイクして(sim::BakeSpeciesLook)写す
     //   行: 反応物 → 入る物(酸素は消して、出る物「酸素の不足」と相手の条件 ≤ 0.9 に)。両辺に居る物(触媒)は、入る物が 2 を超える時だけ相手の条件へ。
     //       係数は体積の割合(凝縮相 = モル体積 ÷ セル 0.125 m³・気体 = 300 K・1 気圧で 0.0246 m³/mol)で、入る物 1 を 256 に揃える
     //       (65535 を超えれば行ごと縮める)。温度: Arrhenius は k ≥ 0.01 /秒 から k ≥ 1 /秒 で満ちる(濃さの次数は 1 と置く)・
@@ -649,7 +670,7 @@ namespace {
         return row;
     }
 
-    TableDefinition ConvertPackage(const sim::ReactionTableDefinition& definition, bool pushMana) {
+    TableDefinition ConvertPackage(const sim::ReactionTableDefinition& definition) {
         PackageView view{.definition = &definition};
         for (const sim::AtmospherePointDefinition& point : definition.atmosphere.points) {
             for (const sim::AtmosphereFractionDefinition& fraction : point.fractions) {
@@ -671,8 +692,10 @@ namespace {
                 phase = Phase::Liquid;
             if (species.phase == sim::SpeciesPhase::Solid)
                 phase = species.transport.solidMotion == sim::SolidMotion::Loose ? Phase::Granular : Phase::Solid;
-            table.species.push_back(
-                {.name = NewName(species.name), .phase = phase, .pushed = pushMana && species.name == "mana_test"});
+            table.species.push_back({.name = NewName(species.name),
+                                     .phase = phase,
+                                     .pushed = species.pushed,
+                                     .look = sim::BakeSpeciesLook(species)});
         }
 
         for (const sim::RuleDefinition& rule : definition.rules) {
@@ -706,17 +729,25 @@ namespace {
         return table;
     }
 
-    void ReportPackage(bool pushMana) {
-        const TableDefinition table = ConvertPackage(sim::MakeCombustionTestTable(), pushMana);
+    // 数は表 1 枚で出す(値は直さない)。検査 ①・② が本物の表で効くこと(空振り・全部誤りでない。T-1451)だけ合否に入れる
+    void ReportPackage() {
+        const TableDefinition table = ConvertPackage(sim::MakeCombustionTestTable());
         const std::vector<Finding> findings = FindingsOf(table);
-        std::printf("\n今のパッケージ combustion_test(物質 %zu・行 %zu・置かれうる組 %zu)%s\n", table.species.size(),
-                    table.rows.size(), table.cellSets.size(),
-                    pushMana ? "・仮の魔素 mana_test に押す物質の印を付けて" : "");
+        std::printf("\n今のパッケージ combustion_test(物質 %zu・行 %zu・置かれうる組 %zu)\n", table.species.size(),
+                    table.rows.size(), table.cellSets.size());
         for (const std::string& line : ReportTable(findings))
             std::printf("%s\n", line.c_str());
         for (const Finding& finding : findings)
             std::printf("  [%s %u] %s\n", finding.severity == Severity::Error ? "誤り" : "注意", finding.check,
                         finding.text.c_str());
+
+        // ① 押す物質の印が届いて調べている(印の無い表の注意が出ない)・② 全部の物質に見え方があり、決まりが効く
+        EXPECT(rng::count_if(table.species, [](const SpeciesDefinition& species) { return species.pushed; }) == 1);
+        EXPECT(
+            rng::none_of(findings, [](const Finding& finding) { return finding.text.contains("印のある物質が無い"); }));
+        EXPECT(rng::any_of(
+            findings, [](const Finding& finding) { return finding.check == 1 && finding.text.contains("mana_test"); }));
+        EXPECT(CountFindings(findings, 2, Severity::Error) == 0 && CountFindings(findings, 2, Severity::Warning) == 0);
     }
 
 }  // namespace
@@ -730,8 +761,7 @@ int main() {
     TestEviction(table);
     TestOverflowGrid(table);
     TestCoverageChecks();
-    ReportPackage(false);
-    ReportPackage(true);
+    ReportPackage();
 
     if (failureCount != 0) {
         std::printf("cell_rows_test: %d 件が合わない\n", failureCount);

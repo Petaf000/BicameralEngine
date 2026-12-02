@@ -46,7 +46,7 @@ namespace {
 
     // --- 行の表(測るための仮の値)---
     SpeciesDefinition Species(std::string name, Phase phase, uint32_t conductivity, bool pushed = false) {
-        LookDefinition look{.colorRgb = 0x808080, .transparencyPermille = phase == Phase::Gas ? 500u : 0u};
+        const sim::SpeciesLook look{.flags = sim::LOOK_FLAG_WRITTEN | sim::LOOK_FLAG_SELF_VISIBLE};
         return {
             .name = std::move(name), .phase = phase, .pushed = pushed, .look = look, .conductivityQ16 = conductivity};
     }

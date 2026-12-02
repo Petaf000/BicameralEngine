@@ -248,6 +248,87 @@ namespace bicameral::script {
             return {};
         }
 
+        // 色合い "#rrggbb"(sRGB の 16 進 6 桁)→ 0xRRGGBB。黒は色合いを持たないので断る(暗さは光の値で書く。sim/species_look.h)
+        std::expected<uint32_t, std::string> ReadTint(const ScriptValue& value, const std::string& path) {
+            const std::string form = path + ": \"#rrggbb\"(16 進 6 桁)で書く";
+            if (!value.IsString() || value.text.size() != 7 || value.text[0] != '#')
+                return std::unexpected(form);
+
+            uint32_t rgb = 0;
+            for (const char digit : std::string_view(value.text).substr(1)) {
+                const auto lower = static_cast<char>(digit | 0x20);
+                uint32_t nibble = 0;
+                if (digit >= '0' && digit <= '9')
+                    nibble = static_cast<uint32_t>(digit - '0');
+                else if (lower >= 'a' && lower <= 'f')
+                    nibble = static_cast<uint32_t>(lower - 'a' + 10);
+                else
+                    return std::unexpected(form);
+
+                rgb = (rgb << 4) | nibble;
+            }
+
+            if (rgb == 0)
+                return std::unexpected(path + ": 黒は色合いにならない(暗さは light_reflectance_short_permille で書く)");
+
+            return rgb;
+        }
+
+        // それ自体では見えない物質が何で見えるか(sim::SeenBy。名前は仮)
+        std::expected<sim::SeenBy, std::string> ReadSeenBy(const ScriptValue& value, const std::string& path) {
+            if (value.IsString() && value.text == "flame")
+                return sim::SeenBy::Flame;
+            if (value.IsString() && value.text == "heat_haze")
+                return sim::SeenBy::HeatHaze;
+            if (value.IsString() && value.text == "reaction")
+                return sim::SeenBy::Reaction;
+
+            return std::unexpected(path + ": \"flame\"・\"heat_haze\"・\"reaction\" のどれかで書く");
+        }
+
+        // 見え方(任意。T-1451): look = { tint = "#rrggbb", glow_cd_per_m2 = 整数, seen_by = "flame" | "heat_haze" | "reaction" }。
+        // どの欄も省ける(空の表 = 色合い無し・光らない・それ自体で見える)。書いたかどうかは表の網羅の検査 ② が見る
+        std::expected<void, std::string> ReadSpeciesLook(const ScriptValue& value, const std::string& path,
+                                                         sim::SpeciesDefinition& species) {
+            const ScriptValue* declared = value.Find("look");
+            if (declared == nullptr)
+                return {};
+
+            const std::string lookPath = path + ".look";
+            static constexpr std::string_view FIELDS[] = {"tint", "glow_cd_per_m2", "seen_by"};
+            if (auto record = CheckRecord(*declared, FIELDS, lookPath); !record)
+                return std::unexpected(record.error());
+
+            sim::SpeciesLookDefinition look;
+            if (const ScriptValue* tint = declared->Find("tint")) {
+                const auto rgb = ReadTint(*tint, lookPath + ".tint");
+                if (!rgb)
+                    return std::unexpected(rgb.error());
+
+                look.tintRgb = *rgb;
+            }
+
+            if (const ScriptValue* glow = declared->Find("glow_cd_per_m2")) {
+                const auto luminance = ReadInteger(*glow, lookPath + ".glow_cd_per_m2", 0, UINT32_LIMIT);
+                if (!luminance)
+                    return std::unexpected(luminance.error());
+
+                look.glowCdPerM2 = static_cast<uint32_t>(*luminance);
+            }
+
+            if (const ScriptValue* seen = declared->Find("seen_by")) {
+                const auto seenBy = ReadSeenBy(*seen, lookPath + ".seen_by");
+                if (!seenBy)
+                    return std::unexpected(seenBy.error());
+
+                look.seenBy = *seenBy;
+            }
+
+            species.look = look;
+
+            return {};
+        }
+
         std::expected<SpeciesDefinition, std::string> ReadSpecies(const std::string& name, const ScriptValue& value,
                                                                   const std::string& path) {
             static constexpr std::string_view FIELDS[] = {"composition",
@@ -270,7 +351,9 @@ namespace bicameral::script {
                                                           "suction_pa",
                                                           "solid_motion",
                                                           "repose_angle_deg",
-                                                          "packing_percent"};
+                                                          "packing_percent",
+                                                          "look",
+                                                          "pushed"};
             if (auto record = CheckRecord(value, FIELDS, path); !record)
                 return std::unexpected(record.error());
 
@@ -347,6 +430,17 @@ namespace bicameral::script {
 
             if (auto transport = ReadTransport(value, path, species.transport); !transport)
                 return std::unexpected(transport.error());
+
+            // 見え方と押す物質の印(任意。T-1451。表の網羅の検査 ①・② が読む)
+            if (auto look = ReadSpeciesLook(value, path, species); !look)
+                return std::unexpected(look.error());
+
+            if (const ScriptValue* pushed = value.Find("pushed")) {
+                if (!pushed->IsBoolean())
+                    return std::unexpected(std::format("{}.pushed: true か false で書く", path));
+
+                species.pushed = pushed->boolean;
+            }
 
             return species;
         }

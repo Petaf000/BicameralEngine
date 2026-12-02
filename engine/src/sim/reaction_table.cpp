@@ -317,6 +317,8 @@ namespace bicameral::sim {
             baked.speciesRadiationAbsorption.push_back(0);
             baked.speciesLight.push_back({});
             baked.speciesRefractionQ16.push_back(reaction::LT_ONE_Q16);
+            baked.speciesLook.emplace_back();
+            baked.speciesPushed.push_back(0);
             baked.speciesLiquid.push_back(0);
             baked.speciesMolarVolume.push_back(0);
             baked.speciesPhase.push_back(SpeciesPhase::Gas);
@@ -345,6 +347,8 @@ namespace bicameral::sim {
                 baked.speciesLight.push_back(BakeSpeciesLight(entry));
                 baked.speciesRefractionQ16.push_back(
                     reaction::LtPermilleToQ16(entry.lightRefractionPermille.value_or(reaction::LT_PERMILLE)));
+                baked.speciesLook.push_back(BakeSpeciesLook(entry));  // T-1451
+                baked.speciesPushed.push_back(entry.pushed ? 1 : 0);
 
                 // モル体積(mm³/mol)= モル質量(mg/mol)× 1000 ÷ 密度(kg/m³)の最も近い整数(液体は密度が要る。T-0609・ADR-0266)
                 const uint64_t molarVolume = entry.density == 0
@@ -751,6 +755,21 @@ namespace bicameral::sim {
                 definition.lightReflectanceShortPermille, definition.lightReflectanceLongPermille, phaseReflectance)),
             .reflectanceLongQ16 = reaction::LtPermilleToQ16(pick(
                 definition.lightReflectanceLongPermille, definition.lightReflectanceShortPermille, phaseReflectance))};
+    }
+
+    SpeciesLook BakeSpeciesLook(const SpeciesDefinition& definition) {
+        const reaction::LtSpeciesLight light = BakeSpeciesLight(definition);
+        const uint32_t refraction = definition.lightRefractionPermille.value_or(reaction::LT_PERMILLE);
+        const SpeciesLookDefinition written = definition.look.value_or(SpeciesLookDefinition{});
+        const bool selfVisible = light.absorptionShort != 0 || refraction > reaction::LT_PERMILLE ||
+                                 written.glowCdPerM2 != 0;
+
+        SpeciesLook look{.tintRgb = written.tintRgb.value_or(LOOK_NEUTRAL_TINT_RGB),
+                         .glowCdPerM2 = written.glowCdPerM2,
+                         .seenBy = static_cast<uint32_t>(written.seenBy)};
+        look.flags = (definition.look ? LOOK_FLAG_WRITTEN : 0u) | (selfVisible ? LOOK_FLAG_SELF_VISIBLE : 0u);
+
+        return look;
     }
 
     std::expected<BakedReactionTable, std::string> BakeReactionTable(const ReactionTableDefinition& definition) {

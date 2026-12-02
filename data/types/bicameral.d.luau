@@ -50,6 +50,18 @@ export type Species = {
     solid_motion: string?, -- "fixed"(据わる。省ける = これ)・"loose"(ばらける。崩れる・沈む・浮く)。"loose" には密度が要る(無ければ誤り)
     repose_angle_deg: number?, -- ばらける固体の安息角(度。0〜90 の整数。砂 34。90 = 横には崩れない)。"loose" に書かないと 35 として警告・"fixed" に書くと効かないと警告
     packing_percent: number?, -- ばらける固体の粒の詰まり(%。積もった時に粒が占める体積の割合。1〜100 の整数。乾いた砂 60)。"loose" に書かないと 60 として警告・"fixed" に書くと効かないと警告
+    -- 見え方と押す物質の印(T-1451。名前は仮)。表の網羅の検査(② 全部の物質に見え方・① 押す物質 × 各量)が読む
+    look: SpeciesLook?, -- 見え方。全部の物質に書く(書かないと検査 ② の誤り。物差し D-703 の ①)
+    pushed: boolean?, -- 押す物質(体のエネルギーで押す相手。D-701)なら true。省ける = false
+}
+
+-- 物質の見え方(T-1451・engine/src/sim/species_look.h。名前は仮)。描画だけが読む値で、法則には効かない(D-621・D-628)。
+-- 明るさと透けは光の値(light_absorption_short・light_reflectance_short・light_refraction)が決める(同じことを 2 か所に書かない)。
+-- 光の値で短い帯を吸う・屈折が 1 より大きい・光る のどれかなら「それ自体が見える」。どれでもない物質(透明な気体)は seen_by が要る
+export type SpeciesLook = {
+    tint: string?, -- 色合い "#rrggbb"(sRGB)。明るさは使わない(黒は書けない)。省ける = 色合い無し(灰色)
+    glow_cd_per_m2: number?, -- 温度によらず自分で光る明るさ(cd/m²。セルがこの物質で満ちた時。0 以上の整数)。赤熱は温度から出るので書かない
+    seen_by: string?, -- それ自体では見えない物質が何で見えるか: "flame"(燃える所の炎)・"heat_haze"(温度の差の陽炎)・"reaction"(行で出来る見える物)
 }
 
 export type ReactionRate = {
