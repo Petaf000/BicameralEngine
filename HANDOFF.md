@@ -5,6 +5,9 @@
 ## 2026-12-02 本体 35 回目(司令塔・並走)
 - 朝の答え D-727〜D-732 は前のチャットの終わりに記録済み(ADR-0563 Accepted (c)・ADR-0555 Rejected)。claude/54・55 に未反映の決定は無し。ランナーは本体 + wt2〜wt6 とも稼働。
 - 配り(09:12): wt2 R-4b・R-5 / wt3 T-1451 / wt4 T-1444 + 物の眠りの起票 / wt5 T-1453 / wt6 T-1435(番号は COMMANDER)。見回りを 12:33 に予約。
+- **入れた**: t-1451-package-look(wt3 b9f84fa9・T-1451 Done・release ビルドと 13 本合格)/ t-1444-mixed-sizes(wt4 79c84625・T-1444 合格 0.88 ms・physics_lab の avbd_objects で物と単独のチャンクのジョイントを外のジョイントへ・作業メモリ 72 MB は design-objects の見積もりに無い)/ t-1453-c3-gpu(wt5 ec373249・bench だけ・ADR-0567 Proposed)/ t-1442-r4b-r5(wt2 869c19a7)/ t-1435-r6b-summary(wt6 ceba0e11・ADR-0568・world_port.h の WorldTickSummary に台帳のフィールド 3 つ)。
+- **見つけた不具合**: ① main の release で dxil_alloca_check が落ちる = gpu_world_apply に alloca 21(T-1436 から・wt6 が直す)/ ② main の release で window_place_tick0_record が落ちる = `--editor --play` のティックが 0.8〜0.9 s(12-01 08:31 は通っていた・wt2 が原因探し)/ ③ ADR-0550 に衝突の印が残っていた(直した)。multires_graph_wide の alloca 55→52 は limits.txt を下げた。
+- **問い**: Q215(液体の解き (c)/(b) の聞き直し)・Q216(長い物を 64 チャンクで切る)をユーザーへ。
 
 ## 2026-12-01 09:59 の続き(本体 34 回目)
 - ユーザーが土台の設計(docs/design/25)を確かめた = D-726。問いの答え = D-711〜D-725(爆風は出来事・つなぎ目は傷むほど柔らかくして前触れ・当たった所から割れる研究・磁力は残る・霧は条件で出て雨は地面で水になる・ほかはおすすめ)。T-1374 Done。T-1381・T-1396・T-0813 は Closed(ブランチと未コミットは残す)。
