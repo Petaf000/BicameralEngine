@@ -9,6 +9,7 @@
 #   bench_cap.py <深さ> <λ> <上限の回数> <jacobi|column> ・ mode_cap.py <上限> = ⑤ 解きの回数を固定した時
 #   deep.py deep|long = ⑤ 深い水(縦 25 セル)・長い水路(128 m)で回数を固定した時
 #   pond.py settle|dam <1 辺> [摩擦の段] = ④ 池の形(静まる・堤を抜く)
+#   dam.py・wet_compare.py・wet_batch.py = T-1464 の濡れの決まり(堤を抜く解析解 Ritter / Stoker・連続と整数の量の差)
 #   gpu_compare.py <フォルダ> = T-1453 の GPU の試作(gpu_liquid_pressure_bench の CSV)をこの参照と並べる
 # 床は y = 0。張り出し(滝の下の空気など)は扱わない: 水面の高さを柱の満ち具合の和で取る(エンジンに入れる時は局所の高さの関数が要る。未確認)。
 import numpy as np, math, sys, time
@@ -85,7 +86,8 @@ class Grid:
 
 
 class Liquid:
-    def __init__(self, grid, theta_min=0.001, friction_shift=14, tol=1e-6, max_iter=2000, precond="jacobi"):
+    def __init__(self, grid, theta_min=0.001, friction_shift=14, tol=1e-6, max_iter=2000, precond="jacobi",
+                 wet_depth=0.0, wet_rule="any", quantum=None, advect=False):
         self.g = grid
         self.fill = np.zeros(grid.n)
         self.u = np.zeros(grid.nf)
@@ -98,6 +100,34 @@ class Liquid:
         self.precond = precond
         self.unknowns = []
         self.lost = 0.0
+        # 濡れの決まり(T-1464): wet_depth = 濡れの線(セルの中の水の深さ m。0 = 量 > 0 の元の決まり)
+        #   wet_rule "any" = 面のどちらかが濡れ / "upwind" = 水面の高い側(上流)が濡れている時だけ浅い水の面が動く
+        # quantum = 量の単位の数(最も小さいセル 1 つ = quantum。None = 連続の量。GPU の試作は 60000)
+        self.wet_depth = wet_depth
+        self.wet_rule = wet_rule
+        self.quantum = quantum
+        self.unit = None if quantum is None else float(np.min(grid.vol)) / quantum
+        # advect "mass" = 横の面の運動量を移した量と一緒に運ぶ(保存形・風上)。T-1464 で堤の解析解と比べるために足した(芯は T-1454 で別に作る)。
+        #   u ∂u/∂x の非保存形の風上も試したが、速さ 0 の濡れ始めた面に勢いが届かず前が 0.77 倍のままだった(T-1464 表)。
+        self.advect = advect
+        if advect == "mass":
+            right_of = -np.ones(grid.n, dtype=np.int64)  # セル → そのセルを右に持つ横の面
+            left_of = -np.ones(grid.n, dtype=np.int64)  # セル → そのセルを左に持つ横の面
+            right_of[grid.fb[grid.hf]] = grid.hf
+            left_of[grid.fa[grid.hf]] = grid.hf
+            self.h_prev = right_of[grid.fa[grid.hf]]  # 同じ行の一つ左の面(無ければ −1)
+            self.h_next = left_of[grid.fb[grid.hf]]
+
+    def wet_mask(self, fill):
+        depth = fill * self.g.dx
+        if self.wet_depth <= 0:
+            return depth > 0
+        return depth >= self.wet_depth
+
+    def quantize(self):
+        """量を単位の整数にそろえる(初めの水面を整数の量にする時)。"""
+        if self.unit is not None:
+            self.fill = np.round(self.fill * self.g.vol / self.unit) * self.unit / self.g.vol
 
     def set_depth(self, depth_of_x):
         g = self.g
@@ -121,7 +151,8 @@ class Liquid:
         fill = self.fill
         eta = self.column_height()
         psi = eta[g.col] - g.yc
-        unk = (psi > 0) & (~g.solid) & (fill > 0)
+        wetc = self.wet_mask(fill)
+        unk = (psi > 0) & (~g.solid) & wetc
         u = self.u * self.damp
         a, b = g.fa, g.fb
         ua, ub = unk[a], unk[b]
@@ -219,13 +250,17 @@ class Liquid:
         # 圧の外の横の面: 濡れていれば水面の傾き(浅い水)、乾いていれば 0
         hf = g.hf
         npf = hf[~pf[hf]]
-        wet = (fill[a[npf]] > 0) | (fill[b[npf]] > 0)
+        if self.wet_rule == "upwind":
+            hi = np.where(eta[g.col[b[npf]]] > eta[g.col[a[npf]]], b[npf], a[npf])
+            wet = wetc[hi]
+        else:
+            wet = wetc[a[npf]] | wetc[b[npf]]
         ca, cb2 = g.col[a[npf]], g.col[b[npf]]
         u[npf] = np.where(wet, u[npf] - DT * G * (eta[cb2] - eta[ca]) / g.fdist[npf], 0.0)
         # 圧の外の縦の面: 上が空で下が満ちていなければ 0(重さだけ溜めない)
         vf = g.vf
         nvf = vf[~pf[vf]]
-        idle = (fill[g.fb[nvf]] <= 0) & (fill[g.fa[nvf]] < 1 - 1e-9)
+        idle = (~wetc[g.fb[nvf]]) & (fill[g.fa[nvf]] < 1 - 1e-9)
         u[nvf] = np.where(idle, 0.0, u[nvf])
         self.u = u
         # 体積の移し
@@ -249,16 +284,29 @@ class Liquid:
                             np.clip(fill[dh], 0, 1))
         amount[h] = mag[h] * wet_frac
         # 出る量が中身を超えない(縮める)
-        out = np.zeros(g.n)
-        np.add.at(out, donor, amount)
         have = fill * g.vol
-        scale = np.where(out > have, have / np.maximum(out, 1e-300), 1.0)
-        amount *= scale[donor]
+        if self.unit is not None:
+            # 整数の量(GPU の試作と同じ形): 面の量は最も近い整数・出る合計が中身を超えたら 量 × 中身 ÷ 出る合計(切り捨て)
+            amount = np.rint(amount / self.unit)
+            haveu = np.rint(have / self.unit)
+            out = np.zeros(g.n)
+            np.add.at(out, donor, amount)
+            amount = np.where(out[donor] > haveu[donor], np.floor(amount * haveu[donor] / np.maximum(out[donor], 1)), amount)
+            amount = amount * self.unit
+        else:
+            out = np.zeros(g.n)
+            np.add.at(out, donor, amount)
+            scale = np.where(out > have, have / np.maximum(out, 1e-300), 1.0)
+            amount *= scale[donor]
         signed = np.where(up, amount, -amount)  # a→b を正
         dV = np.zeros(g.n)
         np.add.at(dV, a, -signed)
         np.add.at(dV, b, signed)
         newvol = fill * g.vol + dV
+        if self.advect == "mass":
+            self.u = self.carry_momentum(fill * g.vol, signed)
+        if self.unit is not None:
+            newvol = np.rint(newvol / self.unit) * self.unit
         fill = newvol / g.vol
         # 溢れを上へ(柱ごと)
         over = fill > 1 + 1e-12
@@ -279,6 +327,35 @@ class Liquid:
             self.lost += float(np.sum(fill[neg] * g.vol[neg]))
             fill[neg] = 0
         self.fill = fill
+
+
+def _carry_momentum(self, vol_old, signed):
+    """横の面の運動量を、移した量と一緒に運ぶ(保存形・風上。Q167「運ぶ欄は移した質量に比例」の形)。
+    面 f の質量 = 両側のセルの水の平均。セルの中を通る量 = 両側の面の量の平均で、流れてくる側の面の速さを運ぶ。"""
+    g = self.g
+    h = g.hf
+    u = self.u
+    uh = u[h]
+    tf = signed[h]
+    has_prev = self.h_prev >= 0
+    has_next = self.h_next >= 0
+    t_prev = np.where(has_prev, signed[np.maximum(self.h_prev, 0)], 0.0)
+    t_next = np.where(has_next, signed[np.maximum(self.h_next, 0)], 0.0)
+    u_prev = np.where(has_prev, u[np.maximum(self.h_prev, 0)], 0.0)
+    u_next = np.where(has_next, u[np.maximum(self.h_next, 0)], 0.0)
+    flux_a = 0.5 * (t_prev + tf)
+    flux_b = 0.5 * (tf + t_next)
+    mom_a = flux_a * np.where(flux_a > 0, u_prev, uh)
+    mom_b = flux_b * np.where(flux_b > 0, uh, u_next)
+    m_old = 0.5 * (vol_old[g.fa[h]] + vol_old[g.fb[h]])
+    m_new = m_old + flux_a - flux_b
+    tiny = 1e-9 * float(np.min(g.vol))
+    out = u.copy()
+    out[h] = np.where(m_new > tiny, (m_old * uh + mom_a - mom_b) / np.maximum(m_new, tiny), uh)
+    return out
+
+
+Liquid.carry_momentum = _carry_momentum
 
 
 def pcg(mat, b, x, minv, tol, max_iter):
