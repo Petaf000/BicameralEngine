@@ -731,6 +731,47 @@ namespace bicameral::sim {
         return sizes;
     }
 
+    // 状態の区画の GPU の置き場(T-1435)。u6 は [世界の枠の空き][取り合いの印][索引][世界の頁の空き][溢れ](MakeTreeWordsImage)
+    std::vector<GpuMultires::StateSpan> GpuMultires::StateRegionSpans(std::string_view name) const {
+        const std::array<uint64_t, BufferCount> sizes = BufferSizes();
+        const auto whole = [&](Buffer buffer) {
+            return std::vector<StateSpan>{
+                {.address = m_buffers[buffer]->GetGPUVirtualAddress(), .bytes = sizes[buffer]}};
+        };
+        const auto treeWords = [&](uint64_t firstWord, uint64_t words) {
+            return StateSpan{.address = m_buffers[BufferTreeWords]->GetGPUVirtualAddress() + (firstWord * 4),
+                             .bytes = words * 4};
+        };
+
+        const uint64_t worldBlocks = m_capacity.worldBlocks;
+        const uint64_t indexFirst = worldBlocks * 2;
+        if (name == "blocks")
+            return whole(BufferBlocks);
+
+        if (name == "cells")
+            return whole(BufferCells);
+
+        if (name == "fractions")
+            return whole(BufferFractions);
+
+        if (name == "free_fractions")
+            return whole(BufferFreeFractions);
+
+        if (name == "ledger")
+            return whole(BufferLedger);
+
+        if (name == "counters")
+            return whole(BufferCounters);
+
+        if (name == "free_blocks")
+            return {treeWords(0, worldBlocks), treeWords(indexFirst + m_capacity.indexEntries, m_capacity.pages)};
+
+        if (name == "index")
+            return {treeWords(indexFirst, m_capacity.indexEntries)};
+
+        return {};
+    }
+
     uint64_t GpuMultires::BufferBytes() const {
         uint64_t total = 0;
         for (const uint64_t size : BufferSizes())
@@ -2040,6 +2081,21 @@ namespace bicameral::sim {
         list->SetPipelineState(pipeline);
         BindRoot(list, debugRing);
         list->Dispatch(groupCount, 1, 1);
+        UavBarrier(list);
+    }
+
+    void GpuMultires::RecordExternalDispatches(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
+                                               ID3D12PipelineState* pipeline,
+                                               std::span<const ExternalDispatch> dispatches) {
+        list->SetComputeRootSignature(m_rootSignature.Get());
+        list->SetPipelineState(pipeline);
+        for (const ExternalDispatch& dispatch : dispatches) {
+            m_constants.external = dispatch.external;
+            m_externalViews[1] = dispatch.second;
+            BindRoot(list, debugRing);
+            list->Dispatch(dispatch.groupCount, 1, 1);
+        }
+
         UavBarrier(list);
     }
 

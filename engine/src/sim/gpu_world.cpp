@@ -3,11 +3,16 @@
 
 #include <algorithm>
 #include <cstring>
+#include <format>
+#include <ranges>
+#include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include "core/log.h"
 #include "gpu/resources.h"
 #include "sim/multires_nest_internal.h"
+#include "sim/multires_state.h"
 #include "sim/world_layout.h"
 
 namespace bicameral::sim {
@@ -17,12 +22,20 @@ namespace bicameral::sim {
         constexpr uint64_t SUMMARY_BYTES = uint64_t{gpuworld::GW_SUMMARY_WORDS} * 4;
         constexpr uint64_t FRAME_SUMMARY_BYTES = SUMMARY_BYTES * GpuWorld::MAX_UNITS_PER_FRAME;
         constexpr uint64_t FRAME_COMMAND_BYTES = uint64_t{GpuWorld::COMMAND_CAPACITY} * COMMAND_BYTES;
-        constexpr uint32_t TIMESTAMPS_PER_SLOT = GpuWorld::MAX_UNITS_PER_FRAME + 2;  // 始め・単位ごと・終わり
+        // 始め・単位ごとの終わり・リストの終わり・単位ごとの要約の段の始め(SUMMARY_STAMP_BASE から)
+        constexpr uint32_t SUMMARY_STAMP_BASE = GpuWorld::MAX_UNITS_PER_FRAME + 2;
+        constexpr uint32_t TIMESTAMPS_PER_SLOT = SUMMARY_STAMP_BASE + GpuWorld::MAX_UNITS_PER_FRAME;
+        constexpr uint64_t EVENT_LIST_BYTES = uint64_t{gpuworld::GW_EVENT_LIST_WORDS} * 4;
+        constexpr uint64_t EVENT_HEADER_BYTES = uint64_t{gpuworld::GW_EVENT_HEADER_WORDS} * 4;
+        constexpr uint64_t LIQUID_MASK_BYTES = uint64_t{gpuworld::GW_LIQUID_MASK_WORDS} * 4;
+        constexpr uint32_t REGION_ITEMS_PER_GROUP = gpuworld::GW_GROUP_THREADS * gpuworld::GW_REGION_ITEMS_PER_THREAD;
+        constexpr uint32_t MAX_REGION_ITEMS = 65535 * REGION_ITEMS_PER_GROUP;  // 1 回の起動のグループの数の上限
         constexpr uint32_t MAX_LOGGED_DEBUG_MESSAGES = 32;
         constexpr uint64_t RING_BYTES = uint64_t{gpuworld::GW_RING_WORDS} * 4;
         constexpr uint64_t RING_HEADER_BYTES = uint64_t{gpuworld::GW_RING_HEADER_WORDS} * 4;
         static_assert(gpuworld::GW_COMMAND_WORDS * 4 == COMMAND_BYTES);
         static_assert(RING_HEADER_BYTES <= FRAME_SUMMARY_BYTES);  // 見出しを 0 にする元は要約の 0 の写しを使う
+        static_assert(EVENT_HEADER_BYTES <= FRAME_SUMMARY_BYTES);
 
         [[nodiscard]] constexpr uint32_t DivideUp(uint32_t value, uint32_t divisor) {
             return (value + divisor - 1) / divisor;
@@ -37,7 +50,138 @@ namespace bicameral::sim {
             list->ResourceBarrier(1, &barrier);
         }
 
+        // 写した後のバッファを UAV へ
+        void CopiedToUav(ID3D12GraphicsCommandList10* list, ID3D12Resource* buffer) {
+            const D3D12_RESOURCE_BARRIER toUav = gpu::Transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &toUav);
+        }
+
     }  // namespace
+
+    // --- 刻みの要約の状態の部分と帳簿の量(T-1435。GPU の段と CPU の参照が同じ関数 = common/gpu_world.hlsli)---
+
+    namespace {
+
+        // GPU が語の並びのまま持つ区画(値の並びが連続で、ただの値の写しでよい型)。セルの区画は別(密な並び)
+        template <typename Values>
+        concept WordRegion = std::ranges::contiguous_range<Values> &&
+                             std::is_trivially_copyable_v<std::ranges::range_value_t<Values>>;
+
+        template <typename Values>
+        std::vector<uint32_t> RegionWords(const Values& values) {
+            const std::span<const std::byte> bytes = std::as_bytes(std::span(values));
+            std::vector<uint32_t> words(bytes.size() / 4);
+            std::memcpy(words.data(), bytes.data(), words.size() * 4);
+
+            return words;
+        }
+
+        // 区画の CPU の大きさ(バイト)。GPU が同じ並びで持たない型は無し
+        template <typename Values>
+        std::optional<uint64_t> RegionBytes(const MultiresNest& nest, const Values& values) {
+            if constexpr (std::is_same_v<Values, MultiresCellStore>)
+                return uint64_t{DenseCellCount(nest)} * sizeof(reaction::RxCell);
+            else if constexpr (WordRegion<Values>)
+                return std::as_bytes(std::span(values)).size();
+            else
+                return std::nullopt;
+        }
+
+        // 区画ごとの値を一覧の順に混ぜる(状態のハッシュ)
+        uint64_t CombineRegionHashes(std::span<const uint64_t> hashes) {
+            uint64_t hash = 0;
+            for (const uint64_t value : hashes)
+                hash = fx::FxHashCombine(hash, value);
+
+            return hash;
+        }
+
+        // 液体の印(物質 s は語 s / 32 のビット s % 32。表の相が液体の物質)
+        std::vector<uint32_t> MakeLiquidMask(const BakedReactionTable& table) {
+            std::vector<uint32_t> words((table.species.size() + 31) / 32);
+            const size_t count = std::min(table.species.size(), table.speciesPhase.size());
+            for (size_t species = 0; species < count; ++species) {
+                if (table.speciesPhase[species] == SpeciesPhase::Liquid)
+                    words[species / 32] |= 1u << (species % 32);
+            }
+
+            return words;
+        }
+
+        // GwLiquidAmount の印の約束(CPU)
+        struct LiquidMaskView {
+            std::span<const uint32_t> words;
+
+            [[nodiscard]] bool Liquid(uint32_t species) const {
+                return species / 32 < words.size() && ((words[species / 32] >> (species % 32)) & 1u) != 0;
+            }
+        };
+
+        uint64_t HashCells(std::span<const reaction::RxCell> cells) {
+            std::array<uint32_t, 2> lanes{};
+            for (uint32_t position = 0; position < cells.size(); ++position) {
+                for (uint32_t lane = 0; lane < lanes.size(); ++lane)
+                    lanes[lane] += gpuworld::GwRegionCellHash(lane, position, cells[position]);
+            }
+
+            return JoinWords(lanes[0], lanes[1]);
+        }
+
+        uint64_t HashWords(std::span<const uint32_t> words) {
+            std::array<uint32_t, 2> lanes{};
+            for (uint32_t position = 0; position < words.size(); ++position) {
+                for (uint32_t lane = 0; lane < lanes.size(); ++lane)
+                    lanes[lane] += gpuworld::GwRegionWordHash(lane, position, words[position]);
+            }
+
+            return JoinWords(lanes[0], lanes[1]);
+        }
+
+    }  // namespace
+
+    std::expected<GpuWorldNestSummary, std::string> SummarizeGpuWorldNest(const MultiresNest& nest,
+                                                                          const BakedReactionTable& table) {
+        GpuWorldNestSummary summary;
+        std::string missing;
+        VisitNestState(nest, [&](const NestStateRegion& region, const auto& values) {
+            using Values = std::remove_cvref_t<decltype(values)>;
+            if (!region.hashed)
+                return;
+
+            if constexpr (std::is_same_v<Values, MultiresCellStore>) {
+                summary.regionNames.push_back(region.name);
+                summary.regionHashes.push_back(HashCells(DenseCellImage(nest)));
+            } else if constexpr (WordRegion<Values>) {
+                summary.regionNames.push_back(region.name);
+                summary.regionHashes.push_back(HashWords(RegionWords(values)));
+            } else {
+                missing = region.name;
+            }
+        });
+
+        if (!missing.empty())
+            return std::unexpected(std::format("区画 {} は GPU に同じ並びで無い", missing));
+
+        summary.stateHash = CombineRegionHashes(summary.regionHashes);
+
+        // --- 帳簿の量(本物のブロックのセル。一様なブロックは 512 セルに広げて数える = GPU の LoadBlockCell と同じ)---
+        const std::vector<uint32_t> mask = MakeLiquidMask(table);
+        const LiquidMaskView view{.words = mask};
+        for (uint32_t slot = 0; slot < nest.blocks.size(); ++slot) {
+            if (nest.blocks[slot].kind != multires::MR_BLOCK_REAL)
+                continue;
+
+            ++summary.realBlocks;
+            for (uint32_t index = 0; index < multires::MR_BLOCK_CELLS; ++index) {
+                const reaction::RxCell cell = LoadNestCell(nest, slot, index);
+                summary.energy += static_cast<uint64_t>(cell.energy);
+                summary.liquidAmount += gpuworld::GwLiquidAmount(view, cell);
+            }
+        }
+
+        return summary;
+    }
 
     // --- 初めの世界 ---
 
@@ -111,8 +255,14 @@ namespace bicameral::sim {
         if (!ring)
             return std::unexpected(ring.error());
 
+        if (table.species.size() > size_t{gpuworld::GW_LIQUID_MASK_WORDS} * 32)
+            return std::unexpected("GpuWorld の要約の液体の印に表の物質が入らない(GW_LIQUID_MASK_WORDS)");
+
         std::unique_ptr<GpuWorld> world(
             new GpuWorld(table, std::move(*box), std::move(*ring), MakeGpuWorldNest(table, options), options));
+        if (!world->MakeStateRegions())
+            return std::unexpected("GpuWorld の状態の区画を GPU の置き場に合わせられない(ログ)");
+
         if (!world->CreateResources(device))
             return std::unexpected("GpuWorld のバッファ・段を作れない");
 
@@ -123,16 +273,19 @@ namespace bicameral::sim {
         const auto enqueue = gpu::LoadShader("sim/gpu_world_enqueue.cso");
         const auto apply = gpu::LoadShader("sim/gpu_world_apply.cso");
         const auto summarize = gpu::LoadShader("sim/gpu_world_summarize.cso");
+        const auto summarizeRegion = gpu::LoadShader("sim/gpu_world_summarize_region.cso");
         const auto extract = gpu::LoadShader("sim/gpu_world_extract.cso");
-        if (!enqueue || !apply || !summarize || !extract)
+        if (!enqueue || !apply || !summarize || !summarizeRegion || !extract)
             return false;
 
         ID3D12RootSignature* root = m_box.Nest().RootSignature();
         m_enqueuePipeline = gpu::CreateComputePipeline(device, root, *enqueue);
         m_applyPipeline = gpu::CreateComputePipeline(device, root, *apply);
         m_summarizePipeline = gpu::CreateComputePipeline(device, root, *summarize);
+        m_summarizeRegionPipeline = gpu::CreateComputePipeline(device, root, *summarizeRegion);
         m_extractPipeline = gpu::CreateComputePipeline(device, root, *extract);
-        if (!m_enqueuePipeline || !m_applyPipeline || !m_summarizePipeline || !m_extractPipeline)
+        if (!m_enqueuePipeline || !m_applyPipeline || !m_summarizePipeline || !m_summarizeRegionPipeline ||
+            !m_extractPipeline)
             return false;
 
         m_commandRing = gpu::CreateBuffer(device, RING_BYTES, gpu::BufferKind::UnorderedAccess);
@@ -153,8 +306,10 @@ namespace bicameral::sim {
             frame.summaryReadback = gpu::CreateBuffer(device, FRAME_SUMMARY_BYTES, gpu::BufferKind::Readback);
             frame.timestampReadback = gpu::CreateBuffer(device, uint64_t{TIMESTAMPS_PER_SLOT} * 8,
                                                         gpu::BufferKind::Readback);
+            frame.events = gpu::CreateBuffer(device, EVENT_LIST_BYTES, gpu::BufferKind::UnorderedAccess);
+            frame.eventReadback = gpu::CreateBuffer(device, EVENT_LIST_BYTES, gpu::BufferKind::Readback);
             if (!frame.commandUpload || !frame.commands || !frame.summaries || !frame.summaryReadback ||
-                !frame.timestampReadback) {
+                !frame.timestampReadback || !frame.events || !frame.eventReadback) {
                 return false;
             }
         }
@@ -170,6 +325,15 @@ namespace bicameral::sim {
 
         const std::vector<std::byte> zeros(FRAME_SUMMARY_BYTES);
         m_summaryZeros = gpu::CreateFilledUpload(device, zeros);
+
+        // --- 液体の印(最初のフレームで既定のヒープへ写す。毎刻み読むのでアップロードのヒープから直接読まない)---
+        m_liquidMaskWords = MakeLiquidMask(m_table);
+        std::vector<std::byte> mask(LIQUID_MASK_BYTES);
+        std::memcpy(mask.data(), m_liquidMaskWords.data(), m_liquidMaskWords.size() * 4);
+        m_liquidMaskUpload = gpu::CreateFilledUpload(device, mask);
+        m_liquidMask = gpu::CreateBuffer(device, LIQUID_MASK_BYTES, gpu::BufferKind::UnorderedAccess);
+        if (!m_liquidMaskUpload || !m_liquidMask)
+            return false;
 
         const D3D12_QUERY_HEAP_DESC queryDesc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
                                               .Count = FRAME_SLOT_COUNT * TIMESTAMPS_PER_SLOT};
@@ -194,7 +358,61 @@ namespace bicameral::sim {
         if (table.speciesNames != m_table.speciesNames)
             return std::unexpected("GpuWorld は物質の一覧が変わる表へまだ差し替えられない(付け替えは R-8)");
 
+        if (MakeLiquidMask(table) != MakeLiquidMask(m_table))
+            return std::unexpected(
+                "GpuWorld は物質の相(液体か)が変わる表へまだ差し替えられない(要約の液体の印。T-1435)");
+
         return {};
+    }
+
+    // 区画の一覧(VisitNestState)のうちハッシュに入る区画を、GPU の置き場(GpuMultires::StateRegionSpans)と大きさで突き合わせる
+    bool GpuWorld::MakeStateRegions() {
+        const GpuMultires& nest = m_box.Nest();
+        bool matched = true;
+        m_regions.clear();
+        VisitNestState(std::as_const(m_initial), [&](const NestStateRegion& region, const auto& values) {
+            using Values = std::remove_cvref_t<decltype(values)>;
+            if (!region.hashed || !matched)
+                return;
+
+            const std::optional<uint64_t> bytes = RegionBytes(m_initial, values);
+            StateRegion mapped{.name = region.name,
+                               .readAs = std::is_same_v<Values, MultiresCellStore> ? gpuworld::GW_REGION_CELLS
+                                                                                   : gpuworld::GW_REGION_WORDS,
+                               .spans = nest.StateRegionSpans(region.name)};
+            uint64_t gpuBytes = 0;
+            for (const GpuMultires::StateSpan& span : mapped.spans)
+                gpuBytes += span.bytes;
+
+            const uint64_t itemBytes = mapped.readAs == gpuworld::GW_REGION_CELLS ? sizeof(reaction::RxCell) : 4;
+            const bool fits = bytes && *bytes == gpuBytes && gpuBytes % itemBytes == 0 &&
+                              std::ranges::all_of(mapped.spans,
+                                                  [&](const GpuMultires::StateSpan& span) {
+                                                      return span.bytes / itemBytes <= MAX_REGION_ITEMS;
+                                                  }) &&
+                              (mapped.readAs == gpuworld::GW_REGION_WORDS || mapped.spans.size() == 1);
+            if (!fits || m_regions.size() == gpuworld::GW_SUMMARY_MAX_REGIONS) {
+                Log(Channel::Sim, Level::Error,
+                    "GpuWorld の区画 {} が GPU の置き場と合わない(CPU {} バイト・GPU {} バイト)", region.name,
+                    bytes.value_or(0), gpuBytes);
+                matched = false;
+                return;
+            }
+
+            Log(Channel::Sim, Level::Debug, "GpuWorld の要約の区画 {}: {} バイト・置き場 {} 個", region.name, gpuBytes,
+                mapped.spans.size());
+            m_regions.push_back(std::move(mapped));
+        });
+
+        return matched;
+    }
+
+    std::vector<std::string> GpuWorld::SummarizedRegions() const {
+        std::vector<std::string> names;
+        for (const StateRegion& region : m_regions)
+            names.push_back(region.name);
+
+        return names;
     }
 
     uint32_t GpuWorld::ViewCellsPerSide() const {
@@ -310,6 +528,8 @@ namespace bicameral::sim {
                 return nullptr;
 
             RecordRingClear(list);
+            list->CopyBufferRegion(m_liquidMask.Get(), 0, m_liquidMaskUpload.Get(), 0, LIQUID_MASK_BYTES);
+            CopiedToUav(list, m_liquidMask.Get());
             m_uploaded = true;
             GlobalUavBarrier(list);
         }
@@ -391,11 +611,11 @@ namespace bicameral::sim {
     }
 
     // 刻み tick のコマンドをリングの先頭から当てる(1 グループ 256 スレッド。ApplyWorldCommands)
-    void GpuWorld::RecordApply(ID3D12GraphicsCommandList10* list, uint64_t tick) {
+    void GpuWorld::RecordApply(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick) {
         GlobalUavBarrier(list);  // 前の段(Enqueue・前の刻みの要約)がリングとセルを読み書きし終える
 
         GpuMultires& nest = m_box.Nest();
-        nest.SetExternalViews(m_commandRing->GetGPUVirtualAddress(), 0);
+        nest.SetExternalViews(m_commandRing->GetGPUVirtualAddress(), frame.events->GetGPUVirtualAddress());
         nest.RecordExternalDispatch(
             list, m_ring.GpuAddress(), m_applyPipeline.Get(), 1,
             {static_cast<uint32_t>(tick), static_cast<uint32_t>(tick >> 32), lab::LabPackShape(m_options.shape),
@@ -404,11 +624,12 @@ namespace bicameral::sim {
         GlobalUavBarrier(list);  // 刻みの段が当てたセルを読む
     }
 
+    // 要約の欄と出来事のリストの見出しを 0 に
     void GpuWorld::RecordSummaryClear(ID3D12GraphicsCommandList10* list, FrameSlot& frame) {
         list->CopyBufferRegion(frame.summaries.Get(), 0, m_summaryZeros.Get(), 0, FRAME_SUMMARY_BYTES);
-        const D3D12_RESOURCE_BARRIER toUav = gpu::Transition(frame.summaries.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        list->ResourceBarrier(1, &toUav);
+        list->CopyBufferRegion(frame.events.Get(), 0, m_summaryZeros.Get(), 0, EVENT_HEADER_BYTES);
+        CopiedToUav(list, frame.summaries.Get());
+        CopiedToUav(list, frame.events.Get());
     }
 
     // 刻みごと: 表の差し替え → リングからコマンドを当てる → 刻む → 要約 → タイムスタンプ
@@ -431,28 +652,54 @@ namespace bicameral::sim {
             }
 
             // コマンドは当てる段が当てたので、箱の刻みにはコマンドなしで(細かくする印も無い = 細かくする枠を持たない箱)
-            RecordApply(list, tick);
+            RecordApply(list, frame, tick);
             if (!m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, {}, 0)) {
                 Log(Channel::Sim, Level::Error, "GpuWorld の刻み {} を記録できない", tick);
                 return false;
             }
 
-            RecordSummarize(list, frame, unit);
+            RecordSummarize(list, slot, unit);
             list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (slot * TIMESTAMPS_PER_SLOT) + unit + 1);
         }
 
         return true;
     }
 
-    void GpuWorld::RecordSummarize(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint32_t unit) {
+    // 要約の段: 帳簿の量(本物のブロックのセル)→ 状態の区画ごと(置き場ごとに 1 回。区画どうしは原子的な足し算なので間にバリアは要らない)
+    void GpuWorld::RecordSummarize(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t unit) {
         GlobalUavBarrier(list);  // 刻みの段が書いたセルを読む
+        list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                       (slot * TIMESTAMPS_PER_SLOT) + SUMMARY_STAMP_BASE + unit);
 
         GpuMultires& nest = m_box.Nest();
+        const D3D12_GPU_VIRTUAL_ADDRESS summary = m_slots[slot].summaries->GetGPUVirtualAddress() +
+                                                  (uint64_t{unit} * SUMMARY_BYTES);
         const uint32_t blocks = nest.BlockCapacity();
-        nest.SetExternalViews(frame.summaries->GetGPUVirtualAddress() + (uint64_t{unit} * SUMMARY_BYTES), 0);
-        nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_summarizePipeline.Get(),
-                                    DivideUp(blocks * multires::MR_BLOCK_CELLS, gpuworld::GW_GROUP_THREADS),
-                                    {blocks, 0, 0, 0});
+        nest.SetExternalViews(summary, m_liquidMask->GetGPUVirtualAddress());
+        nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_summarizePipeline.Get(), blocks,
+                                    {blocks, static_cast<uint32_t>(m_table.species.size()), 0, 0});
+
+        std::vector<GpuMultires::ExternalDispatch> dispatches;
+        for (uint32_t region = 0; region < m_regions.size(); ++region) {
+            const StateRegion& state = m_regions[region];
+            const uint64_t itemBytes = state.readAs == gpuworld::GW_REGION_CELLS ? sizeof(reaction::RxCell) : 4;
+            const uint32_t summaryWord = gpuworld::GW_SUMMARY_REGION_BASE + (2 * region);
+            uint32_t position = 0;
+            for (const GpuMultires::StateSpan& span : state.spans) {
+                const auto items = static_cast<uint32_t>(span.bytes / itemBytes);
+                if (items == 0)
+                    continue;
+
+                // セルは u1(自分のセルのバッファ)を読むので u5 は結ばない
+                dispatches.push_back({.second = state.readAs == gpuworld::GW_REGION_CELLS ? 0 : span.address,
+                                      .groupCount = DivideUp(items, REGION_ITEMS_PER_GROUP),
+                                      .external = {items, position, summaryWord, state.readAs}});
+                position += items;
+            }
+        }
+
+        // 区画どうしは要約の別の語へ原子的に足すだけ(読む状態は書かない)なので、続けて起動して最後に 1 回だけ待つ
+        nest.RecordExternalDispatches(list, m_ring.GpuAddress(), m_summarizeRegionPipeline.Get(), dispatches);
     }
 
     void GpuWorld::RecordExtract(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input) {
@@ -485,12 +732,55 @@ namespace bicameral::sim {
         list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + frame.tickCount + 1);
         list->ResolveQueryData(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery, frame.tickCount + 2,
                                frame.timestampReadback.Get(), 0);
+        if (frame.tickCount > 0) {
+            list->ResolveQueryData(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + SUMMARY_STAMP_BASE,
+                                   frame.tickCount, frame.timestampReadback.Get(), uint64_t{SUMMARY_STAMP_BASE} * 8);
+        }
 
         gpu::RecordCopyToReadback(list, frame.summaries.Get(), frame.summaryReadback.Get());
+        gpu::RecordCopyToReadback(list, frame.events.Get(), frame.eventReadback.Get());
         m_ring.RecordReadbackAndReset(list, slot);
     }
 
     // --- 読み戻し ---
+
+    namespace {
+
+        // 出来事のリスト(common/gpu_world.hlsli)を口の出来事へ
+        std::vector<WorldEvent> ParseEvents(std::span<const uint32_t> words, uint32_t& dropped) {
+            const uint32_t written = words[gpuworld::GW_EVENT_COUNT];
+            const uint32_t count = std::min(written, gpuworld::GW_EVENT_CAPACITY);
+            dropped = written - count;
+
+            std::vector<WorldEvent> events;
+            for (uint32_t i = 0; i < count; ++i) {
+                const std::span<const uint32_t> event = words.subspan(
+                    gpuworld::GW_EVENT_HEADER_WORDS + (size_t{i} * gpuworld::GW_EVENT_WORDS), gpuworld::GW_EVENT_WORDS);
+                const auto place = [&](uint32_t word) {
+                    return int64_t{static_cast<int32_t>(event[word])};
+                };
+                events.push_back({.tick = JoinWords(event[0], event[1]),
+                                  .type = event[2] == gpuworld::GW_EVENT_POKED ? WorldEventType::PokeApplied
+                                                                               : WorldEventType::PlaceApplied,
+                                  .rawType = event[3],
+                                  .detail = event[4],
+                                  .place = WorldPointMm{.x = place(5), .y = place(6), .z = place(7)}});
+            }
+
+            return events;
+        }
+
+        // 口の約束の並び: (刻み, 種類, 場所)。同じなら書いた順(stable)
+        void SortEvents(std::vector<WorldEvent>& events) {
+            const auto key = [](const WorldEvent& event) {
+                const WorldPointMm place = event.place.value_or(WorldPointMm{});
+                return std::tuple(event.tick, static_cast<uint32_t>(event.type), event.place.has_value(), place.x,
+                                  place.y, place.z);
+            };
+            std::ranges::stable_sort(events, {}, key);
+        }
+
+    }  // namespace
 
     WorldFrameReadback GpuWorld::ReadFrame(uint32_t slot) {
         WorldFrameReadback result;
@@ -498,31 +788,50 @@ namespace bicameral::sim {
             return result;
 
         const FrameSlot& frame = m_slots[slot];
-        result.events = frame.cpuEvents;
 
-        // --- 刻みの要約(刻み i の要約は S(firstTick + i + 1))---
+        // --- 出来事: CPU が見つけたもの(刻みを過ぎたコマンド)+ 当てる段が書いたもの ---
+        result.events = frame.cpuEvents;
+        std::vector<uint32_t> eventWords(gpuworld::GW_EVENT_LIST_WORDS);
+        if (gpu::ReadBuffer(frame.eventReadback.Get(), std::as_writable_bytes(std::span(eventWords)))) {
+            const std::vector<WorldEvent> applied = ParseEvents(eventWords, result.droppedEventCount);
+            result.events.insert(result.events.end(), applied.begin(), applied.end());
+        }
+
+        SortEvents(result.events);
+
+        // --- 刻みの要約(刻み i の要約は S(firstTick + i + 1))。状態のハッシュは区画ごとの値を区画の一覧の順に混ぜる ---
         std::vector<uint32_t> words(size_t{frame.tickCount} * gpuworld::GW_SUMMARY_WORDS);
         if (!words.empty() && gpu::ReadBuffer(frame.summaryReadback.Get(), std::as_writable_bytes(std::span(words)))) {
             for (uint32_t unit = 0; unit < frame.tickCount; ++unit) {
                 const std::span<const uint32_t> summary = std::span<const uint32_t>(words).subspan(
                     size_t{unit} * gpuworld::GW_SUMMARY_WORDS, gpuworld::GW_SUMMARY_WORDS);
+                m_lastRegionHashes.clear();
+                for (uint32_t region = 0; region < m_regions.size(); ++region) {
+                    const uint32_t word = gpuworld::GW_SUMMARY_REGION_BASE + (2 * region);
+                    m_lastRegionHashes.push_back(JoinWords(summary[word], summary[word + 1]));
+                }
+
                 result.summaries.push_back({.tick = frame.firstTick + unit + 1,
-                                            .cellHash = JoinWords(summary[gpuworld::GW_SUMMARY_HASH_LOW],
-                                                                  summary[gpuworld::GW_SUMMARY_HASH_HIGH]),
+                                            .cellHash = CombineRegionHashes(m_lastRegionHashes),
                                             .energy = JoinWords(summary[gpuworld::GW_SUMMARY_ENERGY_LOW],
                                                                 summary[gpuworld::GW_SUMMARY_ENERGY_HIGH]),
+                                            .liquidAmount = JoinWords(summary[gpuworld::GW_SUMMARY_LIQUID_LOW],
+                                                                      summary[gpuworld::GW_SUMMARY_LIQUID_HIGH]),
                                             .scheduledBlocks = summary[gpuworld::GW_SUMMARY_BLOCKS]});
             }
         }
 
-        // --- GPU の時間 ---
-        std::vector<uint64_t> stamps(size_t{frame.tickCount} + 2);
+        // --- GPU の時間(単位ごと・要約の段 = 要約の始めから単位の終わりまで)---
+        std::vector<uint64_t> stamps(TIMESTAMPS_PER_SLOT);
+        m_lastSummaryTicks.clear();
         if (gpu::ReadBuffer(frame.timestampReadback.Get(), std::as_writable_bytes(std::span(stamps)))) {
-            for (uint32_t unit = 0; unit < frame.tickCount; ++unit)
+            for (uint32_t unit = 0; unit < frame.tickCount; ++unit) {
                 result.unitGpuTicks.push_back(stamps[unit + 1] - stamps[unit]);
+                m_lastSummaryTicks.push_back(stamps[unit + 1] - stamps[SUMMARY_STAMP_BASE + unit]);
+            }
 
             result.gpuBeginTimestamp = stamps.front();
-            result.gpuEndTimestamp = stamps.back();
+            result.gpuEndTimestamp = stamps[frame.tickCount + 1];
         }
 
         result.debugAssertCount = m_ring.Drain(MAX_LOGGED_DEBUG_MESSAGES, slot).assertCount;

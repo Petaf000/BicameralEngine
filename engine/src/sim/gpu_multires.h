@@ -32,6 +32,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/cell_view.hlsli"
@@ -164,7 +165,25 @@ namespace bicameral::sim {
         void RecordExternalDispatch(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                     ID3D12PipelineState* pipeline, uint32_t groupCount,
                                     const std::array<uint32_t, 4>& external);
+        // 同じパイプラインを u5 と外の定数だけ替えて続けて起動する(間にバリアを置かず、最後に 1 回。互いの書く所が重ならない段だけ。
+        // 例: 状態の区画ごとの要約を原子的な足し算で書く段。T-1435)。u4 は SetExternalViews のまま
+        struct ExternalDispatch {
+            D3D12_GPU_VIRTUAL_ADDRESS second = 0;  // u5(0 なら自分のセルのバッファ)
+            uint32_t groupCount = 0;
+            std::array<uint32_t, 4> external{};
+        };
+        void RecordExternalDispatches(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
+                                      ID3D12PipelineState* pipeline, std::span<const ExternalDispatch> dispatches);
         [[nodiscard]] ID3D12RootSignature* RootSignature() const { return m_rootSignature.Get(); }
+
+        // --- 状態の区画の GPU の置き場(T-1435。T-0760 の一部。区画の名前は sim/multires_state.h の VisitNestState)---
+        struct StateSpan {
+            D3D12_GPU_VIRTUAL_ADDRESS address = 0;  // 置き場の始め(4 バイトの倍数)
+            uint64_t bytes = 0;
+        };
+        // 区画 name の GPU の置き場(CPU の値の並びの順に 1〜2 個。セルは GPU と同じ並びの列 = DenseCellImage)。
+        // GPU が CPU と同じ並びで持たない区画(種 = 活性の一覧・溢れ・登録した欄)は空。置き場は段の間 UAV のまま(読むだけの段が結ぶ)
+        [[nodiscard]] std::vector<StateSpan> StateRegionSpans(std::string_view name) const;
 
         // --- 反応表の差し替え(T-0194。ADR-0047 の続き)---
         // 次に記録する段から table を使う(既定のヒープの新しい写しを作り、次の結び付けで写して結び先を替える。T-0410)。物質の一覧が変わる表なら、

@@ -1,62 +1,26 @@
 // gpu_world.hlsl — 新しい世界の骨組み GpuWorld(sim/gpu_world。R-6・T-1434・T-1436・ADR-0557)の段。
 //   EnqueueWorldCommands: フレームの新しいコマンドを u4 のコマンドのリングの末尾へ(T-1436)
 //   ApplyWorldCommands:   刻みの始めに、リングの先頭からこの刻みのコマンドを 256 スレッドで当てる(T-1436。順は 1 つずつ = ADR-0125)
-//   SummarizeWorld:   刻みの要約(状態のハッシュ・エネルギーの合計・本物のブロックの数)を u4 の要約の欄へ原子的な足し算で書く
+//   SummarizeWorld:       刻みの要約の帳簿の量(エネルギー・液体の量の合計・本物のブロックの数)を u4 の要約の欄へ(T-1435)
+//   SummarizeWorldRegion: 状態の区画 1 つ(の置き場 1 つ)の要約を u4 の要約の欄へ(区画の一覧は GpuWorld が VisitNestState から作る。T-1435)
 //   ExtractWorldView: 見る体積(N³ の密なセル。温度 + 見る物質 3 つの量)を u4 の書き先へ書く(描画は読むだけ)
 // ルート署名は多重解像度のもの(multires_bindings.hlsli。sim/gpu_multires.cpp)に、外のバッファ u4・u5 を足して使う(lab_box.hlsl と同じ形)。
 // 並びは common/gpu_world.hlsli。
 //
 // 決定性(design-rehome §4・D-709): 足すのは 32bit の整数の原子的な足し算だけ(足す順に依らない)。浮動小数点は使わない。
 // 64bit の値は 32bit の 2 つに分けて足し、下位の桁上がりは 32bit の比べで上位へ回す(64bit の引き算・比べを並べない。CLAUDE.md §4)。
-// 今は 1 スレッド 1 セルで原子的に足す(箱が小さい間の骨組み。広い世界ではグループの中で先にまとめる = R-6b)。
+// 要約の段は波(wave)の中で先に整数の和にまとめ、波の先頭だけが原子的に足す(T-1435。整数の和なので足す順に依らない)。
+// 出来事は当てる段のスレッド 0 がコマンドの順に書く(1 グループ = 分け方に依らない。T-1435)。
 #include "common/gpu_world.hlsli"
 #include "common/lab_box.hlsli"
 #include "sim/multires_bindings.hlsli"
 
-// 要約の欄(SummarizeWorld)か見る体積の書き先(ExtractWorldView)
+// 要約の欄(SummarizeWorld・SummarizeWorldRegion)・見る体積の書き先(ExtractWorldView)・コマンドのリング(Enqueue・Apply)
 RWStructuredBuffer<uint32_t> g_worldOut : register(u4);
+// 液体の印(SummarizeWorld)・区画の語(SummarizeWorldRegion)・新しいコマンド(Enqueue)・出来事のリスト(Apply)
+RWStructuredBuffer<uint32_t> g_worldIn : register(u5);
 
 // --- 刻みの要約 ---
-
-// 32bit の混ぜ(murmur3 の仕上げ)
-uint32_t GwFinish(uint32_t value) {
-    value ^= value >> 16;
-    value *= 0x85EBCA6Bu;
-    value ^= value >> 13;
-    value *= 0xC2B2AE35u;
-    value ^= value >> 16;
-
-    return value;
-}
-
-uint32_t GwMix(uint32_t state, uint32_t word) {
-    return GwFinish(state ^ (word + 0x9E3779B9u));
-}
-
-// 1 セルを 1 つの道(seed)で混ぜる。物質の枠は数の分だけ(空きの枠の残りの値を読まない)
-uint32_t GwCellHash(uint32_t seed, uint32_t position, MrBlock block, RxCell cell) {
-    uint32_t state = GwMix(seed, position);
-    state = GwMix(state, (uint32_t)block.level);
-    state = GwMix(state, (uint32_t)(uint64_t)block.originX);
-    state = GwMix(state, (uint32_t)(uint64_t)block.originY);
-    state = GwMix(state, (uint32_t)(uint64_t)block.originZ);
-
-    const uint64_t energyBits = (uint64_t)cell.energy;
-    state = GwMix(state, (uint32_t)energyBits);
-    state = GwMix(state, (uint32_t)(energyBits >> 32));
-    state = GwMix(state, cell.speciesCount);
-
-    FX_UNROLL
-    for (uint32_t i = 0; i < RX_MAX_CELL_SPECIES; ++i) {
-        if (i < cell.speciesCount) {
-            state = GwMix(state, cell.species[i]);
-            state = GwMix(state, (uint32_t)cell.amounts[i]);
-            state = GwMix(state, (uint32_t)(cell.amounts[i] >> 32));
-        }
-    }
-
-    return GwFinish(state);
-}
 
 // 64bit の和を 32bit の 2 つで(下位の桁上がりを上位へ)
 void GwAddWide(uint32_t lowWord, uint32_t low, uint32_t high) {
@@ -67,11 +31,42 @@ void GwAddWide(uint32_t lowWord, uint32_t low, uint32_t high) {
     InterlockedAdd(g_worldOut[lowWord + 1], high + carry);
 }
 
-// g_external0 = 要約する枠の数(GpuMultires::BlockCapacity)。1 スレッド = 枠の 1 セル(枠 × 512 スレッド)。
-// 本物のブロックだけ(影・写しは世界の真実ではない)。一様なブロックは一様の値を 512 セルに広げて数える(LoadBlockCell)
-[numthreads(64, 1, 1)] void SummarizeWorld(uint3 dispatchThreadId : SV_DispatchThreadID) {
-    const uint32_t slot = dispatchThreadId.x / MR_BLOCK_CELLS;
-    const uint32_t index = dispatchThreadId.x & (MR_BLOCK_CELLS - 1);
+// 64bit の値を波の中で足し、波の先頭が 1 回だけ原子的に足す。下位の語は 16bit の 2 つに分けて足す
+// (波が 128 レーンまでなら 16bit × 128 は 32bit に収まる = 桁上がりを失わない)。64bit の引き算・比べは使わない(CLAUDE.md §4)
+void GwWaveAddWide(uint32_t lowWord, uint64_t value) {
+    const uint32_t low = (uint32_t)value;
+    const uint32_t lowerHalves = WaveActiveSum(low & 0xFFFFu);
+    const uint32_t upperHalves = WaveActiveSum(low >> 16);
+    const uint32_t high = WaveActiveSum((uint32_t)(value >> 32));
+    if (!WaveIsFirstLane())
+        return;
+
+    const uint32_t sumLow = lowerHalves + (upperHalves << 16);
+    const uint32_t carry = sumLow < lowerHalves ? 1u : 0u;
+    const uint32_t sumHigh = high + (upperHalves >> 16) + carry;
+    if (sumLow != 0 || sumHigh != 0)
+        GwAddWide(lowWord, sumLow, sumHigh);
+}
+
+// 液体の印(u5。物質 s は語 s / 32 のビット s % 32。common/gpu_world.hlsli の GwLiquidAmount の約束)
+struct GwLiquidMask {
+    uint32_t speciesLimit;
+
+    bool Liquid(uint32_t species) {
+        if (species >= speciesLimit)
+            return false;
+
+        return ((g_worldIn[species >> 5] >> (species & 31u)) & 1u) != 0;
+    }
+};
+
+// 属性つき([numthreads])の入口が続くと clang-format が並べ崩すので、入口の間は整形を止める
+// clang-format off
+// g_external0 = 要約する枠の数(GpuMultires::BlockCapacity)・g_external1 = 表の物質の数(液体の印の範囲)。
+// 1 グループ = 枠 1 つ(64 スレッドが 8 セルずつ)。本物のブロックだけ(影・写しは世界の真実ではない)。一様なブロックは一様の値を
+// 512 セルに広げて数える(LoadBlockCell)。グループの中は同じ枠なので、本物でなければグループごと戻る(波の和の前に揃って戻る)
+[numthreads(64, 1, 1)] void SummarizeWorld(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+    const uint32_t slot = groupId.x;
     if (slot >= g_external0)
         return;
 
@@ -79,17 +74,56 @@ void GwAddWide(uint32_t lowWord, uint32_t low, uint32_t high) {
     if (block.kind != MR_BLOCK_REAL)
         return;
 
-    const RxCell cell = LoadBlockCell(block, slot, index);
-    const uint32_t position = dispatchThreadId.x;
-    InterlockedAdd(g_worldOut[GW_SUMMARY_HASH_LOW], GwCellHash(0x2545F491u, position, block, cell));
-    InterlockedAdd(g_worldOut[GW_SUMMARY_HASH_HIGH], GwCellHash(0x9E3779B9u, position, block, cell));
+    GwLiquidMask mask;
+    mask.speciesLimit = g_external1;
+    uint64_t energy = 0;
+    uint64_t liquid = 0;
+    for (uint32_t index = groupThreadId.x; index < MR_BLOCK_CELLS; index += GW_GROUP_THREADS) {
+        const RxCell cell = LoadBlockCell(block, slot, index);
+        energy += (uint64_t)cell.energy;
+        liquid += GwLiquidAmount(mask, cell);
+    }
 
-    const uint64_t energyBits = (uint64_t)cell.energy;
-    GwAddWide(GW_SUMMARY_ENERGY_LOW, (uint32_t)energyBits, (uint32_t)(energyBits >> 32));
-
-    if (index == 0)
+    GwWaveAddWide(GW_SUMMARY_ENERGY_LOW, energy);
+    GwWaveAddWide(GW_SUMMARY_LIQUID_LOW, liquid);
+    if (groupThreadId.x == 0)
         InterlockedAdd(g_worldOut[GW_SUMMARY_BLOCKS], 1u);
 }
+
+// 状態の区画 1 つの置き場 1 つ: g_external0 = 語(セル)の数・g_external1 = 最初の語の区画の中の番号・
+// g_external2 = 区画の要約の最初の語(GW_SUMMARY_REGION_BASE + 2r)・g_external3 = 読み方(GW_REGION_*)。
+// 語は u5(置き場の始めに結ぶ)、セルは u1 の密な並び(番号 = 添字)。1 スレッドが GW_REGION_ITEMS_PER_THREAD 個
+// (グループの中で隣り合うスレッドが隣り合う語を読む)を足してから波の和
+[numthreads(64, 1, 1)] void SummarizeWorldRegion(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+    const uint32_t first = groupId.x * GW_GROUP_THREADS * GW_REGION_ITEMS_PER_THREAD;
+    uint32_t lane0 = 0;
+    uint32_t lane1 = 0;
+    for (uint32_t k = 0; k < GW_REGION_ITEMS_PER_THREAD; ++k) {
+        const uint32_t item = first + (k * GW_GROUP_THREADS) + groupThreadId.x;
+        if (item >= g_external0)
+            break;
+
+        const uint32_t position = g_external1 + item;
+        if (g_external3 == GW_REGION_CELLS) {
+            const RxCell cell = g_cells[item];
+            lane0 += GwRegionCellHash(0, position, cell);
+            lane1 += GwRegionCellHash(1, position, cell);
+        } else {
+            const uint32_t word = g_worldIn[item];
+            lane0 += GwRegionWordHash(0, position, word);
+            lane1 += GwRegionWordHash(1, position, word);
+        }
+    }
+
+    const uint32_t sum0 = WaveActiveSum(lane0);
+    const uint32_t sum1 = WaveActiveSum(lane1);
+    if (!WaveIsFirstLane())
+        return;
+
+    InterlockedAdd(g_worldOut[g_external2], sum0);
+    InterlockedAdd(g_worldOut[g_external2 + 1], sum1);
+}
+// clang-format on
 
 // --- 見る体積 ---
 
@@ -142,9 +176,6 @@ uint32_t GwAmountOf(RxCell cell, uint32_t species) {
 }
 
 // --- コマンドのリング(T-1436。並びは common/gpu_world.hlsli)---
-
-// Enqueue の新しいコマンド(このフレームに CPU が写した列。GW_COMMAND_WORDS 語ずつ)
-RWStructuredBuffer<uint32_t> g_worldIn : register(u5);
 
 // リングの position 番目(通し番号)のコマンドの最初の語
 uint32_t GwRecordWord(uint32_t position) {
@@ -262,6 +293,42 @@ void GwPokeRoots(LabBoxShape shape, uint64_t roots) {
     }
 }
 
+// --- 出来事(T-1435。u5 = このフレームの出来事のリスト。並びは common/gpu_world.hlsli)---
+
+// 範囲の真ん中のセルの中心(世界の mm。レベル level のセルは GW_CELL_SIZE_MM >> level)
+uint32_t GwCenterMm(uint32_t low, uint32_t high, uint32_t level) {
+    const uint32_t cell = (low + high) / 2;
+
+    return ((2 * cell + 1) * GW_CELL_SIZE_MM) >> (level + 1);
+}
+
+// 当てられるコマンド(置く・温度を決める)を出来事にする。スレッド 0 だけが呼ぶ(コマンドの順に書く = 分け方に依らない)
+void GwRecordEvent(LabBoxShape shape, LabCommand command, uint32_t speciesCount, uint32_t tickLow, uint32_t tickHigh) {
+    LabTarget target = LabRegionTarget(command);
+    if (!LabRegionCommandValid(command, speciesCount, shape)) {
+        const uint32_t cell = LabCommandCell(command, speciesCount, shape);
+        if (cell == LAB_NO_CELL)
+            return;
+
+        target = LabCellTarget(cell);
+    }
+
+    const uint32_t written = g_worldIn[GW_EVENT_COUNT];
+    g_worldIn[GW_EVENT_COUNT] = written + 1;
+    if (written >= GW_EVENT_CAPACITY)
+        return;
+
+    const uint32_t base = GW_EVENT_HEADER_WORDS + (written * GW_EVENT_WORDS);
+    g_worldIn[base] = tickLow;
+    g_worldIn[base + 1] = tickHigh;
+    g_worldIn[base + 2] = LabSetsTemperatureOnly(command) ? GW_EVENT_POKED : GW_EVENT_PLACED;
+    g_worldIn[base + 3] = LabCommandType(command);
+    g_worldIn[base + 4] = command.words[2];  // sequence
+    g_worldIn[base + 5] = GwCenterMm(target.region.lowX, target.region.highX, target.level);
+    g_worldIn[base + 6] = GwCenterMm(target.region.lowY, target.region.highY, target.level);
+    g_worldIn[base + 7] = GwCenterMm(target.region.lowZ, target.region.highZ, target.level);
+}
+
 groupshared uint32_t gs_gwTouched[2];  // グループで当てた根の印(下位・上位)
 
 // clang-format は属性つき([numthreads])の入口が続くと並べ崩すので、ここから下(入口だけ)は整形を止める
@@ -283,7 +350,7 @@ groupshared uint32_t gs_gwTouched[2];  // グループで当てた根の印(下�
 }
 
 // --- 刻みの始め: リングの先頭から番号の順に 1 つずつ当てる(1 グループ 256 スレッド。仮の世界の ApplyCommands と同じ形 = ADR-0125)---
-// u4 = リング。g_external0・1 = 刻みの下位・上位・g_external2 = 箱の形(LabPackShape)・g_external3 = 表の物質の数。
+// u4 = リング・u5 = このフレームの出来事のリスト。g_external0・1 = 刻みの下位・上位・g_external2 = 箱の形(LabPackShape)・g_external3 = 表の物質の数。
 // リングは (targetTick, sequence) の昇順なので、targetTick が今の刻みを超えたら止まる。今の刻みより前のもの(CPU は渡さない。
 // 戻した後の残りなど)は当てずに捨てる。コマンドの間にグループの同期(次のコマンドは前のコマンドが書いたセルを読む = 同じセルの順を保つ)。
 // 全部のスレッドが同じリングの語を読むので、ループの回り方はグループの中で揃う(同期を分岐の中に置かない)
@@ -312,6 +379,8 @@ groupshared uint32_t gs_gwTouched[2];  // グループで当てた根の印(下�
                 command.words[word] = g_worldOut[base + word];
 
             touched |= GwApplyCommand(shape, command, g_external3, thread);
+            if (thread == 0)
+                GwRecordEvent(shape, command, g_external3, g_external0, g_external1);
         }
 
         ++head;
