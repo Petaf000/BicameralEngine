@@ -342,8 +342,7 @@ namespace bicameral::lab {
         for (int k = 0; k < plan.n; ++k) {
             for (int r = 0; r < 6; ++r) {
                 const int shift = fixed.exponents[k * 6 + r] - fixed.rhsExponent - (int)OBJ_SOLUTION_SHIFT;
-                solution[plan.order[k]][r] = std::ldexp((double)fixed.words[plan.OffsetX() + (size_t)k * 6 + r],
-                                                        shift);
+                solution[plan.order[k]][r] = std::ldexp((double)fixed.words[plan.OffsetX() + (size_t)k * 6 + r], shift);
             }
         }
 
