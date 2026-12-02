@@ -1,5 +1,7 @@
 # NEXT.md — 次にやること(上から順に)
 
+**2026-12-03 本体 36 回目(司令塔・claude/56 の再開)**: t-1482(gpu_world_apply の alloca 0)を main へ = release で dxil_alloca_check・lab_box・gpu_lab_box・gpu_world・world_port 合格。配り: wt2 T-1479(--editor --play が重い = VRAM の budget 超え)の仕上げ → T-1441 / wt3 C-5 T-1470(rebase の途中から)/ wt4 T-1461(rebase の衝突から)→ T-1473 O-5 / wt5 t-1454 の印 → T-1476 液体のコア 1 / wt6 T-1464 濡れの決まり(研究)。答え待ち Q215・Q216(仮で進める)。番号: 本体 D-733・Q217 / 司令塔 T-1500・ADR-0579。H: の空きは 45 GB。
+
 **2026-12-02 15:00 ユーザーの指示で止めた(本体 35 回目)。次のチャットはプロジェクトの claude/56-stop-point-2026-12-02.md を先に読む。** まず runner/ready の t-1482-world-apply-alloca(wt6)を入れる。wt2〜wt6 は途中で止めた(wt3・wt4 は HEAD が切り離し = rebase の途中かも。git status で確かめる)。
 
 **2026-12-02 本体 35 回目 第 2 の配り(11:55)**: 入れた = T-1451(パッケージの look・pushed)・T-1444(大きさの違う物 0.88 ms・長い物は 64 で切る仮)・T-1453(C3 の GPU: 39 万セル (c) 0.76 ms / (b) 1.18 ms)・T-1442(R-4b)・T-1435(R-6b)。今: wt2 release の --editor --play が重い(main の不具合・window_place_tick0_record が落ちる)→ T-1441 の残り / wt3 C-5 セルのスリープ / wt4 T-1461 物のスリープ / wt5 T-1454 液体のコア設計 / wt6 gpu_world_apply の alloca(dxil_alloca_check が落ちる)→ T-1464。**答え待ち: Q215(液体の解きの数の形の聞き直し)・Q216(長い物を 64 チャンクで切る)**。ADR-0567(float_check の例外)は Q215 の答えと T-1454 の実装と一緒に決めて CLAUDE.md 原則 3・§4・04 §4 を直す。番号: 本体 D-733・Q217 / 司令塔 T-1485・ADR-0574。
