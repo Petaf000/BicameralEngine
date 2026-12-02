@@ -868,6 +868,11 @@ bicameral_add_gpu_test(gpu_liquid_pressure_bench)
 # 走らせ方: job.py run -Preset release -Exe gpu_liquid_levels_bench
 bicameral_add_gpu_test(gpu_liquid_levels_bench)
 
+# 液体の陰解法の圧力(C3)をセルのページの上で(T-1476・shaders/sim/liquid_pressure.hlsl・float_check の例外 ADR-0567)。
+# 定在波・f16 と f32・池・深い水・2 回 / 一覧の順でビット単位で同じ。測りは `job.py run -Preset release -Exe gpu_liquid_pages_test -- --measure [--int]`
+bicameral_add_gpu_test(gpu_liquid_pages_test)
+bicameral_add_gpu_test_case(gpu_liquid_pages gpu_liquid_pages_test gpu --queue compute --no-gbv)
+
 # セルのページのスリープ(静か・預かり・ウェイク・日の熱・コスト。T-1470 = C-5。捨てる試作)。確かめを含む計測なので ctest には登録しない。
 # 走らせ方: job.py run -Preset release -Exe gpu_cell_sleep_bench [-- --only rooms,wind,sun,blast,cost] [--pages 32 8 32]
 bicameral_add_gpu_test(gpu_cell_sleep_bench)

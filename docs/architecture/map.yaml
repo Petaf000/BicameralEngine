@@ -181,6 +181,9 @@ views:
       - { id: liquidflow, group: shared, label: "liquid_flow.hlsli<br/>液体の流れの芯(柱の静水圧・面の力・移流・速さの上限・位置/運動のエネルギー)",
           code: "shaders/common/liquid_flow.hlsli::LqOpenFaceForce", ticket: T-0716, doc: docs/design/07-transport.md,
           note: "CPU(ProbeLiquidField)と GPU(probe_liquid_tick.hlsl)が同じ関数を呼ぶ(二重書きをやめた。土台の段 2 ①)。入力はセルの見立て LqCellView・面の欄・見立ての値 LqParams に分け、多重解像度の 1 段の液体(T-0717)がそのまま呼べる形" }
+      - { id: liquidpages, group: shared, label: "liquid_pressure.hlsl<br/>液体の陰解法の圧力(C3)をセルのページの上で(T-1476)<br/>組み立て → 残差 + ページの縦 8 の前処理 → 共役勾配 8 回 → 面の速さ → 移し",
+          code: "shaders/sim/liquid_pressure.hlsli::PagePrecondition", ticket: T-1476, doc: docs/design/25-reset/wide-water.md,
+          note: "1 グループ = 1 ページ(8³)。部分和はページの番号の位置(一覧の順に依らない・D-709)。解きの数の形は liquid_pressure.hlsli の LIQUID_SOLVE_INT64 の 1 か所(Q215 仮 = 32bit)。float_check の例外はこの 2 ファイルだけ(ADR-0567 案)。量は整数で厳密" }
       - { id: radiation, group: shared, status: research, label: "radiation.hlsli<br/>放射の対の交換(σT⁴ を因数分解・対称な係数)",
           code: "shaders/common/radiation.hlsli::RdPairCoefficient", ticket: T-0583, doc: docs/decisions/ADR-0252-radiation-pair-exchange.md,
           note: "物質の a(1 mol が遮る面積)→ 吸収率 1 − e^−τ。対ごとに 1 つの整数で保存・坂を下る。CPU リファレンス sim/radiation_reference。光線で対を見つけるのは T-0584、刻みへは T-0585" }

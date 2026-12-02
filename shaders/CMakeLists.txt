@@ -14,6 +14,10 @@ set(BICAMERAL_FLOAT_CHECK_DIR ${PROJECT_SOURCE_DIR}/tools/float_check)
 # 依存の取りこぼしを避けるため、どのシェーダーも shaders/ 以下のすべてのヘッダに依存させる(数が少ないうちはこれで十分)
 file(GLOB_RECURSE BICAMERAL_SHADER_HEADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.hlsli)
 
+# float_check の例外(ADR-0567 案 A・Proposed・D-728): 液体の圧の解きの 2 ファイルだけ浮動小数点を書ける(量は整数のまま)。
+# 足す時は ADR を書く(液体の圧の解きより広げない。気体の面のパスの扱いは C-3 で決める)
+set(BICAMERAL_FLOAT_ALLOWED sim/liquid_pressure.hlsl sim/liquid_pressure.hlsli)
+
 # Debug では最適化を切り、デバッグ情報を埋め込む(PIX でソースを見るため)。整数の結果は最適化で変わらない(04「未確認」、T-0013 で確かめる)
 set(BICAMERAL_DXC_CONFIG_FLAGS $<$<CONFIG:Debug>:-Od$<SEMICOLON>-Zi$<SEMICOLON>-Qembed_debug>)
 # ただしシミュのシェーダーは Debug でも最適化する(-O3。ADR-0079・T-0239): -Od では局所の配列(6×6 の行列など)がシェーダーの局所メモリに
@@ -64,9 +68,12 @@ function(bicameral_add_shader source)
   set(checkCommand "")
   set(kindFlags "")
   set(configFlags ${BICAMERAL_DXC_CONFIG_FLAGS})
+  list(FIND BICAMERAL_FLOAT_ALLOWED "${source}" allowedIndex)
   if(kind STREQUAL "sim")
     set(kindFlags ${BICAMERAL_DXC_SIM_DEBUG_FLAGS})
     set(configFlags ${BICAMERAL_DXC_SIM_CONFIG_FLAGS})
+  endif()
+  if(kind STREQUAL "sim" AND allowedIndex EQUAL -1)
     set(checkCommand COMMAND ${Python3_EXECUTABLE} ${BICAMERAL_FLOAT_CHECK_DIR}/dxil_float_check.py
                              ${asm} --source ${source} --remove ${cso})
   endif()
@@ -95,10 +102,14 @@ file(GLOB_RECURSE BICAMERAL_FLOAT_SOURCES CONFIGURE_DEPENDS
   ${CMAKE_CURRENT_SOURCE_DIR}/sim/*
   ${PROJECT_SOURCE_DIR}/engine/src/sim/*)
 set(BICAMERAL_FLOAT_SOURCE_STAMP ${CMAKE_CURRENT_BINARY_DIR}/source_float_check.stamp)
+set(BICAMERAL_FLOAT_ALLOW_FLAGS "")
+foreach(allowed IN LISTS BICAMERAL_FLOAT_ALLOWED)
+  list(APPEND BICAMERAL_FLOAT_ALLOW_FLAGS --allow ${CMAKE_CURRENT_SOURCE_DIR}/${allowed})
+endforeach()
 add_custom_command(
   OUTPUT ${BICAMERAL_FLOAT_SOURCE_STAMP}
   COMMAND ${Python3_EXECUTABLE} ${BICAMERAL_FLOAT_CHECK_DIR}/source_float_check.py
-          ${BICAMERAL_FLOAT_SOURCE_ROOTS} --stamp ${BICAMERAL_FLOAT_SOURCE_STAMP}
+          ${BICAMERAL_FLOAT_SOURCE_ROOTS} ${BICAMERAL_FLOAT_ALLOW_FLAGS} --stamp ${BICAMERAL_FLOAT_SOURCE_STAMP}
   DEPENDS ${BICAMERAL_FLOAT_SOURCES} ${BICAMERAL_FLOAT_CHECK_DIR}/source_float_check.py
   COMMENT "浮動小数点の検査: shaders/common, shaders/sim, engine/src/sim"
   VERBATIM)
@@ -410,6 +421,18 @@ bicameral_add_shader(sim/surface_detail.hlsl PROFILE cs_6_8 ENTRY Openness NAME 
 
 # 細かくする時の「置かれ方で配る」(T-1159。D-664・20 §10.5)。state_field.hlsli と placement_refine.hlsli を DXC で通す入口を兼ねる
 bicameral_add_shader(sim/placement_refine_check.hlsl PROFILE cs_6_8 ENTRY Main)
+
+# 液体の陰解法の圧力(C3)をページの上で(T-1476・float_check の例外 = BICAMERAL_FLOAT_ALLOWED)。呼ぶ順は tests/gpu_liquid_pages_test.cpp。
+# liquid_pages_* = liquid_pressure.hlsli の LIQUID_SOLVE_INT64 の既定(Q215 仮 = (c) 32bit)・liquid_pages_int_* = 比べのための (b) 64bit の整数
+foreach(_entry IN ITEMS Capture:capture Predict:predict Assemble:assemble Residual:residual Direction:direction
+                       Update:update Reduce:reduce Velocity:velocity Outflow:outflow Apply:apply Settle:settle)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  bicameral_add_shader(sim/liquid_pressure.hlsl PROFILE cs_6_8 ENTRY Lq${_function} NAME liquid_pages_${_name})
+  bicameral_add_shader(sim/liquid_pressure.hlsl PROFILE cs_6_8 ENTRY Lq${_function} NAME liquid_pages_int_${_name}
+                       DEFINES LIQUID_SOLVE_INT64=1)
+endforeach()
 
 get_property(BICAMERAL_SHADER_OUTPUTS GLOBAL PROPERTY BICAMERAL_SHADER_OUTPUTS)
 add_custom_target(bicameral_shaders ALL DEPENDS ${BICAMERAL_SHADER_OUTPUTS} ${BICAMERAL_FLOAT_SOURCE_STAMP})
