@@ -29,6 +29,7 @@ add_library(bicameral_gpu STATIC
   src/gpu/swap_chain.cpp
   src/gpu/work_graph.cpp
   src/gpu/work_graph_stats.cpp
+  src/gpu/video_memory.cpp  # VRAM の予算と使用量(T-1479)
 )
 target_include_directories(bicameral_gpu PUBLIC src)
 target_precompile_headers(bicameral_gpu PRIVATE src/pch.h)
