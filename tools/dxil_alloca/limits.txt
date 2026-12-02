@@ -19,7 +19,7 @@ gas_tree_face_flow 2
 gas_viscosity 6
 implicit_levels_add_coefficients 1
 implicit_levels_tail 1
-lab_box_apply 21
+lab_box_apply 1
 lab_box_remap 5
 multires_activity_graph 3
 multires_conduct_flows 6
