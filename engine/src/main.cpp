@@ -54,6 +54,9 @@
 //                                    (セルは全部空・積み木なし・表は --packages が無ければ空)。sample = サンプルの世界(空気の中の木箱・積み木・
 //                                    試験の表 combustion_test)。木箱・積み木・試験の表を使う --auto-* は sample と一緒に使う。
 //                                    --replay のときは再生ファイルの世界(引数は見ない)
+//   --new-world                      新しい世界(sim/gpu_world。仮の名前。R-7・T-1500)で動かす。中身は --world のまま(組み立てから)。
+//                                    箱 32³ セルを見る体積 64³ の真ん中に置く。反応 + 熱の伝導だけ(流れ・物・保存点はまだ)。
+//                                    再生ファイルにはまだ残らないので、その記録を --replay する時も付ける(R-10)
 //   --packages <path>                反応表のパッケージのフォルダ(直下のフォルダが 1 つずつパッケージ。sample の既定: exe の横の
 //                                    data/packages)。ゲーム本体はマニフェストに game = true と書いたもの(sample は必須・blank は
 //                                    無ければ全部 Mod。T-0557)。場面は --packages data/scenes/<場面>(ADR-0240)。
@@ -354,6 +357,8 @@ namespace {
             loop.autoPush = true;
         else if (argument == L"--auto-ignite")
             loop.autoIgnite = true;
+        else if (argument == L"--new-world")
+            loop.newWorld = true;
         else if (argument == L"--no-physics")
             loop.physics = false;
         else if (argument == L"--check-physics")

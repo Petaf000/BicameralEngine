@@ -55,11 +55,17 @@ namespace bicameral::sim {
         std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT> viewSpecies{};
         // 初めの世界(T-1436)
         GpuWorldStart start = GpuWorldStart::LabFill;
+
+        // --- 箱を世界のどこに置くか・見る体積(T-1500)---
+        // 箱の最小の角(世界のセル = 0.5 m。組み立ては箱の場所のセルから読む。世界の長さのコマンドもこの場所で箱のセルへ直す)
+        std::array<uint32_t, 3> boxOriginCells{};
+        // 見る体積の 1 辺のセルの数。0 = 箱と同じ(原点も箱)。1 以上なら世界の原点からの N³(箱はその中。窓の描画は N = 64 を読む)
+        uint32_t viewCellsPerSide = 0;
     };
 
     // 初めの世界の木(CPU。GpuWorld が最初のフレームで GPU へ写すもの = CPU の参照の試験の出発点)。根は x → y → z の順に枠 0 から・
     // どの根も頁を持つ(コマンドは頁のセルにだけ当たる = 実験室の箱の約束)。Layout は根のセル 1 つ = 組み立ての格子のセル 1 つ
-    // (sim::PlaceLayoutRootBlock と同じ読み方。層は持たない)
+    // (sim::PlaceLayoutRootBlock と同じ読み方。層は持たない。箱の最小の角は boxOriginCells の格子のセル)
     [[nodiscard]] MultiresNest MakeGpuWorldNest(const BakedReactionTable& table, const GpuWorldOptions& options);
 
     // 刻みの要約の状態の部分と帳簿の量(T-1435)。GPU の要約の段と同じ値(区画の値は語ごとの混ぜた値の和・帳簿は本物のブロックのセルの和)
@@ -177,6 +183,11 @@ namespace bicameral::sim {
         void RecordExtract(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input);
         void RecordReadbacks(ID3D12GraphicsCommandList10* list, uint32_t slot);
         [[nodiscard]] uint32_t ViewCellsPerSide() const;
+        [[nodiscard]] uint32_t BoxCellsPerSide() const;
+        // 箱の最小の角の、見る体積のセル(見る体積が箱と同じなら 0)
+        [[nodiscard]] std::array<uint32_t, 3> BoxOffsetInView() const;
+        // 世界の長さのコマンド(つつく・置く)を箱のセルの形へ直す(GW_COMMAND_TYPE_*。箱の外・押すは無し。ほかの型はそのまま)
+        [[nodiscard]] std::optional<Command> ToBoxCommand(const Command& command) const;
 
         BakedReactionTable m_table;
         GpuLabBox m_box;

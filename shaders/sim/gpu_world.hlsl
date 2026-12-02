@@ -13,6 +13,7 @@
 // 出来事は当てる段のスレッド 0 がコマンドの順に書く(1 グループ = 分け方に依らない。T-1435)。
 #include "common/gpu_world.hlsli"
 #include "common/lab_box.hlsli"
+#include "common/probe_place.hlsli"
 #include "sim/multires_bindings.hlsli"
 
 // 要約の欄(SummarizeWorld・SummarizeWorldRegion)・見る体積の書き先(ExtractWorldView)・コマンドのリング(Enqueue・Apply)
@@ -153,10 +154,21 @@ uint32_t GwAmountOf(RxCell cell, uint32_t species) {
     return high != 0 ? 0xFFFFFFFFu : low;
 }
 
-// g_external0 = N(1 辺のセルの数)・g_external1 = 箱の形(LabPackShape)・g_external2 = 見る物質 0 | 見る物質 1 << 16・
-// g_external3 = 見る物質 2。1 スレッド = 見る体積の 1 セル。見る体積のセル = 箱のレベル 0 のセル(細かくした所は覆われて空 = R-11)
+// 見る体積のブロック block(活性の印の 4³ セル)が箱 [offset, offset + boxSide) に掛かるか(軸ごと)
+bool GwViewBlockInBox(uint32_t block, uint32_t offset, uint32_t boxSide) {
+    const uint32_t low = block * GW_VIEW_BLOCK_EDGE;
+
+    return low + GW_VIEW_BLOCK_EDGE > offset && low < offset + boxSide;
+}
+
+// g_external0 = N(見る体積の 1 辺)| 箱の最小の角の見る体積のセル x << 8 | y << 16 | z << 24・g_external1 = 箱の形(LabPackShape)・
+// g_external2 = 見る物質 0 | 見る物質 1 << 16・g_external3 = 見る物質 2。1 スレッド = 見る体積の 1 セル。見る体積のセル = 箱のレベル 0 のセル
+// (細かくした所は覆われて空 = R-11)。箱の外のセルは 0。並びは common/gpu_world.hlsli(描画の抽出の並び。T-1500)
 [numthreads(64, 1, 1)] void ExtractWorldView(uint3 dispatchThreadId : SV_DispatchThreadID) {
-    const uint32_t side = g_external0;
+    const uint32_t side = g_external0 & 0xFFu;
+    const uint32_t offsetX = (g_external0 >> 8) & 0xFFu;
+    const uint32_t offsetY = (g_external0 >> 16) & 0xFFu;
+    const uint32_t offsetZ = g_external0 >> 24;
     const uint32_t cellIndex = dispatchThreadId.x;
     if (cellIndex >= side * side * side)
         return;
@@ -165,10 +177,42 @@ uint32_t GwAmountOf(RxCell cell, uint32_t species) {
     const uint32_t y = (cellIndex / side) % side;
     const uint32_t z = cellIndex / (side * side);
     const LabBoxShape shape = LabUnpackShape(g_external1);
-    const uint32_t slot = LabRootSlot(shape, x / MR_BLOCK_EDGE, y / MR_BLOCK_EDGE, z / MR_BLOCK_EDGE);
-    const RxCell cell = LoadCell(slot, MrCellIndex(x % MR_BLOCK_EDGE, y % MR_BLOCK_EDGE, z % MR_BLOCK_EDGE));
+    const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;  // 箱は立方体(GpuWorld::Create が確かめる)
 
+    // --- 活性の印・覗きの欄・物の欄(先頭のスレッドが受け持つ)---
+    const uint32_t blocksPerSide = GwViewBlocksPerSide(side);
+    if (cellIndex < blocksPerSide * blocksPerSide * blocksPerSide) {
+        const uint32_t blockX = cellIndex % blocksPerSide;
+        const uint32_t blockY = (cellIndex / blocksPerSide) % blocksPerSide;
+        const uint32_t blockZ = cellIndex / (blocksPerSide * blocksPerSide);
+        const bool inBox = GwViewBlockInBox(blockX, offsetX, boxSide) && GwViewBlockInBox(blockY, offsetY, boxSide) &&
+                           GwViewBlockInBox(blockZ, offsetZ, boxSide);
+        g_worldOut[GwViewBlockOffset(side) + cellIndex] = inBox ? 1u : 0u;
+    }
+
+    if (cellIndex == 0) {
+        g_worldOut[GwViewPeekOffset(side)] = 0;  // 覗きの段の数(覗き窓は仮の世界だけの道具)
+        g_worldOut[GwViewBodyOffset(side)] = 0;  // 物の数(新しい世界はまだ物を持たない)
+    }
+
+    // --- セル ---
     const uint32_t base = cellIndex * GW_VIEW_CELL_WORDS;
+    const bool inside = x >= offsetX && y >= offsetY && z >= offsetZ && x - offsetX < boxSide &&
+                        y - offsetY < boxSide && z - offsetZ < boxSide;
+    if (!inside) {
+        g_worldOut[base] = 0;
+        g_worldOut[base + 1] = 0;
+        g_worldOut[base + 2] = 0;
+        g_worldOut[base + 3] = 0;
+        return;
+    }
+
+    const uint32_t boxX = x - offsetX;
+    const uint32_t boxY = y - offsetY;
+    const uint32_t boxZ = z - offsetZ;
+    const uint32_t slot = LabRootSlot(shape, boxX / MR_BLOCK_EDGE, boxY / MR_BLOCK_EDGE, boxZ / MR_BLOCK_EDGE);
+    const RxCell cell = LoadCell(slot, MrCellIndex(boxX % MR_BLOCK_EDGE, boxY % MR_BLOCK_EDGE, boxZ % MR_BLOCK_EDGE));
+
     g_worldOut[base] = GwTemperature(cell);
     g_worldOut[base + 1] = GwAmountOf(cell, g_external2 & 0xFFFFu);
     g_worldOut[base + 2] = GwAmountOf(cell, g_external2 >> 16);
@@ -225,6 +269,98 @@ bool GwApplyCell(uint32_t slot, uint32_t local, LabCommand command) {
     return true;
 }
 
+// --- 世界の長さのコマンドを箱のセルへ直したもの(GW_COMMAND_TYPE_*。T-1500。中身は仮の世界と同じ形 = probe_place.hlsli)---
+
+bool GwIsBoxCellCommand(LabCommand command) {
+    const uint32_t type = LabCommandType(command);
+
+    return type == GW_COMMAND_TYPE_POKE_CELL || type == GW_COMMAND_TYPE_PLACE_CELLS;
+}
+
+ProbePlace GwDecodePlace(LabCommand command, uint32_t speciesCount) {
+    ProbePlacePayload payload;
+    FX_UNROLL
+    for (uint32_t word = 0; word < PROBE_PLACE_PAYLOAD_WORDS; ++word)
+        payload.words[word] = command.words[4 + word];
+
+    return ProbeDecodePlace(payload, speciesCount);
+}
+
+// 箱のセル (x, y, z)(レベル 0)につつき・置くを当てる。当てたら true(一様なブロック・覆われたセル・入らないセルは当てない)
+bool GwApplyBoxCell(LabBoxShape shape, uint32_t x, uint32_t y, uint32_t z, bool poke, ProbePlace place) {
+    const uint32_t slot = LabRootSlot(shape, x / MR_BLOCK_EDGE, y / MR_BLOCK_EDGE, z / MR_BLOCK_EDGE);
+    const uint32_t local = MrCellIndex(x % MR_BLOCK_EDGE, y % MR_BLOCK_EDGE, z % MR_BLOCK_EDGE);
+    const MrBlock block = g_blocks[slot];
+    if (MrIsUniform(block) || MrIsCoveredCell(block, local))
+        return false;
+
+    const uint32_t address = PageCellAddress(block.page, local);
+    const RxCell before = g_cells[address];
+    RxCell after = before;
+    if (poke) {
+        after.energy = before.energy + ProbePokeEnergy(MakeTable(), before);
+    } else {
+        const ProbePlaced placed = ProbePlaceCell(MakeTable(), before, place);
+        if (placed.applied == 0)
+            return false;
+
+        after = placed.cell;
+    }
+
+    g_cells[address] = after;
+
+    // --- 改造の帳簿(GwApplyCell と同じ。つつきの熱も明示的な湧き出し = 改造の入)---
+    AddWorldLedgerCell(WL_REASON_EDIT, WL_DIRECTION_OUT, block.level, before);
+    AddWorldLedgerCell(WL_REASON_EDIT, WL_DIRECTION_IN, block.level, after);
+
+    return true;
+}
+
+// 置くの形を箱の中で切った範囲(軸ごと [begin, end))
+uint32_t GwPlaceEnd(uint32_t center, uint32_t extent, uint32_t boxSide) {
+    return min(ProbePlaceEnd(center, extent), boxSide);
+}
+
+// つつき・置くを、グループのスレッドで分けて当てる(1 つのコマンドの中のセルは互いに読まない = 分け方に依らない。ADR-0125)。当てたセルの根を返す
+uint64_t GwApplyBoxCellCommand(LabBoxShape shape, LabCommand command, uint32_t speciesCount, uint32_t thread) {
+    const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;
+    if (LabCommandType(command) == GW_COMMAND_TYPE_POKE_CELL) {
+        const uint32_t x = command.words[4];
+        const uint32_t y = command.words[5];
+        const uint32_t z = command.words[6];
+        const bool inside = x < boxSide && y < boxSide && z < boxSide;
+        if (thread != 0 || !inside)
+            return 0;
+
+        const ProbePlace unused = (ProbePlace)0;
+
+        return GwApplyBoxCell(shape, x, y, z, true, unused)
+                   ? LabRootBit(LabRootSlot(shape, x / MR_BLOCK_EDGE, y / MR_BLOCK_EDGE, z / MR_BLOCK_EDGE))
+                   : 0;
+    }
+
+    const ProbePlace place = GwDecodePlace(command, speciesCount);
+    if (place.valid == 0 || place.x >= boxSide || place.y >= boxSide || place.z >= boxSide)
+        return 0;
+
+    const uint32_t beginX = ProbePlaceBegin(place.x, place.extentX);
+    const uint32_t beginY = ProbePlaceBegin(place.y, place.extentY);
+    const uint32_t beginZ = ProbePlaceBegin(place.z, place.extentZ);
+    const uint32_t sizeX = GwPlaceEnd(place.x, place.extentX, boxSide) - beginX;
+    const uint32_t sizeY = GwPlaceEnd(place.y, place.extentY, boxSide) - beginY;
+    const uint32_t volume = sizeX * sizeY * (GwPlaceEnd(place.z, place.extentZ, boxSide) - beginZ);
+    uint64_t touched = 0;
+    for (uint32_t i = thread; i < volume; i += GW_APPLY_GROUP_THREADS) {
+        const uint32_t x = beginX + (i % sizeX);
+        const uint32_t y = beginY + ((i / sizeX) % sizeY);
+        const uint32_t z = beginZ + (i / (sizeX * sizeY));
+        if (ProbePlaceCovers(place, x, y, z) && GwApplyBoxCell(shape, x, y, z, false, place))
+            touched |= LabRootBit(LabRootSlot(shape, x / MR_BLOCK_EDGE, y / MR_BLOCK_EDGE, z / MR_BLOCK_EDGE));
+    }
+
+    return touched;
+}
+
 // 当てる空間の葉のセル(lab_box.hlsli の LabApplyToTarget と同じセルの集まり)を、グループのスレッドで分けて当てる。
 // ブロックの中の範囲の通し番号 i をスレッド thread が thread, thread + 256, … と受け持つ。1 つのコマンドの中のセルは互いに読まないので、
 // どのスレッドがどの順に当てても 1 スレッドで (z, y, x) の順に当てたのと同じ結果(ADR-0125 と同じ理由)。当てたセルを含む根を返す
@@ -265,6 +401,9 @@ uint64_t GwApplyToTarget(LabBoxShape shape, LabTarget target, LabCommand command
 
 // 1 つのコマンド(lab_box.hlsl の ApplyLabCommands のループの中身と同じ分け方)。speciesCount = 表の物質の数
 uint64_t GwApplyCommand(LabBoxShape shape, LabCommand command, uint32_t speciesCount, uint32_t thread) {
+    if (GwIsBoxCellCommand(command))
+        return GwApplyBoxCellCommand(shape, command, speciesCount, thread);
+
     // 表を替えた印: セルは変えず、箱の根を全部つつく(T-0218)
     if (LabCommandMarksTable(command))
         return LabAllRoots(shape);
@@ -305,7 +444,26 @@ uint32_t GwCenterMm(uint32_t low, uint32_t high, uint32_t level) {
 // 当てられるコマンド(置く・温度を決める)を出来事にする。スレッド 0 だけが呼ぶ(コマンドの順に書く = 分け方に依らない)
 void GwRecordEvent(LabBoxShape shape, LabCommand command, uint32_t speciesCount, uint32_t tickLow, uint32_t tickHigh) {
     LabTarget target = LabRegionTarget(command);
-    if (!LabRegionCommandValid(command, speciesCount, shape)) {
+    bool poked = LabSetsTemperatureOnly(command);
+    if (GwIsBoxCellCommand(command)) {
+        // つつき・置く(T-1500): 場所は中心のセル。当てられない形(箱の外・断る中身)は出来事にしない
+        const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;
+        poked = LabCommandType(command) == GW_COMMAND_TYPE_POKE_CELL;
+        const ProbePlace place = GwDecodePlace(command, speciesCount);
+        const uint32_t x = poked ? command.words[4] : place.x;
+        const uint32_t y = poked ? command.words[5] : place.y;
+        const uint32_t z = poked ? command.words[6] : place.z;
+        if ((!poked && place.valid == 0) || x >= boxSide || y >= boxSide || z >= boxSide)
+            return;
+
+        target.level = 0;
+        target.region.lowX = x;
+        target.region.highX = x;
+        target.region.lowY = y;
+        target.region.highY = y;
+        target.region.lowZ = z;
+        target.region.highZ = z;
+    } else if (!LabRegionCommandValid(command, speciesCount, shape)) {
         const uint32_t cell = LabCommandCell(command, speciesCount, shape);
         if (cell == LAB_NO_CELL)
             return;
@@ -321,7 +479,7 @@ void GwRecordEvent(LabBoxShape shape, LabCommand command, uint32_t speciesCount,
     const uint32_t base = GW_EVENT_HEADER_WORDS + (written * GW_EVENT_WORDS);
     g_worldIn[base] = tickLow;
     g_worldIn[base + 1] = tickHigh;
-    g_worldIn[base + 2] = LabSetsTemperatureOnly(command) ? GW_EVENT_POKED : GW_EVENT_PLACED;
+    g_worldIn[base + 2] = poked ? GW_EVENT_POKED : GW_EVENT_PLACED;
     g_worldIn[base + 3] = LabCommandType(command);
     g_worldIn[base + 4] = command.words[2];  // sequence
     g_worldIn[base + 5] = GwCenterMm(target.region.lowX, target.region.highX, target.level);

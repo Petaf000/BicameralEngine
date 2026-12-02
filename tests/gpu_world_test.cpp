@@ -6,6 +6,8 @@
 // 燃えた(火のセルのセルロースが減った)・刻みを過ぎたコマンドは出来事として捨てられる・
 // 当てたコマンドが GPU の出来事(置いた 9・つついた 1。場所は世界の mm の形の真ん中のセルの中心。T-1435)になる・
 // 同じ機械で 2 回流すと要約の列と見る体積が同じ(D-709)。
+// 世界の長さのコマンド(T-1500): 箱 16³ を世界のセル (8, 8, 8) に置き、見る体積 32³(世界の原点から)で、世界の mm の置く・つつくが
+// 箱のセルに当たる(箱の外は当たらない)・出来事の場所が世界の mm・見る体積の箱の外は空・描画の抽出の並びの残り(活性の印・覗き・物の数)。
 // CPU とのビット一致は比べない(D-709。CPU とは許容誤差で比べる試験は gpu_world_reference。T-1436)。引数は gpu_test_options.h。
 #include <algorithm>
 #include <array>
@@ -22,6 +24,7 @@
 #include "reaction_test_table.h"
 #include "sim/gpu_world.h"
 #include "sim/lab_box.h"
+#include "sim/world_command.h"
 
 using namespace bicameral;
 
@@ -37,13 +40,21 @@ namespace {
     constexpr uint32_t IGNITE_MILLIKELVIN = 1500000;
     constexpr sim::LabCellPosition IGNITE_CELL = {.x = 3, .y = 3, .z = 3};
 
+    // --- 世界の長さのコマンドの場面(T-1500)---
+    constexpr uint32_t WC_BOX_ORIGIN = 8;    // 箱の角(世界のセル)
+    constexpr uint32_t WC_VIEW_SIDE = 32;    // 見る体積の 1 辺(世界の原点から)
+    constexpr uint32_t WC_CENTER_CELL = 12;  // 木の直方体の中心(世界のセル)
+    constexpr int64_t WC_CENTER_MM = (int64_t{WC_CENTER_CELL} * 500) + 250;
+    constexpr lab::LabBoxShape WC_SHAPE = {.rootsX = 2, .rootsY = 2, .rootsZ = 2, .refineBlocks = 0};
+
     struct Scene {
         std::vector<sim::Command> placeCommands;  // フレーム 0 で渡す(火を付けるのは刻み IGNITE_TICK)
         sim::Command lateCommand;
         uint32_t oxygen = 0;
         uint32_t cellulose = 0;
         uint32_t nitrogen = 0;
-        uint64_t woodCellulose = 0;  // 木 1 セルのセルロース(µmol)
+        uint64_t woodCellulose = 0;         // 木 1 セルのセルロース(µmol)
+        sim::GpuWorldOptions worldOptions;  // listType は試験の引数で上書き
     };
 
     struct RunResult {
@@ -87,6 +98,50 @@ namespace {
         scene.placeCommands.push_back(
             sim::MakeLabTemperatureCommand(IGNITE_TICK, sequence++, IGNITE_CELL, IGNITE_MILLIKELVIN));
         scene.lateCommand = sim::MakeLabTemperatureCommand(LATE_TICK, sequence++, IGNITE_CELL, ROOM_MILLIKELVIN);
+        scene.worldOptions.viewSpecies = {scene.oxygen, scene.cellulose, scene.nitrogen};
+
+        return scene;
+    }
+
+    // 世界の長さのコマンドの場面(T-1500): 刻み 0 に箱を空気で満たし(実験室の範囲のコマンドはそのまま当たる)、世界の mm で木の直方体
+    // (中心 = 世界のセル WC_CENTER_CELL・半幅 1 セル = 3³)と箱の外の直方体(当たらない)を置く。刻み IGNITE_TICK に中心をつつく
+    std::expected<Scene, std::string> MakeWorldCommandScene(const sim::BakedReactionTable& table) {
+        auto scene = MakeScene(table);
+        if (!scene)
+            return scene;
+
+        scene->worldOptions.shape = WC_SHAPE;
+        scene->worldOptions.boxOriginCells = {WC_BOX_ORIGIN, WC_BOX_ORIGIN, WC_BOX_ORIGIN};
+        scene->worldOptions.viewCellsPerSide = WC_VIEW_SIDE;
+
+        const std::vector<sim::LabMaterial> materials = sim::MakeLabMaterials(table);
+        const auto wood = std::ranges::find_if(materials, [](const sim::LabMaterial& m) { return m.name == "木"; });
+        std::vector<sim::WorldPlaceAmount> woodDensity;
+        for (const sim::SpeciesAmount& entry : wood->contents) {
+            woodDensity.push_back(
+                {.species = entry.species, .micromolesPerCubicMeter = sim::DensityFromCellAmount(entry.amount, 500)});
+        }
+
+        const std::array<sim::SpeciesAmount, 2> atmosphere = {
+            sim::SpeciesAmount{.species = scene->oxygen, .amount = sim::LabGasMicromoles(60000, ROOM_MILLIKELVIN)},
+            sim::SpeciesAmount{.species = scene->nitrogen, .amount = sim::LabGasMicromoles(140000, ROOM_MILLIKELVIN)}};
+        const sim::WorldPointMm center{.x = WC_CENTER_MM, .y = WC_CENTER_MM, .z = WC_CENTER_MM};
+        const sim::WorldPlace woodBox{.center = center,
+                                      .size1Mm = 500,
+                                      .size2Mm = 500,
+                                      .size3Mm = 500,
+                                      .kind = sim::WorldPlaceKind::Box,
+                                      .temperatureMilliKelvin = ROOM_MILLIKELVIN};
+        sim::WorldPlace outside = woodBox;
+        outside.center = {.x = 100, .y = 100, .z = 100};
+
+        uint32_t sequence = 0;
+        scene->placeCommands = {
+            sim::MakeLabFillRegionCommand(0, sequence++, sim::LabWholeBox(WC_SHAPE), atmosphere, ROOM_MILLIKELVIN)};
+        scene->placeCommands.push_back(sim::MakeWorldPlaceCommand(0, sequence++, woodBox, woodDensity));
+        scene->placeCommands.push_back(sim::MakeWorldPlaceCommand(0, sequence++, outside, woodDensity));
+        scene->placeCommands.push_back(sim::MakeWorldPokeCommand(IGNITE_TICK, sequence++, center));
+        scene->lateCommand = sim::MakeWorldPokeCommand(LATE_TICK, sequence++, center);
 
         return scene;
     }
@@ -113,8 +168,7 @@ namespace {
     std::expected<std::vector<uint32_t>, std::string> ReadView(ID3D12Device5* device, gpu::ImmediateQueue& queue,
                                                                const sim::World& world, uint32_t target) {
         const sim::WorldViewVolume volume = world.ViewVolume();
-        const size_t cells = size_t{volume.cellsPerSide} * volume.cellsPerSide * volume.cellsPerSide;
-        std::vector<uint32_t> words(cells * gpuworld::GW_VIEW_CELL_WORDS);
+        std::vector<uint32_t> words(gpuworld::GwViewWords(volume.cellsPerSide));
         const auto readback = gpu::CreateBuffer(device, words.size() * 4, gpu::BufferKind::Readback);
         ID3D12GraphicsCommandList10* list = queue.Begin();
         if (!readback || list == nullptr)
@@ -149,8 +203,8 @@ namespace {
         if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
             return std::unexpected("フェンスを作れない");
 
-        const sim::GpuWorldOptions worldOptions{.listType = options.queueType,
-                                                .viewSpecies = {scene.oxygen, scene.cellulose, scene.nitrogen}};
+        sim::GpuWorldOptions worldOptions = scene.worldOptions;
+        worldOptions.listType = options.queueType;
         auto created = sim::GpuWorld::Create(device, table, worldOptions);
         if (!created)
             return std::unexpected(created.error());
@@ -283,6 +337,56 @@ namespace {
         return {};
     }
 
+    // 世界の長さのコマンドの場面の合格(T-1500)
+    std::expected<void, std::string> CheckWorldCommands(const RunResult& run, const Scene& scene) {
+        if (run.assertCount != 0 || run.summaries.size() != TICK_COUNT)
+            return std::unexpected(std::format("assert {} 件・要約 {} 個", run.assertCount, run.summaries.size()));
+
+        // --- 出来事: 満たす・木を置く(箱の外は無し)・つつく・刻みを過ぎた。場所は世界の mm ---
+        const sim::WorldPointMm center{.x = WC_CENTER_MM, .y = WC_CENTER_MM, .z = WC_CENTER_MM};
+        const auto count = [&](sim::WorldEventType type, bool atCenter) {
+            return std::ranges::count_if(run.events, [&](const sim::WorldEvent& event) {
+                return event.type == type && (!atCenter || event.place == center);
+            });
+        };
+        if (count(sim::WorldEventType::PlaceApplied, false) != 2 ||
+            count(sim::WorldEventType::PlaceApplied, true) != 1 || count(sim::WorldEventType::PokeApplied, true) != 1 ||
+            count(sim::WorldEventType::CommandLate, false) != 1) {
+            return std::unexpected(std::format("世界のコマンドの出来事が {} 件", run.events.size()));
+        }
+
+        // --- 見る体積(32³・世界の原点から): 木の中心は燃えた・箱の外は空・箱の中は空気 ---
+        const uint32_t side = WC_VIEW_SIDE;
+        const auto cell = [&](uint32_t x, uint32_t y, uint32_t z) {
+            return std::span(run.view).subspan(size_t{x + (side * (y + (side * z)))} * gpuworld::GW_VIEW_CELL_WORDS,
+                                               gpuworld::GW_VIEW_CELL_WORDS);
+        };
+        const auto fire = cell(WC_CENTER_CELL, WC_CENTER_CELL, WC_CENTER_CELL);
+        const auto wood = cell(WC_CENTER_CELL + 1, WC_CENTER_CELL - 1, WC_CENTER_CELL);
+        if (fire[0] <= ROOM_MILLIKELVIN + 100000 || fire[2] >= scene.woodCellulose || wood[2] == 0) {
+            return std::unexpected(std::format("木の中心の温度 {} mK・セルロース {}(置いた量 {})・隣の木 {}", fire[0],
+                                               fire[2], scene.woodCellulose, wood[2]));
+        }
+
+        const auto outside = cell(0, 0, 0);
+        const auto air = cell(WC_BOX_ORIGIN, WC_BOX_ORIGIN, WC_BOX_ORIGIN);
+        if (outside[0] != 0 || outside[1] != 0 || air[0] == 0 || air[1] == 0 || air[2] != 0)
+            return std::unexpected(std::format("箱の外 {} mK・箱の角 {} mK・酸素 {}", outside[0], air[0], air[1]));
+
+        // --- 描画の抽出の並びの残り: 活性の印(箱に掛かるブロックだけ)・覗きの段の数 0・物の数 0 ---
+        const uint32_t blocks = gpuworld::GwViewBlocksPerSide(side);
+        const auto block = [&](uint32_t x, uint32_t y, uint32_t z) {
+            return run.view[gpuworld::GwViewBlockOffset(side) + x + (blocks * (y + (blocks * z)))];
+        };
+        const uint32_t inBox = WC_CENTER_CELL / gpuworld::GW_VIEW_BLOCK_EDGE;
+        if (block(0, 0, 0) != 0 || block(inBox, inBox, inBox) != 1 || run.view[gpuworld::GwViewPeekOffset(side)] != 0 ||
+            run.view[gpuworld::GwViewBodyOffset(side)] != 0) {
+            return std::unexpected("見る体積の活性の印・覗き・物の欄が描画の並びでない");
+        }
+
+        return {};
+    }
+
     int Run(std::span<char*> arguments) {
         const auto options = test::ParseGpuTestOptions(arguments);
         if (!options) {
@@ -328,6 +432,17 @@ namespace {
 
         if (runs[0].summaries != runs[1].summaries || runs[0].view != runs[1].view) {
             Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(同じ機械の 2 回で要約か見る体積が違う)");
+            return 1;
+        }
+
+        // --- 世界の長さのコマンド・箱の場所・見る体積(T-1500)---
+        const auto worldScene = MakeWorldCommandScene(*table);
+        auto worldRun = worldScene ? RunWorld(device->Get(), *options, *table, *worldScene)
+                                   : std::expected<RunResult, std::string>(std::unexpected(worldScene.error()));
+        auto worldChecked = worldRun ? CheckWorldCommands(*worldRun, *worldScene)
+                                     : std::expected<void, std::string>(std::unexpected(worldRun.error()));
+        if (!worldChecked) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(世界の長さのコマンド: {})", worldChecked.error());
             return 1;
         }
 
