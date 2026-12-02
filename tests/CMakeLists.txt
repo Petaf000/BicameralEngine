@@ -864,6 +864,10 @@ bicameral_add_gpu_test(gpu_soft_pressure_bench)
 # 走らせ方: job.py run -Preset release -Exe gpu_liquid_pressure_bench [-- --out <フォルダ> --iters 8 --sizes 40 80 176]
 bicameral_add_gpu_test(gpu_liquid_pressure_bench)
 
+# 輪の境目(レベルをまたぐ面)の液体の跳ね返りを GPU で(T-1454・W-2 の GPU 版)。ctest には登録しない(計測が主)。
+# 走らせ方: job.py run -Preset release -Exe gpu_liquid_levels_bench
+bicameral_add_gpu_test(gpu_liquid_levels_bench)
+
 bicameral_add_gpu_test(gpu_work_graph_test)
 bicameral_add_gpu_test_case(gpu_work_graph_direct gpu_work_graph_test gpu --queue direct)
 bicameral_add_gpu_test_case(gpu_work_graph_compute gpu_work_graph_test gpu --queue compute)

@@ -511,7 +511,7 @@ void GroupSum(uint thread, uint group, LpVec value) {
     GroupSum(thread.x, group.x, partial);
 }
 
-// --- グループの和を 1 グループで決まった順に足して、α・β を出す(reduceMode 0 = 初めの rz・1 = α・2 = β)---
+// --- グループの和を 1 グループで決まった順に足して、α・β を出す(reduceMode 0 = 初めの rz・1 = α・2 = β・3 = 最後の rz を記録だけ)---
 [numthreads(LP_REDUCE_GROUP, 1, 1)] void LpReduce(uint3 thread : SV_GroupThreadID) {
     const uint index = thread.x;
     LpVec value = 0;
@@ -532,6 +532,13 @@ void GroupSum(uint thread, uint group, LpVec value) {
         return;
 
     const LpVec total = s_sum[0];
+    // 解きの収束の記録(T-1454): 初めの r·z を 16・最後の r·z を 20 に(どちらも float。比だけ見る)
+    if (reduceMode == 0)
+        scalars.Store(16, asuint((float)total));
+    if (reduceMode == 3) {
+        scalars.Store(20, asuint((float)total));
+        return;
+    }
 #if LP_INT64
     const int64_t previous = scalars.Load<int64_t>(0);
     if (reduceMode == 0) {
@@ -690,4 +697,165 @@ uint Scaled(LpTransfer transfer, LpPair pair) {
     }
 
     amountNext[cell] = next;
+}
+
+// --- 柱ごとの縦の前処理(T-1454 の測り): z = M⁻¹ r。M = A の縦の 3 重対角(柱の中の未知数の連なりごと = 張り出しで切れても連なりごと)---
+// 1 スレッド = 1 柱を下から上へ(Thomas 法)・上から下へ戻す。c' は outflowTotal を借りて置く(移しの段の前に書き直される)。
+// 内積 r·z は柱の中を上から下の決まった順に足し、64 柱のグループで木の和(partials の数 = 柱のグループの数)。
+float CoefFloat(uint bits) {
+#if LP_INT64
+    return (float)bits * (1.0f / 65536.0f);
+#else
+    return asfloat(bits);
+#endif
+}
+
+groupshared LpVec s_columnSum[LP_COLUMN_GROUP];
+
+[numthreads(LP_COLUMN_GROUP, 1, 1)] void LpColumnPre(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThreadID,
+                                                     uint3 group : SV_GroupID) {
+    const uint column = id.x;
+    LpVec partial = 0;
+    if (column < nx * nz) {
+        const uint x = column % nx;
+        const uint z = column / nx;
+        float upperBelow = 0;  // 下のセルの c'
+        float valueBelow = 0;  // 下のセルの d'
+        float coupling = 0;    // 下のセルとの結び(− 係数。どちらかが未知数でなければ 0)
+
+        for (uint y = 0; y < ny; ++y) {
+            const uint cell = CellIndex(uint3(x, y, z));
+            const uint4 coef = coefficients[cell];
+            // reduceMode をこの段では「縦の区切り」に使う: 0 = 柱の全部・8 = 頁(8 セル)ごとに切る
+            if (reduceMode != 0 && y % reduceMode == 0)
+                coupling = 0;
+            if (coef.w == 0) {
+                coupling = 0;
+                preconditioned[cell] = 0;
+                continue;
+            }
+
+            const bool segmentGoesOn = reduceMode == 0 || (y + 1) % reduceMode != 0;
+            const bool aboveUnknown = y + 1 < ny && segmentGoesOn && coefficients[CellIndex(uint3(x, y + 1, z))].w != 0;
+            const float upper = aboveUnknown ? -CoefFloat(coef.y) : 0.0f;
+            const float denominator = CoefFloat(coef.w) - coupling * upperBelow;
+            upperBelow = upper / denominator;
+            valueBelow = (FromVec(residual[cell]) - coupling * valueBelow) / denominator;
+            outflowTotal[cell] = asuint(upperBelow);
+            preconditioned[cell] = ToVec(valueBelow);
+            coupling = upper;
+        }
+
+        float zAbove = 0;
+        for (uint level = ny; level > 0; --level) {
+            const uint cell = CellIndex(uint3(x, level - 1, z));
+            if (reduceMode != 0 && level % reduceMode == 0)
+                zAbove = 0;
+            if (coefficients[cell].w == 0) {
+                zAbove = 0;
+                continue;
+            }
+
+            const float value = FromVec(preconditioned[cell]) - asfloat(outflowTotal[cell]) * zAbove;
+            const LpVec stored = ToVec(value);
+            preconditioned[cell] = stored;
+            partial += Dot(residual[cell], stored);
+            zAbove = value;
+        }
+    }
+
+    s_columnSum[thread.x] = partial;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll] for (uint width = LP_COLUMN_GROUP / 2; width > 0; width >>= 1) {
+        if (thread.x < width)
+            s_columnSum[thread.x] += s_columnSum[thread.x + width];
+
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (thread.x == 0)
+        partials[group.x] = s_columnSum[0];
+}
+
+// --- 更新 + 頁の縦 8 セルの前処理を 1 つの段で(T-1454 の測り): グループ = x 32 列 × 縦 8 セル(頁の縦の長さ)。
+// 各セルが x += α d・r −= α q を出し、共有メモリで 32 本の縦 8 セルの 3 重対角を解いて z、内積 r·z をグループの木で。
+// 区切りは LpColumnPre の縦の区切り 8 と同じ(= 同じ M)。エンジンでは頁(8³)= グループなので、同じ形が段を増やさずに入る。
+#define LP_TILE_X 32
+#define LP_TILE_Y 8
+
+groupshared float s_tileValue[LP_GROUP];
+groupshared float s_tileDiag[LP_GROUP];
+groupshared float s_tileUpper[LP_GROUP];
+
+[numthreads(LP_GROUP, 1, 1)] void LpUpdatePage(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
+    const uint tilesX = (nx + LP_TILE_X - 1) / LP_TILE_X;
+    const uint tileX = thread.x % LP_TILE_X;
+    const uint tileY = thread.x / LP_TILE_X;
+    const uint rest = group.x / tilesX;
+    const uint3 p = uint3((group.x % tilesX) * LP_TILE_X + tileX, (rest / nz) * LP_TILE_Y + tileY, rest % nz);
+    const bool inside = p.x < nx && p.y < ny;
+    const uint cell = inside ? CellIndex(p) : 0;
+    const uint4 coef = inside ? coefficients[cell] : uint4(0, 0, 0, 0);
+    LpVec r = 0;
+    if (coef.w != 0) {
+        pressure[cell] += Scale(AlphaOf(), directionNew[cell]);
+        r = residual[cell] - Scale(AlphaOf(), product[cell]);
+        residual[cell] = r;
+    }
+
+    s_tileValue[thread.x] = FromVec(r);
+    s_tileDiag[thread.x] = coef.w != 0 ? CoefFloat(coef.w) : 0.0f;
+    s_tileUpper[thread.x] = coef.w != 0 ? CoefFloat(coef.y) : 0.0f;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (tileY == 0) {
+        float upperOf[LP_TILE_Y];
+        float coupling = 0;
+        float upperBelow = 0;
+        float valueBelow = 0;
+
+        [unroll] for (uint level = 0; level < LP_TILE_Y; ++level) {
+            const uint slot = level * LP_TILE_X + tileX;
+            const float diag = s_tileDiag[slot];
+            const bool aboveUnknown = level + 1 < LP_TILE_Y && s_tileDiag[slot + LP_TILE_X] != 0;
+            const float upper = diag != 0 && aboveUnknown ? -s_tileUpper[slot] : 0.0f;
+            upperOf[level] = 0;
+            if (diag == 0) {
+                coupling = 0;
+                continue;
+            }
+
+            const float denominator = diag - coupling * upperBelow;
+            upperBelow = upper / denominator;
+            valueBelow = (s_tileValue[slot] - coupling * valueBelow) / denominator;
+            upperOf[level] = upperBelow;
+            s_tileValue[slot] = valueBelow;
+            coupling = upper;
+        }
+
+        float zAbove = 0;
+        [unroll] for (uint down = 0; down < LP_TILE_Y; ++down) {
+            const uint level = LP_TILE_Y - 1 - down;
+            const uint slot = level * LP_TILE_X + tileX;
+            if (s_tileDiag[slot] == 0) {
+                zAbove = 0;
+                continue;
+            }
+
+            zAbove = s_tileValue[slot] - upperOf[level] * zAbove;
+            s_tileValue[slot] = zAbove;
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    LpVec partial = 0;
+    if (coef.w != 0) {
+        const LpVec z = ToVec(s_tileValue[thread.x]);
+        preconditioned[cell] = z;
+        partial = Dot(r, z);
+    }
+
+    GroupSum(thread.x, group.x, partial);
 }
