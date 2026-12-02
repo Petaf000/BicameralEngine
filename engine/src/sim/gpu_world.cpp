@@ -37,6 +37,10 @@ namespace bicameral::sim {
         static_assert(gpuworld::GwViewPeekOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_PEEK_OFFSET);
         static_assert(gpuworld::GwViewBodyOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BODY_OFFSET);
         static_assert(gpuworld::GwViewWords(PROBE_GRID_SIZE) == PROBE_EXTRACTION_WORDS);
+        // 描画は見る体積の 1 辺 N から区画の先頭を求める(T-1441 の probe_sim.hlsli の ProbeView*Offset)。箱 1 つ〜4³ 根の大きさで同じ並び
+        static_assert(gpuworld::GwViewPeekOffset(32) == ProbeViewPeekOffset(32));
+        static_assert(gpuworld::GwViewBodyOffset(32) == ProbeViewBodyOffset(32));
+        static_assert(gpuworld::GwViewBodyOffset(8) == ProbeViewBodyOffset(8));
         static_assert(gpuworld::GW_VIEW_BLOCK_EDGE == PROBE_BLOCK_SIZE);
         static_assert(GpuWorld::CELL_SIZE_MM == PROBE_CELL_SIZE_MM);  // 置く形の長さ → セルの丸めを仮の世界と同じにする
         constexpr uint32_t REGION_ITEMS_PER_GROUP = gpuworld::GW_GROUP_THREADS * gpuworld::GW_REGION_ITEMS_PER_THREAD;
