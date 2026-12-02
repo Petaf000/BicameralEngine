@@ -12,6 +12,7 @@
 - **入れた**: t-1479-editor-play-slow(wt2 ddbbf96e。T-1479 Done = VRAM の budget 超え〔セーブポイント 8 × 333 MiB + 指標の世界 2 で 88 %〕。足りない時はツールを作らず理由を出す・仮 → Q218)/ t-1441-r5-rest(wt2 92b74722。T-1441 の完了条件 1 = probe_view が見る体積を ProbeViewConstants から読む・面に沿っての印は Q219 待ち)。release ビルド OK(警告 0)・window_place/replay 10 本(window_place_tick0_record 6.09 s = 直った)・surface_pick・debug_camera・world_port・dxil_alloca_check 合格。**main の前からの落ち: image_probe_volume / image_probe_slice(2026-10-21 から)= wt2 が T-1485 で切り分け**。
 - **入れた**: t-1471-c5b-sleep(wt3 a66cb91b。T-1471 = 一度に起きる山 +31 % → +8 %・全部起きている時の上乗せ +4.6 %・遅れ 0〔768/768〕・日の熱で起こす SL_WAKE_SUN〔最大 4.62 → 0.19 K〕)。release ビルド OK。断面の画像は対比が弱く読めない → wt3 が直してからユーザーへ。仮: ゆっくり変わり続ける所・日なたは起きたまま(コストは C-6 で)。wt3 は C-6(T-1488)。
 - **入れた**: t-1491b-impact-overlap(wt4 5bcc7a69。T-1491 Done = 塊の箱をボクセルに合わせる fit で 7 場面とも発散 0・30 ティックでスリープ・ctest physics_lab_impact。重なり 100 mm まで残り止まるまで 4〜7.5 s = 薄い合格 → T-1503 凸の当たり〔研究〕を wt4 へ)。§1.2 の読み方 → Q220。§1.3「Voronoi はほぼ凸」は寄せた塊に当たらない。release ビルド OK・physics_lab_impact 合格。
+- **入れた**: t-1500-r7-window-gpuworld(wt6 f65463e0。T-1500 R-7 Done = `bicameral --new-world` で窓が口の向こうの GpuWorld で動く・つつく・置くが世界の mm で同じ形・同じ量で当たる。燃えるのは火をつけたセルだけ = GpuWorld に気体の流れが無い〔W-4・C の列の後〕。箱 32³ を見る体積 64³ の真ん中に置く仮・--editor --new-world は保存点なし〔R-8a 待ち〕)。release ビルド OK・gpu_world・window_newworld_record/play・image_newworld_*・window_place/replay 合格。wt6 は T-1501(自動の操作を mm に・見る体積を箱に・エディタの試験)。
 - 司令塔の一旦の決定(T-1454 §10): ページの面 C の余り 2 B は液体の P の暖めた始まりに仮に使う(面の登録の 1 か所で・押す物質の流れの余りとぶつかったら見直す)。ADR-0567 の範囲は C-3 で決める(Q215 に追記)。
 
 ## 2026-12-02 本体 35 回目(司令塔・並走)
