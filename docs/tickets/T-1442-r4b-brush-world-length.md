@@ -32,6 +32,12 @@
   (記録は --target-fps 無しで、面に沿っての塗りの刻み 12 → 11・自動のクリックの刻み 19 → 18 など)ので、前の記録を新しいビルドで再生して「再生: OK」(52/52・148/148)で確かめた。
   ctest: world_port・brush_stroke / preview / undo・edit_table・surface_pick・replay_file・window_place(_tick0)_record / play・window_replay_record / play・window_play_record / play(326 s)・window_play_table_*・window_regions_play_* が通った。
 
+- release(main c45c407c・63d19921 に rebase 後): CPU の 7 本・window_replay_*(record / play / editor / rewind / peek / no_packages)・window_blank_*・window_place_record / play・
+  window_play_*・window_play_table_*・window_hot_reload(_game)_* が通った。**window_place_tick0_record だけ release で落ちる(2 回)・debug は通る**:
+  `--editor --play` の release でティックが 0.8〜0.9 s(GPU。4096 ブロック)になり、120 フレームの中で 2 回目の undo の流し直しが終わらない。
+  `--world sample --play`(エディタ無し)は 63〜67 ms。この変更は GPU のティックに触れない(コマンドは前と同じバイト列・筆を持たない時のフレームの処理も同じ)ので、
+  main 側(rebase で入った変更か GPU の状態)の疑い。2026-12-01 08:31 の main の release では 5.9 s で通っていた。司令塔が main の release で確かめる。
+
 ## 判断待ち(作り手から見た違い)
 - なし。仮(ユーザー未確認・取り消しやすい): パネルの大きさの上限は「当てる側が大きさで断らない値 ÷ 見る体積のセル」と 64 セルの小さい方(64 は重さの止め。値 MAX_SIZE_CELLS)。
 
