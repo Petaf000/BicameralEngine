@@ -8,6 +8,7 @@
 #include "impact_lab.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -53,6 +54,12 @@ namespace bicameral::lab {
             int delay = 0;       // 割れを当たったティックから何ティック遅らせるか(D-727)
             double sleepSpeed = 0.02;
             int sleepTicks = 30;
+
+            // --- 割れた直後の重なりの直し(T-1491b)---
+            bool allowOverlap = false;  // (1) 置いた時の重なりを初めの誤差 C0 として持つ(押し出さずにゆっくり直す)
+            bool fitBoxes = false;  // (2) 塊の箱をボクセルに合わせて縮める(中心をずらす・AABB の方が小さければそちら)
+            bool insideObject =
+                false;  // (3) 1 つの欠片(物)の中の塊どうしは接触を取らない(硬いジョイントで形が決まっている)
         };
 
         // 板の状態(1 回目の走りのティックの頭)
@@ -75,6 +82,9 @@ namespace bicameral::lab {
             int joints = 0;
             double energyExcessJ = 0;  // 割れた直後 POP_WINDOW の力学的エネルギーの超過(割れた時の値から)
             double maxPenetrationM = 0;
+            double maxExcessPenetrationM = 0;  // 許した初めの食い込みを超えた分(T-1491b)
+            int allowedPairs = 0;
+            std::string deepest;  // 一番深い食い込みの組(調べる用)
             double maxKick = 0;
             int settleTick = -1;     // 最後に maxSpeed が閾値以上だったティック + 1(割れてからの数え)
             int allAsleepTick = -1;  // 全部スリープしたティック(割れてからの数え)
@@ -144,6 +154,7 @@ namespace bicameral::lab {
             parameters.sleep = true;
             parameters.sleepSpeed = options.sleepSpeed;
             parameters.sleepTicks = options.sleepTicks;
+            parameters.skipContactsInsideObject = options.insideObject;
             return parameters;
         }
 
@@ -299,7 +310,85 @@ namespace bicameral::lab {
             std::vector<Vec3> angularVelocity;
         };
 
-        FragmentScene PlaceChunks(const imp::VoxelObject& object, const LabBody& plate) {
+        // 塊の当たりの箱(物の中の座標)
+        struct ChunkBox {
+            imp::Vec3 center;
+            std::array<imp::Vec3, 3> axes{};
+            imp::Vec3 half;
+        };
+
+        // (2) ボクセルに合わせた箱: 主軸の向きの最小・最大(ボクセルの立方体の射影)で中心をずらした箱と、
+        // 物の軸に沿った箱(AABB)のうち、体積の小さい方。fit でなければ今まで通り(重心が中心の対称な箱)
+        std::vector<ChunkBox> FitBoxes(const imp::VoxelObject& object, bool fit) {
+            std::vector<ChunkBox> boxes(object.chunks.size());
+            for (uint32_t i = 0; i < object.chunks.size(); ++i) {
+                const imp::Chunk& chunk = object.chunks[i];
+                boxes[i] = {chunk.centroid, chunk.axes, chunk.halfExtents};
+            }
+
+            if (!fit)
+                return boxes;
+
+            constexpr double BIG = 1e30;
+            const std::array<imp::Vec3, 3> worldAxes{imp::Vec3{1, 0, 0}, imp::Vec3{0, 1, 0}, imp::Vec3{0, 0, 1}};
+            std::vector<std::array<double, 6>> principal(object.chunks.size(), {BIG, BIG, BIG, -BIG, -BIG, -BIG});
+            std::vector<std::array<double, 6>> aligned = principal;
+            const double voxelHalf = object.voxelM * 0.5;
+            for (size_t index = 0; index < object.chunkOf.size(); ++index) {
+                const uint32_t owner = object.chunkOf[index];
+                if (owner == imp::NO_CHUNK)
+                    continue;
+
+                int x = 0;
+                int y = 0;
+                int z = 0;
+                object.Decode(index, x, y, z);
+                const imp::Vec3 point = object.Center(x, y, z);
+                const imp::Chunk& chunk = object.chunks[owner];
+                for (int k = 0; k < 3; ++k) {
+                    const imp::Vec3 axis = chunk.axes[(size_t)k];
+                    const double along = imp::Dot(point - chunk.centroid, axis);
+                    const double reach = voxelHalf * (std::abs(axis.x) + std::abs(axis.y) + std::abs(axis.z));
+                    auto& p = principal[owner];
+                    p[(size_t)k] = std::min(p[(size_t)k], along - reach);
+                    p[(size_t)k + 3] = std::max(p[(size_t)k + 3], along + reach);
+
+                    const double coordinate = imp::Dot(point, worldAxes[(size_t)k]);
+                    auto& a = aligned[owner];
+                    a[(size_t)k] = std::min(a[(size_t)k], coordinate - voxelHalf);
+                    a[(size_t)k + 3] = std::max(a[(size_t)k + 3], coordinate + voxelHalf);
+                }
+            }
+
+            for (uint32_t i = 0; i < object.chunks.size(); ++i) {
+                const imp::Chunk& chunk = object.chunks[i];
+                if (chunk.voxelCount == 0)
+                    continue;
+
+                const auto& p = principal[i];
+                const auto& a = aligned[i];
+                const double principalVolume = (p[3] - p[0]) * (p[4] - p[1]) * (p[5] - p[2]);
+                const double alignedVolume = (a[3] - a[0]) * (a[4] - a[1]) * (a[5] - a[2]);
+                if (alignedVolume < principalVolume) {
+                    boxes[i] = {{(a[0] + a[3]) / 2, (a[1] + a[4]) / 2, (a[2] + a[5]) / 2},
+                                worldAxes,
+                                {(a[3] - a[0]) / 2, (a[4] - a[1]) / 2, (a[5] - a[2]) / 2}};
+                    continue;
+                }
+
+                imp::Vec3 center = chunk.centroid;
+                for (int k = 0; k < 3; ++k)
+                    center = center + chunk.axes[(size_t)k] * ((p[(size_t)k] + p[(size_t)k + 3]) / 2);
+
+                boxes[i] = {center, chunk.axes, {(p[3] - p[0]) / 2, (p[4] - p[1]) / 2, (p[5] - p[2]) / 2}};
+            }
+
+            return boxes;
+        }
+
+        // 簡単化: 剛体の重心を箱の中心に置く(fit の時は重心から少しずれる。本物は §1.2 の塊の欄で重心と形を分けて持つ)
+        FragmentScene PlaceChunks(const imp::VoxelObject& object, const std::vector<ChunkBox>& boxes,
+                                  const LabBody& plate) {
             FragmentScene fragments{.scene = BaseScene()};
             const imp::Vec3 center = object.Extent() * 0.5;
             const Mat3 plateRotation = RotationMatrix(plate.rotation);
@@ -310,16 +399,16 @@ namespace bicameral::lab {
                     continue;
 
                 // 主軸(列)を板の局所へ。右手系でなければ 3 本目を裏返す
-                std::array<Vec3, 3> axes{FromObject(chunk.axes[0]), FromObject(chunk.axes[1]),
-                                         FromObject(chunk.axes[2])};
+                const ChunkBox& box = boxes[i];
+                std::array<Vec3, 3> axes{FromObject(box.axes[0]), FromObject(box.axes[1]), FromObject(box.axes[2])};
                 if (Dot(Cross(axes[0], axes[1]), axes[2]) < 0)
                     axes[2] = -axes[2];
 
                 const Mat3 local{{Vec3{axes[0].x, axes[1].x, axes[2].x}, Vec3{axes[0].y, axes[1].y, axes[2].y},
                                   Vec3{axes[0].z, axes[1].z, axes[2].z}}};
                 const Quat rotation = Normalize(plate.rotation * QuatFromMatrix(local));
-                const Vec3 offset = plateRotation * FromObject(chunk.centroid - center);
-                const Vec3 half{chunk.halfExtents.x, chunk.halfExtents.y, chunk.halfExtents.z};
+                const Vec3 offset = plateRotation * FromObject(box.center - center);
+                const Vec3 half{box.half.x, box.half.y, box.half.z};
                 fragments.scene.bodies.push_back(
                     SceneBody(half, chunk.voxelCount * voxelMass, plate.position + offset, rotation));
                 fragments.chunkOfBody.push_back(i);
@@ -376,14 +465,30 @@ namespace bicameral::lab {
 
         // 割れた後を走らせて測る
         void RunFragments(AvbdSolver& solver, int dynamicCount, double startEnergy, const ImpactOptions& options,
-                          ImpactResult& result) {
+                          const std::vector<uint32_t>& pieceOfBody, ImpactResult& result) {
             const auto start = chr::steady_clock::now();
             for (int tick = 0; tick < RUN_TICKS; ++tick) {
                 solver.Step();
                 const StepStats& stats = solver.Stats();
                 if (tick < POP_WINDOW) {
                     result.energyExcessJ = std::max(result.energyExcessJ, stats.energy - startEnergy);
+                    if (stats.maxPenetration > result.maxPenetrationM) {
+                        const auto kind = [&](int body) {
+                            if (body == GROUND)
+                                return std::string("地面");
+
+                            if (body == ROCK)
+                                return std::string("岩");
+
+                            return std::format("欠片 {}", pieceOfBody[(size_t)body]);
+                        };
+                        result.deepest = std::format("{}({})–{}({})・ティック {}・新しい {}", stats.deepestBodyA,
+                                                     kind(stats.deepestBodyA), stats.deepestBodyB,
+                                                     kind(stats.deepestBodyB), tick, stats.deepestIsNew);
+                    }
+
                     result.maxPenetrationM = std::max(result.maxPenetrationM, stats.maxPenetration);
+                    result.maxExcessPenetrationM = std::max(result.maxExcessPenetrationM, stats.maxExcessPenetration);
                     result.maxKick = std::max(result.maxKick, stats.kick);
                 }
 
@@ -455,12 +560,14 @@ namespace bicameral::lab {
 
             // --- 2 回目: 遅らせた分のティックの頭の板から欠片の場面 ---
             const LabBody& splitPlate = states[(size_t)(impactTick + options.delay)].body;
-            const FragmentScene fragments = PlaceChunks(object, splitPlate);
+            const FragmentScene fragments = PlaceChunks(object, FitBoxes(object, options.fitBoxes), splitPlate);
             AvbdSolver solver(fragments.scene, Parameters(options));
             for (size_t b = 0; b < fragments.chunkOfBody.size(); ++b)
                 solver.SetVelocity(FIRST_CHUNK + (int)b, fragments.velocity[b], fragments.angularVelocity[b]);
 
             result.joints = AddJoints(solver, fragments, joints, object, splitPlate);
+            if (options.allowOverlap)
+                result.allowedPairs = solver.AllowCurrentOverlap();
             double startEnergy = 0;  // ティックの前は active でないので、写しを active にして数える
             for (const LabBody& body : solver.Bodies()) {
                 LabBody copy = body;
@@ -468,7 +575,11 @@ namespace bicameral::lab {
                 startEnergy += MechanicalEnergy(copy, Parameters(options).gravity);
             }
 
-            RunFragments(solver, (int)fragments.chunkOfBody.size(), startEnergy, options, result);
+            std::vector<uint32_t> pieceOfBody(FIRST_CHUNK, imp::NO_CHUNK);
+            for (const uint32_t chunk : fragments.chunkOfBody)
+                pieceOfBody.push_back(pieceOf[chunk]);
+
+            RunFragments(solver, (int)fragments.chunkOfBody.size(), startEnergy, options, pieceOfBody, result);
             return result;
         }
 
@@ -481,19 +592,53 @@ namespace bicameral::lab {
             Log(Channel::Physics, Level::Info,
                 "{} {}: 当たり {} ティック・{:.2f} m/s・失った {:.0f} J → 割る {:.1f} J / 塊 {} → 寄せた後 {}(小さい "
                 "{} → {})・欠片 {}・一番大きい欠片 {} 塊・ジョイント {} / "
-                "超過 {:.2f} J(目安 {:.1f})・食い込み {:.1f} mm・飛び {:.2f} m/s / 止まった {} → 全部スリープ {}(差 "
-                "{})・再ウェイク {} / {:.0f} µs/ティック",
+                "超過 {:.2f} J(目安 {:.1f})・食い込み {:.1f} mm(許した分を超えた {:.1f} mm・許した組 {})・飛び {:.2f} "
+                "m/s / "
+                "止まった {} → 全部スリープ {}(差 {})・再ウェイク {} / {:.0f} µs/ティック / 一番深い {}",
                 passed ? "OK  " : "FAIL", name, r.impactTick, r.impactSpeed, r.lostEnergyJ, r.splitEnergyJ,
                 r.chunksAfterSplit, r.chunksAfterMerge, r.smallBefore, r.smallAfter, r.pieces, r.largestPiece, r.joints,
-                r.energyExcessJ, tolerance, r.maxPenetrationM * 1000, r.maxKick, r.settleTick, r.allAsleepTick,
-                r.allAsleepTick - r.settleTick, r.rewoken, r.microsecondsPerTick);
+                r.energyExcessJ, tolerance, r.maxPenetrationM * 1000, r.maxExcessPenetrationM * 1000, r.allowedPairs,
+                r.maxKick, r.settleTick, r.allAsleepTick, r.allAsleepTick - r.settleTick, r.rewoken,
+                r.microsecondsPerTick, r.deepest);
             return passed;
+        }
+
+        // 7 場面(D-732 の上限 4 つ・D-727 の遅れ 2 つ・η × 4)を 1 組の直しで流す。不合格の数を返す
+        int RunScenes(const ImpactOptions& base, const std::string& fix, double plateKineticJ) {
+            int failures = 0;
+            const auto run = [&](const std::string& name, const ImpactOptions& options) {
+                failures += Report(std::format("[{}] {}", fix, name), RunCase(options), plateKineticJ) ? 0 : 1;
+            };
+
+            // --- D-732: 寄せる上限 ---
+            for (const int cap : {-1, 16, 8, 4}) {
+                ImpactOptions options = base;
+                options.cap = cap;
+                run(cap < 0 ? "寄せない" : std::format("寄せる 上限 {}", cap), options);
+            }
+
+            // --- D-727: 割れを遅らせる ---
+            for (const int delay : {1, 2}) {
+                ImpactOptions options = base;
+                options.delay = delay;
+                run(std::format("上限 {}・遅れ {} ティック", base.cap, delay), options);
+            }
+
+            // --- 強く割る(η × 4)---
+            ImpactOptions strong = base;
+            strong.eta = base.eta * 4;
+            run(std::format("上限 {}・η {}", base.cap, strong.eta), strong);
+            return failures;
         }
 
     }  // namespace
 
+    // --fix none|c0|fit|both|fitobj|bothobj|all(T-1491b の直し。c0 = (1)・fit = (2)・obj = (3) 物の中の接触を取らない。
+    // 既定 fit(7 場面が全部合格した組。T-1491 の 2 本目)。all は全部を流して比べ、不合格は既定の分だけ数える)
     int RunImpactLab(std::span<char*> arguments) {
         ImpactOptions base;
+        constexpr const char* CHOSEN = "fit";
+        std::string fix = CHOSEN;
         for (size_t i = 0; i + 1 < arguments.size(); ++i) {
             const std::string name = arguments[i];
             if (name == "--eta")
@@ -502,44 +647,34 @@ namespace bicameral::lab {
                 base.cap = std::stoi(arguments[++i]);
             else if (name == "--mean")
                 base.meanM = std::stod(arguments[++i]);
+            else if (name == "--fix")
+                fix = arguments[++i];
         }
 
         const double plateMass = 2.0 * 1.0 * 0.1 * DENSITY;
         const double plateKineticJ = plateMass * 9.80665 * DROP_M;
+        const auto withFix = [&](const std::string& name) {
+            ImpactOptions options = base;
+            options.allowOverlap = name == "c0" || name.starts_with("both");
+            options.fitBoxes = name.starts_with("fit") || name.starts_with("both");
+            options.insideObject = name.ends_with("obj");
+            return options;
+        };
+
         int failures = 0;
+        for (const std::string name : {"none", "c0", "fit", "both", "fitobj", "bothobj"}) {
+            if (fix != "all" && fix != name)
+                continue;
 
-        // --- D-732: 寄せる上限 ---
-        for (const int cap : {-1, 16, 8, 4}) {
-            ImpactOptions options = base;
-            options.cap = cap;
-            failures += Report(cap < 0 ? "寄せない" : std::format("寄せる 上限 {}", cap), RunCase(options),
-                               plateKineticJ)
-                            ? 0
-                            : 1;
-        }
-
-        // --- D-727: 割れを遅らせる ---
-        for (const int delay : {1, 2}) {
-            ImpactOptions options = base;
-            options.delay = delay;
-            failures += Report(std::format("上限 {}・遅れ {} ティック", base.cap, delay), RunCase(options),
-                               plateKineticJ)
-                            ? 0
-                            : 1;
-        }
-
-        // --- 強く割る(η × 4)---
-        {
-            ImpactOptions options = base;
-            options.eta = base.eta * 4;
-            failures += Report(std::format("上限 {}・η {}", base.cap, options.eta), RunCase(options), plateKineticJ)
-                            ? 0
-                            : 1;
+            const int sceneFailures = RunScenes(withFix(name), name, plateKineticJ);
+            if (fix != "all" || name == CHOSEN)
+                failures += sceneFailures;
         }
 
         // --- D-709: 2 回流して同じ ---
-        const ImpactResult first = RunCase(base);
-        const ImpactResult second = RunCase(base);
+        const ImpactOptions chosen = withFix(fix == "all" ? CHOSEN : fix);
+        const ImpactResult first = RunCase(chosen);
+        const ImpactResult second = RunCase(chosen);
         const bool same = first.hash == second.hash;
         Log(Channel::Physics, Level::Info, "{} 2 回流して同じ: {:016x} / {:016x}", same ? "OK  " : "FAIL", first.hash,
             second.hash);

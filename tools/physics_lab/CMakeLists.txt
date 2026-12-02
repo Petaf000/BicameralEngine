@@ -17,6 +17,9 @@ target_link_libraries(physics_lab_core PUBLIC bicameral_physics bicameral_core b
 
 add_executable(physics_lab physics_lab.cpp)
 target_link_libraries(physics_lab PRIVATE physics_lab_core)
+# T-1491 O-5a: 割れた欠片の物理(直し fit = 塊の箱をボクセルに合わせる)の 7 場面と 2 回同じ。CPU だけ・release で 10 秒前後
+add_test(NAME physics_lab_impact COMMAND physics_lab --impact)
+set_tests_properties(physics_lab_impact PROPERTIES TIMEOUT 300)
 
 # object_direct_gpu: 物の列 O-2c(T-1425。研究)。物の中のつなぎ目の直接の解き(整数の LDLᵀ)を 1 物 = 1 グループの Compute で走らせ、
 # 時間(塊 16〜256・物 1 / 100 / 1000 個)と、CPU の手本(object_fixed.cpp)とのビット単位の一致・double との差を測る。

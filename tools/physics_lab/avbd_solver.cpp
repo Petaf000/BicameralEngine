@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 #include "core/aliases.h"
 
@@ -184,6 +185,7 @@ namespace bicameral::lab {
     }
 
     void AvbdSolver::UpdateContacts() {
+        UpdateJointGroups();
         std::map<std::pair<int, int>, Manifold> next;
         const double h = SubstepTime();
         const int count = (int)m_bodies.size();
@@ -199,7 +201,7 @@ namespace bicameral::lab {
                 if (bodyA.asleep || bodyB.asleep)
                     continue;
 
-                if (IsJoined(a, b))
+                if (SkipsContact(a, b))
                     continue;
 
                 // 速さぶん広げた余裕(先読みの接触。速い物が 1 刻みで食い込まないように)
@@ -236,8 +238,11 @@ namespace bicameral::lab {
                     manifold.minPenalty,
                     std::min(m_parameters.penaltyMax, m_parameters.penaltyRatioMax * lighterMass / (h * h)));
 
+                manifold.allowance = UpdateAllowance({a, b}, h);
                 for (int k = 0; k < geometry.count; ++k) {
                     const ContactPointGeometry& source = geometry.points[k];
+                    m_stats.maxExcessPenetration = std::max(m_stats.maxExcessPenetration,
+                                                            -source.separation - manifold.allowance);
                     ContactPoint point{.feature = source.feature,
                                        .normal = geometry.normal,
                                        .localA = inverseA * (source.pointA - bodyA.position),
@@ -279,6 +284,12 @@ namespace bicameral::lab {
             }
         }
 
+        // 離れた組の許した食い込みは捨てる(スリープした塊の組は預けたまま)
+        std::erase_if(m_overlapAllowance, [&](const auto& entry) {
+            const auto [a, b] = entry.first;
+            return !next.contains(entry.first) && !m_bodies[a].asleep && !m_bodies[b].asleep;
+        });
+
         m_manifolds = std::move(next);
         for (auto& list : m_bodyManifolds)
             list.clear();
@@ -289,6 +300,87 @@ namespace bicameral::lab {
         }
 
         UpdateBetas();
+    }
+
+    // --- 初めの重なり(T-1491b)---
+    int AvbdSolver::AllowCurrentOverlap() {
+        UpdateActivity();
+        UpdateJointGroups();
+        m_overlapAllowance.clear();
+        const int count = (int)m_bodies.size();
+        for (int a = 0; a < count; ++a) {
+            for (int b = a + 1; b < count; ++b) {
+                const LabBody& bodyA = m_bodies[a];
+                const LabBody& bodyB = m_bodies[b];
+                if (!bodyA.active || !bodyB.active || (!bodyA.IsDynamic() && !bodyB.IsDynamic()) || SkipsContact(a, b))
+                    continue;
+
+                ContactGeometry geometry;
+                if (!CollideBoxes(ShapeOf(bodyA), ShapeOf(bodyB), 0, geometry))
+                    continue;
+
+                double depth = 0;
+                for (int k = 0; k < geometry.count; ++k)
+                    depth = std::max(depth, -geometry.points[k].separation);
+
+                if (depth > 0)
+                    m_overlapAllowance[{a, b}] = depth;
+            }
+        }
+
+        return (int)m_overlapAllowance.size();
+    }
+
+    void AvbdSolver::UpdateJointGroups() {
+        m_jointGroup.clear();
+        if (!m_parameters.skipContactsInsideObject)
+            return;
+
+        m_jointGroup.resize(m_bodies.size());
+        std::iota(m_jointGroup.begin(), m_jointGroup.end(), 0);
+        const auto find = [&](int index) {
+            while (m_jointGroup[index] != index) {
+                m_jointGroup[index] = m_jointGroup[m_jointGroup[index]];
+                index = m_jointGroup[index];
+            }
+
+            return index;
+        };
+        for (const Joint& joint : m_joints) {
+            if (joint.broken || !m_bodies[joint.bodyA].IsDynamic() || !m_bodies[joint.bodyB].IsDynamic())
+                continue;
+
+            const int rootA = find(joint.bodyA);
+            const int rootB = find(joint.bodyB);
+            m_jointGroup[std::max(rootA, rootB)] = std::min(rootA, rootB);
+        }
+
+        for (int i = 0; i < (int)m_jointGroup.size(); ++i)
+            m_jointGroup[i] = find(i);
+    }
+
+    bool AvbdSolver::SkipsContact(int a, int b) const {
+        if (IsJoined(a, b))
+            return true;
+
+        return (size_t)a < m_jointGroup.size() && (size_t)b < m_jointGroup.size() && m_jointGroup[a] == m_jointGroup[b];
+    }
+
+    // 許した食い込みを overlapRecoverySpeed × h ずつ減らす(押し出す速さを入れずにゆっくり直す)。
+    // 今の食い込みまで下げる形は、深い重なりで分離軸が浅い向きへ一時だけ替わると許した分が一度に消えて押し出しが出たのでやめた
+    double AvbdSolver::UpdateAllowance(std::pair<int, int> pair, double h) {
+        const auto found = m_overlapAllowance.find(pair);
+        if (found == m_overlapAllowance.end())
+            return 0;
+
+        const double allowance = found->second - m_parameters.overlapRecoverySpeed * h;
+        if (allowance <= 0) {
+            m_overlapAllowance.erase(found);
+            return 0;
+        }
+
+        found->second = allowance;
+        return allowance;
     }
 
     // 特徴の番号が合わなかった点(切り抜きの境界にかかった頂点・4 点の選び方が変わった)は、
@@ -484,9 +576,14 @@ namespace bicameral::lab {
         // α で弱めるのは食い込みと接線のずれ(刻みの初めにある誤差)だけ。
         // 本反復(α = 1)では gapSlop 以下の隙間は触れているとみなす: 仕上げ(α = 0)が少し押し出し過ぎて作った隙間に、
         // 次の刻みで落ちて速度が出る(毎刻み続いて滑り・崩れになる)のを防ぐ(T-0091)
+        // 許した初めの食い込み(T-1491b)までは誤差 0 とみなす: 仕上げ(α = 0)で押し出すのは、それを超えた分だけ
+        double start = point.c0[row];
+        if (row == 0 && start < 0 && manifold.allowance > 0)
+            start = std::min(0.0, start + manifold.allowance);
+
         const double gapThreshold = alpha == 1.0 ? m_parameters.gapSlop : 0.0;
-        const bool isGap = row == 0 && point.c0[row] > gapThreshold;
-        const double initial = isGap ? point.c0[row] : point.c0[row] * (1 - alpha);
+        const bool isGap = row == 0 && start > gapThreshold;
+        const double initial = isGap ? start : start * (1 - alpha);
 
         return initial - Dot(direction, a.deltaLinear) + Dot(point.angularA[row], a.deltaAngular) +
                Dot(direction, b.deltaLinear) + Dot(point.angularB[row], b.deltaAngular);
