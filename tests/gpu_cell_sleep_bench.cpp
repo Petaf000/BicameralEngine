@@ -8,7 +8,7 @@
 //   - blast: 全部スリープした地面の世界で爆風。ページごとに「スリープなしで最初に変わったティック」と「起きたティック」の差
 //   - cost:  大きい格子で 1 ティックのコスト(スリープなし / 静か / 強制で起こす箱の大きさを変えて / 全部が一度に起きる)
 // ctest には登録しない(合否の確かめを含む計測)。走らせ方: `job.py run -Preset release -Exe gpu_cell_sleep_bench`
-// `[-- --only rooms,wind,sun,blast,cost] [--pages x y z]`。
+// `[-- --only rooms,wind,sun,blast,cost] [--pages x y z] [--k 空気 地面] [--out <フォルダ>]`(--out で断面の PPM)。
 
 #include <algorithm>
 #include <array>
@@ -16,6 +16,7 @@
 #include <cstring>
 #include <expected>
 #include <format>
+#include <fstream>
 #include <numbers>
 #include <string>
 #include <vector>
@@ -42,8 +43,9 @@ namespace {
     constexpr uint32_t HEADER_BYTES = 32;
     constexpr uint32_t DEPOSIT_PAGE_WORDS = 72;
     constexpr uint32_t DEPOSIT_FACE_WORDS = 12;
-    constexpr uint32_t STATS_BYTES = 8192;
-    constexpr uint32_t STAT_RING = 16;  // 語の番号
+    constexpr uint32_t STATS_BYTES = 16384;
+    constexpr uint32_t STAT_PAGE_MAX = 8192 / 4;  // ページごとの変わった量の最大(×16。markTick 以後。2048 ページまで)
+    constexpr uint32_t STAT_RING = 16;            // 語の番号
     constexpr uint32_t SUBSTANCE_COUNT = 256;
     constexpr uint32_t MAX_QUERIES = 4096;
     constexpr uint32_t DISPATCH_ARGS_BYTES = 16;
@@ -294,7 +296,7 @@ namespace {
                                           STATS_BYTES,
                                           uint64_t{world.PageCount()} * HEADER_BYTES,
                                           uint64_t{world.PageCount()} * DEPOSIT_PAGE_WORDS * 4,
-                                          uint64_t{world.PageCount()} * 4,
+                                          uint64_t{world.PageCount()} * 8,
                                           256,
                                           uint64_t{world.PageCount()} * DEPOSIT_PAGE_WORDS * 4};
         for (uint32_t i = UavLimits; i < UavCount; ++i) {
@@ -365,14 +367,15 @@ namespace {
         }
     };
 
-    void Indirect(Recorder& recorder, const World& world, ID3D12PipelineState* pipeline) {
+    // argsOffset: 0 = 起きているページ・16 = 起きたばかりのページ(⓪')
+    void Indirect(Recorder& recorder, const World& world, ID3D12PipelineState* pipeline, uint64_t argsOffset = 0) {
         recorder.list->SetPipelineState(pipeline);
-        recorder.list->ExecuteIndirect(recorder.context->dispatchSignature.Get(), 1, world.uavs[UavArgs].Get(), 0,
-                                       nullptr, 0);
+        recorder.list->ExecuteIndirect(recorder.context->dispatchSignature.Get(), 1, world.uavs[UavArgs].Get(),
+                                       argsOffset, nullptr, 0);
         Barrier(recorder.list);
     }
 
-    // 1 ティック。タイムスタンプは 始め・一覧の後・⑤ の後・終わり の 4 つ
+    // 1 ティック。タイムスタンプは 始め・一覧の後・⓪' の後・⑤ の後・終わり の 5 つ
     void RecordTick(Recorder& recorder, World& world, const TickInput& input, uint32_t worldFlags) {
         const Pipelines& pipelines = recorder.context->pipelines;
         GpuConstants& constants = world.constants;
@@ -399,7 +402,8 @@ namespace {
 
         const bool sleepOn = (worldFlags & FLAG_SLEEP) != 0;
         if (sleepOn)
-            Indirect(recorder, world, pipelines.wake.Get());
+            Indirect(recorder, world, pipelines.wake.Get(), 16);
+        recorder.Stamp();
         if ((constants.flags & (FLAG_BLAST | FLAG_DOOR | FLAG_SUN)) != 0)
             Indirect(recorder, world, pipelines.events.Get());
         for (ID3D12PipelineState* pipeline : {pipelines.face.Get(), pipelines.limit.Get(), pipelines.apply.Get()})
@@ -733,6 +737,101 @@ namespace {
     }
 
     // --- 並べて回す: スリープなし(reference)とあり(sleeping)を同じ出来事で ---
+    // --- 断面の画像(PPM。--out のフォルダへ。T-1471)---
+    // 2 列 × 3 段: 煙(なし / あり)・温度(なし / あり)・差(|ΔT| ÷ 1 K と |Δ煙| ÷ 0.02 の大きい方)/ 起きているページ(あり)。
+    // z = 真ん中の断面。壁・地面は茶色(温度の段だけは中の温度を描く。色の幅は「なし」の断面の最低〜最高)
+    fs::path imageFolder;
+
+    struct Rgb {
+        uint8_t r = 0;
+        uint8_t g = 0;
+        uint8_t b = 0;
+    };
+
+    Rgb Mix(Rgb a, Rgb b, double t) {
+        t = std::clamp(t, 0.0, 1.0);
+        const auto channel = [t](uint8_t x, uint8_t y) {
+            return static_cast<uint8_t>(std::lround(x + (y - x) * t));
+        };
+        return Rgb{channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b)};
+    }
+
+    void WriteSection(std::string_view name, const Snapshot& reference, const Snapshot& sleeping) {
+        if (imageFolder.empty())
+            return;
+
+        constexpr uint32_t PIXELS = 3;
+        constexpr uint32_t GAP = 4;
+        constexpr Rgb SOLID{120, 90, 60};
+        const uint32_t cellsX = reference.Cells(0);
+        const uint32_t cellsY = reference.Cells(1);
+        const uint32_t z = reference.Cells(2) / 2;
+        uint32_t coolest = 65535;
+        uint32_t warmest = 0;
+        for (uint32_t y = 0; y < cellsY; ++y) {
+            for (uint32_t x = 0; x < cellsX; ++x) {
+                coolest = std::min(coolest, TemperatureAt(reference, x, y, z));
+                warmest = std::max(warmest, TemperatureAt(reference, x, y, z));
+            }
+        }
+
+        const auto color = [&](uint32_t panel, uint32_t x, uint32_t y) {
+            const Snapshot& snapshot = panel % 2 == 0 ? reference : sleeping;
+            const uint32_t id = FirstId(snapshot, x, y, z);
+            const bool solid = id == WALL_ID || id == GROUND_ID;
+            if (panel == 5) {
+                const uint32_t page = ((z >> 3) * sleeping.size[1] + (y >> 3)) * sleeping.size[0] + (x >> 3);
+                return (sleeping.headers[page * 8] & ASLEEP) != 0 ? Rgb{90, 90, 140} : Rgb{250, 250, 250};
+            }
+            if (solid && (panel < 2 || panel > 3))  // 温度は壁・地面の中も描く(日の熱の地面)
+                return SOLID;
+            if (panel < 2)
+                return Mix(Rgb{250, 250, 250}, Rgb{30, 30, 30}, AmountOf(snapshot, x, y, z, SMOKE_ID) / 60000.0);
+            if (panel < 4) {
+                const double t = warmest > coolest ? (static_cast<double>(TemperatureAt(snapshot, x, y, z)) - coolest) /
+                                                         static_cast<double>(warmest - coolest)
+                                                   : 0.0;
+                return t < 0.5 ? Mix(Rgb{40, 80, 220}, Rgb{250, 250, 250}, t * 2)
+                               : Mix(Rgb{250, 250, 250}, Rgb{220, 40, 30}, t * 2 - 1);
+            }
+            const auto gap = [](uint32_t a, uint32_t b) {
+                return static_cast<double>(a > b ? a - b : b - a);
+            };
+            const double temperature = gap(TemperatureAt(reference, x, y, z), TemperatureAt(sleeping, x, y, z)) / 16.0;
+            const double smoke = gap(AmountOf(reference, x, y, z, SMOKE_ID), AmountOf(sleeping, x, y, z, SMOKE_ID)) /
+                                 60000.0;
+            return Mix(Rgb{250, 250, 250}, Rgb{200, 0, 0}, std::max(temperature / 1.0, smoke / 0.02));
+        };
+
+        const uint32_t panelWidth = cellsX * PIXELS;
+        const uint32_t panelHeight = cellsY * PIXELS;
+        const uint32_t width = panelWidth * 2 + GAP;
+        const uint32_t height = panelHeight * 3 + GAP * 2;
+        std::vector<Rgb> image(size_t{width} * height, Rgb{235, 235, 235});
+        for (uint32_t panel = 0; panel < 6; ++panel) {
+            const uint32_t left = (panel % 2) * (panelWidth + GAP);
+            const uint32_t top = (panel / 2) * (panelHeight + GAP);
+            for (uint32_t y = 0; y < cellsY; ++y) {
+                for (uint32_t x = 0; x < cellsX; ++x) {
+                    const Rgb value = color(panel, x, y);
+                    const uint32_t row = top + (cellsY - 1 - y) * PIXELS;  // 上が +y
+                    for (uint32_t py = 0; py < PIXELS; ++py) {
+                        for (uint32_t px = 0; px < PIXELS; ++px)
+                            image[size_t{row + py} * width + left + x * PIXELS + px] = value;
+                    }
+                }
+            }
+        }
+
+        const fs::path path = imageFolder / std::format("{}.ppm", name);
+        std::ofstream file(path, std::ios::binary);
+        file << std::format("P6\n{} {}\n255\n", width, height);
+        file.write(reinterpret_cast<const char*>(image.data()),
+                   static_cast<std::streamsize>(image.size() * sizeof(Rgb)));
+        if (!file.good())
+            Log(Channel::Gpu, Level::Warning, "画像を書けない: {}", path.string());
+    }
+
     struct Pair {
         World reference;
         World sleeping;
@@ -854,6 +953,7 @@ namespace {
                 return std::unexpected("読み戻せない");
             LogDifference("部屋 2 つの熱い煙", static_cast<float>(seconds), snapshots->first, snapshots->second, awake,
                           pair->sleeping.PageCount());
+            WriteSection(std::format("rooms_{:03}s", seconds), snapshots->first, snapshots->second);
             LogDifference("(差の床: なし と 1 セル +1/16 K)", static_cast<float>(seconds), floorSnapshots->first,
                           floorSnapshots->second, pair->sleeping.PageCount(), pair->sleeping.PageCount());
             Expect(TotalSmoke(snapshots->second) == smoke, "rooms: 煙の和(セル + 預かり)がスリープありで同じ");
@@ -907,6 +1007,7 @@ namespace {
                 return std::unexpected(snapshots.error());
             LogDifference("風の水路", static_cast<float>(seconds), snapshots->first, snapshots->second, awake,
                           pair->sleeping.PageCount());
+            WriteSection(std::format("wind_{:03}s", seconds), snapshots->first, snapshots->second);
             Expect(TotalSmoke(snapshots->second) == smoke, "wind: 煙の和(セル + 預かり)がスリープありで同じ");
             if (seconds == 30u) {
                 const Snapshot& s = snapshots->second;
@@ -951,6 +1052,7 @@ namespace {
                 return std::unexpected(snapshots.error());
             LogDifference("地面と日の熱", static_cast<float>(seconds), snapshots->first, snapshots->second, awake,
                           pair->sleeping.PageCount());
+            WriteSection(std::format("sun_{:03}s", seconds), snapshots->first, snapshots->second);
             Log(Channel::Gpu, Level::Info, "sun {} s: 地面の面の平均 なし {:.2f} K / あり {:.2f} K(初め 293.00 K)",
                 seconds, MeanSurfaceKelvin(snapshots->first), MeanSurfaceKelvin(snapshots->second));
         }
@@ -958,6 +1060,37 @@ namespace {
     }
 
     // --- blast: 全部スリープした地面の世界で爆風。ウェイクの遅れ ---
+    // 起きなかったページ: スリープなしでの変わった量の最大と、10 s 後のページの中の差(T-1471)
+    void LogMissedPage(const Snapshot& reference, const Snapshot& sleeping, uint32_t page, uint32_t firstChange,
+                       uint32_t sleepingChange) {
+        const uint32_t px = page % reference.size[0];
+        const uint32_t py = (page / reference.size[0]) % reference.size[1];
+        const uint32_t pz = page / (reference.size[0] * reference.size[1]);
+        uint32_t worstTemperature = 0;
+        uint32_t worstSmoke = 0;
+        for (uint32_t i = 0; i < 512; ++i) {
+            const uint32_t x = px * 8 + (i & 7);
+            const uint32_t y = py * 8 + ((i >> 3) & 7);
+            const uint32_t z = pz * 8 + (i >> 6);
+            const auto gap = [](uint32_t a, uint32_t b) {
+                return a > b ? a - b : b - a;
+            };
+            worstTemperature = std::max(worstTemperature,
+                                        gap(TemperatureAt(reference, x, y, z), TemperatureAt(sleeping, x, y, z)));
+            worstSmoke = std::max(worstSmoke,
+                                  gap(AmountOf(reference, x, y, z, SMOKE_ID), AmountOf(sleeping, x, y, z, SMOKE_ID)));
+        }
+
+        const auto pageMax = [&](const Snapshot& snapshot) {
+            return page < 2048 ? snapshot.stats[STAT_PAGE_MAX + page] / 16.0 : -1.0;
+        };
+        Log(Channel::Gpu, Level::Info,
+            "blast: 起きなかったページ ({},{},{}) 最初に変わった {}・スリープありで変わった {}・変わった量の最大(ε 倍)"
+            "なし {:.2f} / あり {:.2f}・今スリープ {}・10 s の差 |ΔT| {:.3f} K・|Δ煙| {:.5f}",
+            px, py, pz, firstChange, static_cast<int32_t>(sleepingChange), pageMax(reference), pageMax(sleeping),
+            (sleeping.headers[page * 8] & ASLEEP) != 0, worstTemperature / 16.0, worstSmoke / 60000.0);
+    }
+
     std::expected<void, std::string> Blast(Context& context, const SleepSettings& settings) {
         const uint32_t pages[3] = {16, 4, 16};
         auto pair = CreatePair(context, pages, SCENE_GROUND, settings);
@@ -1006,6 +1139,7 @@ namespace {
                 return std::unexpected(snapshots.error());
             LogDifference("地面の世界の爆風", static_cast<float>(seconds), snapshots->first, snapshots->second, awake,
                           pair->sleeping.PageCount());
+            WriteSection(std::format("blast_{:03}s", seconds), snapshots->first, snapshots->second);
             if (seconds != 10u)
                 continue;
 
@@ -1013,6 +1147,7 @@ namespace {
             uint32_t changed = 0;
             uint32_t late = 0;
             uint32_t missed = 0;
+            uint32_t alreadyAwake = 0;
             int32_t worst = -1000;
             uint32_t histogram[4] = {};  // 遅れ ≤ 0 / 1 / 2 / > 2
             const Snapshot& reference = snapshots->first;
@@ -1023,10 +1158,18 @@ namespace {
                     continue;
 
                 ++changed;
-                const uint32_t firstWake = sleeping.headers[page * 8 + 6];
+                uint32_t firstWake = sleeping.headers[page * 8 + 6];
                 if (firstWake == 0xFFFFFFFFu) {
-                    ++missed;
-                    continue;
+                    // 起こされていない: 変わった時にもう起きていた(決まった間隔などで)なら、スリープありでも同じ頃に変わっている
+                    const uint32_t sleepingChange = sleeping.headers[page * 8 + 5];
+                    if (sleepingChange != 0xFFFFFFFFu && sleepingChange <= firstChange + 1) {
+                        ++alreadyAwake;
+                        firstWake = firstChange;
+                    } else {
+                        ++missed;
+                        LogMissedPage(reference, sleeping, page, firstChange, sleepingChange);
+                        continue;
+                    }
                 }
                 const int32_t delay = static_cast<int32_t>(firstWake) - static_cast<int32_t>(firstChange);
                 worst = std::max(worst, delay);
@@ -1035,8 +1178,9 @@ namespace {
             }
             Log(Channel::Gpu, Level::Info,
                 "blast: スリープなしで変わったページ {}・遅れ ≤ 0 / 1 / 2 / > 2 ティック = {} / {} / {} / {}・最大 "
-                "{}・起きなかった {}",
-                changed, histogram[0], histogram[1], histogram[2], histogram[3], worst, missed);
+                "{}・起きなかった {}(うち変わった時にもう起きていた {} は遅れ 0 に数えた)",
+                changed, histogram[0], histogram[1], histogram[2], histogram[3], worst, missed + alreadyAwake,
+                alreadyAwake);
             Expect(late == 0, "blast: ウェイクの遅れが 1 ティック以内");
         }
         return {};
@@ -1051,18 +1195,20 @@ namespace {
     struct TickTimes {
         std::vector<double> total;   // ms
         std::vector<double> list;    // 一覧(⓪)
-        std::vector<double> stages;  // ⓪'〜⑤
+        std::vector<double> wake;    // ⓪'
+        std::vector<double> stages;  // ①〜⑤
     };
 
     TickTimes Split(const Context& context, const std::vector<uint64_t>& stamps) {
         TickTimes times;
-        for (size_t i = 0; i + 3 < stamps.size(); i += 4) {
+        for (size_t i = 0; i + 4 < stamps.size(); i += 5) {
             const auto ms = [&](size_t a, size_t b) {
                 return static_cast<double>(stamps[b] - stamps[a]) / context.ticksPerMillisecond;
             };
-            times.total.push_back(ms(i, i + 3));
+            times.total.push_back(ms(i, i + 4));
             times.list.push_back(ms(i, i + 1));
-            times.stages.push_back(ms(i + 1, i + 2));
+            times.wake.push_back(ms(i + 1, i + 2));
+            times.stages.push_back(ms(i + 2, i + 3));
         }
         return times;
     }
@@ -1070,7 +1216,7 @@ namespace {
     std::expected<TickTimes, std::string> TimeTicks(Context& context, World& world, uint32_t ticks) {
         TickTimes all;
         for (uint32_t left = ticks; left > 0;) {
-            const uint32_t chunk = std::min(left, MAX_QUERIES / 4);
+            const uint32_t chunk = std::min(left, MAX_QUERIES / 5);
             auto stamps = RunTicks(context, world, chunk, true, Quiet);
             if (!stamps)
                 return std::unexpected(stamps.error());
@@ -1078,6 +1224,7 @@ namespace {
             const TickTimes part = Split(context, *stamps);
             all.total.insert(all.total.end(), part.total.begin(), part.total.end());
             all.list.insert(all.list.end(), part.list.begin(), part.list.end());
+            all.wake.insert(all.wake.end(), part.wake.begin(), part.wake.end());
             all.stages.insert(all.stages.end(), part.stages.begin(), part.stages.end());
             left -= chunk;
         }
@@ -1086,9 +1233,9 @@ namespace {
 
     void LogCost(std::string_view what, const World& world, const TickTimes& times, double awakePages) {
         const double median = Median(times.total);
-        Log(Channel::Gpu, Level::Info, "| {} | {:.0f} | {:.3f} | {:.3f} | {:.3f} | {:.3f} | {:.3f} |", what, awakePages,
-            median, *rng::max_element(times.total), Median(times.list), Median(times.stages),
-            awakePages > 0 ? median * 1e6 / (awakePages * CELLS_PER_PAGE) : 0.0);
+        Log(Channel::Gpu, Level::Info, "| {} | {:.0f} | {:.3f} | {:.3f} | {:.3f} | {:.3f} | {:.3f} | {:.3f} |", what,
+            awakePages, median, *rng::max_element(times.total), Median(times.list), Median(times.wake),
+            Median(times.stages), awakePages > 0 ? median * 1e6 / (awakePages * CELLS_PER_PAGE) : 0.0);
         (void)world;
     }
 
@@ -1101,8 +1248,8 @@ namespace {
         Log(Channel::Gpu, Level::Info, "cost: 格子 {} × {} × {} ページ({} ページ・{} セル)", pages[0], pages[1],
             pages[2], total, world.CellCount());
         Log(Channel::Gpu, Level::Info,
-            "| 場合 | 起きているページ | ms/ティック(中央値)| 最大 | ⓪ 一覧 | ⓪'〜⑤ | ns/起きているセル |");
-        Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|");
+            "| 場合 | 起きているページ | ms/ティック(中央値)| 最大 | ⓪ 一覧 | ⓪' | ①〜⑤ | ns/起きているセル |");
+        Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|");
 
         // スリープなし
         SleepSettings off = settings;
@@ -1159,9 +1306,14 @@ namespace {
         times = TimeTicks(context, world, 8);
         if (!times)
             return std::unexpected(times.error());
+        const auto rest = [](const std::vector<double>& values) {
+            return Median(std::vector<double>(values.begin() + 1, values.end()));
+        };
         Log(Channel::Gpu, Level::Info,
-            "| 全部が一度に起きる(1 ティック目 / 2〜8 の中央値)| {} | {:.3f} / {:.3f} | | | | |", total,
-            times->total.front(), Median(std::vector<double>(times->total.begin() + 1, times->total.end())));
+            "| 全部が一度に起きる(1 ティック目 / 2〜8 の中央値)| {} | {:.3f} / {:.3f} | ⓪' {:.3f} / {:.3f}・①〜⑤ "
+            "{:.3f} / {:.3f} | | | |",
+            total, times->total.front(), rest(times->total), times->wake.front(), rest(times->wake),
+            times->stages.front(), rest(times->stages));
         return {};
     }
 
@@ -1197,6 +1349,8 @@ namespace {
             } else if (argument == "--k" && i + 2 < arguments.size()) {
                 bench.conductances.air = static_cast<uint32_t>(std::stoul(arguments[++i]));
                 bench.conductances.ground = static_cast<uint32_t>(std::stoul(arguments[++i]));
+            } else if (argument == "--out" && i + 1 < arguments.size()) {
+                imageFolder = arguments[++i];
             } else if (argument == "--pages" && i + 3 < arguments.size()) {
                 for (uint32_t& value : bench.pages)
                     value = static_cast<uint32_t>(std::stoul(arguments[++i]));
@@ -1218,7 +1372,7 @@ namespace {
         if (!options) {
             Log(Channel::Gpu, Level::Error,
                 "使い方: gpu_cell_sleep_bench [--warp] [--queue direct|compute] [--only rooms,wind,sun,blast,cost] "
-                "[--pages x y z] [--k 空気 地面]");
+                "[--pages x y z] [--k 空気 地面] [--out フォルダ]");
             return 2;
         }
 
