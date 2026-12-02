@@ -283,6 +283,11 @@ namespace bicameral::lab {
         [[nodiscard]] std::vector<Joint>& Joints() { return m_joints; }
         [[nodiscard]] const std::vector<Joint>& Joints() const { return m_joints; }
         void SetExternalForce(int body, Vec3 force) { m_bodies[body].externalForce = force; }
+        // 場面を作る時に速さを入れる(T-1491: 割れた欠片は元の物の剛体の動きを引き継ぐ)
+        void SetVelocity(int body, Vec3 velocity, Vec3 angularVelocity) {
+            m_bodies[body].velocity = velocity;
+            m_bodies[body].angularVelocity = angularVelocity;
+        }
 
         // --- スリープ(T-1461)---
         // 押す命令: 次の Step の頭で塊の島をウェイクさせ、速さを足す(m/s)

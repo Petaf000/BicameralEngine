@@ -1,0 +1,552 @@
+// impact_lab.cpp — 物の列 O-5a の CPU の手本(T-1491・design-objects §2・§7 の O-5)。physics_lab --impact で走らせる。
+// 板(2 m × 1 m × 0.1 m・石・形のボクセル 2.5 cm)を 1 m 上から岩に落とし、当たったティックに impact_split(O-3)で分け直して、
+// 切れていないつなぎ目は硬いジョイント・切れた所は別の塊として AVBD(double)に入れる。
+// 測るもの: ① 割れた直後に弾けないか(力学的エネルギーの超過)② 欠片が積もって 2 s 以内に全部スリープし、再ウェイクしないか
+//           ③ D-732: 小さい欠片を寄せる上限で塊の数・止まり方がどう変わるか ④ D-727: 割れを 1〜2 ティック遅らせた時の差 ⑤ 2 回流して同じか。
+// 手本の簡単化(捨てる試作): 落ちる間の板は 1 つの箱で走らせ(1 回目)、当たったティックの頭の板の状態から欠片の場面を作り直す(2 回目)。
+// 塊の当たりは主軸の箱(OBB・重心が中心)、慣性は箱の式。試験の場面で、ゲームの中身ではない(D-006)。
+#include "impact_lab.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <format>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "avbd_solver.h"
+#include "core/aliases.h"
+#include "core/log.h"
+#include "impact_split.h"
+#include "sim/physics_scene.h"
+#include "voxel_object.h"
+
+namespace bicameral::lab {
+
+    namespace {
+
+        namespace imp = bicameral::impact;
+
+        constexpr double METER = 1 << 20;
+        constexpr double ROTATION_ONE = 1 << 30;
+        constexpr int TICKS_PER_SECOND = 60;
+        constexpr int RUN_TICKS = 10 * TICKS_PER_SECOND;  // 割れた後に走らせるティック
+        constexpr int POP_WINDOW = 30;                    // 割れた直後に弾けを見るティック
+        constexpr int SETTLE_LIMIT = 120;                 // 止まってから全部スリープするまでの上限(2 s)
+        constexpr double VOXEL_M = 0.025;
+        constexpr double DENSITY = 2600;  // 石(kg/m³)
+        constexpr double DROP_M = 1.0;
+        constexpr double ROCK_HALF = 0.3;
+        constexpr double ROCK_X = 0.3;  // 岩を板の真ん中から少しずらす(板が傾いて落ちる)
+        constexpr double ROCK_Z = 0.1;
+        constexpr int GROUND = 0;
+        constexpr int ROCK = 1;
+        constexpr int FIRST_CHUNK = 2;
+
+        struct ImpactOptions {
+            double eta = 0.01;   // もろさ η: 割るのに使うエネルギー = η × 失った力学的エネルギー(未確認の値)
+            double meanM = 0.1;  // 物質の欠片の平均の大きさ(D-732。これより小さい塊を寄せる)
+            int cap = 8;         // 寄せた後に残してよい小さい塊の数(D-732 の上限。-1 = 寄せない)
+            int delay = 0;       // 割れを当たったティックから何ティック遅らせるか(D-727)
+            double sleepSpeed = 0.02;
+            int sleepTicks = 30;
+        };
+
+        // 板の状態(1 回目の走りのティックの頭)
+        struct PlateState {
+            LabBody body;
+            double energy = 0;
+        };
+
+        struct ImpactResult {
+            int impactTick = -1;
+            double lostEnergyJ = 0;
+            double splitEnergyJ = 0;
+            double impactSpeed = 0;
+            uint32_t chunksAfterSplit = 0;
+            uint32_t smallBefore = 0;
+            uint32_t chunksAfterMerge = 0;
+            uint32_t smallAfter = 0;
+            uint32_t pieces = 0;
+            uint32_t largestPiece = 0;  // 1 つの欠片の塊の数(Q216: 64 を超えたら切る形の確かめ)
+            int joints = 0;
+            double energyExcessJ = 0;  // 割れた直後 POP_WINDOW の力学的エネルギーの超過(割れた時の値から)
+            double maxPenetrationM = 0;
+            double maxKick = 0;
+            int settleTick = -1;     // 最後に maxSpeed が閾値以上だったティック + 1(割れてからの数え)
+            int allAsleepTick = -1;  // 全部スリープしたティック(割れてからの数え)
+            int rewoken = 0;         // 全部スリープした後にウェイクした塊の延べ数
+            double microsecondsPerTick = 0;
+            uint64_t hash = 0;
+        };
+
+        // --- 座標: 物の中(impact_split。z が厚さ)→ 世界の板の局所(y が上)。x 軸の回りに −90° の回転 ---
+        Vec3 FromObject(imp::Vec3 v) {
+            return {v.x, v.z, -v.y};
+        }
+
+        imp::Vec3 ToObject(Vec3 v) {
+            return {v.x, -v.z, v.y};
+        }
+
+        Quat QuatFromMatrix(const Mat3& m) {
+            const double trace = m.row[0].x + m.row[1].y + m.row[2].z;
+            Quat q;
+            if (trace > 0) {
+                const double s = std::sqrt(trace + 1) * 2;
+                q = {(m.row[2].y - m.row[1].z) / s, (m.row[0].z - m.row[2].x) / s, (m.row[1].x - m.row[0].y) / s,
+                     s / 4};
+            } else if (m.row[0].x > m.row[1].y && m.row[0].x > m.row[2].z) {
+                const double s = std::sqrt(1 + m.row[0].x - m.row[1].y - m.row[2].z) * 2;
+                q = {s / 4, (m.row[0].y + m.row[1].x) / s, (m.row[0].z + m.row[2].x) / s,
+                     (m.row[2].y - m.row[1].z) / s};
+            } else if (m.row[1].y > m.row[2].z) {
+                const double s = std::sqrt(1 + m.row[1].y - m.row[0].x - m.row[2].z) * 2;
+                q = {(m.row[0].y + m.row[1].x) / s, s / 4, (m.row[1].z + m.row[2].y) / s,
+                     (m.row[0].z - m.row[2].x) / s};
+            } else {
+                const double s = std::sqrt(1 + m.row[2].z - m.row[0].x - m.row[1].y) * 2;
+                q = {(m.row[0].z + m.row[2].x) / s, (m.row[1].z + m.row[2].y) / s, s / 4,
+                     (m.row[1].x - m.row[0].y) / s};
+            }
+
+            return Normalize(q);
+        }
+
+        sim::PhysicsSceneBody SceneBody(Vec3 halfExtent, double massKg, Vec3 position, Quat rotation) {
+            sim::PhysicsSceneBody body;
+            body.halfExtent = {std::llround(halfExtent.x * METER), std::llround(halfExtent.y * METER),
+                               std::llround(halfExtent.z * METER)};
+            body.massMilligrams = (uint64_t)std::llround(massKg * 1e6);
+            body.position = {std::llround(position.x * METER), std::llround(position.y * METER),
+                             std::llround(position.z * METER)};
+            body.rotation = {
+                (int32_t)std::lround(rotation.x * ROTATION_ONE), (int32_t)std::lround(rotation.y * ROTATION_ONE),
+                (int32_t)std::lround(rotation.z * ROTATION_ONE), (int32_t)std::lround(rotation.w * ROTATION_ONE)};
+            return body;
+        }
+
+        // 地面と岩(動かない)
+        sim::PhysicsScene BaseScene() {
+            sim::PhysicsScene scene;
+            scene.name = "impact";
+            scene.bodies.push_back(SceneBody({10, 0.5, 10}, 0, {0, -0.5, 0}, {}));
+            scene.bodies.push_back(SceneBody({ROCK_HALF, ROCK_HALF, ROCK_HALF}, 0, {ROCK_X, ROCK_HALF, ROCK_Z}, {}));
+            return scene;
+        }
+
+        SolverParameters Parameters(const ImpactOptions& options) {
+            SolverParameters parameters;
+            parameters.objectDirectSolve = true;  // 欠片の中の硬いジョイントは物ごとに直接解く(T-1412)
+            parameters.sleep = true;
+            parameters.sleepSpeed = options.sleepSpeed;
+            parameters.sleepTicks = options.sleepTicks;
+            return parameters;
+        }
+
+        // --- 1 回目: 板を 1 つの箱で落とし、岩に当たったティックとその前後の状態を取る ---
+        std::vector<PlateState> DropPlate(const imp::VoxelObject& object, int& impactTick) {
+            sim::PhysicsScene scene = BaseScene();
+            const Vec3 half = FromObject(object.Extent() * 0.5);
+            const Vec3 halfAbs{std::abs(half.x), std::abs(half.y), std::abs(half.z)};
+            const double mass = (double)object.SolidCount() * DENSITY * std::pow(object.voxelM, 3);
+            scene.bodies.push_back(SceneBody(halfAbs, mass, {0, 2 * ROCK_HALF + halfAbs.y + DROP_M, 0}, {}));
+
+            SolverParameters parameters;
+            AvbdSolver solver(scene, parameters);
+            std::vector<PlateState> states;
+            impactTick = -1;
+            for (int tick = 0; tick < 2 * TICKS_PER_SECOND; ++tick) {
+                const LabBody& plate = solver.Bodies()[FIRST_CHUNK];
+                states.push_back({plate, MechanicalEnergy(plate, parameters.gravity)});
+                solver.Step();
+
+                const bool touching = solver.Manifolds().contains({ROCK, FIRST_CHUNK}) &&
+                                      solver.Manifolds().at({ROCK, FIRST_CHUNK}).count > 0;
+                if (impactTick < 0 && touching)
+                    impactTick = tick;
+
+                if (impactTick >= 0 && tick >= impactTick + 3)
+                    break;
+            }
+
+            return states;
+        }
+
+        // --- D-732: 小さい塊(平均の大きさ³ 未満)が上限を超える間、一番小さい塊を一番広く接する隣へ寄せる ---
+        void MergeJoint(std::vector<imp::Joint>& joints, uint32_t from, uint32_t into) {
+            std::map<uint64_t, imp::Joint> merged;
+            for (imp::Joint joint : joints) {
+                if (joint.chunkA == from)
+                    joint.chunkA = into;
+
+                if (joint.chunkB == from)
+                    joint.chunkB = into;
+
+                if (joint.chunkA == joint.chunkB)
+                    continue;
+
+                if (joint.chunkA > joint.chunkB)
+                    std::swap(joint.chunkA, joint.chunkB);
+
+                const uint64_t key = imp::PairKey(joint.chunkA, joint.chunkB);
+                auto found = merged.find(key);
+                if (found == merged.end()) {
+                    merged.emplace(key, joint);
+                    continue;
+                }
+
+                imp::Joint& target = found->second;
+                const double total = target.areaM2 + joint.areaM2;
+                target.centroidM = (target.centroidM * target.areaM2 + joint.centroidM * joint.areaM2) * (1 / total);
+                target.areaM2 = total;
+                target.faceCount += joint.faceCount;
+                target.cut = target.cut && joint.cut;  // どこか 1 つでもつながっていれば 1 つの欠片
+            }
+
+            joints.clear();
+            for (const auto& [key, joint] : merged)
+                joints.push_back(joint);
+        }
+
+        uint32_t CountSmall(const imp::VoxelObject& object, uint32_t smallVoxels) {
+            return (uint32_t)rng::count_if(object.chunks, [&](const imp::Chunk& chunk) {
+                return chunk.voxelCount > 0 && chunk.voxelCount < smallVoxels;
+            });
+        }
+
+        void MergeSmallChunks(imp::VoxelObject& object, std::vector<imp::Joint>& joints, const ImpactOptions& options,
+                              ImpactResult& result) {
+            const uint32_t smallVoxels = (uint32_t)std::ceil(std::pow(options.meanM / object.voxelM, 3));
+            result.smallBefore = CountSmall(object, smallVoxels);
+            if (options.cap < 0)
+                return;
+
+            std::vector<uint32_t> touched;
+            std::vector<char> isolated(object.chunks.size(), 0);  // 隣の無い塊(寄せられない。数えから外す)
+            const auto countMergeable = [&] {
+                uint32_t count = 0;
+                for (uint32_t i = 0; i < object.chunks.size(); ++i) {
+                    const imp::Chunk& chunk = object.chunks[i];
+                    if (!isolated[i] && chunk.voxelCount > 0 && chunk.voxelCount < smallVoxels)
+                        ++count;
+                }
+
+                return count;
+            };
+
+            while (countMergeable() > (uint32_t)options.cap) {
+                // 一番小さい塊(同じなら番号の小さい方)
+                uint32_t from = imp::NO_CHUNK;
+                for (uint32_t i = 0; i < object.chunks.size(); ++i) {
+                    const imp::Chunk& chunk = object.chunks[i];
+                    if (isolated[i] || chunk.voxelCount == 0 || chunk.voxelCount >= smallVoxels)
+                        continue;
+
+                    if (from == imp::NO_CHUNK || chunk.voxelCount < object.chunks[from].voxelCount)
+                        from = i;
+                }
+
+                // 寄せる先: 切れていないつなぎ目の隣を先に、その中で面の数が一番多い所
+                uint32_t into = imp::NO_CHUNK;
+                std::pair<int, uint32_t> best{-1, 0};
+                for (const imp::Joint& joint : joints) {
+                    if (joint.chunkA != from && joint.chunkB != from)
+                        continue;
+
+                    const std::pair<int, uint32_t> score{joint.cut ? 0 : 1, joint.faceCount};
+                    if (score > best) {
+                        best = score;
+                        into = joint.chunkA == from ? joint.chunkB : joint.chunkA;
+                    }
+                }
+
+                if (into == imp::NO_CHUNK) {
+                    isolated[from] = 1;
+                    continue;
+                }
+
+                for (uint32_t& owner : object.chunkOf) {
+                    if (owner == from)
+                        owner = into;
+                }
+
+                object.chunks[into].voxelCount += object.chunks[from].voxelCount;
+                object.chunks[from].voxelCount = 0;
+                MergeJoint(joints, from, into);
+                touched.push_back(into);
+            }
+
+            std::vector<uint32_t> voxels;
+            for (uint32_t i = 0; i < object.chunkOf.size(); ++i) {
+                if (object.chunkOf[i] != imp::NO_CHUNK)
+                    voxels.push_back(i);
+            }
+
+            rng::sort(touched);
+            touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+            imp::UpdateChunkInfo(object, voxels, touched);
+        }
+
+        // --- 2 回目: 分け直した塊を板の状態から世界に置き、切れていないつなぎ目を硬いジョイントにする ---
+        struct FragmentScene {
+            sim::PhysicsScene scene;
+            std::vector<uint32_t> chunkOfBody;
+            std::vector<Vec3> velocity;
+            std::vector<Vec3> angularVelocity;
+        };
+
+        FragmentScene PlaceChunks(const imp::VoxelObject& object, const LabBody& plate) {
+            FragmentScene fragments{.scene = BaseScene()};
+            const imp::Vec3 center = object.Extent() * 0.5;
+            const Mat3 plateRotation = RotationMatrix(plate.rotation);
+            const double voxelMass = DENSITY * std::pow(object.voxelM, 3);
+            for (uint32_t i = 0; i < object.chunks.size(); ++i) {
+                const imp::Chunk& chunk = object.chunks[i];
+                if (chunk.voxelCount == 0)
+                    continue;
+
+                // 主軸(列)を板の局所へ。右手系でなければ 3 本目を裏返す
+                std::array<Vec3, 3> axes{FromObject(chunk.axes[0]), FromObject(chunk.axes[1]),
+                                         FromObject(chunk.axes[2])};
+                if (Dot(Cross(axes[0], axes[1]), axes[2]) < 0)
+                    axes[2] = -axes[2];
+
+                const Mat3 local{{Vec3{axes[0].x, axes[1].x, axes[2].x}, Vec3{axes[0].y, axes[1].y, axes[2].y},
+                                  Vec3{axes[0].z, axes[1].z, axes[2].z}}};
+                const Quat rotation = Normalize(plate.rotation * QuatFromMatrix(local));
+                const Vec3 offset = plateRotation * FromObject(chunk.centroid - center);
+                const Vec3 half{chunk.halfExtents.x, chunk.halfExtents.y, chunk.halfExtents.z};
+                fragments.scene.bodies.push_back(
+                    SceneBody(half, chunk.voxelCount * voxelMass, plate.position + offset, rotation));
+                fragments.chunkOfBody.push_back(i);
+                fragments.velocity.push_back(plate.velocity + Cross(plate.angularVelocity, offset));
+                fragments.angularVelocity.push_back(plate.angularVelocity);
+            }
+
+            return fragments;
+        }
+
+        int AddJoints(AvbdSolver& solver, const FragmentScene& fragments, const std::vector<imp::Joint>& joints,
+                      const imp::VoxelObject& object, const LabBody& plate) {
+            std::vector<int> bodyOfChunk(object.chunks.size(), -1);
+            for (size_t b = 0; b < fragments.chunkOfBody.size(); ++b)
+                bodyOfChunk[fragments.chunkOfBody[b]] = FIRST_CHUNK + (int)b;
+
+            const imp::Vec3 center = object.Extent() * 0.5;
+            const Mat3 plateRotation = RotationMatrix(plate.rotation);
+            int count = 0;
+            for (const imp::Joint& source : joints) {
+                const int a = bodyOfChunk[source.chunkA];
+                const int b = bodyOfChunk[source.chunkB];
+                if (source.cut || a < 0 || b < 0)
+                    continue;
+
+                const LabBody& bodyA = solver.Bodies()[a];
+                const LabBody& bodyB = solver.Bodies()[b];
+                const Vec3 anchor = plate.position + plateRotation * FromObject(source.centroidM - center);
+                Joint joint{.bodyA = a, .bodyB = b};
+                joint.localA = Transpose(RotationMatrix(bodyA.rotation)) * (anchor - bodyA.position);
+                joint.localB = Transpose(RotationMatrix(bodyB.rotation)) * (anchor - bodyB.position);
+                joint.stiffness.fill(HARD_STIFFNESS);
+                joint.area = source.areaM2;
+                solver.AddJoint(joint);
+                ++count;
+            }
+
+            return count;
+        }
+
+        uint64_t HashBodies(const std::vector<LabBody>& bodies) {
+            uint64_t hash = 1469598103934665603ull;
+            for (const LabBody& body : bodies) {
+                for (const double value : {body.position.x, body.position.y, body.position.z, body.rotation.x,
+                                           body.rotation.y, body.rotation.z, body.rotation.w}) {
+                    uint64_t bits = 0;
+                    std::memcpy(&bits, &value, sizeof(bits));
+                    hash = (hash ^ bits) * 1099511628211ull;
+                }
+            }
+
+            return hash;
+        }
+
+        // 割れた後を走らせて測る
+        void RunFragments(AvbdSolver& solver, int dynamicCount, double startEnergy, const ImpactOptions& options,
+                          ImpactResult& result) {
+            const auto start = chr::steady_clock::now();
+            for (int tick = 0; tick < RUN_TICKS; ++tick) {
+                solver.Step();
+                const StepStats& stats = solver.Stats();
+                if (tick < POP_WINDOW) {
+                    result.energyExcessJ = std::max(result.energyExcessJ, stats.energy - startEnergy);
+                    result.maxPenetrationM = std::max(result.maxPenetrationM, stats.maxPenetration);
+                    result.maxKick = std::max(result.maxKick, stats.kick);
+                }
+
+                if (stats.maxSpeed >= options.sleepSpeed)
+                    result.settleTick = tick + 1;
+
+                if (result.allAsleepTick >= 0)
+                    result.rewoken += stats.wokenBodies;
+                else if (stats.sleepingBodies == dynamicCount)
+                    result.allAsleepTick = tick + 1;
+            }
+
+            const double microseconds = (double)chr::duration_cast<chr::microseconds>(chr::steady_clock::now() - start)
+                                            .count();
+            result.microsecondsPerTick = microseconds / RUN_TICKS;
+            result.hash = HashBodies(solver.Bodies());
+        }
+
+        ImpactResult RunCase(const ImpactOptions& options) {
+            ImpactResult result;
+            const imp::Material material;
+            imp::Workspace workspace;
+            imp::VoxelObject object = imp::MakeBox("plate", {2.0, 1.0, 0.1}, VOXEL_M);
+            imp::SplitCoarse(object, material, 7001, workspace);
+            std::vector<imp::Joint> joints = imp::BuildAllJoints(object);
+
+            // --- 1 回目: 当たったティック ---
+            int impactTick = -1;
+            const std::vector<PlateState> states = DropPlate(object, impactTick);
+            if (impactTick < 0 || impactTick + options.delay >= (int)states.size())
+                return result;
+
+            result.impactTick = impactTick;
+            const PlateState& before = states[(size_t)impactTick];
+            const PlateState& after = states[(size_t)impactTick + 1];
+            result.lostEnergyJ = std::max(0.0, before.energy - after.energy);
+            result.splitEnergyJ = options.eta * result.lostEnergyJ;
+            result.impactSpeed = Length(before.body.velocity);
+
+            // --- 衝撃の記録: 岩の上の面の真ん中・下から板の中へ ---
+            const LabBody& plate = before.body;
+            const Mat3 plateRotation = RotationMatrix(plate.rotation);
+            const Vec3 hitWorld{ROCK_X, 2 * ROCK_HALF, ROCK_Z};
+            imp::ImpactRecord impact;
+            impact.pointM = ToObject(Transpose(plateRotation) * (hitWorld - plate.position)) + object.Extent() * 0.5;
+            const imp::Vec3 extent = object.Extent();  // 当たった点は板の面の上へ寄せる(岩の面は板の少し下にある)
+            impact.pointM = {std::clamp(impact.pointM.x, 0.0, extent.x), std::clamp(impact.pointM.y, 0.0, extent.y),
+                             std::clamp(impact.pointM.z, 0.0, extent.z)};
+            impact.direction = imp::Normalize(ToObject(Transpose(plateRotation) * Vec3{0, 1, 0}));
+            impact.energyJ = result.splitEnergyJ;
+            impact.key = imp::HashKey(7001, (uint64_t)impactTick);
+            const imp::SplitReport report = imp::SplitAtImpact(object, joints, impact, material, imp::SplitParameters{},
+                                                               workspace);
+            result.chunksAfterSplit = (uint32_t)object.AliveChunks();
+
+            MergeSmallChunks(object, joints, options, result);
+            result.chunksAfterMerge = (uint32_t)rng::count_if(object.chunks,
+                                                              [](const imp::Chunk& c) { return c.voxelCount > 0; });
+            result.smallAfter = CountSmall(object, (uint32_t)std::ceil(std::pow(options.meanM / object.voxelM, 3)));
+
+            std::vector<uint32_t> pieceOf = imp::FindPieces(object, joints, result.pieces);
+            std::vector<uint32_t> pieceSize(result.pieces, 0);
+            for (uint32_t i = 0; i < object.chunks.size(); ++i) {
+                if (object.chunks[i].voxelCount > 0 && pieceOf[i] != imp::NO_CHUNK)
+                    ++pieceSize[pieceOf[i]];
+            }
+            result.largestPiece = pieceSize.empty() ? 0 : *rng::max_element(pieceSize);
+            (void)report;
+
+            // --- 2 回目: 遅らせた分のティックの頭の板から欠片の場面 ---
+            const LabBody& splitPlate = states[(size_t)(impactTick + options.delay)].body;
+            const FragmentScene fragments = PlaceChunks(object, splitPlate);
+            AvbdSolver solver(fragments.scene, Parameters(options));
+            for (size_t b = 0; b < fragments.chunkOfBody.size(); ++b)
+                solver.SetVelocity(FIRST_CHUNK + (int)b, fragments.velocity[b], fragments.angularVelocity[b]);
+
+            result.joints = AddJoints(solver, fragments, joints, object, splitPlate);
+            double startEnergy = 0;  // ティックの前は active でないので、写しを active にして数える
+            for (const LabBody& body : solver.Bodies()) {
+                LabBody copy = body;
+                copy.active = true;
+                startEnergy += MechanicalEnergy(copy, Parameters(options).gravity);
+            }
+
+            RunFragments(solver, (int)fragments.chunkOfBody.size(), startEnergy, options, result);
+            return result;
+        }
+
+        bool Report(const std::string& name, const ImpactResult& r, double plateKineticJ) {
+            const double tolerance = 0.01 * plateKineticJ + 1;  // 弾けの目安: 落ちる板の運動エネルギーの 1 % + 1 J
+            const bool noPop = r.energyExcessJ <= tolerance;
+            const bool asleep = r.allAsleepTick >= 0 && r.allAsleepTick - r.settleTick <= SETTLE_LIMIT &&
+                                r.rewoken == 0;
+            const bool passed = r.impactTick >= 0 && noPop && asleep;
+            Log(Channel::Physics, Level::Info,
+                "{} {}: 当たり {} ティック・{:.2f} m/s・失った {:.0f} J → 割る {:.1f} J / 塊 {} → 寄せた後 {}(小さい "
+                "{} → {})・欠片 {}・一番大きい欠片 {} 塊・ジョイント {} / "
+                "超過 {:.2f} J(目安 {:.1f})・食い込み {:.1f} mm・飛び {:.2f} m/s / 止まった {} → 全部スリープ {}(差 "
+                "{})・再ウェイク {} / {:.0f} µs/ティック",
+                passed ? "OK  " : "FAIL", name, r.impactTick, r.impactSpeed, r.lostEnergyJ, r.splitEnergyJ,
+                r.chunksAfterSplit, r.chunksAfterMerge, r.smallBefore, r.smallAfter, r.pieces, r.largestPiece, r.joints,
+                r.energyExcessJ, tolerance, r.maxPenetrationM * 1000, r.maxKick, r.settleTick, r.allAsleepTick,
+                r.allAsleepTick - r.settleTick, r.rewoken, r.microsecondsPerTick);
+            return passed;
+        }
+
+    }  // namespace
+
+    int RunImpactLab(std::span<char*> arguments) {
+        ImpactOptions base;
+        for (size_t i = 0; i + 1 < arguments.size(); ++i) {
+            const std::string name = arguments[i];
+            if (name == "--eta")
+                base.eta = std::stod(arguments[++i]);
+            else if (name == "--cap")
+                base.cap = std::stoi(arguments[++i]);
+            else if (name == "--mean")
+                base.meanM = std::stod(arguments[++i]);
+        }
+
+        const double plateMass = 2.0 * 1.0 * 0.1 * DENSITY;
+        const double plateKineticJ = plateMass * 9.80665 * DROP_M;
+        int failures = 0;
+
+        // --- D-732: 寄せる上限 ---
+        for (const int cap : {-1, 16, 8, 4}) {
+            ImpactOptions options = base;
+            options.cap = cap;
+            failures += Report(cap < 0 ? "寄せない" : std::format("寄せる 上限 {}", cap), RunCase(options),
+                               plateKineticJ)
+                            ? 0
+                            : 1;
+        }
+
+        // --- D-727: 割れを遅らせる ---
+        for (const int delay : {1, 2}) {
+            ImpactOptions options = base;
+            options.delay = delay;
+            failures += Report(std::format("上限 {}・遅れ {} ティック", base.cap, delay), RunCase(options),
+                               plateKineticJ)
+                            ? 0
+                            : 1;
+        }
+
+        // --- 強く割る(η × 4)---
+        {
+            ImpactOptions options = base;
+            options.eta = base.eta * 4;
+            failures += Report(std::format("上限 {}・η {}", base.cap, options.eta), RunCase(options), plateKineticJ)
+                            ? 0
+                            : 1;
+        }
+
+        // --- D-709: 2 回流して同じ ---
+        const ImpactResult first = RunCase(base);
+        const ImpactResult second = RunCase(base);
+        const bool same = first.hash == second.hash;
+        Log(Channel::Physics, Level::Info, "{} 2 回流して同じ: {:016x} / {:016x}", same ? "OK  " : "FAIL", first.hash,
+            second.hash);
+        failures += same ? 0 : 1;
+
+        Log(Channel::Physics, Level::Info, "割れた欠片の測り: 不合格 {}", failures);
+        return failures == 0 ? 0 : 1;
+    }
+
+}  // namespace bicameral::lab
