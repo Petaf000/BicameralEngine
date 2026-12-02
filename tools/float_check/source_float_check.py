@@ -84,12 +84,15 @@ def Main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("paths", nargs="+", type=pathlib.Path, help="ファイルかフォルダ(無いフォルダは飛ばす)")
+    parser.add_argument("--allow", type=pathlib.Path, action="append", default=[],
+                        help="見ないファイル(ADR-0567: 液体の圧の解きだけ。shaders/CMakeLists.txt の BICAMERAL_FLOAT_ALLOWED)")
     parser.add_argument("--stamp", type=pathlib.Path, help="通ったら更新するファイル(ビルドの依存用)")
     parser.add_argument("--expect-reject", action="store_true",
                         help="テスト用: すべてのファイルで違反が見つかったら成功")
     args = parser.parse_args()
 
-    files = CollectFiles(args.paths)
+    allowed = {path.resolve() for path in args.allow}
+    files = [path for path in CollectFiles(args.paths) if path.resolve() not in allowed]
     total = 0
     missed = []
     for path in files:
