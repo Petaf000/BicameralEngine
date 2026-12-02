@@ -152,6 +152,8 @@ namespace bicameral::lab {
         double damage = 0;             // 0〜1
         double loadRatio = 0;          // 最後の力の比(力 ÷ 今の強さ)
         bool broken = false;
+        // 物の境(T-1444 ①): 動く塊どうしでも物をまとめない。両側の物の直接の解きに、相手の今の推定で対角だけ入る(物どうしは AVBD の反復)
+        bool objectBoundary = false;
 
         // --- 刻みの中 ---
         std::array<double, 6> lambda{};

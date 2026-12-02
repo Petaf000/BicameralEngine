@@ -160,7 +160,7 @@ namespace bicameral::lab {
             return index;
         };
         for (const Joint& joint : m_joints) {
-            if (joint.broken || !moving(joint.bodyA) || !moving(joint.bodyB))
+            if (joint.broken || joint.objectBoundary || !moving(joint.bodyA) || !moving(joint.bodyB))
                 continue;
 
             const int rootA = find(joint.bodyA);
@@ -194,11 +194,16 @@ namespace bicameral::lab {
 
             const int objectA = m_bodyObject[joint.bodyA];
             const int objectB = m_bodyObject[joint.bodyB];
-            if (objectA >= 0 && objectA == objectB)
+            if (objectA >= 0 && objectA == objectB) {
                 m_objects[objectA].joints.push_back(index);
-            else if (objectA >= 0 && !moving(joint.bodyB))
+                continue;
+            }
+
+            // 外のつなぎ目: 動かない物とのつなぎ目と、物の境(T-1444 ①。相手の今の推定で解く)。両側の物に入る
+            if (objectA >= 0)
                 m_objects[objectA].outerJoints.push_back(index);
-            else if (objectB >= 0 && !moving(joint.bodyA))
+
+            if (objectB >= 0)
                 m_objects[objectB].outerJoints.push_back(index);
         }
 
@@ -298,7 +303,7 @@ namespace bicameral::lab {
         for (const int index : object.outerJoints) {
             const Joint& joint = m_joints[index];
             const JointRows rows = EvaluateJoint(joint, false);
-            const bool isA = m_bodyObject[joint.bodyA] >= 0;
+            const bool isA = m_bodyObject[joint.bodyA] == m_bodyObject[object.bodies[0]];
             const int position = m_bodyPosition[isA ? joint.bodyA : joint.bodyB];
             for (int row = 0; row < 6; ++row) {
                 if (joint.stiffness[row] == 0)

@@ -4,6 +4,8 @@
 //       C = A(16)の真ん中のつなぎ目だけ傷む / D = A(16)の全部のつなぎ目の強さを毎秒下げる(燃える代わり)。
 // T-1412: --direct で物の中のつなぎ目を物ごとの連立で直接解く(avbd_objects.cpp)。--cost で塊 16・64・256 の 1 刻みの時間。
 // 使い方: physics_lab --beam [--seconds s] [--direct] [--cost]。結果はログに表とたわみの形(つなぎ目の位置の垂れ mm)で出す。
+// T-1444: --split-table --split m [--split-hard] で塊 256 の梁を m ごとに別の物に切る(間は物どうしの AVBD の反復)。
+//         CaptureTreeObject は木の形の物の連立を写す(object_direct_gpu --mixed)。
 // 試験の場面で、ゲームの中身ではない(D-006)。材料の値は木の程度の「硬い」と、作り手が書く「柔らかい」の 2 つ。
 #include "beam_lab.h"
 
@@ -11,6 +13,8 @@
 #include <chrono>
 #include <cmath>
 #include <format>
+#include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -61,6 +65,8 @@ namespace bicameral::lab {
             bool integer = false;     // 物の連立を整数で解く(T-1425)
             ObjectOrder integerOrder = ObjectOrder::Sequential;
             double refactorThreshold = 0;  // 左辺の変わりがこれより小さければ分解し直さない(T-1437)
+            int splitBlocks = 0;     // 0 より大きければ、塊この数ごとに物を切り、間のつなぎ目を物の境にする(T-1444 ①)
+            bool splitHard = false;  // 物の境のつなぎ目を硬く(λ で力を覚える。柔らかさは物の中だけ)
         };
 
         struct Beam {
@@ -174,8 +180,12 @@ namespace bicameral::lab {
 
             for (int i = 0; i + 1 < setup.blocks; ++i) {
                 const Vec3 anchor{-half + segment * (i + 1), BEAM_HEIGHT, 0};
-                beam.interfaceJoints.push_back(
-                    solver.AddJoint(MakeJoint(solver, first + i, first + i + 1, anchor, stiffness)));
+                Joint joint = MakeJoint(solver, first + i, first + i + 1, anchor, stiffness);
+                joint.objectBoundary = setup.splitBlocks > 0 && (i + 1) % setup.splitBlocks == 0;
+                if (joint.objectBoundary && setup.splitHard)
+                    joint.stiffness.fill(HARD_STIFFNESS);
+
+                beam.interfaceJoints.push_back(solver.AddJoint(joint));
             }
 
             // 真ん中の重り(片持ちでない時): 真ん中の 2 つの塊に半分ずつ
@@ -302,6 +312,8 @@ namespace bicameral::lab {
             bool integer = false;
             ObjectOrder integerOrder = ObjectOrder::Sequential;
             double refactorThreshold = 0;
+            int splitBlocks = 0;
+            bool splitHard = false;
             std::array<int, 3> iterations{5, 10, 20};  // 比べる反復の数
             double seconds = 10;
         };
@@ -326,7 +338,9 @@ namespace bicameral::lab {
                                          .factorOnce = settings.factorOnce,
                                          .integer = settings.integer,
                                          .integerOrder = settings.integerOrder,
-                                         .refactorThreshold = settings.refactorThreshold});
+                                         .refactorThreshold = settings.refactorThreshold,
+                                         .splitBlocks = settings.splitBlocks,
+                                         .splitHard = settings.splitHard});
                 }
 
                 const BeamSetup reference{.material = material, .support = support, .blocks = blocks};
@@ -334,19 +348,19 @@ namespace bicameral::lab {
                 const double lowest = std::min({reports[0].finalSag, reports[1].finalSag, reports[2].finalSag});
                 const double highest = std::max({reports[0].finalSag, reports[1].finalSag, reports[2].finalSag});
                 Log(Channel::Physics, Level::Info,
-                    "{} {} 塊 {:2}: 式 {:.3f} mm / 垂れ(反復の順){:.3f}・{:.3f}・{:.3f} mm(式の "
+                    "{} {} 塊 {:2}(切る {}{}): 式 {:.3f} mm / 垂れ(反復の順){:.3f}・{:.3f}・{:.3f} mm(式の "
                     "{:.2f}・{:.2f}・{:.2f} 倍。"
                     "差 {:.1f} %)/ 0.5 s の垂れ {:.3f}・{:.3f}・{:.3f} mm / 揺れ {:.4f}・{:.4f}・{:.4f} mm / "
                     "落ち着く刻み {}・{}・{} / 1 刻み {:.0f}・{:.0f}・{:.0f} µs(物の解き {:.0f}・{:.0f}・{:.0f} µs)",
                     support == Support::Pinned ? "A ピン" : (support == Support::Cantilever ? "B 片持ち" : "E 台"),
-                    material.name, blocks, expected * 1000, reports[0].finalSag * 1000, reports[1].finalSag * 1000,
-                    reports[2].finalSag * 1000, reports[0].finalSag / expected, reports[1].finalSag / expected,
-                    reports[2].finalSag / expected, (highest - lowest) / highest * 100, reports[0].earlySag * 1000,
-                    reports[1].earlySag * 1000, reports[2].earlySag * 1000, reports[0].swing * 1000,
-                    reports[1].swing * 1000, reports[2].swing * 1000, reports[0].settleTick, reports[1].settleTick,
-                    reports[2].settleTick, reports[0].stepMicroseconds, reports[1].stepMicroseconds,
-                    reports[2].stepMicroseconds, reports[0].objectMicroseconds, reports[1].objectMicroseconds,
-                    reports[2].objectMicroseconds);
+                    material.name, blocks, settings.splitBlocks, settings.splitHard ? "・境は硬い" : "",
+                    expected * 1000, reports[0].finalSag * 1000, reports[1].finalSag * 1000, reports[2].finalSag * 1000,
+                    reports[0].finalSag / expected, reports[1].finalSag / expected, reports[2].finalSag / expected,
+                    (highest - lowest) / highest * 100, reports[0].earlySag * 1000, reports[1].earlySag * 1000,
+                    reports[2].earlySag * 1000, reports[0].swing * 1000, reports[1].swing * 1000,
+                    reports[2].swing * 1000, reports[0].settleTick, reports[1].settleTick, reports[2].settleTick,
+                    reports[0].stepMicroseconds, reports[1].stepMicroseconds, reports[2].stepMicroseconds,
+                    reports[0].objectMicroseconds, reports[1].objectMicroseconds, reports[2].objectMicroseconds);
                 if (settings.refactorThreshold > 0)
                     Log(Channel::Physics, Level::Info, "  分解 {} 回 / 解き {} 回", GetObjectFactorCounter().factors,
                         GetObjectFactorCounter().solves);
@@ -482,6 +496,62 @@ namespace bicameral::lab {
 
     }  // namespace
 
+    // 木の形の物(T-1444): 一辺 BEAM_SIDE の立方体を水平の格子(x ≥ 0・z)に、種で決めた枝分かれで 1 つずつ足す。
+    // 根(x = 0, z = 0)は −x の面で動かない支えに片持ちで留める。ticks 刻み走らせた次の刻みの物の連立を写し取る
+    bool CaptureTreeObject(int blocks, uint32_t seed, int ticks, ObjectCapture& capture) {
+        constexpr std::array<int, 4> STEP_X = {1, -1, 0, 0};
+        constexpr std::array<int, 4> STEP_Z = {0, 0, 1, -1};
+        const double side = BEAM_SIDE;
+        const double blockMass = SOFT.density * side * side * side;
+        std::vector<std::pair<int, int>> cells{{0, 0}};
+        std::vector<int> parents{-1};
+        std::set<std::pair<int, int>> used{{0, 0}};
+        std::mt19937 random(seed);
+        while ((int)cells.size() < blocks) {
+            const int from = std::uniform_int_distribution<int>(0, (int)cells.size() - 1)(random);
+            const int direction = std::uniform_int_distribution<int>(0, 3)(random);
+            const std::pair<int, int> cell{cells[from].first + STEP_X[direction],
+                                           cells[from].second + STEP_Z[direction]};
+            if (cell.first < 0 || used.contains(cell))
+                continue;
+
+            used.insert(cell);
+            cells.push_back(cell);
+            parents.push_back(from);
+        }
+
+        sim::PhysicsScene scene;
+        scene.name = "tree";
+        scene.bodies.push_back(MakeBox(-1.0, BEAM_HEIGHT - 1.0, 0.05, 0.05, 0.05, 0));
+        for (const auto& [x, z] : cells) {
+            sim::PhysicsSceneBody body = MakeBox(x * side, BEAM_HEIGHT, side / 2, side / 2, side / 2, blockMass);
+            body.position[2] = (int64_t)(z * side * METER);
+            scene.bodies.push_back(body);
+        }
+
+        SolverParameters parameters;
+        parameters.iterations = 2;
+        parameters.objectDirectSolve = true;
+        AvbdSolver solver(scene, parameters);
+        const auto stiffness = InterfaceStiffness(SOFT, side);
+        solver.AddJoint(MakeJoint(solver, 0, 1, {-side / 2, BEAM_HEIGHT, 0}, stiffness));
+        for (int k = 1; k < (int)cells.size(); ++k) {
+            const Vec3 center = solver.Bodies()[1 + k].position;
+            const Vec3 parent = solver.Bodies()[1 + parents[k]].position;
+            solver.AddJoint(MakeJoint(solver, 1 + parents[k], 1 + k, (center + parent) * 0.5, stiffness));
+        }
+
+        for (int tick = 0; tick < ticks; ++tick)
+            solver.Step();
+
+        capture = {};
+        capture.wanted = true;
+        SetObjectCapture(&capture);
+        solver.Step();
+        SetObjectCapture(nullptr);
+        return capture.captured;
+    }
+
     bool CaptureBeamObject(bool stiff, bool cantilever, int blocks, int ticks, ObjectCapture& capture) {
         Beam beam = MakeBeam({.material = stiff ? STIFF : SOFT,
                               .support = cantilever ? Support::Cantilever : Support::Pinned,
@@ -504,6 +574,7 @@ namespace bicameral::lab {
         bool tracing = false;
         bool geometric = true;
         bool cost = false;
+        bool splitTable = false;
         SolveSettings settings;
         for (size_t i = 0; i < arguments.size(); ++i) {
             const std::string name = arguments[i];
@@ -536,6 +607,12 @@ namespace bicameral::lab {
                 settings.integerOrder = ObjectOrder::Levels;
             } else if (name == "--refactor-threshold" && hasValue)
                 settings.refactorThreshold = std::stod(arguments[++i]);
+            else if (name == "--split" && hasValue)
+                settings.splitBlocks = std::stoi(arguments[++i]);
+            else if (name == "--split-hard")
+                settings.splitHard = true;
+            else if (name == "--split-table")
+                splitTable = true;
             else if (name == "--soft-fraction" && hasValue)
                 settings.softFraction = std::stod(arguments[++i]);
             else if (name == "--trace" && i + 4 < arguments.size()) {
@@ -574,6 +651,16 @@ namespace bicameral::lab {
             settings.softFraction, settings.direct, settings.factorOnce, settings.integer,
             settings.integerOrder == ObjectOrder::Levels, settings.iterations[0], settings.iterations[1],
             settings.iterations[2]);
+        // T-1444 ①: 塊 256 の梁を、そのまま 1 つの物で直接解く(--split 0)か、--split m ごとに物を切って間を AVBD の反復にするか
+        if (splitTable) {
+            for (const BeamMaterial& material : {STIFF, SOFT}) {
+                RunSagTable(material, Support::Pinned, {256}, settings);
+                RunSagTable(material, Support::Cantilever, {256}, settings);
+            }
+
+            return 0;
+        }
+
         if (cost) {
             for (const BeamMaterial& material : {STIFF, SOFT}) {
                 RunSagTable(material, Support::Pinned, {16, 64, 256}, settings);

@@ -6,13 +6,16 @@
 // 素直な形(最小の次数の順)は段 = 塊の数、段の順(奇数・偶数の縮約)は段 ≈ log₂ 塊の数。同じカーネルで、段取りだけが違う。
 // 語はデバイスのメモリ(1 物の語は塊 32 で約 20 KB・塊 256 で約 0.7 MB。groupshared に入らない)。
 // tools の中なので shaders/common に足さない(fixed.hlsli は読むだけ)。
+// T-1444: 物ごとにスケジュールが違ってよい。物の表 g_objects(スケジュールの始まり・語の始まり・グループのレベル数)から引く。
+// 1 グループに物を詰める時は、同期の回数をグループの中で揃える(グループのレベル数 = 詰めた物の最大。CPU が並べて入れる)。
 #include "object_ldlt.hlsli"
 
 RWStructuredBuffer<int64_t> g_words : register(u0);  // 1 物ぶんの語 × 物の数(object_fixed.h の並び)
-RWStructuredBuffer<uint> g_schedule : register(u1);  // 段取り(全部の物で同じ)
+RWStructuredBuffer<uint> g_schedule : register(u1);  // スケジュール(物ごとに続けて置く。同じ形の物は同じ所を指す)
+RWStructuredBuffer<uint> g_objects : register(u2);   // 物ごとに 4 語: スケジュール・語の始まり・分解と代入のレベル数
 
 cbuffer Constants : register(b0) {
-    uint g_scheduleLength;  // 段取りの語の数(SCHEDULE_CAPACITY 以下。超える物は走らせない)
+    uint g_scheduleLength;  // スケジュールの語の数(groupshared へ写す形だけ。全部の物が始まり 0 の時だけ使える)
     uint g_objectCount;     // 物の数(グループに物を詰める時、余りの物を走らせない)
 };
 
@@ -66,11 +69,13 @@ static const uint S_LEVEL_BLOCK_START = 13;
 static const uint S_LEVEL_BLOCKS = 14;
 static const uint S_BLOCK_COLUMN = 15;
 
-uint Table(uint table, uint index) {
-    return SCHEDULE_WORD(SCHEDULE_WORD(table) + index);
+uint Table(uint base, uint table, uint index) {
+    return SCHEDULE_WORD(base + SCHEDULE_WORD(base + table) + index);
 }
 
 struct Layout {
+    uint s;            // スケジュールの始まり
+    uint groupLevels;  // グループの中で揃えるレベル数(詰めた物の最大)
     uint n;
     uint blocks;
     uint levels;
@@ -83,12 +88,15 @@ struct Layout {
     uint x;
 };
 
-Layout MakeLayout(uint object) {
+Layout MakeLayout(uint object, uint levelsSlot) {
     Layout layout;
-    layout.n = SCHEDULE_WORD(0);
-    layout.blocks = SCHEDULE_WORD(1);
-    layout.levels = SCHEDULE_WORD(2);
-    layout.a = object * SCHEDULE_WORD(3);
+    const uint entry = min(object, g_objectCount - 1) * 4;  // 余りの物は最後の物を指す(同じグループでレベル数も同じ)
+    layout.s = g_objects[entry];
+    layout.groupLevels = g_objects[entry + levelsSlot];
+    layout.n = SCHEDULE_WORD(layout.s);
+    layout.blocks = SCHEDULE_WORD(layout.s + 1);
+    layout.levels = SCHEDULE_WORD(layout.s + 2);
+    layout.a = g_objects[entry + 1];
     layout.l = layout.a + layout.blocks * 36;
     layout.w = layout.a + layout.blocks * 72;
     layout.d = layout.a + layout.blocks * 108;
@@ -120,9 +128,32 @@ static const uint DIAG_COLUMNS = OBJECT_LANES / 6;  // 1 物で 1 回に分解�
 groupshared int64_t gs_scaled[OBJECTS_PER_GROUP * DIAG_COLUMNS * 36];  // [物][列][p][i] = scaled(i, p)(i > p)・[p][p] = D_p
 groupshared int64_t gs_reciprocal[OBJECTS_PER_GROUP * DIAG_COLUMNS * 6];
 
-// columnCount は全部の物で同じ(同期の回数を揃える)。objectActive が偽の物は書かない
-void FactorDiagonalLanes(Layout layout, uint columnBegin, uint columnCount, uint lane, uint slot, bool objectActive) {
-    const uint chunks = (columnCount + DIAG_COLUMNS - 1) / DIAG_COLUMNS;
+// グループの物の列の数の最大(同期の回数を揃える。1 グループ 1 物なら自分の数。T-1444)
+#if OBJECTS_PER_GROUP > 1
+groupshared uint gs_groupColumns;
+#endif
+uint GroupMaxColumns(uint columnCount, uint thread, uint lane) {
+#if OBJECTS_PER_GROUP > 1
+    if (thread == 0)
+        gs_groupColumns = 0;
+
+    GroupMemoryBarrierWithGroupSync();
+    if (lane == 0)
+        InterlockedMax(gs_groupColumns, columnCount);
+
+    GroupMemoryBarrierWithGroupSync();
+    const uint value = gs_groupColumns;
+    GroupMemoryBarrierWithGroupSync();
+    return value;
+#else
+    return columnCount;
+#endif
+}
+
+// groupColumns(グループの中の最大)で回す回数を揃える。objectActive が偽の物は書かない
+void FactorDiagonalLanes(Layout layout, uint columnBegin, uint columnCount, uint groupColumns, uint lane, uint slot,
+                         bool objectActive) {
+    const uint chunks = (groupColumns + DIAG_COLUMNS - 1) / DIAG_COLUMNS;
     const uint local = lane / 6;
     const uint i = lane % 6;
     const uint slotColumn = slot * DIAG_COLUMNS + local;
@@ -130,7 +161,7 @@ void FactorDiagonalLanes(Layout layout, uint columnBegin, uint columnCount, uint
     for (uint chunk = 0; chunk < chunks; ++chunk) {
         const uint a = chunk * DIAG_COLUMNS + local;
         const bool active = objectActive && local < DIAG_COLUMNS && a < columnCount;
-        const uint k = active ? Table(S_LEVEL_COLUMNS, columnBegin + a) : 0;
+        const uint k = active ? Table(layout.s, S_LEVEL_COLUMNS, columnBegin + a) : 0;
         int64_t s[6];
         FxU128 sum[6];
         int64_t lower[6];
@@ -195,26 +226,28 @@ void FactorPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     const uint object = group.x * OBJECTS_PER_GROUP + slot;
     const bool objectActive = object < g_objectCount;
     LoadSchedule(thread);
-    const Layout layout = MakeLayout(object);
-    for (uint level = 0; level < layout.levels; ++level) {
-        const uint columnBegin = Table(S_LEVEL_COLUMN_START, level);
-        const uint columnCount = Table(S_LEVEL_COLUMN_START, level + 1) - columnBegin;
-        const uint blockBegin = Table(S_LEVEL_BLOCK_START, level);
-        const uint blockCount = Table(S_LEVEL_BLOCK_START, level + 1) - blockBegin;
+    const Layout layout = MakeLayout(object, 2);
+    for (uint level = 0; level < layout.groupLevels; ++level) {
+        // レベル数の少ない物は、自分のレベルが尽きたら空のレベルで同期だけ合わせる(T-1444)
+        const bool levelActive = objectActive && level < layout.levels;
+        const uint columnBegin = levelActive ? Table(layout.s, S_LEVEL_COLUMN_START, level) : 0;
+        const uint columnCount = levelActive ? Table(layout.s, S_LEVEL_COLUMN_START, level + 1) - columnBegin : 0;
+        const uint blockBegin = levelActive ? Table(layout.s, S_LEVEL_BLOCK_START, level) : 0;
+        const uint blockCount = levelActive ? Table(layout.s, S_LEVEL_BLOCK_START, level + 1) - blockBegin : 0;
 
         // ① 引き寄せ(目標 = 段の列の対角 + 下のブロック)。結果は W の置き場へ
         for (uint e = lane; objectActive && e < (columnCount + blockCount) * 36; e += OBJECT_LANES) {
             const uint target = e / 36;
             const uint entry = e % 36;
-            const uint block = target < columnCount ? Table(S_LEVEL_COLUMNS, columnBegin + target)
-                                                    : Table(S_LEVEL_BLOCKS, blockBegin + target - columnCount);
+            const uint block = target < columnCount ? Table(layout.s, S_LEVEL_COLUMNS, columnBegin + target)
+                                                    : Table(layout.s, S_LEVEL_BLOCKS, blockBegin + target - columnCount);
             const uint r = entry / 6;
             const uint c = entry % 6;
             FxU128 sum = ObjWideZero();
-            const uint pairEnd = Table(S_CONTRIBUTION_START, block + 1);
-            for (uint p = Table(S_CONTRIBUTION_START, block); p < pairEnd; ++p) {
-                const uint left = Table(S_CONTRIBUTIONS, 2 * p);
-                const uint right = Table(S_CONTRIBUTIONS, 2 * p + 1);
+            const uint pairEnd = Table(layout.s, S_CONTRIBUTION_START, block + 1);
+            for (uint p = Table(layout.s, S_CONTRIBUTION_START, block); p < pairEnd; ++p) {
+                const uint left = Table(layout.s, S_CONTRIBUTIONS, 2 * p);
+                const uint right = Table(layout.s, S_CONTRIBUTIONS, 2 * p + 1);
                 [unroll] for (uint t = 0; t < 6; ++t)
                     sum = ObjWideMulAdd(sum, g_words[layout.l + left * 36 + r * 6 + t],
                                         g_words[layout.w + right * 36 + c * 6 + t]);
@@ -227,10 +260,11 @@ void FactorPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
 
         // ② 対角の分解
 #if DIAG_LANES
-        FactorDiagonalLanes(layout, columnBegin, columnCount, lane, slot, objectActive);
+        FactorDiagonalLanes(layout, columnBegin, columnCount, GroupMaxColumns(columnCount, thread, lane), lane, slot,
+                            objectActive);
 #else
         for (uint a = lane; objectActive && a < columnCount; a += OBJECT_LANES) {
-            const uint k = Table(S_LEVEL_COLUMNS, columnBegin + a);
+            const uint k = Table(layout.s, S_LEVEL_COLUMNS, columnBegin + a);
             ObjBlock s;
             [unroll] for (uint e = 0; e < 36; ++e)
                 s.v[e] = g_words[layout.w + k * 36 + e];
@@ -250,9 +284,9 @@ void FactorPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
 
         // ③ 下のブロックの行: W = S L̃⁻ᵀ・L = W D⁻¹
         for (uint e = lane; objectActive && e < blockCount * 6; e += OBJECT_LANES) {
-            const uint block = Table(S_LEVEL_BLOCKS, blockBegin + e / 6);
+            const uint block = Table(layout.s, S_LEVEL_BLOCKS, blockBegin + e / 6);
             const uint r = e % 6;
-            const ObjDiagonalFactor factor = LoadFactor(layout, Table(S_BLOCK_COLUMN, block));
+            const ObjDiagonalFactor factor = LoadFactor(layout, Table(layout.s, S_BLOCK_COLUMN, block));
             ObjRow s;
             [unroll] for (uint t = 0; t < 6; ++t)
                 s.v[t] = g_words[layout.w + block * 36 + r * 6 + t];
@@ -280,19 +314,20 @@ void SolvePass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     const uint object = group.x * OBJECTS_PER_GROUP + slot;
     const bool objectActive = object < g_objectCount;
     LoadSchedule(thread);
-    const Layout layout = MakeLayout(object);
-    for (uint level = 0; level < layout.levels; ++level) {
-        const uint columnBegin = Table(S_LEVEL_COLUMN_START, level);
-        const uint columnEnd = Table(S_LEVEL_COLUMN_START, level + 1);
-        for (uint a = columnBegin + lane; objectActive && a < columnEnd; a += OBJECT_LANES) {
-            const uint k = Table(S_LEVEL_COLUMNS, a);
+    const Layout layout = MakeLayout(object, 3);
+    for (uint level = 0; level < layout.groupLevels; ++level) {
+        const bool levelActive = objectActive && level < layout.levels;
+        const uint columnBegin = levelActive ? Table(layout.s, S_LEVEL_COLUMN_START, level) : 0;
+        const uint columnEnd = levelActive ? Table(layout.s, S_LEVEL_COLUMN_START, level + 1) : 0;
+        for (uint a = columnBegin + lane; a < columnEnd; a += OBJECT_LANES) {
+            const uint k = Table(layout.s, S_LEVEL_COLUMNS, a);
             ObjRow c;
-            const uint rowEnd = Table(S_ROW_START, k + 1);
+            const uint rowEnd = Table(layout.s, S_ROW_START, k + 1);
             [unroll] for (uint r = 0; r < 6; ++r) {
                 FxU128 sum = ObjWideZero();
-                for (uint p = Table(S_ROW_START, k); p < rowEnd; ++p) {
-                    const uint block = Table(S_ROW_LIST, p);
-                    const uint m = Table(S_BLOCK_COLUMN, block);
+                for (uint p = Table(layout.s, S_ROW_START, k); p < rowEnd; ++p) {
+                    const uint block = Table(layout.s, S_ROW_LIST, p);
+                    const uint m = Table(layout.s, S_BLOCK_COLUMN, block);
                     [unroll] for (uint t = 0; t < 6; ++t)
                         sum = ObjWideMulAdd(sum, g_words[layout.l + block * 36 + r * 6 + t],
                                             g_words[layout.z + m * 6 + t]);
@@ -311,19 +346,20 @@ void SolvePass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
         DeviceMemoryBarrierWithGroupSync();
     }
 
-    for (uint back = 0; back < layout.levels; ++back) {
-        const uint level = layout.levels - 1 - back;
-        const uint columnBegin = Table(S_LEVEL_COLUMN_START, level);
-        const uint columnEnd = Table(S_LEVEL_COLUMN_START, level + 1);
-        for (uint a = columnBegin + lane; objectActive && a < columnEnd; a += OBJECT_LANES) {
-            const uint k = Table(S_LEVEL_COLUMNS, a);
+    for (uint back = 0; back < layout.groupLevels; ++back) {
+        const uint level = layout.groupLevels - 1 - back;
+        const bool levelActive = objectActive && level < layout.levels;
+        const uint columnBegin = levelActive ? Table(layout.s, S_LEVEL_COLUMN_START, level) : 0;
+        const uint columnEnd = levelActive ? Table(layout.s, S_LEVEL_COLUMN_START, level + 1) : 0;
+        for (uint a = columnBegin + lane; a < columnEnd; a += OBJECT_LANES) {
+            const uint k = Table(layout.s, S_LEVEL_COLUMNS, a);
             ObjRow c;
-            const uint lowerEnd = Table(S_LOWER_START, k + 1);
+            const uint lowerEnd = Table(layout.s, S_LOWER_START, k + 1);
             [unroll] for (uint t = 0; t < 6; ++t) {
                 FxU128 sum = ObjWideZero();
-                for (uint p = Table(S_LOWER_START, k); p < lowerEnd; ++p) {
-                    const uint block = Table(S_LOWER_LIST, p);
-                    const uint i = Table(S_BLOCK_ROW, block);
+                for (uint p = Table(layout.s, S_LOWER_START, k); p < lowerEnd; ++p) {
+                    const uint block = Table(layout.s, S_LOWER_LIST, p);
+                    const uint i = Table(layout.s, S_BLOCK_ROW, block);
                     [unroll] for (uint r = 0; r < 6; ++r)
                         sum = ObjWideMulAdd(sum, g_words[layout.l + block * 36 + r * 6 + t],
                                             g_words[layout.x + i * 6 + r]);
