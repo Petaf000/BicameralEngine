@@ -1,6 +1,6 @@
 # T-1441 見る口: 見る体積で描画・面に沿っての印を一つに(付け替えの列 R-5)
 
-- Status: Open(2026-12-02 wt2 が R-4b の後に frame_loop の分〔完了条件 2〕だけ済ませた。残りは描画と面に沿っての印)
+- Status: Open(2026-12-03 wt2 が完了条件 1・2 を済ませた〔ブランチ t-1441-r5-rest〕。残りは面に沿っての印 = 見る体積の中身を決めてから)
 - 種類: 工学
 - PC: 必須
 - 見積もり: チャット 1 回分(未確認。render/probe_view・shaders/render/probe_view.hlsl の PROBE_GRID_SIZE 21 か所・sim/probe_surface)
@@ -12,7 +12,7 @@
 筆の「面に沿って」の印(ProbeSurface。別の読み戻し)を見る体積の印から作る形に一つにする。
 
 ## 完了条件(チェックできる形で)
-- [ ] render/probe_view(.h・.cpp・constants)と shaders/render/probe_view.hlsl が格子の大きさ・原点・セルの大きさを定数バッファの値で受ける(`PROBE_GRID_SIZE` を使わない)
+- [x] render/probe_view(.h・.cpp・constants)と shaders/render/probe_view.hlsl が格子の大きさ・原点・セルの大きさを定数バッファの値で受ける(`PROBE_GRID_SIZE` を使わない)
 - [x] render/debug_view_controller・editor/surface_pick・frame_loop の `m_viewController(sim::PROBE_GRID_SIZE, ...)`・`PickSurfaceCell(..., sim::PROBE_GRID_SIZE)` を `ViewVolume().cellsPerSide` に
 - [ ] 面に沿っての印(sim/probe_surface・shaders/sim/probe_surface.hlsl: 64³ の固い物の印)を、見る体積の相/固い物の印から作る(口のフック `afterExtract` だけを使う。`SetProbeExtractHook` から外す)
 - [ ] **合格: image_* が同じ絵(差 0)・surface_pick の試験・window_place_* / window_hot_reload(--peek)が同じハッシュ列**
@@ -38,5 +38,17 @@
 - 面に沿っての印: shaders/sim/probe_surface.hlsl は世界のセル(RxCell)の物質量の合計がしきい値以上で 1。見る体積の抽出に「固い物の印」か「量の合計」があるか確かめてから、
   `WorldFrameInput::afterExtract`(context.view)で見る体積から作る形にする(`SetProbeExtractHook` には覗き窓だけ残す)。印は CPU の editor/surface_pick が使う(64³ ビット)。
 
+- 2026-12-03(wt2・t-1441-r5-rest): 完了条件 1。ProbeViewConstants に見る体積の 32 バイト(N・ブロックの印 / 覗き / 物の欄の先頭・物理の座標 → セルの倍率と原点)を足し(144 バイト)、
+  probe_view.hlsl は PROBE_GRID_SIZE・PROBE_EXTRACTION_*_OFFSET・PROBE_PHYSICS_CELL_SHIFT を使わない。区画の先頭は N の関数(probe_sim.hlsli の ProbeView*Offset。N = 64 で今の定数と同じことを static_assert)で、
+  frame_loop の SetViewVolume が m_world->ViewVolume() から埋める。物の位置 = 物理 × (1000 / 2^20 / セルの mm) − 原点 ÷ セルの mm(セル 0.5 m・原点 0 で 2^-19 倍ちょうど = 前と同じ float)。
+  確かめ(release): 下の「試験」。
+
+## 引き継ぎ(2026-12-03 wt2 → 次。残りは完了条件 3・4 の面に沿っての印)
+- **見る体積の今の中身(1 セル 4 語 = 温度・見る物質 3 つ)には「固い物の印」も「量の合計」も無い**ので、ProbeSurface(世界のセル RxCell の物質量の合計 ≥ しきい値)を見る体積から作れない。
+  作るには見る体積の中身を足す必要がある = 口(WorldViewVolume)と新しい世界(R-6 の GW_VIEW_*)の両方の並びの決め事 → 土台の共通部分なので作業役は足さずに司令塔へ回す(CLAUDE.md §1-9)。
+- 案(おすすめ順): (a) 見る体積の区画に「固い物の印」(N³ / 32 語。1 セル 1 ビット。しきい値は世界の作りが決める)を足し、ProbeSurface は afterExtract でその区画を読み戻すだけにする
+  (仮の世界は抽出の段で書く。新しい世界は R-7 で同じ区画を書く)。(b) セルの 4 語の空きを使う(空きが無いので不可)。(c) R-7 まで今のまま(世界のセルから。SetProbeExtractHook に残す)。
+
 ## 判断待ち(作り手から見た違い)
-- なし(今のところ)。
+- 【エンジン】見る体積に「固い物の印」の区画を足すか(上の (a))。作り手から見た違い: 筆の「面に沿って置く」が新しい世界でも動く(足さないと R-7 の世界では面に沿って置けない)。
+  見る体積の 1 書き先あたり N³ / 8 バイト増える(N = 64 で 32 KiB)。

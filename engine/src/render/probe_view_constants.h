@@ -55,8 +55,17 @@ namespace bicameral::render {
 
         // --- 物質の枠 1〜3 の色が 1 になる量(µmol。0 = 塗らない。w は使わない。T-0399)---
         std::array<float, 4> speciesSpans{};
+
+        // --- 見る体積(sim::WorldViewVolume。描画は格子の大きさを焼き込まずにここで受ける。T-1441)---
+        uint32_t cellsPerSide = 0;      // N(N³ のセル)
+        uint32_t blockFlagsOffset = 0;  // 抽出のブロックの活性の印の先頭(語)
+        uint32_t peekOffset = 0;        // 覗きの欄の先頭(語)
+        uint32_t bodyOffset = 0;        // 物の欄の先頭(語)
+        // 物理の座標(2^-20 m)→ セル: 物理 × cellsPerPhysicsUnit − physicsOriginCells(原点の mm ÷ セルの大きさ)
+        std::array<float, 3> physicsOriginCells{};
+        float cellsPerPhysicsUnit = 0.0f;
     };
 
-    static_assert(sizeof(ProbeViewConstants) == 112, "probe_view.hlsl の読み方と合わせる");
+    static_assert(sizeof(ProbeViewConstants) == 144, "probe_view.hlsl の読み方と合わせる");
 
 }  // namespace bicameral::render
