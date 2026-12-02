@@ -67,6 +67,9 @@ namespace bicameral::lab {
             double refactorThreshold = 0;  // 左辺の変わりがこれより小さければ分解し直さない(T-1437)
             int splitBlocks = 0;     // 0 より大きければ、塊この数ごとに物を切り、間のつなぎ目を物の境にする(T-1444 ①)
             bool splitHard = false;  // 物の境のつなぎ目を硬く(λ で力を覚える。柔らかさは物の中だけ)
+            bool sleep = false;      // スリープ(T-1461)
+            double sleepSpeed = 0.02;
+            int sleepTicks = 30;
         };
 
         struct Beam {
@@ -156,6 +159,9 @@ namespace bicameral::lab {
             parameters.objectIntegerSolve = setup.integer;
             parameters.objectIntegerOrder = setup.integerOrder;
             parameters.objectRefactorThreshold = setup.refactorThreshold;
+            parameters.sleep = setup.sleep;
+            parameters.sleepSpeed = setup.sleepSpeed;
+            parameters.sleepTicks = setup.sleepTicks;
             Beam beam{.solver = AvbdSolver(MakeBeamScene(setup), parameters), .firstBlock = 2, .blocks = setup.blocks};
             AvbdSolver& solver = beam.solver;
             const double half = BEAM_LENGTH / 2;
@@ -550,6 +556,26 @@ namespace bicameral::lab {
         solver.Step();
         SetObjectCapture(nullptr);
         return capture.captured;
+    }
+
+    TestBeam MakeTestBeam(bool sleep, int blocks, double sleepSpeed, int sleepTicks) {
+        Beam beam = MakeBeam({.material = SOFT,
+                              .blocks = blocks,
+                              .direct = true,
+                              .sleep = sleep,
+                              .sleepSpeed = sleepSpeed,
+                              .sleepTicks = sleepTicks});
+        for (const int index : beam.interfaceJoints) {
+            Joint& joint = beam.solver.Joints()[index];
+            joint.strength = 1e9;  // 強さは十分に(傷みの試験は strengthScale を下げて見る)
+        }
+
+        return {.solver = std::move(beam.solver), .firstBlock = beam.firstBlock, .blocks = beam.blocks};
+    }
+
+    double TestBeamSag(const TestBeam& beam) {
+        const int left = beam.firstBlock + beam.blocks / 2 - 1;
+        return BEAM_HEIGHT - PointHeight(beam.solver, left, {SegmentLength(beam.blocks) / 2, 0, 0});
     }
 
     bool CaptureBeamObject(bool stiff, bool cantilever, int blocks, int ticks, ObjectCapture& capture) {

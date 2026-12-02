@@ -67,6 +67,8 @@ namespace bicameral::lab {
 
             m_bodyJoints[joint.bodyA].push_back(index);
             m_bodyJoints[joint.bodyB].push_back(index);
+            if (JointAsleep(joint))
+                continue;  // スリープしたジョイントの λ と硬さはスリープした時のまま預ける(T-1461)
 
             const LabBody& a = m_bodies[joint.bodyA];
             const LabBody& b = m_bodies[joint.bodyB];
@@ -142,7 +144,7 @@ namespace bicameral::lab {
     // 刻みの初めの値(硬い行の誤差の元)
     void AvbdSolver::LinearizeJoints() {
         for (Joint& joint : m_joints) {
-            if (!joint.broken)
+            if (!joint.broken && !JointAsleep(joint))
                 joint.c0 = EvaluateJoint(joint, true).value;
         }
     }
@@ -214,7 +216,7 @@ namespace bicameral::lab {
     // 硬い行は λ と硬さを進める。有限の行は SoftRowsKeepForce の時だけ λ を進める
     void AvbdSolver::UpdateJointDuals(double alpha) {
         for (Joint& joint : m_joints) {
-            if (joint.broken)
+            if (joint.broken || JointAsleep(joint))
                 continue;
 
             const JointRows rows = EvaluateJoint(joint, false);
@@ -240,8 +242,8 @@ namespace bicameral::lab {
     // 最後の反復の後の力(仕上げ α = 0 の値)
     void AvbdSolver::MeasureJointForces() {
         for (Joint& joint : m_joints) {
-            if (joint.broken)
-                continue;
+            if (joint.broken || JointAsleep(joint))
+                continue;  // スリープしたジョイントはスリープした時の力を覚えたまま(T-1461)
 
             const JointRows rows = EvaluateJoint(joint, false);
             for (int row = 0; row < 6; ++row) {
@@ -259,17 +261,25 @@ namespace bicameral::lab {
 
     // 力の比 = max(引き・押し ÷ σA、ずれ ÷ (σ/2)A、曲げ ÷ σS)÷ ((1 − d) × 外の割合)。
     // dd/dt = 速さ × max(0, 力の比 − θ)。d ≥ 1 か力の比 ≥ 1 で切れる
+    double AvbdSolver::LoadRatio(const Joint& joint) {
+        const double sigma = joint.strength * joint.strengthScale * (1 - joint.damage);
+        if (sigma <= 0)
+            return HARD_STIFFNESS;
+
+        const double axial = std::abs(joint.force[0]) / (sigma * joint.area);
+        const double shear = std::hypot(joint.force[1], joint.force[2]) / (0.5 * sigma * joint.area);
+        const double bending = std::hypot(joint.force[4], joint.force[5]) / (sigma * joint.sectionModulus);
+        return std::max({axial, shear, bending});
+    }
+
+    // スリープしたジョイントも、覚えた力で傷みを見続ける(T-1461。傷みが進むならティックの頭でウェイクする)
     void AvbdSolver::UpdateJointDamage() {
         const double dt = m_parameters.timeStep;
         for (Joint& joint : m_joints) {
             if (joint.broken || joint.strength <= 0)
                 continue;
 
-            const double sigma = joint.strength * joint.strengthScale * (1 - joint.damage);
-            const double axial = std::abs(joint.force[0]) / (sigma * joint.area);
-            const double shear = std::hypot(joint.force[1], joint.force[2]) / (0.5 * sigma * joint.area);
-            const double bending = std::hypot(joint.force[4], joint.force[5]) / (sigma * joint.sectionModulus);
-            joint.loadRatio = sigma > 0 ? std::max({axial, shear, bending}) : HARD_STIFFNESS;
+            joint.loadRatio = LoadRatio(joint);
 
             joint.damage += joint.damageRate * std::max(0.0, joint.loadRatio - joint.damageThreshold) * dt;
             joint.damage = std::min(joint.damage, 1.0);
