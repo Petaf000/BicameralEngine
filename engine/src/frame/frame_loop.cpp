@@ -143,6 +143,24 @@ namespace bicameral::frame {
             return std::llround(mm * PHYSICS_UNITS_PER_METER / 1000.0);
         }
 
+        // 見る体積の形と抽出の区画の先頭を描画の定数へ(T-1441。描画は格子の大きさを焼き込まない)。区画の並びは仮の世界の抽出
+        // (probe_sim.hlsli の ProbeView*Offset)。物理の座標 → セル = (物理 × 1000 / 2^20 − 原点の mm)÷ セルの大きさ
+        // (セル 0.5 m・原点 0 なら 2^-19 倍で、前の固定の式〔PROBE_PHYSICS_CELL_SHIFT〕と同じ値)
+        void SetViewVolume(render::ProbeViewConstants& constants, const sim::WorldViewVolume& volume) {
+            constexpr double PHYSICS_UNITS_PER_METER = 1048576.0;
+            const auto cellMm = static_cast<double>(volume.cellSizeMm);
+            const uint32_t cellsPerSide = volume.cellsPerSide;
+
+            constants.cellsPerSide = cellsPerSide;
+            constants.blockFlagsOffset = sim::ProbeViewBlockFlagsOffset(cellsPerSide);
+            constants.peekOffset = sim::ProbeViewPeekOffset(cellsPerSide);
+            constants.bodyOffset = sim::ProbeViewBodyOffset(cellsPerSide);
+            constants.physicsOriginCells = {static_cast<float>(static_cast<double>(volume.originMm.x) / cellMm),
+                                            static_cast<float>(static_cast<double>(volume.originMm.y) / cellMm),
+                                            static_cast<float>(static_cast<double>(volume.originMm.z) / cellMm)};
+            constants.cellsPerPhysicsUnit = static_cast<float>(1000.0 / PHYSICS_UNITS_PER_METER / cellMm);
+        }
+
         double Milliseconds(Clock::duration duration) {
             return chr::duration<double, std::milli>(duration).count();
         }
@@ -1609,7 +1627,10 @@ namespace bicameral::frame {
                     m_viewController.UseSpeciesScales(tableVersion, SpeciesScales(loaded->table));
             }
 
-            *slot.mappedConstants = m_viewController.Constants(extraction, m_swapChain.Width(), m_swapChain.Height());
+            render::ProbeViewConstants constants = m_viewController.Constants(extraction, m_swapChain.Width(),
+                                                                              m_swapChain.Height());
+            SetViewVolume(constants, m_world->ViewVolume());
+            *slot.mappedConstants = constants;
             m_direct.GpuWait(m_compute, m_completedExtraction.fence);
             slot.renderFence = m_direct.Submit(slot.list.Get());
             m_lastRenderReading[extraction] = slot.renderFence;

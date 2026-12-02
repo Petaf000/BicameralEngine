@@ -294,6 +294,27 @@ PROBE_FN uint32_t ProbeBlockOfCell(uint32_t x, uint32_t y, uint32_t z) {
     return ProbeBlockIndex(x / PROBE_BLOCK_SIZE, y / PROBE_BLOCK_SIZE, z / PROBE_BLOCK_SIZE);
 }
 
+// 見る体積の抽出の区画の先頭(語。1 辺 n のセル。T-1441): セル n³ × 4 語 → ブロックの活性の印 (n / PROBE_BLOCK_SIZE)³ → 覗きの欄 → 物の欄。
+// 描画(render/probe_view)はこれを値で受ける(n = PROBE_GRID_SIZE で上の PROBE_EXTRACTION_* と同じ。C++ の static_assert)
+PROBE_FN uint32_t ProbeViewBlockFlagsOffset(uint32_t n) {
+    return n * n * n * PROBE_EXTRACTION_CELL_WORDS;
+}
+
+PROBE_FN uint32_t ProbeViewPeekOffset(uint32_t n) {
+    const uint32_t blocks = n / PROBE_BLOCK_SIZE;
+    return ProbeViewBlockFlagsOffset(n) + (blocks * blocks * blocks);
+}
+
+PROBE_FN uint32_t ProbeViewBodyOffset(uint32_t n) {
+    return ProbeViewPeekOffset(n) + PROBE_EXTRACTION_PEEK_WORDS;
+}
+
+#ifdef __cplusplus
+static_assert(ProbeViewBlockFlagsOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BLOCK_OFFSET);
+static_assert(ProbeViewPeekOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_PEEK_OFFSET);
+static_assert(ProbeViewBodyOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BODY_OFFSET);
+#endif
+
 // 物理の座標(2^-20 m)の 1 軸を格子の座標へ(格子の外は端のセルに寄せる。物理の熱を必ず世界のどこかへ返すため。T-0542)
 PROBE_FN uint32_t ProbeGridAxisOfPhysics(int64_t units) {
     const int64_t cell = units >> PROBE_PHYSICS_CELL_SHIFT;  // 負は −∞ 側へ(算術シフト)

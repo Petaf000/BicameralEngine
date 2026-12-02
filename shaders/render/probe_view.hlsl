@@ -1,4 +1,5 @@
-// probe_view.hlsl — 仮の世界(common/probe_sim.hlsli の 64³ のセル)のデバッグ表示(T-0015。前は z = 32 の面だけ: T-0004・T-0005)。
+// probe_view.hlsl — 世界の見る体積(N³ のセル。sim/world_port.h の WorldViewVolume)のデバッグ表示(T-0015。前は z = 32 の面だけ: T-0004・T-0005)。
+// 格子の大きさ N・抽出の区画の先頭・物理の座標からセルへの倍率と原点は、フレームの定数の値で受ける(T-1441。格子の大きさを焼き込まない)。
 // 色分けする量は 4 通り(T-0089): 温度と、抽出に写す物質の枠 1〜3(抽出の 4 語。probe_sim.hlsli。どの物質か・色が 1 になる量・
 // 幅からの減りを塗るかはパッケージの view_quantities。T-0399)。
 //
@@ -9,14 +10,14 @@
 // 覗き窓(T-0096): 抽出の覗きの欄に影の鎖があれば、断面の上では各点で一番細かい段のセルの色を描き(段の枠と、大きく見えるセルの線も)、
 // 立体の表示では段の箱の枠だけを重ねる。潜っている段(flags のビット 16〜19)の枠は明るく。
 // 物(T-0098): 抽出の物の欄の動く物を、回った箱として描く(立体では不透明な面と辺、断面では切り口)。物理の座標も格子の座標も y が上なので、
-// 1 セル = 0.5 m の倍率だけで置く(probe_sim.hlsli の対応。T-0619)。
+// 見る体積の原点とセルの大きさ(定数の倍率と原点)だけで置く(probe_sim.hlsli の対応。T-0619・T-1441)。
 // 浮動小数点はここ(描画)だけ。決定性は求めない(10 の目的)。
 #include "common/probe_sim.hlsli"
 
 StructuredBuffer<uint32_t> extraction0 : register(t0);
 StructuredBuffer<uint32_t> extraction1 : register(t1);
 StructuredBuffer<uint32_t> extraction2 : register(t2);
-ByteAddressBuffer frame : register(t3);  // ProbeViewConstants(112 バイト)
+ByteAddressBuffer frame : register(t3);  // ProbeViewConstants(144 バイト)
 
 // --- 表示の仕方と重ね書き(render/probe_view_constants.h の DebugViewMode・VIEW_FLAG_*)---
 static const uint32_t VIEW_MODE_VOLUME = 0;
@@ -66,10 +67,7 @@ static const float LINE_WIDTH_PIXELS = 1.2;
 static const float PEEK_CELL_LINE_MIN_PIXELS = 12.0;
 static const float PEEK_CELL_LINE_SHADE = 0.35;
 
-// 格子を斜めに抜けるときのセルの数の上限
-static const uint32_t MAX_STEPS = PROBE_GRID_SIZE * 3 + 4;
-
-// フレームの定数(render/probe_view_constants.h の ProbeViewConstants と同じ並び。112 バイト)
+// フレームの定数(render/probe_view_constants.h の ProbeViewConstants と同じ並び。144 バイト)
 struct ViewConstants {
     // --- 何をどこに描くか ---
     uint32_t extraction;  // 読む抽出(0〜2)
@@ -90,7 +88,47 @@ struct ViewConstants {
 
     // --- 物質の枠 1〜3 の色が 1 になる量(µmol。0 = 塗らない。T-0399)---
     float3 speciesSpans;
+
+    // 見る体積(バイト 112〜143)は、引数に constants を持たない関数からも読むので ViewCellsPerSide などで直接読む
 };
+
+// --- 見る体積(フレームの定数のバイト 112〜143。T-1441)---
+
+// 1 辺のセルの数 N
+uint32_t ViewCellsPerSide() {
+    return frame.Load(112);
+}
+
+float ViewGridExtent() {
+    return (float)ViewCellsPerSide();
+}
+
+// 抽出の区画の先頭(語。セル N³ × 4 語の後ろ: ブロックの活性の印・覗きの欄・物の欄)
+uint32_t ViewBlockFlagsOffset() {
+    return frame.Load(116);
+}
+
+uint32_t ViewPeekOffset() {
+    return frame.Load(120);
+}
+
+uint32_t ViewBodyOffset() {
+    return frame.Load(124);
+}
+
+// 物理の座標(2^-20 m)→ 見る体積のセル: 物理 × 倍率 − 原点(セル)
+float3 ViewPhysicsOriginCells() {
+    return asfloat(frame.Load3(128));
+}
+
+float ViewCellsPerPhysicsUnit() {
+    return asfloat(frame.Load(140));
+}
+
+// 格子を斜めに抜けるときのセルの数の上限
+uint32_t MaxMarchSteps() {
+    return ViewCellsPerSide() * 3 + 4;
+}
 
 ViewConstants LoadConstants() {
     const uint4 word0 = frame.Load4(0);
@@ -124,11 +162,17 @@ uint32_t LoadExtraction(uint32_t extraction, uint32_t index) {
 
 // 世界のセルの 4 語の始まり(覗きの段のセルも同じ 4 語。PeekCellWordBase)
 uint32_t CellWordBase(uint3 cell) {
-    return ProbeCellIndex(cell.x, cell.y, cell.z) * PROBE_EXTRACTION_CELL_WORDS;
+    const uint32_t n = ViewCellsPerSide();
+
+    return ((cell.z * n + cell.y) * n + cell.x) * PROBE_EXTRACTION_CELL_WORDS;
 }
 
 bool IsBlockActive(uint32_t extraction, uint3 cell) {
-    return LoadExtraction(extraction, PROBE_EXTRACTION_BLOCK_OFFSET + ProbeBlockOfCell(cell.x, cell.y, cell.z)) != 0;
+    const uint32_t blocksPerSide = ViewCellsPerSide() / PROBE_BLOCK_SIZE;
+    const uint3 block = cell / PROBE_BLOCK_SIZE;
+    const uint32_t index = (block.z * blocksPerSide + block.y) * blocksPerSide + block.x;
+
+    return LoadExtraction(extraction, ViewBlockFlagsOffset() + index) != 0;
 }
 
 // --- 色 ---
@@ -218,11 +262,11 @@ bool OnBoxEdge(float3 location, float3 boxLow, float3 boxHigh, float width) {
 
 // 格子の箱 [0, 1 辺]³
 float2 IntersectGrid(Ray ray) {
-    return IntersectBox(ray, 0.0, (float)PROBE_GRID_SIZE);
+    return IntersectBox(ray, 0.0, ViewGridExtent());
 }
 
 bool OnGridEdge(float3 location, float width) {
-    return OnBoxEdge(location, 0.0, (float)PROBE_GRID_SIZE, width);
+    return OnBoxEdge(location, 0.0, ViewGridExtent(), width);
 }
 
 // --- 覗きの段(T-0096。抽出の覗きの欄、並びは probe_sim.hlsli)---
@@ -235,11 +279,11 @@ struct PeekLevel {
 };
 
 uint32_t PeekLevelCount(uint32_t extraction) {
-    return min(LoadExtraction(extraction, PROBE_EXTRACTION_PEEK_OFFSET), PROBE_PEEK_MAX_LEVELS);
+    return min(LoadExtraction(extraction, ViewPeekOffset()), PROBE_PEEK_MAX_LEVELS);
 }
 
 PeekLevel LoadPeekLevel(uint32_t extraction, uint32_t index) {
-    const uint32_t header = PROBE_EXTRACTION_PEEK_OFFSET + PROBE_PEEK_LEVEL_WORDS + index * PROBE_PEEK_LEVEL_WORDS;
+    const uint32_t header = ViewPeekOffset() + PROBE_PEEK_LEVEL_WORDS + index * PROBE_PEEK_LEVEL_WORDS;
     PeekLevel level;
     level.cellsPerWorld = exp2((float)LoadExtraction(extraction, header));
     level.origin = float3((float)(int)LoadExtraction(extraction, header + 1),
@@ -261,7 +305,9 @@ uint32_t PeekCellWordBase(PeekLevel level, uint32_t index, float3 location) {
                                      (float)PROBE_PEEK_BLOCK_EDGE - 1.0);
     const uint32_t cell = local.x + PROBE_PEEK_BLOCK_EDGE * (local.y + PROBE_PEEK_BLOCK_EDGE * local.z);
 
-    return PROBE_EXTRACTION_PEEK_CELL_OFFSET + (index * PROBE_PEEK_BLOCK_CELLS + cell) * PROBE_EXTRACTION_CELL_WORDS;
+    const uint32_t cellOffset = ViewPeekOffset() + PROBE_PEEK_HEADER_WORDS;
+
+    return cellOffset + (index * PROBE_PEEK_BLOCK_CELLS + cell) * PROBE_EXTRACTION_CELL_WORDS;
 }
 
 // 潜っている段(1〜9。0 なら潜っていない)の枠の色
@@ -312,11 +358,12 @@ float LoadExtractionInt64(uint32_t extraction, uint32_t index) {
 }
 
 BodyView LoadBodyView(uint32_t extraction, uint32_t index) {
-    const uint32_t base = PROBE_EXTRACTION_BODY_OFFSET + PROBE_BODY_VIEW_HEADER_WORDS + index * PROBE_BODY_VIEW_WORDS;
-    const float cellsPerUnit = 1.0 / (float)(1u << PROBE_PHYSICS_CELL_SHIFT);
+    const uint32_t base = ViewBodyOffset() + PROBE_BODY_VIEW_HEADER_WORDS + index * PROBE_BODY_VIEW_WORDS;
+    const float cellsPerUnit = ViewCellsPerPhysicsUnit();
     const float3 position = float3(LoadExtractionInt64(extraction, base), LoadExtractionInt64(extraction, base + 2),
                                    LoadExtractionInt64(extraction, base + 4)) *
-                            cellsPerUnit;
+                                cellsPerUnit -
+                            ViewPhysicsOriginCells();
     const float4 q = float4(asint(LoadExtraction(extraction, base + 6)), asint(LoadExtraction(extraction, base + 7)),
                             asint(LoadExtraction(extraction, base + 8)), asint(LoadExtraction(extraction, base + 9))) /
                      1073741824.0;
@@ -341,7 +388,7 @@ BodyView LoadBodyView(uint32_t extraction, uint32_t index) {
 }
 
 uint32_t BodyViewCount(uint32_t extraction) {
-    return min(LoadExtraction(extraction, PROBE_EXTRACTION_BODY_OFFSET), PROBE_MAX_VIEW_BODIES);
+    return min(LoadExtraction(extraction, ViewBodyOffset()), PROBE_MAX_VIEW_BODIES);
 }
 
 // 格子の点を物の局所座標へ(回転は直交なので逆は転置)
@@ -445,14 +492,16 @@ March MarchGrid(ViewConstants constants, Ray ray, float2 range) {
     const float directionLength = length(ray.direction);
     const float3 inverse = 1.0 / ray.direction;
     const float3 start = ray.origin + ray.direction * range.x;
-    int3 cell = clamp((int3)floor(start + ray.direction * 1e-4), 0, (int)PROBE_GRID_SIZE - 1);
+    const int cellsPerSide = (int)ViewCellsPerSide();
+    const uint32_t maxSteps = MaxMarchSteps();
+    int3 cell = clamp((int3)floor(start + ray.direction * 1e-4), 0, cellsPerSide - 1);
     const int3 step = int3(sign(ray.direction));
     const float3 nextBoundary = (float3)cell + max(float3(step), 0.0);
     float3 tMax = select(step != 0, (nextBoundary - ray.origin) * inverse, (float3)1e30);
     const float3 tDelta = select(step != 0, abs(inverse), (float3)1e30);
     float t = range.x;
 
-    for (uint32_t index = 0; index < MAX_STEPS && t < range.y; ++index) {
+    for (uint32_t index = 0; index < maxSteps && t < range.y; ++index) {
         const float tNext = min(min(min(tMax.x, tMax.y), tMax.z), range.y);
         const float segment = max(tNext - t, 0.0) * directionLength;
         const uint3 current = (uint3)cell;
@@ -483,7 +532,7 @@ March MarchGrid(ViewConstants constants, Ray ray, float2 range) {
         }
 
         t = tNext;
-        if (any(cell < 0) || any(cell >= (int)PROBE_GRID_SIZE))
+        if (any(cell < 0) || any(cell >= cellsPerSide))
             break;
     }
 
@@ -514,7 +563,7 @@ SliceHit IntersectSlice(ViewConstants constants, Ray ray) {
     // 軸の座標はちょうど面に(覗きの細かい段では面がセルの境目に来るので、丸めの揺れで上下のセルが混ざらないように。
     // 境目では上のセル = 覗いた点を含むセルを取る)
     result.location[constants.sliceAxis] = plane;
-    result.hit = result.t >= 0.0 && all(result.location >= 0.0) && all(result.location < (float)PROBE_GRID_SIZE);
+    result.hit = result.t >= 0.0 && all(result.location >= 0.0) && all(result.location < ViewGridExtent());
 
     return result;
 }
@@ -578,7 +627,7 @@ bool OnPeekSliceFrame(ViewConstants constants, float3 location, float width, out
 
 // 断面の色(覗きの段があればその色。活性なブロックの薄い色は世界のブロックで、覗きの段の上にも同じく重ねる)
 float3 SliceColor(ViewConstants constants, float3 location, float pixelSize) {
-    const uint3 cell = min((uint3)location, PROBE_GRID_SIZE - 1);
+    const uint3 cell = min((uint3)location, ViewCellsPerSide() - 1);
     float3 color;
     if (!PeekSliceColor(constants, location, pixelSize, color)) {
         const float amount = CellAmount(constants, cell);
@@ -592,7 +641,7 @@ float3 SliceColor(ViewConstants constants, float3 location, float pixelSize) {
 
 // 断面の四角の縁(軸以外の 2 つの軸のどちらかが格子の端)
 bool OnSliceFrame(ViewConstants constants, float3 location, float width) {
-    const float3 distance = min(location, (float)PROBE_GRID_SIZE - location);
+    const float3 distance = min(location, ViewGridExtent() - location);
     float nearest = 1e30;
     [unroll] for (uint32_t axis = 0; axis < 3; ++axis) {
         if (axis != constants.sliceAxis)
