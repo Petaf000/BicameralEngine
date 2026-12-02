@@ -8,7 +8,7 @@
 //   - blast: 全部スリープした地面の世界で爆風。ページごとに「スリープなしで最初に変わったティック」と「起きたティック」の差
 //   - cost:  大きい格子で 1 ティックのコスト(スリープなし / 静か / 強制で起こす箱の大きさを変えて / 全部が一度に起きる)
 // ctest には登録しない(合否の確かめを含む計測)。走らせ方: `job.py run -Preset release -Exe gpu_cell_sleep_bench`
-// `[-- --only rooms,wind,sun,blast,cost] [--pages x y z]`。
+// `[-- --only rooms,wind,sun,blast,cost] [--pages x y z] [--k 空気 地面] [--out <フォルダ>]`(--out で断面の PPM)。
 
 #include <algorithm>
 #include <array>
@@ -16,6 +16,7 @@
 #include <cstring>
 #include <expected>
 #include <format>
+#include <fstream>
 #include <numbers>
 #include <string>
 #include <vector>
@@ -736,6 +737,101 @@ namespace {
     }
 
     // --- 並べて回す: スリープなし(reference)とあり(sleeping)を同じ出来事で ---
+    // --- 断面の画像(PPM。--out のフォルダへ。T-1471)---
+    // 2 列 × 3 段: 煙(なし / あり)・温度(なし / あり)・差(|ΔT| ÷ 1 K と |Δ煙| ÷ 0.02 の大きい方)/ 起きているページ(あり)。
+    // z = 真ん中の断面。壁・地面は茶色(温度の段だけは中の温度を描く。色の幅は「なし」の断面の最低〜最高)
+    fs::path imageFolder;
+
+    struct Rgb {
+        uint8_t r = 0;
+        uint8_t g = 0;
+        uint8_t b = 0;
+    };
+
+    Rgb Mix(Rgb a, Rgb b, double t) {
+        t = std::clamp(t, 0.0, 1.0);
+        const auto channel = [t](uint8_t x, uint8_t y) {
+            return static_cast<uint8_t>(std::lround(x + (y - x) * t));
+        };
+        return Rgb{channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b)};
+    }
+
+    void WriteSection(std::string_view name, const Snapshot& reference, const Snapshot& sleeping) {
+        if (imageFolder.empty())
+            return;
+
+        constexpr uint32_t PIXELS = 3;
+        constexpr uint32_t GAP = 4;
+        constexpr Rgb SOLID{120, 90, 60};
+        const uint32_t cellsX = reference.Cells(0);
+        const uint32_t cellsY = reference.Cells(1);
+        const uint32_t z = reference.Cells(2) / 2;
+        uint32_t coolest = 65535;
+        uint32_t warmest = 0;
+        for (uint32_t y = 0; y < cellsY; ++y) {
+            for (uint32_t x = 0; x < cellsX; ++x) {
+                coolest = std::min(coolest, TemperatureAt(reference, x, y, z));
+                warmest = std::max(warmest, TemperatureAt(reference, x, y, z));
+            }
+        }
+
+        const auto color = [&](uint32_t panel, uint32_t x, uint32_t y) {
+            const Snapshot& snapshot = panel % 2 == 0 ? reference : sleeping;
+            const uint32_t id = FirstId(snapshot, x, y, z);
+            const bool solid = id == WALL_ID || id == GROUND_ID;
+            if (panel == 5) {
+                const uint32_t page = ((z >> 3) * sleeping.size[1] + (y >> 3)) * sleeping.size[0] + (x >> 3);
+                return (sleeping.headers[page * 8] & ASLEEP) != 0 ? Rgb{90, 90, 140} : Rgb{250, 250, 250};
+            }
+            if (solid && (panel < 2 || panel > 3))  // 温度は壁・地面の中も描く(日の熱の地面)
+                return SOLID;
+            if (panel < 2)
+                return Mix(Rgb{250, 250, 250}, Rgb{30, 30, 30}, AmountOf(snapshot, x, y, z, SMOKE_ID) / 60000.0);
+            if (panel < 4) {
+                const double t = warmest > coolest ? (static_cast<double>(TemperatureAt(snapshot, x, y, z)) - coolest) /
+                                                         static_cast<double>(warmest - coolest)
+                                                   : 0.0;
+                return t < 0.5 ? Mix(Rgb{40, 80, 220}, Rgb{250, 250, 250}, t * 2)
+                               : Mix(Rgb{250, 250, 250}, Rgb{220, 40, 30}, t * 2 - 1);
+            }
+            const auto gap = [](uint32_t a, uint32_t b) {
+                return static_cast<double>(a > b ? a - b : b - a);
+            };
+            const double temperature = gap(TemperatureAt(reference, x, y, z), TemperatureAt(sleeping, x, y, z)) / 16.0;
+            const double smoke = gap(AmountOf(reference, x, y, z, SMOKE_ID), AmountOf(sleeping, x, y, z, SMOKE_ID)) /
+                                 60000.0;
+            return Mix(Rgb{250, 250, 250}, Rgb{200, 0, 0}, std::max(temperature / 1.0, smoke / 0.02));
+        };
+
+        const uint32_t panelWidth = cellsX * PIXELS;
+        const uint32_t panelHeight = cellsY * PIXELS;
+        const uint32_t width = panelWidth * 2 + GAP;
+        const uint32_t height = panelHeight * 3 + GAP * 2;
+        std::vector<Rgb> image(size_t{width} * height, Rgb{235, 235, 235});
+        for (uint32_t panel = 0; panel < 6; ++panel) {
+            const uint32_t left = (panel % 2) * (panelWidth + GAP);
+            const uint32_t top = (panel / 2) * (panelHeight + GAP);
+            for (uint32_t y = 0; y < cellsY; ++y) {
+                for (uint32_t x = 0; x < cellsX; ++x) {
+                    const Rgb value = color(panel, x, y);
+                    const uint32_t row = top + (cellsY - 1 - y) * PIXELS;  // 上が +y
+                    for (uint32_t py = 0; py < PIXELS; ++py) {
+                        for (uint32_t px = 0; px < PIXELS; ++px)
+                            image[size_t{row + py} * width + left + x * PIXELS + px] = value;
+                    }
+                }
+            }
+        }
+
+        const fs::path path = imageFolder / std::format("{}.ppm", name);
+        std::ofstream file(path, std::ios::binary);
+        file << std::format("P6\n{} {}\n255\n", width, height);
+        file.write(reinterpret_cast<const char*>(image.data()),
+                   static_cast<std::streamsize>(image.size() * sizeof(Rgb)));
+        if (!file.good())
+            Log(Channel::Gpu, Level::Warning, "画像を書けない: {}", path.string());
+    }
+
     struct Pair {
         World reference;
         World sleeping;
@@ -857,6 +953,7 @@ namespace {
                 return std::unexpected("読み戻せない");
             LogDifference("部屋 2 つの熱い煙", static_cast<float>(seconds), snapshots->first, snapshots->second, awake,
                           pair->sleeping.PageCount());
+            WriteSection(std::format("rooms_{:03}s", seconds), snapshots->first, snapshots->second);
             LogDifference("(差の床: なし と 1 セル +1/16 K)", static_cast<float>(seconds), floorSnapshots->first,
                           floorSnapshots->second, pair->sleeping.PageCount(), pair->sleeping.PageCount());
             Expect(TotalSmoke(snapshots->second) == smoke, "rooms: 煙の和(セル + 預かり)がスリープありで同じ");
@@ -910,6 +1007,7 @@ namespace {
                 return std::unexpected(snapshots.error());
             LogDifference("風の水路", static_cast<float>(seconds), snapshots->first, snapshots->second, awake,
                           pair->sleeping.PageCount());
+            WriteSection(std::format("wind_{:03}s", seconds), snapshots->first, snapshots->second);
             Expect(TotalSmoke(snapshots->second) == smoke, "wind: 煙の和(セル + 預かり)がスリープありで同じ");
             if (seconds == 30u) {
                 const Snapshot& s = snapshots->second;
@@ -954,6 +1052,7 @@ namespace {
                 return std::unexpected(snapshots.error());
             LogDifference("地面と日の熱", static_cast<float>(seconds), snapshots->first, snapshots->second, awake,
                           pair->sleeping.PageCount());
+            WriteSection(std::format("sun_{:03}s", seconds), snapshots->first, snapshots->second);
             Log(Channel::Gpu, Level::Info, "sun {} s: 地面の面の平均 なし {:.2f} K / あり {:.2f} K(初め 293.00 K)",
                 seconds, MeanSurfaceKelvin(snapshots->first), MeanSurfaceKelvin(snapshots->second));
         }
@@ -1040,6 +1139,7 @@ namespace {
                 return std::unexpected(snapshots.error());
             LogDifference("地面の世界の爆風", static_cast<float>(seconds), snapshots->first, snapshots->second, awake,
                           pair->sleeping.PageCount());
+            WriteSection(std::format("blast_{:03}s", seconds), snapshots->first, snapshots->second);
             if (seconds != 10u)
                 continue;
 
@@ -1249,6 +1349,8 @@ namespace {
             } else if (argument == "--k" && i + 2 < arguments.size()) {
                 bench.conductances.air = static_cast<uint32_t>(std::stoul(arguments[++i]));
                 bench.conductances.ground = static_cast<uint32_t>(std::stoul(arguments[++i]));
+            } else if (argument == "--out" && i + 1 < arguments.size()) {
+                imageFolder = arguments[++i];
             } else if (argument == "--pages" && i + 3 < arguments.size()) {
                 for (uint32_t& value : bench.pages)
                     value = static_cast<uint32_t>(std::stoul(arguments[++i]));
@@ -1270,7 +1372,7 @@ namespace {
         if (!options) {
             Log(Channel::Gpu, Level::Error,
                 "使い方: gpu_cell_sleep_bench [--warp] [--queue direct|compute] [--only rooms,wind,sun,blast,cost] "
-                "[--pages x y z] [--k 空気 地面]");
+                "[--pages x y z] [--k 空気 地面] [--out フォルダ]");
             return 2;
         }
 

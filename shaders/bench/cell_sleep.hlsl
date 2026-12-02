@@ -111,12 +111,14 @@ static const uint SL_H_SLEEP_TICK = 28;    // スリープした最初のティ�
 static const uint SL_WOKE_ARGS = 16;  // dispatchArgs の中の 起きたばかりのページの間接の引数
 static const uint SL_ASLEEP = 1;
 static const uint SL_JUST_WOKE = 2;
+static const uint SL_SUNLIT = 4;  // 日の当たるセルがある(最後に起きていた時。T-1471)
 
 static const uint SL_WAKE_NEIGHBOR = 1;
 static const uint SL_WAKE_DEPOSIT = 2;
 static const uint SL_WAKE_COMMAND = 4;
 static const uint SL_WAKE_PERIODIC = 8;
 static const uint SL_WAKE_FORCED = 16;
+static const uint SL_WAKE_SUN = 32;  // 溜めた日の熱が預かりの閾値を超えた(D-729。T-1471)
 
 static const uint SL_FLAG_SLEEP = 1;       // スリープあり(無ければ全部のページが毎ティック起きている)
 static const uint SL_FLAG_PERIODIC_X = 2;  // x を周期の境に(風の場面)
@@ -503,6 +505,11 @@ void StoreInitCell(RWByteAddressBuffer pages, uint slot, SlInitCell init, uint2 
     }
 }
 
+// floor(a / 256) − floor(b / 256)(累計は 32bit で回る。a − b < 2^32 − 256 の間は正しい)
+uint SunUnits(uint now, uint before) {
+    return (now - (before & ~255u)) >> 8u;
+}
+
 // --- ⓪ 起きているページの一覧 ------------------------------------------------------------------------
 bool BoxTouchesPage(uint3 page, uint packedMin, uint packedMax) {
     const uint3 low = UnpackBox(packedMin);
@@ -533,6 +540,11 @@ bool Forced(uint3 page) {
         wake |= SL_WAKE_FORCED;
 
     bool awake = (state & SL_ASLEEP) == 0u || !SleepOn();
+    // 日の熱も預かり: スリープの間に溜まった分が熱の預かりの閾値(1 セルあたり)を超えたら起こす。
+    // 起こさないと「状態が変わらない」の判定が、後回しにした日の熱に騙される(T-1471)
+    if (!awake && (state & SL_SUNLIT) != 0u && (flags & SL_FLAG_SUN) != 0u &&
+        SunUnits(sunPrev, headers.Load(base + SL_H_SUN)) * 16384u >= depositWakeHeat)
+        wake |= SL_WAKE_SUN;
     if (!awake && periodicTicks != 0u && (page + tick) % periodicTicks == 0u)
         wake |= SL_WAKE_PERIODIC;
 
@@ -550,7 +562,7 @@ bool Forced(uint3 page) {
         pageList.Store((PageCount() + wokeAt) * 4u, page);
         if ((wake & SL_WAKE_NEIGHBOR) != 0u)
             stats.InterlockedAdd(SL_STAT_WAKE_NEIGHBOR, 1u);
-        if ((wake & SL_WAKE_DEPOSIT) != 0u)
+        if ((wake & (SL_WAKE_DEPOSIT | SL_WAKE_SUN)) != 0u)
             stats.InterlockedAdd(SL_STAT_WAKE_DEPOSIT, 1u);
         if ((wake & SL_WAKE_COMMAND) != 0u)
             stats.InterlockedAdd(SL_STAT_WAKE_COMMAND, 1u);
@@ -581,11 +593,6 @@ int FrozenInflow(uint page, uint face, uint word) {
         return 0;
 
     return -(int)faceFlux.Load((owner * SL_DEPOSIT_PAGE_WORDS + (face - 3u) * 12u + word) * 4u);
-}
-
-// floor(a / 256) − floor(b / 256)(累計は 32bit で回る。a − b < 2^32 − 256 の間は正しい)
-uint SunUnits(uint now, uint before) {
-    return (now - (before & ~255u)) >> 8u;
 }
 
 bool SunExposed(uint3 cell, uint2 ids) {
@@ -1150,12 +1157,15 @@ void DepositDeviation(uint page, uint face, uint word) {
 
 groupshared uint gsChange;
 groupshared uint gsFaceChange[6];
+groupshared uint gsSunlit;
 
 [numthreads(8, 8, 8)] void SlApply(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID,
                                    uint index : SV_GroupIndex) {
     const uint page = ListedPage(group);
-    if (index == 0u)
+    if (index == 0u) {
         gsChange = 0u;
+        gsSunlit = 0u;
+    }
     if (index < 6u) {
         gsFaceChange[index] = 0u;
         gsOther[index] = 0;
@@ -1164,8 +1174,11 @@ groupshared uint gsFaceChange[6];
         gsFlux[index] = 0;
     GroupMemoryBarrierWithGroupSync();
 
-    const uint change = ApplyCell(ListedCell(page, local), page);
+    const uint3 cell = ListedCell(page, local);
+    const uint change = ApplyCell(cell, page);
     InterlockedMax(gsChange, change);
+    if ((flags & SL_FLAG_SUN) != 0u && SunExposed(cell, pagesRead.Load2(PlaneAddress(CellSlot(cell), SL_PLANE_A, 8u))))
+        gsSunlit = 1u;
     [unroll] for (uint face = 0; face < 6u; ++face) {
         if (OnPageFace(local, face))
             InterlockedMax(gsFaceChange[face], change);
@@ -1175,6 +1188,8 @@ groupshared uint gsFaceChange[6];
     const uint base = page * SL_HEADER_BYTES;
     if (index == 0u) {
         headers.Store(base + SL_H_CHANGE, gsChange);
+        const uint state = headers.Load(base + SL_H_FLAGS);
+        headers.Store(base + SL_H_FLAGS, (state & ~SL_SUNLIT) | (gsSunlit != 0u ? SL_SUNLIT : 0u));
         if ((flags & SL_FLAG_RECORD) != 0u && gsChange >= 16u && tick >= markTick)
             headers.InterlockedMin(base + SL_H_FIRST_CHANGE, tick);
         if ((flags & SL_FLAG_RECORD) != 0u && tick >= markTick && page < SL_STAT_PAGE_MAX_COUNT)
