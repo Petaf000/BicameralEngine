@@ -4,7 +4,8 @@
 //   世界が今使っている反応表(UseTable)→ 材料の行(editor/material_rows。表の全物質から 3 つまで・mol・g・kPa。ひな形から読み込める)
 //   → パネルで形(球・直方体・円柱)と大きさ・温度・置き換えか足すかを選び、「筆を持つ」
 //   → 窓の左ボタンを押した・押したまま動いた・離したセル(フレームのループ)→ editor/brush_stroke が置く中心の列にする
-//     (間隔・1 フレームの上限・待っているコマンドの上限)→ 中心ごとに置くコマンド(sim::MakePlaceCommand)
+//     (間隔・1 フレームの上限・待っているコマンドの上限)→ 中心ごとに置く形(sim::WorldPlace。世界の mm)と置くコマンド
+//     (sim::MakeWorldPlaceCommand。見る体積のセルはピックとドラッグの間隔だけに使う。R-4b・T-1442)
 //   → フレームのループが刻みを付けて GPU のキューへ・再生ファイルへ(つつきと同じ道)。世界は GPU だけが変える(D-107)。
 // パネルの選んだ値は View の状態で、世界にも再生ファイルにも入らない(入るのはコマンドだけ)。
 // 元に戻す(T-0278・ADR-0101): 運び(押してから、離して置き終えるまで)ごとにコマンドの番号を控え、「元に戻す」(ボタン・Ctrl+Z)で
@@ -25,7 +26,7 @@
 #include "editor/material_rows.h"
 #include "render/debug_camera.h"
 #include "sim/lab_box.h"
-#include "sim/probe_sim.h"
+#include "sim/reaction_table.h"
 #include "sim/world_command.h"
 #include "sim/world_port.h"
 
@@ -33,9 +34,14 @@ namespace bicameral::editor {
 
     class BrushPanel {
     public:
-        // 世界の見る体積(筆のセル = 見る体積のセル。置く・つつくコマンドはセルの中心と大きさを世界の mm に直して書く。R-4a・T-1440)。
-        // フレームのループがエディタを作った時に呼ぶ
-        void SetWorldVolume(const sim::WorldViewVolume& volume) { m_volume = volume; }
+        // 世界の見る体積(筆のセル = 見る体積のセル。置く・つつくコマンドはセルの中心と大きさを世界の mm に直して書く。R-4a・T-1440)と、
+        // 置く形の大きさの上限(mm。当てる側が大きさで断らない値 = パネルの大きさの上限。R-4b)。フレームのループがエディタを作った時に呼ぶ
+        void SetWorldVolume(const sim::WorldViewVolume& volume, uint32_t maxPlaceSizeMm) {
+            m_volume = volume;
+            m_maxPlaceSizeMm = maxPlaceSizeMm;
+        }
+        // 置く形の大きさの上限(mm。カーソルの下の形を描く時に使う)
+        [[nodiscard]] uint32_t MaxPlaceSizeMm() const { return m_maxPlaceSizeMm; }
 
         // 世界が今使っている反応表(版が変わった時だけ材料の一覧を作り直す)。Build の前に呼ぶ
         void UseTable(std::shared_ptr<const sim::BakedReactionTable> table, uint64_t version);
@@ -57,8 +63,8 @@ namespace bicameral::editor {
                                                       size_t waitingCommands, uint32_t& sequence);
 
         // cell を中心にした今の筆の形(カーソルの下に形を描く。T-0279・editor/brush_preview。材料は入らない)
-        [[nodiscard]] sim::ProbePlaceShape PreviewShape(const render::CellCoordinate& cell) const {
-            return MakeShape({cell.x, cell.y, cell.z});
+        [[nodiscard]] sim::WorldPlace PreviewPlace(const render::CellCoordinate& cell) const {
+            return MakePlace({cell.x, cell.y, cell.z});
         }
 
         // 置いたことが GPU から戻った(世界の出来事 PlaceApplied。cell = 形の中心の見る体積のセル)
@@ -99,8 +105,8 @@ namespace bicameral::editor {
         // プレイをやめた(T-0497): 番号 sequence 以降のコマンドを持つ運び(プレイ中に置いたもの)を、元に戻す・やり直しの列から忘れる
         void ForgetStrokesFrom(uint32_t sequence);
 
-        // 決まった形と材料の鍵で 1 回の運びを作る(--auto-play。材料が無ければ空)
-        [[nodiscard]] std::vector<sim::Command> StrokeOnce(const sim::ProbePlaceShape& shape, std::string_view material,
+        // 決まった形(世界の mm)と材料の鍵で 1 回の運びを作る(--auto-play。材料が無ければ空)
+        [[nodiscard]] std::vector<sim::Command> StrokeOnce(const sim::WorldPlace& place, std::string_view material,
                                                            uint32_t& sequence);
 
         // 世界が刻み tick の境界へ戻った(巻き戻しも元に戻すも)。その刻みから先に置いた記録を消す(流し直すともう一度届く)
@@ -130,11 +136,12 @@ namespace bicameral::editor {
         };
 
         [[nodiscard]] const sim::LabMaterial* FindMaterial(std::string_view key) const;  // 鍵で
-        [[nodiscard]] sim::ProbePlaceShape MakeShape(const BrushCell& center) const;
-        // 見る体積のセルの形と 1 セルあたりの材料 → 世界の長さの置くコマンド(targetTick は 0)
-        [[nodiscard]] sim::Command PlaceCommand(uint32_t sequence, const sim::ProbePlaceShape& shape,
+        // 見る体積のセルを中心にした今のパネルの形(世界の mm)
+        [[nodiscard]] sim::WorldPlace MakePlace(const BrushCell& center) const;
+        // 形と 1 セルあたりの材料 → 置くコマンド(targetTick は 0)
+        [[nodiscard]] sim::Command PlaceCommand(uint32_t sequence, const sim::WorldPlace& place,
                                                 std::span<const sim::SpeciesAmount> contents) const;
-        [[nodiscard]] sim::Command PokeCommand(uint32_t sequence, uint32_t x, uint32_t y, uint32_t z) const;
+        [[nodiscard]] int MaxSizeCells() const;  // パネルの大きさの上限(見る体積のセル)
         [[nodiscard]] BrushExtents Extents() const;
         [[nodiscard]] uint32_t TemperatureMilliKelvin() const;
         void BuildShape();
@@ -151,6 +158,7 @@ namespace bicameral::editor {
         std::shared_ptr<const sim::BakedReactionTable> m_table;
         uint64_t m_tableVersion = 0;
         sim::WorldViewVolume m_volume;              // SetWorldVolume
+        uint32_t m_maxPlaceSizeMm = 0;              // SetWorldVolume
         std::vector<sim::LabMaterial> m_materials;  // ひな形
 
         // --- 操作の状態(View。世界に入らない)---

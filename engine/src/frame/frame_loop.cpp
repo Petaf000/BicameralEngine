@@ -135,6 +135,14 @@ namespace bicameral::frame {
         // 押す力積(T-0098): 5000 N·s(積み木の 500 kg の箱に 10 m/s)。押された箱はその上の段の摩擦に抗って抜ける
         constexpr uint32_t PUSH_IMPULSE_MILLINEWTON_SECONDS = 5'000'000;
 
+        // 見る体積のセルの座標 cells(1 軸)→ 物理の座標(2^-20 m)。世界の mm = 原点 + cells × セルの大きさ に 2^20 / 1000 を掛けて
+        // 近い整数へ(セル 0.5 m・原点 0 なら cells × 2^19 で、前の固定の式〔PROBE_PHYSICS_CELL_SHIFT〕と同じ値)
+        int64_t PhysicsUnitsOf(int64_t originMm, float cells, double cellMm) {
+            constexpr auto PHYSICS_UNITS_PER_METER = static_cast<double>(1u << 20);
+            const double mm = static_cast<double>(originMm) + (static_cast<double>(cells) * cellMm);
+            return std::llround(mm * PHYSICS_UNITS_PER_METER / 1000.0);
+        }
+
         double Milliseconds(Clock::duration duration) {
             return chr::duration<double, std::milli>(duration).count();
         }
@@ -305,7 +313,7 @@ namespace bicameral::frame {
                   m_peek(std::move(parts.peek)),
                   m_surface(std::move(parts.surface)),
                   m_view(std::move(parts.view)),
-                  m_viewController(sim::PROBE_GRID_SIZE, options.view, options.camera),
+                  m_viewController(m_world->ViewVolume().cellsPerSide, options.view, options.camera),
                   m_replay(std::move(parts.replay)),
                   // 通常の起動でもファイルを見る(D-438・T-0243)。物質を足す・消す表も当てる(既定の Remap。T-0266)
                   m_tableReload(WorldTableSource(options), std::move(parts.reactionTable), WatchesPackages(options)),
@@ -456,11 +464,11 @@ namespace bicameral::frame {
             void UpdateEditHold();
             [[nodiscard]] uint64_t UndoFloor() const;
             void UpdateAutoPlay();
-            // --auto-play の置く物(形と材料。MakeAutoPlayStrokes)
+            // --auto-play の置く物(形〔世界の mm〕と材料。MakeAutoPlayStrokes)
             struct AutoPlayStrokes {
-                sim::ProbePlaceShape a;
-                sim::ProbePlaceShape b;
-                sim::ProbePlaceShape c;
+                sim::WorldPlace a;
+                sim::WorldPlace b;
+                sim::WorldPlace c;
                 std::string_view solid;  // A・C の材料
                 std::string_view extra;  // B の材料(足す)
             };
@@ -509,9 +517,7 @@ namespace bicameral::frame {
             std::vector<TraceCapture> m_traceCapture;  // 集めているトレース(0 か 1 つ。GPU の範囲は 1 つだけなので)
             bool m_traceRequested = false;             // T が押された(次に投げるフレームから始める)
             bool m_traceWriteFailed = false;           // 途中で書けなかった(終わるときに失敗にする)
-            render::CellCoordinate m_lastPokedCell{.x = sim::PROBE_GRID_SIZE / 2,
-                                                   .y = sim::PROBE_GRID_SIZE / 2,
-                                                   .z = sim::PROBE_GRID_SIZE / 2};  // T の中心(まだなら格子の真ん中)
+            std::optional<render::CellCoordinate> m_lastPokedCell;  // T の中心(まだなら見る体積の真ん中)
 
             // --- 描画の枠 ---
             std::array<FrameSlot, FRAME_SLOT_COUNT> m_frames;
@@ -1262,12 +1268,13 @@ namespace bicameral::frame {
             const bool autoClick = m_options.autoClick && m_frameNumber % AUTO_CLICK_INTERVAL_FRAMES == 0;
             const bool autoIgnite = m_options.autoIgnite && m_frameNumber == 0;  // 下の最初の 1 回と同じ場所
             if (autoClick || autoIgnite) {
-                // z = PROBE_VIEW_Z の面の決まった場所を順に押す(人がいない確認用。表示やカメラに依らない)。
+                // 見る体積の z の真ん中の面の決まった場所を順に押す(人がいない確認用。表示やカメラに依らない。N = 64 なら前の PROBE_VIEW_Z と同じ面)。
                 // 最初の 1 回は木箱の壁 (28, 32)(初めの世界。sim/probe_sim.cpp)に火をつける(T-0089)
+                const uint32_t cellsPerSide = m_world->ViewVolume().cellsPerSide;
                 const auto step = static_cast<uint32_t>(m_frameNumber / AUTO_CLICK_INTERVAL_FRAMES);
-                const uint32_t u = step == 0 ? 28 : (step * 37 % 16 + 1) * sim::PROBE_GRID_SIZE / 18;
-                const uint32_t v = step == 0 ? 32 : (step * 11 % 16 + 1) * sim::PROBE_GRID_SIZE / 18;
-                cells.push_back(render::CellOnSlice(2, sim::PROBE_VIEW_Z, u, v));
+                const uint32_t u = step == 0 ? 28 : (step * 37 % 16 + 1) * cellsPerSide / 18;
+                const uint32_t v = step == 0 ? 32 : (step * 11 % 16 + 1) * cellsPerSide / 18;
+                cells.push_back(render::CellOnSlice(2, cellsPerSide / 2, u, v));
             }
 
             QueuePushes();
@@ -1281,8 +1288,9 @@ namespace bicameral::frame {
             }
         }
 
-        // Shift + 左クリックの光線(と --auto-push)を押すコマンドに(T-0098)。光線は格子の座標なので物理の座標へ直す
-        // (probe_sim.hlsli の対応: 3 軸とも同じ向きで 1 セル = 0.5 m。T-0619)。どの物に当たるかは GPU が決める(CPU は物の場所を知らない。D-107)
+        // Shift + 左クリックの光線(と --auto-push)を押すコマンドに(T-0098)。光線は見る体積のセルの座標なので、見る体積の原点と
+        // セルの大きさで世界の mm → 物理の座標(2^-20 m。世界の座標と原点・向きが同じ)へ直す(R-4b。前は仮の世界の 1 セル = 2^19 の固定。T-0619)。
+        // どの物に当たるかは GPU が決める(CPU は物の場所を知らない。D-107)
         void FrameLoop::QueuePushes() {
             std::vector<render::CameraRay> rays = m_viewController.TakePushRays();
             if (m_options.autoPush && m_frameNumber == AUTO_PUSH_FRAME) {
@@ -1290,6 +1298,8 @@ namespace bicameral::frame {
                 rays.push_back({.origin = {20.0f, 11.0f, 0.0f}, .direction = {0.0f, 0.0f, 1.0f}});
             }
 
+            const sim::WorldViewVolume volume = m_world->ViewVolume();
+            const auto cellMm = static_cast<double>(volume.cellSizeMm);
             for (const render::CameraRay& ray : rays) {
                 const float length = std::sqrt((ray.direction.x * ray.direction.x) +
                                                (ray.direction.y * ray.direction.y) +
@@ -1297,11 +1307,10 @@ namespace bicameral::frame {
                 if (length <= 0.0f)
                     continue;
 
-                constexpr auto UNITS_PER_CELL = static_cast<double>(1u << sim::PROBE_PHYSICS_CELL_SHIFT);
                 constexpr auto DIRECTION_ONE = static_cast<double>(1u << 30);
-                const std::array<int64_t, 3> origin = {std::llround(ray.origin.x * UNITS_PER_CELL),
-                                                       std::llround(ray.origin.y * UNITS_PER_CELL),
-                                                       std::llround(ray.origin.z * UNITS_PER_CELL)};
+                const std::array<int64_t, 3> origin = {PhysicsUnitsOf(volume.originMm.x, ray.origin.x, cellMm),
+                                                       PhysicsUnitsOf(volume.originMm.y, ray.origin.y, cellMm),
+                                                       PhysicsUnitsOf(volume.originMm.z, ray.origin.z, cellMm)};
                 const std::array<int32_t, 3> direction = {
                     static_cast<int32_t>(std::lround(ray.direction.x / length * DIRECTION_ONE)),
                     static_cast<int32_t>(std::lround(ray.direction.y / length * DIRECTION_ONE)),
@@ -1686,8 +1695,8 @@ namespace bicameral::frame {
             }
 
             m_editor = std::move(*overlay);
-            m_editor->Brush().SetWorldVolume(
-                m_world->ViewVolume());  // 筆は見る体積のセルを世界の mm に直して置く(R-4a)
+            // 筆は見る体積のセルを世界の mm に直して置く(R-4a)。大きさの上限は仮の世界が断らない値(口にまだ欄が無い。T-1442)
+            m_editor->Brush().SetWorldVolume(m_world->ViewVolume(), sim::PROBE_MAX_PLACE_SIZE_MM);
             if (m_options.autoLab)
                 m_editor->Lab().StartAuto();
 
@@ -2077,7 +2086,7 @@ namespace bicameral::frame {
 
             m_viewController.SetCellPicker(
                 [this](const render::CameraRay& ray) -> std::optional<render::CellCoordinate> {
-                    const auto hit = editor::PickSurfaceCell(ray, m_pickSurface, sim::PROBE_GRID_SIZE);
+                    const auto hit = editor::PickSurfaceCell(ray, m_pickSurface, m_world->ViewVolume().cellsPerSide);
                     if (!hit)
                         return std::nullopt;
 
@@ -2097,20 +2106,21 @@ namespace bicameral::frame {
             if (!cell)
                 return {};
 
-            const sim::Command command = sim::MakePlaceCommand(0, 0, m_editor->Brush().PreviewShape(*cell), {});
+            const sim::WorldPlace place = m_editor->Brush().PreviewPlace(*cell);
             const render::DebugViewSettings& settings = m_viewController.Settings();
             uint32_t axis = settings.sliceAxis;
             uint32_t plane = settings.slicePosition;
             const auto ray = m_viewController.CursorRay(width, height);
             if (m_editor->Brush().OnSurface() && ray) {
-                if (const auto hit = editor::PickSurfaceCell(*ray, m_pickSurface, sim::PROBE_GRID_SIZE)) {
+                if (const auto hit = editor::PickSurfaceCell(*ray, m_pickSurface, m_world->ViewVolume().cellsPerSide)) {
                     const std::array<uint32_t, 3> center = {hit->cell.x, hit->cell.y, hit->cell.z};
                     axis = hit->normalAxis;
                     plane = center[axis];
                 }
             }
 
-            const editor::BrushPreview preview = editor::BuildBrushPreview(command.payload, axis, plane);
+            const editor::BrushPreview preview = editor::BuildBrushPreview(
+                place, m_world->ViewVolume(), m_editor->Brush().MaxPlaceSizeMm(), axis, plane);
 
             return editor::ProjectBrushPreview(preview, m_viewController.Camera().Basis(width, height), width, height);
         }
@@ -2638,7 +2648,9 @@ namespace bicameral::frame {
         }
 
         // --auto-play の置く物 A・B・C(T-0497)。気体の区画のある世界(⑤ の場面。T-0672)では、置いた物が区画の欄に届くように
-        // 区画の真ん中(C は x の向きに区画の 1/4 ずらす)へ、場面の材料(木が無ければ草・木炭が無ければ水)で置く
+        // 区画の真ん中(C は x の向きに区画の 1/4 ずらす)へ、場面の材料(木が無ければ草・木炭が無ければ水)で置く。
+        // 形は世界の mm(R-4b・T-1442)。区画はパッケージの世界の組み立ての格子のセルで書かれているので、見る体積のセルの中心と大きさで mm に
+        // (場面を m で書くのは遊びの指標の場面と一緒に R-9)
         FrameLoop::AutoPlayStrokes FrameLoop::MakeAutoPlayStrokes() const {
             const auto& materials = m_world->Table().templates.materials;
             const auto pick = [&](std::string_view preferred, std::string_view fallback) {
@@ -2649,9 +2661,12 @@ namespace bicameral::frame {
 
             const auto& gas = m_world->Table().worldLayout.gasRegion;
             if (!gas) {
-                return {.a = {.x = 20, .y = 32, .z = sim::PROBE_VIEW_Z, .radius = 3},
-                        .b = {.x = 20, .y = 32, .z = sim::PROBE_VIEW_Z, .radius = 1, .replace = false},
-                        .c = {.x = 44, .y = 20, .z = sim::PROBE_VIEW_Z, .radius = 3},
+                // 試験のパッケージの初めの世界(仮の世界 64³・セル 0.5 m)の前のセル (20, 32, 32)・(44, 20, 32) の中心
+                constexpr sim::WorldPointMm LEFT = {.x = 10250, .y = 16250, .z = 16250};
+                constexpr sim::WorldPointMm RIGHT = {.x = 22250, .y = 10250, .z = 16250};
+                return {.a = {.center = LEFT, .size1Mm = 1500},
+                        .b = {.center = LEFT, .size1Mm = 500, .replace = false},
+                        .c = {.center = RIGHT, .size1Mm = 1500},
                         .solid = solid,
                         .extra = extra};
             }
@@ -2659,22 +2674,23 @@ namespace bicameral::frame {
             const auto center = [&](uint32_t axis) {
                 return gas->minCell[axis] + (gas->sizeCells[axis] / 2);
             };
-            const uint32_t x = center(0);
-            const uint32_t y = center(1);
-            const uint32_t z = center(2);
+            const sim::WorldViewVolume volume = m_world->ViewVolume();
             const uint32_t shift = gas->sizeCells[0] / 4;
+            const sim::WorldPointMm middle = volume.CellCenter(center(0), center(1), center(2));
+            const sim::WorldPointMm shifted = volume.CellCenter(center(0) + shift, center(1), center(2));
+            const uint32_t radiusMm = 2 * volume.cellSizeMm;
 
-            return {.a = {.x = x, .y = y, .z = z, .radius = 2},
-                    .b = {.x = x, .y = y, .z = z, .radius = 1, .replace = false},
-                    .c = {.x = x + shift, .y = y, .z = z, .radius = 2},
+            return {.a = {.center = middle, .size1Mm = radiusMm},
+                    .b = {.center = middle, .size1Mm = volume.cellSizeMm, .replace = false},
+                    .c = {.center = shifted, .size1Mm = radiusMm},
                     .solid = solid,
                     .extra = extra};
         }
 
         void FrameLoop::ApplyAutoPlayAction(AutoPlayAction action) {
             editor::BrushPanel& brush = m_editor->Brush();
-            const auto stroke = [&](const sim::ProbePlaceShape& shape, std::string_view material) {
-                rng::move(brush.StrokeOnce(shape, material, m_nextSequence), std::back_inserter(m_pendingCommands));
+            const auto stroke = [&](const sim::WorldPlace& place, std::string_view material) {
+                rng::move(brush.StrokeOnce(place, material, m_nextSequence), std::back_inserter(m_pendingCommands));
             };
 
             const AutoPlayStrokes strokes = MakeAutoPlayStrokes();
@@ -3077,7 +3093,9 @@ namespace bicameral::frame {
 
             m_traceRequested = false;
             const uint64_t tickBegin = m_world->NextApplyTick(start.tick, start.unit);
-            const render::CellCoordinate center = m_lastPokedCell;
+            const uint32_t middle = m_world->ViewVolume().cellsPerSide / 2;
+            const render::CellCoordinate center = m_lastPokedCell.value_or(
+                render::CellCoordinate{.x = middle, .y = middle, .z = middle});
             const auto below = [](uint32_t cell) {
                 return cell - std::min(cell, TRACE_KEY_RADIUS_CELLS);
             };
