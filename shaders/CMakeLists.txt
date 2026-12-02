@@ -319,6 +319,19 @@ foreach(_entry IN ITEMS Init:init Heat:heat HeatReact:heat_react React:react)
 endforeach()
 bicameral_add_shader(bench/cell_rows.hlsl PROFILE cs_6_8 ENTRY CrHeatReact NAME cell_rows_heat_copy DEFINES CR_COPY_ONLY=1)
 
+# 液体のセルだけの陰の圧力(C3)の捨てる試作(T-1453・ADR-0563・D-728。呼ぶ順は tests/gpu_liquid_pressure_bench.cpp)。
+# 解きの数の形を 2 つ: liquid_pressure_* = 32bit の浮動小数点(c)・liquid_pressure_int_* = 64bit の整数(b)
+foreach(_entry IN ITEMS Clear:clear Settle:settle Hydrostatic:hydrostatic Predict:predict Assemble:assemble
+                       Residual:residual Direction:direction Update:update Reduce:reduce Velocity:velocity
+                       Outflow:outflow Apply:apply)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  bicameral_add_shader(bench/liquid_pressure.hlsl PROFILE cs_6_8 ENTRY Lp${_function} NAME liquid_pressure_${_name})
+  bicameral_add_shader(bench/liquid_pressure.hlsl PROFILE cs_6_8 ENTRY Lp${_function} NAME liquid_pressure_int_${_name}
+                       DEFINES LP_INT64=1)
+endforeach()
+
 # 気体の流れの 1 小刻みの Compute の段(T-0185 G3 の第 1 段。呼ぶ順は engine/src/sim/gpu_gas.cpp)
 foreach(_entry IN ITEMS GasDerive GasFaceForce GasApplyForce GasFaceFlow GasOutflow GasFaceMoved GasMovedSum GasFaceFinal GasTransfer
                       GasViscosity GasViscosityApply)

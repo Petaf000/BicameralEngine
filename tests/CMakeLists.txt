@@ -860,6 +860,10 @@ bicameral_add_gpu_test(gpu_cell_page_bench)
 # 走らせ方: job.py run -Preset release -Exe gpu_soft_pressure_bench [-- --out <画像のフォルダ>]
 bicameral_add_gpu_test(gpu_soft_pressure_bench)
 
+# 液体のセルだけの陰の圧力(C3)の GPU の捨てる試作の費用(T-1453)。ctest には登録しない(計測が主)。
+# 走らせ方: job.py run -Preset release -Exe gpu_liquid_pressure_bench [-- --out <フォルダ> --iters 8 --sizes 40 80 176]
+bicameral_add_gpu_test(gpu_liquid_pressure_bench)
+
 bicameral_add_gpu_test(gpu_work_graph_test)
 bicameral_add_gpu_test_case(gpu_work_graph_direct gpu_work_graph_test gpu --queue direct)
 bicameral_add_gpu_test_case(gpu_work_graph_compute gpu_work_graph_test gpu --queue compute)
