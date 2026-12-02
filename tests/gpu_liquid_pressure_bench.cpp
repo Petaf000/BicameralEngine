@@ -10,6 +10,7 @@
 //     tools/liquid_implicit_proto/gpu_compare.py が CPU の参照(lip.py)と並べる
 // ctest には登録しない(計測が主)。走らせ方: `job.py run -Preset release -Exe gpu_liquid_pressure_bench -- --out <フォルダ>`
 //   [--iters 8] [--sizes 40 56 80 128 176] [--skip-check] [--check-only] [--skip-int]
+//   [--deep](T-1454: 深い水 16〜64 セルの解きの収束の表だけ)[--column](T-1454: 時間の測りを柱の縦の前処理で)
 #include <algorithm>
 #include <bit>
 #include <cctype>
@@ -61,11 +62,14 @@ namespace {
         Velocity,
         Outflow,
         Apply,
+        ColumnPre,
+        UpdatePage,
         Count
     };
 
-    constexpr const char* ENTRY_NAMES[] = {"clear",     "settle", "hydrostatic", "predict",  "assemble", "residual",
-                                           "direction", "update", "reduce",      "velocity", "outflow",  "apply"};
+    constexpr const char* ENTRY_NAMES[] = {"clear",    "settle",    "hydrostatic", "predict", "assemble",
+                                           "residual", "direction", "update",      "reduce",  "velocity",
+                                           "outflow",  "apply",     "column_pre", "update_page"};
 
     enum class Solve : uint8_t { Float32, Int64 };
 
@@ -83,6 +87,10 @@ namespace {
         ComPtr<ID3D12Resource> timestampReadback;
         double ticksPerMillisecond = 0;
         uint32_t iterations = 8;
+        bool column = false;          // 柱ごとの縦の前処理(T-1454)。false = Jacobi
+        uint32_t columnSegment = 0;   // 縦の前処理の区切り: 0 = 柱の全部・8 = 頁ごと
+        bool page = false;            // 頁の縦 8 セルの前処理を更新の段の中で(LpUpdatePage。column と一緒に立てる)
+        bool recordResidual = false;  // 最後の r·z を記録する(収束の測り。時間の測りでは切る)
     };
 
     // --- 場面(CPU が初めの量を作る)---
@@ -264,9 +272,13 @@ namespace {
         list->SetComputeRoot32BitConstants(recorder.context->layout.RootConstantIndex(), ROOT_CONSTANTS, constants, 0);
     }
 
-    void Reduce(Recorder& recorder, uint32_t mode) {
+    constexpr uint32_t PARTIAL_COUNT_CONSTANT = 6;
+
+    void Reduce(Recorder& recorder, uint32_t mode, uint32_t partialCount) {
         recorder.list->SetComputeRoot32BitConstant(recorder.context->layout.RootConstantIndex(), mode,
                                                    REDUCE_MODE_CONSTANT);
+        recorder.list->SetComputeRoot32BitConstant(recorder.context->layout.RootConstantIndex(), partialCount,
+                                                   PARTIAL_COUNT_CONSTANT);
         recorder.Dispatch(Entry::Reduce, 1);
     }
 
@@ -284,18 +296,41 @@ namespace {
         recorder.Dispatch(Entry::Assemble, groups);
         recorder.Stamp();
 
+        // 前処理: Jacobi は残差・更新の段の中・柱ごとの縦は別の段(内積は柱のグループで集める)
+        const bool column = recorder.context->column;
+        const bool page = recorder.context->page;
+        const uint32_t pageGroups = ((world.scene.nx + 31) / 32) * world.scene.nz * ((world.scene.ny + 7) / 8);
+        const uint32_t dotCount = page ? pageGroups : (column ? columnGroups : groups);
         BindDirections(recorder, world, 0);
         recorder.Dispatch(Entry::Residual, groups);
-        Reduce(recorder, 0);
+        if (column) {
+            recorder.list->SetComputeRoot32BitConstant(recorder.context->layout.RootConstantIndex(),
+                                                       recorder.context->columnSegment, REDUCE_MODE_CONSTANT);
+            recorder.Dispatch(Entry::ColumnPre, columnGroups);
+        }
+
+        Reduce(recorder, 0, column ? columnGroups : groups);
         recorder.Stamp();
 
         for (uint32_t iteration = 0; iteration < recorder.context->iterations; ++iteration) {
             BindDirections(recorder, world, iteration);
             recorder.Dispatch(Entry::Direction, groups);
-            Reduce(recorder, 1);
-            recorder.Dispatch(Entry::Update, groups);
+            Reduce(recorder, 1, groups);
+            if (page)
+                recorder.Dispatch(Entry::UpdatePage, pageGroups);
+            else
+                recorder.Dispatch(Entry::Update, groups);
+
+            if (column && !page) {
+                recorder.list->SetComputeRoot32BitConstant(recorder.context->layout.RootConstantIndex(),
+                                                           recorder.context->columnSegment, REDUCE_MODE_CONSTANT);
+                recorder.Dispatch(Entry::ColumnPre, columnGroups);
+            }
+
             if (iteration + 1 < recorder.context->iterations)
-                Reduce(recorder, 2);
+                Reduce(recorder, 2, dotCount);
+            else if (recorder.context->recordResidual)
+                Reduce(recorder, 3, dotCount);
         }
 
         recorder.Stamp();
@@ -362,6 +397,8 @@ namespace {
         std::vector<uint32_t> velocity;
         std::vector<uint64_t> pressure;
         uint32_t lost = 0;
+        float dotStart = 0;  // 最後のティックの初めの r·z(LpReduce の記録)
+        float dotEnd = 0;    // 最後のティックの解きの後の r·z(recordResidual の時だけ)
     };
 
     std::expected<Snapshot, std::string> ReadWorld(const Context& context, const World& world, bool everything) {
@@ -369,6 +406,7 @@ namespace {
         const ComPtr<ID3D12Resource> amountBack = gpu::CreateBuffer(context.device, cells * 4,
                                                                     gpu::BufferKind::Readback);
         const ComPtr<ID3D12Resource> statsBack = gpu::CreateBuffer(context.device, 256, gpu::BufferKind::Readback);
+        const ComPtr<ID3D12Resource> scalarsBack = gpu::CreateBuffer(context.device, 256, gpu::BufferKind::Readback);
         ComPtr<ID3D12Resource> velocityBack;
         ComPtr<ID3D12Resource> pressureBack;
         if (everything) {
@@ -377,11 +415,13 @@ namespace {
         }
 
         ID3D12GraphicsCommandList10* list = context.queue->Begin();
-        if (!amountBack || !statsBack || list == nullptr || (everything && (!velocityBack || !pressureBack)))
+        if (!amountBack || !statsBack || !scalarsBack || list == nullptr ||
+            (everything && (!velocityBack || !pressureBack)))
             return std::unexpected("読み戻しを作れない");
 
         list->CopyBufferRegion(amountBack.Get(), 0, world.amount.Get(), 0, cells * 4);
         list->CopyBufferRegion(statsBack.Get(), 0, world.stats.Get(), 0, 256);
+        list->CopyBufferRegion(scalarsBack.Get(), 0, world.scalars.Get(), 0, 256);
         if (everything) {
             list->CopyBufferRegion(velocityBack.Get(), 0, world.velocity.Get(), 0, cells * 12);
             list->CopyBufferRegion(pressureBack.Get(), 0, world.pressure.Get(), 0, cells * 8);
@@ -393,8 +433,10 @@ namespace {
         Snapshot snapshot;
         snapshot.amounts.resize(cells);
         uint32_t stats[64] = {};
+        uint32_t scalars[64] = {};
         bool read = gpu::ReadBuffer(amountBack.Get(), std::as_writable_bytes(std::span(snapshot.amounts))) &&
-                    gpu::ReadBuffer(statsBack.Get(), std::as_writable_bytes(std::span(stats)));
+                    gpu::ReadBuffer(statsBack.Get(), std::as_writable_bytes(std::span(stats))) &&
+                    gpu::ReadBuffer(scalarsBack.Get(), std::as_writable_bytes(std::span(scalars)));
         if (everything) {
             snapshot.velocity.resize(cells * 3);
             snapshot.pressure.resize(cells);
@@ -406,6 +448,8 @@ namespace {
             return std::unexpected("読み戻せない");
 
         snapshot.lost = stats[0];
+        snapshot.dotStart = std::bit_cast<float>(scalars[4]);
+        snapshot.dotEnd = std::bit_cast<float>(scalars[5]);
         return snapshot;
     }
 
@@ -584,10 +628,13 @@ namespace {
         return {};
     }
 
+    uint32_t deepLayers = 16;  // --layers(T-1454: 深い水柱の時間)
+
     Scene CostScene(uint32_t columns, bool shallow) {
         // 深い: 縦 16 層(8 m)に深さ 6.25 m(液体 12〜13 層)/ 浅い: 縦 6 層に深さ 2.25 m(4〜5 層)。3 次元の波で全体が動く
-        Scene scene{.nx = columns, .ny = shallow ? 6u : 16u, .nz = columns, .dx = 0.5, .frictionShift = 14};
-        const double depth = shallow ? 2.25 : 6.25;
+        // --layers n で深い方を縦 n 層・深さ n × 0.5 − 1.75 m に(T-1454)
+        Scene scene{.nx = columns, .ny = shallow ? 6u : deepLayers, .nz = columns, .dx = 0.5, .frictionShift = 14};
+        const double depth = shallow ? 2.25 : deepLayers * 0.5 - 1.75;
         const double k = 2.0 * PI / 8.0;
         FillScene(scene, [&](double x, double z) { return depth + 0.2 * std::cos(k * x) * std::cos(k * z); });
         return scene;
@@ -619,6 +666,164 @@ namespace {
         Expect(runs[0].amounts == runs[1].amounts && runs[0].velocity == runs[1].velocity &&
                    runs[0].pressure == runs[1].pressure,
                std::format("{}: 2 回流して量・面の速さ・P がビット単位で同じ", SolveName(solve)));
+        return {};
+    }
+
+    // --- 深い水の収束(T-1454)---
+    // 縦の断面の定在波(λ 16 m・0.5 m のセル)を縦 16〜64 セルの深さで、解きの回数と前処理を変えて流す。deep.py と同じ物差し:
+    // 周期 ÷ 理論・1 周期で残る・射影の外(最後の 1 周期の水面の、波の形の外の揺れの RMS ÷ 振れ幅)。加えて解きの後の残差
+    // √(r·z 後 ÷ r·z 前)の平均と最大(毎ティック)。
+    struct DeepResult {
+        double ratio = 0;
+        double decay = 0;
+        double others = 0;
+        double residualMean = 0;
+        double residualMax = 0;
+        bool conserved = true;
+    };
+
+    std::expected<DeepResult, std::string> RunDeep(Context& context, Solve solve, uint32_t depthCells) {
+        constexpr double DX = 0.5;
+        constexpr double WAVELENGTH = 16.0;
+        constexpr double AMPLITUDE = 0.05;
+        const double depth = (static_cast<double>(depthCells) - 0.5) * DX;
+        Scene scene{.nx = 32, .ny = depthCells + 4, .nz = 1, .dx = DX, .frictionShift = 14};
+        const double k = 2.0 * PI / WAVELENGTH;
+        FillScene(scene, [&](double x, double) { return depth + AMPLITUDE * std::cos(k * x); });
+
+        auto world = CreateWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+        if (!InitWorld(context, *world, solve))
+            return std::unexpected("初めの段に失敗");
+
+        const double period = TheoryPeriod(WAVELENGTH, depth);
+        const auto ticks = static_cast<uint32_t>(8.0 * period / TICK_SECONDS);
+        const auto lastPeriod = static_cast<uint32_t>(period / TICK_SECONDS);
+        std::vector<double> basis(scene.nx);
+        double basisNorm = 0;
+        for (uint32_t x = 0; x < scene.nx; ++x) {
+            basis[x] = std::cos(k * (x + 0.5) * DX);
+            basisNorm += basis[x] * basis[x];
+        }
+
+        DeepResult result;
+        std::vector<double> modal;
+        double othersSum = 0;
+        uint32_t othersCount = 0;
+        double residualSum = 0;
+        uint32_t residualCount = 0;
+        uint64_t startTotal = 0;
+        for (uint32_t tick = 0; tick <= ticks; ++tick) {
+            if (tick > 0) {
+                if (auto run = RunTicks(context, *world, solve, 1, false); !run)
+                    return std::unexpected(run.error());
+            }
+
+            auto snapshot = ReadWorld(context, *world, false);
+            if (!snapshot)
+                return std::unexpected(snapshot.error());
+
+            const uint64_t total = TotalAmount(*snapshot);
+            startTotal = tick == 0 ? total : startTotal;
+            result.conserved = result.conserved && total == startTotal;
+            if (tick > 0 && snapshot->dotStart > 0) {
+                const double residual = std::sqrt(std::max(0.0, static_cast<double>(snapshot->dotEnd)) /
+                                                  static_cast<double>(snapshot->dotStart));
+                residualSum += residual;
+                result.residualMax = std::max(result.residualMax, residual);
+                ++residualCount;
+            }
+
+            const std::vector<uint64_t> sums = ColumnSums(scene, snapshot->amounts);
+            std::vector<double> eta(scene.nx);
+            double projection = 0;
+            for (uint32_t x = 0; x < scene.nx; ++x) {
+                eta[x] = static_cast<double>(sums[x]) * DX / FULL - depth;
+                projection += eta[x] * basis[x];
+            }
+
+            const double amplitude = projection / basisNorm;
+            modal.push_back(amplitude);
+            if (tick > 0 && tick + lastPeriod >= ticks) {
+                double squares = 0;
+                for (uint32_t x = 0; x < scene.nx; ++x)
+                    squares += std::pow(eta[x] - amplitude * basis[x], 2);
+
+                othersSum += squares / scene.nx;
+                ++othersCount;
+            }
+        }
+
+        std::vector<double> upCrossings;
+        for (size_t index = 1; index < modal.size(); ++index) {
+            if (modal[index - 1] < 0 && modal[index] >= 0)
+                upCrossings.push_back(static_cast<double>(index - 1) +
+                                      modal[index - 1] / (modal[index - 1] - modal[index]));
+        }
+
+        std::vector<double> peaks;
+        for (size_t index = 1; index < upCrossings.size(); ++index) {
+            double peak = 0;
+            for (auto tick = static_cast<size_t>(upCrossings[index - 1]);
+                 tick <= static_cast<size_t>(upCrossings[index]) && tick < modal.size(); ++tick)
+                peak = std::max(peak, std::abs(modal[tick]));
+
+            peaks.push_back(peak);
+        }
+
+        if (upCrossings.size() >= 2)
+            result.ratio = (upCrossings.back() - upCrossings.front()) / static_cast<double>(upCrossings.size() - 1) *
+                           TICK_SECONDS / period;
+        if (peaks.size() >= 2)
+            result.decay = std::pow(peaks.back() / peaks.front(), 1.0 / static_cast<double>(peaks.size() - 1));
+
+        result.others = othersCount == 0 ? 0.0 : std::sqrt(othersSum / othersCount) / AMPLITUDE;
+        result.residualMean = residualCount == 0 ? 0.0 : residualSum / residualCount;
+        return result;
+    }
+
+    std::expected<void, std::string> RunDeepTable(Context& context, const std::vector<Solve>& solves) {
+        Log(Channel::Gpu, Level::Info,
+            "| 解きの数の形 | 縦のセル(深さ) | 前処理 | 解きの回数 | 周期 ÷ 理論 | 1 周期で残る | 射影の外 | 残差 平均 "
+            "/ 最大 | 量 |");
+        Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|---|");
+        context.recordResidual = true;
+        for (const Solve solve : solves) {
+            for (const uint32_t depthCells : {16u, 32u, 64u}) {
+                for (const uint32_t mode : {0u, 1u, 2u}) {
+                    const bool column = mode != 0;
+                    for (const uint32_t iterations : {4u, 8u, 16u, 64u}) {
+                        if (solve == Solve::Int64 && (column || iterations == 4 || iterations == 64))
+                            continue;
+                        if (mode == 2 && iterations == 64)
+                            continue;
+
+                        context.column = column;
+                        context.columnSegment = mode == 2 ? 8 : 0;
+                        context.page = mode == 2;
+                        context.iterations = iterations;
+                        auto result = RunDeep(context, solve, depthCells);
+                        if (!result)
+                            return std::unexpected(result.error());
+
+                        Log(Channel::Gpu, Level::Info,
+                            "| {} | {}({:.2f} m)| {} | {} | {:.3f} | {:.3f} | {:.3f} | {:.2e} / {:.2e} | {} |",
+                            SolveName(solve), depthCells, (depthCells - 0.5) * 0.5,
+                            mode == 0 ? "Jacobi" : (mode == 1 ? "柱の縦" : "頁の縦 8"), iterations, result->ratio,
+                            result->decay, result->others, result->residualMean, result->residualMax,
+                            result->conserved ? "厳密" : "ずれ");
+                        Expect(result->conserved, std::format("{}: 深い水 {} セル・{} 回の液体の総量が毎ティック同じ",
+                                                              SolveName(solve), depthCells, iterations));
+                    }
+                }
+            }
+        }
+
+        context.recordResidual = false;
+        context.column = false;
+        context.page = false;
+        context.columnSegment = 0;
         return {};
     }
 
@@ -666,8 +871,9 @@ namespace {
             breakdown += std::format("{}{} {:.3f}", stage == 0 ? "" : " / ", STAGE_NAMES[stage],
                                      Median(stageTimes[stage]));
 
-        Log(Channel::Gpu, Level::Info, "| {} | {} | {}×{}×{} | {:.1f} 万 | {:.1f} 万 | {} | {:.3f} | **{:.2f}** | {} |",
-            SolveName(solve), shallow ? "浅い" : "深い", scene.nx, scene.ny, scene.nz,
+        Log(Channel::Gpu, Level::Info,
+            "| {}{} | {} | {}×{}×{} | {:.1f} 万 | {:.1f} 万 | {} | {:.3f} | **{:.2f}** | {} |", SolveName(solve),
+            context.page ? "・頁の縦 8 の前処理" : (context.column ? "・柱の縦の前処理" : ""), shallow ? "浅い" : "深い", scene.nx, scene.ny, scene.nz,
             static_cast<double>(scene.CellCount()) / 1.0e4, liquid / 1.0e4, context.iterations, tickMs,
             tickMs * 1.0e6 / liquid, breakdown);
         return {};
@@ -680,6 +886,9 @@ namespace {
         bool skipCheck = false;
         bool checkOnly = false;
         bool skipInt = false;
+        bool deep = false;    // 深い水の収束の表(T-1454)だけ
+        bool column = false;  // 時間の測りを柱の縦の前処理で
+        bool page = false;    // 時間の測りを頁の縦 8 の前処理で(更新の段の中)
     };
 
     BenchArguments TakeBenchArguments(std::vector<char*>& arguments) {
@@ -701,6 +910,15 @@ namespace {
                     bench.sizes.push_back(std::clamp<uint32_t>((uint32_t)std::stoul(arguments[index + used]), 4, 400));
                     ++used;
                 }
+            } else if (name == "--layers" && index + 1 < arguments.size()) {
+                deepLayers = std::clamp<uint32_t>((uint32_t)std::stoul(arguments[index + 1]), 8, 128);
+                used = 2;
+            } else if (name == "--page") {
+                bench.page = true;
+                used = 1;
+            } else if (name == "--deep" || name == "--column") {
+                (name == "--deep" ? bench.deep : bench.column) = true;
+                used = 1;
             } else if (name == "--skip-check" || name == "--check-only" || name == "--skip-int") {
                 (name == "--skip-check" ? bench.skipCheck
                                         : (name == "--check-only" ? bench.checkOnly : bench.skipInt)) = true;
@@ -725,6 +943,9 @@ namespace {
         std::vector<Solve> solves = {Solve::Float32};
         if (!bench.skipInt)
             solves.push_back(Solve::Int64);
+
+        if (bench.deep)
+            return RunDeepTable(context, solves);
 
         if (!bench.skipCheck) {
             for (const Solve solve : solves) {
@@ -766,7 +987,7 @@ namespace {
         if (!options) {
             Log(Channel::Gpu, Level::Error,
                 "使い方: gpu_liquid_pressure_bench [--warp] [--queue direct|compute] [--out <フォルダ>] [--iters n] "
-                "[--sizes n...] [--skip-check] [--check-only] [--skip-int]");
+                "[--sizes n...] [--skip-check] [--check-only] [--skip-int] [--deep] [--column]");
             return 2;
         }
 
@@ -787,6 +1008,9 @@ namespace {
         }
 
         context->iterations = bench.iterations;
+        context->column = bench.column || bench.page;
+        context->page = bench.page;
+        context->columnSegment = bench.page ? 8 : 0;
         if (auto all = RunAll(*context, bench); !all) {
             Log(Channel::Gpu, Level::Error, "gpu_liquid_pressure_bench: {}", all.error());
             return 1;

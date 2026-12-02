@@ -324,13 +324,23 @@ bicameral_add_shader(bench/cell_rows.hlsl PROFILE cs_6_8 ENTRY CrHeatReact NAME 
 # 解きの数の形を 2 つ: liquid_pressure_* = 32bit の浮動小数点(c)・liquid_pressure_int_* = 64bit の整数(b)
 foreach(_entry IN ITEMS Clear:clear Settle:settle Hydrostatic:hydrostatic Predict:predict Assemble:assemble
                        Residual:residual Direction:direction Update:update Reduce:reduce Velocity:velocity
-                       Outflow:outflow Apply:apply)
+                       Outflow:outflow Apply:apply ColumnPre:column_pre UpdatePage:update_page)
   string(REPLACE ":" ";" _pair "${_entry}")
   list(GET _pair 0 _function)
   list(GET _pair 1 _name)
   bicameral_add_shader(bench/liquid_pressure.hlsl PROFILE cs_6_8 ENTRY Lp${_function} NAME liquid_pressure_${_name})
   bicameral_add_shader(bench/liquid_pressure.hlsl PROFILE cs_6_8 ENTRY Lp${_function} NAME liquid_pressure_int_${_name}
                        DEFINES LP_INT64=1)
+endforeach()
+
+# 輪の境目(レベルをまたぐ面)の液体の跳ね返りを GPU で測る捨てる試作(T-1454。呼ぶ順は tests/gpu_liquid_levels_bench.cpp)
+foreach(_entry IN ITEMS Clear:clear Settle:settle Hydrostatic:hydrostatic Predict:predict FaceAssemble:face_assemble
+                       CellAssemble:cell_assemble Residual:residual Direction:direction Update:update ColumnPre:column_pre
+                       Reduce:reduce Velocity:velocity Outflow:outflow Apply:apply)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  bicameral_add_shader(bench/liquid_levels.hlsl PROFILE cs_6_8 ENTRY Ll${_function} NAME liquid_levels_${_name})
 endforeach()
 
 # 気体の流れの 1 小刻みの Compute の段(T-0185 G3 の第 1 段。呼ぶ順は engine/src/sim/gpu_gas.cpp)
