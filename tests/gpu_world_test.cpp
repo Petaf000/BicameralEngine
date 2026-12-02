@@ -4,6 +4,7 @@
 // (フレーム 0 で渡し、GPU のコマンドのリングで刻みまで待つ。T-1436)64 刻み。
 // 合格: 要約が刻みの順に欠けずに読める・火を付けた刻みでハッシュとエネルギーが変わる・見る体積に置いた物と火の温度が見える・
 // 燃えた(火のセルのセルロースが減った)・刻みを過ぎたコマンドは出来事として捨てられる・
+// 当てたコマンドが GPU の出来事(置いた 9・つついた 1。場所は世界の mm の形の真ん中のセルの中心。T-1435)になる・
 // 同じ機械で 2 回流すと要約の列と見る体積が同じ(D-709)。
 // CPU とのビット一致は比べない(D-709。CPU とは許容誤差で比べる試験は gpu_world_reference。T-1436)。引数は gpu_test_options.h。
 #include <algorithm>
@@ -50,6 +51,10 @@ namespace {
         std::vector<sim::WorldEvent> events;
         std::vector<uint32_t> view;
         uint32_t assertCount = 0;
+        uint32_t droppedEvents = 0;
+        uint64_t summaryGpuTicks = 0;  // 要約の段の GPU の時間の和(計測。T-1435)
+        uint64_t unitGpuTicks = 0;
+        uint64_t timestampFrequency = 0;
     };
 
     std::expected<Scene, std::string> MakeScene(const sim::BakedReactionTable& table) {
@@ -91,11 +96,17 @@ namespace {
             static_cast<void>(fence->SetEventOnCompletion(value, nullptr));  // nullptr = 終わるまで待つ
     }
 
-    void Collect(sim::World& world, uint32_t slot, RunResult& result) {
+    void Collect(sim::GpuWorld& world, uint32_t slot, RunResult& result) {
         const sim::WorldFrameReadback readback = world.ReadFrame(slot);
         result.summaries.insert(result.summaries.end(), readback.summaries.begin(), readback.summaries.end());
         result.events.insert(result.events.end(), readback.events.begin(), readback.events.end());
         result.assertCount += readback.debugAssertCount;
+        result.droppedEvents += readback.droppedEventCount;
+        for (const uint64_t ticks : world.LastSummaryGpuTicks())
+            result.summaryGpuTicks += ticks;
+
+        for (const uint64_t ticks : readback.unitGpuTicks)
+            result.unitGpuTicks += ticks;
     }
 
     // 見る体積の書き先を読む(描画と同じく、書いたリストが終わった後に別のリストで写す)
@@ -144,10 +155,12 @@ namespace {
         if (!created)
             return std::unexpected(created.error());
 
-        sim::World& world = **created;
+        sim::GpuWorld& world = **created;
         const uint32_t slots = world.FrameSlotCount();
         const uint32_t viewTarget = (FRAME_COUNT - 1) % world.ViewVolume().targetCount;
         RunResult result;
+        if (FAILED(queue->Native()->GetTimestampFrequency(&result.timestampFrequency)))
+            return std::unexpected("タイムスタンプの周波数を読めない");
         for (uint32_t frame = 0; frame < FRAME_COUNT; ++frame) {
             const uint32_t slot = frame % slots;
             if (frame >= slots) {
@@ -183,6 +196,46 @@ namespace {
         return result;
     }
 
+    // GPU の時間の和 ticks を 1 刻みの平均(ns)に
+    uint64_t PerTickNs(const RunResult& run, uint64_t ticks) {
+        return ticks * 1000000000 / std::max<uint64_t>(run.timestampFrequency, 1) / TICK_COUNT;
+    }
+
+    // 出来事: 刻みを過ぎたコマンド 1・置いた 9(刻み 0)・つついた 1(刻み IGNITE_TICK・火のセルの中心)。場所は世界の mm(T-1435)
+    std::expected<void, std::string> CheckEvents(const RunResult& run) {
+        const auto count = [&](sim::WorldEventType type) {
+            return std::ranges::count_if(run.events, [&](const sim::WorldEvent& event) { return event.type == type; });
+        };
+        if (run.droppedEvents != 0 || count(sim::WorldEventType::CommandLate) != 1 ||
+            count(sim::WorldEventType::PlaceApplied) != 9 || count(sim::WorldEventType::PokeApplied) != 1) {
+            return std::unexpected(std::format("出来事が {} 件(落とした {})", run.events.size(), run.droppedEvents));
+        }
+
+        const auto cellCenterMm = [](uint32_t cell) {
+            return int64_t{cell} * 500 + 250;
+        };
+        const sim::WorldPointMm fire{
+            .x = cellCenterMm(IGNITE_CELL.x), .y = cellCenterMm(IGNITE_CELL.y), .z = cellCenterMm(IGNITE_CELL.z)};
+        for (const sim::WorldEvent& event : run.events) {
+            const bool poke = event.type == sim::WorldEventType::PokeApplied;
+            const bool place = event.type == sim::WorldEventType::PlaceApplied;
+            if (poke && (event.tick != IGNITE_TICK || event.place != fire))
+                return std::unexpected(std::format("つついた出来事の刻み {}", event.tick));
+
+            if (place && (event.tick != 0 || !event.place))
+                return std::unexpected(std::format("置いた出来事の刻み {}", event.tick));
+        }
+
+        // 箱全体を満たす範囲の中心は真ん中のセル(3, 3, 3)= 火のセルと同じ中心
+        const bool wholeBox = std::ranges::any_of(run.events, [&](const sim::WorldEvent& event) {
+            return event.type == sim::WorldEventType::PlaceApplied && event.place == fire;
+        });
+        if (!wholeBox)
+            return std::unexpected("箱全体を満たした出来事の場所が真ん中のセルでない");
+
+        return {};
+    }
+
     // 要約の列: 刻みの順に欠けない・火を付けた刻みでハッシュとエネルギーが変わる・刻みを過ぎたコマンドの出来事
     std::expected<void, std::string> CheckSummaries(const RunResult& run) {
         if (run.assertCount != 0)
@@ -205,10 +258,7 @@ namespace {
             return std::unexpected("火を付けた刻みでハッシュかエネルギーが変わらない");
         }
 
-        if (run.events.size() != 1 || run.events[0].type != sim::WorldEventType::CommandLate)
-            return std::unexpected(std::format("刻みを過ぎたコマンドの出来事が {} 件", run.events.size()));
-
-        return {};
+        return CheckEvents(run);
     }
 
     // 見る体積: 火のセルは熱く、セルロースが減った・空気のセルに酸素と窒素・セルロースは木の所だけ
@@ -262,6 +312,8 @@ namespace {
                 return 1;
             }
 
+            Log(Channel::Gpu, Level::Info, "gpu_world_test: 1 刻みの GPU 時間 {} ns のうち要約の段 {} ns",
+                PerTickNs(*result, result->unitGpuTicks), PerTickNs(*result, result->summaryGpuTicks));
             auto checked = CheckSummaries(*result);
             if (checked)
                 checked = CheckView(*result, *scene, sim::LAB_BOX_EDGE);
@@ -282,11 +334,16 @@ namespace {
         if (!test::PassesValidation(*device, "gpu_world_test"))
             return 1;
 
+        // --- 計測(2 回目 = パイプラインが温まった後)---
+        const RunResult& measured = runs[1];
         const sim::WorldTickSummary& last = runs[0].summaries.back();
         Log(Channel::Gpu, Level::Info,
-            "gpu_world_test: OK({} 刻みを {} 刻み × {} フレームで待たずに流し、要約と見る体積が読めた・2 回で同じ。"
-            "最後のハッシュ {:016x}・エネルギー {} mJ)",
-            TICK_COUNT, TICKS_PER_FRAME, FRAME_COUNT, last.WorldHash(), static_cast<int64_t>(last.energy));
+            "gpu_world_test: OK({} 刻みを {} 刻み × {} フレームで待たずに流し、要約と見る体積と出来事が読めた・2 "
+            "回で同じ。"
+            "最後のハッシュ {:016x}・エネルギー {} mJ・液体 {} µmol。1 刻みの GPU 時間 {} ns のうち要約の段 {} ns)",
+            TICK_COUNT, TICKS_PER_FRAME, FRAME_COUNT, last.WorldHash(), static_cast<int64_t>(last.energy),
+            last.liquidAmount, PerTickNs(measured, measured.unitGpuTicks),
+            PerTickNs(measured, measured.summaryGpuTicks));
 
         return 0;
     }

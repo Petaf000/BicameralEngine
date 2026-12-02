@@ -163,7 +163,7 @@ views:
       - { id: gpuworld, group: simlib, label: "GpuWorld(仮の名前)<br/>新しい世界の骨組み: 世界の口を GpuLabBox を育てて実装",
           code: "engine/src/sim/gpu_world.cpp::GpuWorld::RecordFrame", ticket: T-1434,
           doc: docs/design/25-reset/design-rehome.md,
-          note: "1 フレーム = 1 本のリストに数刻み(毎刻み待たない)。コマンドは GPU のリングで刻みまで待つ(gpu_world.hlsl の EnqueueWorldCommands。T-1436・ADR-0561)。刻みごとにリングからこの刻みのコマンドを 256 スレッドで当て(ApplyWorldCommands)、刻む(GpuLabBox::RecordTickFromBuffer)→ 要約の段(gpu_world.hlsl の SummarizeWorld: ハッシュ・エネルギーの合計を 32bit の原子的な足し算で)→ 頼まれたら見る体積(ExtractWorldView)。読むのは枠ごとの要約とタイムスタンプだけ(フェンスで遅れて)。初めの世界は実験室の既定か組み立て(MakeGpuWorldNest)。保存点・写しは R-8。gpu_world・gpu_world_reference(CPU と許容誤差)" }
+          note: "1 フレーム = 1 本のリストに数刻み(毎刻み待たない)。コマンドは GPU のリングで刻みまで待つ(gpu_world.hlsl の EnqueueWorldCommands。T-1436・ADR-0561)。刻みごとにリングからこの刻みのコマンドを 256 スレッドで当て(ApplyWorldCommands)、刻む(GpuLabBox::RecordTickFromBuffer)→ summary の段(gpu_world.hlsl の SummarizeWorld = 保存量の台帳〔エネルギー・液体〕・SummarizeWorldRegion = VisitNestState の区画ごとの hash〔置き場は GpuMultires::StateRegionSpans〕。wave で先に整数の和。T-1435・ADR-0568)→ 頼まれたら見る体積(ExtractWorldView)。当てる段はイベント(置いた・つついた。場所は mm)を枠のリストへ。読むのは枠ごとの summary・イベント・タイムスタンプだけ(フェンスで遅れて)。初めの世界は実験室の既定か組み立て(MakeGpuWorldNest)。保存点・写しは R-8。gpu_world・gpu_world_reference(CPU と許容誤差)" }
       - { id: probetick, group: simlib, label: "probe_tick.hlsl<br/>EnqueueCommands / ApplyCommands / Busy / HashCells / FlushEvents / Extract",
           code: "shaders/sim/probe_tick.hlsl::BeginTick", ticket: T-0012 }
       - { id: probeconduct, group: simlib, label: "probe_conduct.hlsl(Work Graph)<br/>WakeBlocks → ConductBlock。熱が広がる所・反応が進む所だけ",

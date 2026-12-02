@@ -1,36 +1,58 @@
-// gpu_world.hlsli — 新しい世界の骨組み GpuWorld(engine/src/sim/gpu_world。R-6・T-1434・ADR-0557)の GPU と CPU が共有する並び。
+// gpu_world.hlsli — 新しい世界の骨組み GpuWorld(engine/src/sim/gpu_world。R-6・T-1434・ADR-0557)の GPU と CPU が共有する並びと混ぜ方。
 // HLSL と C++ の両方でコンパイルする(fixed.hlsli の約束)。段そのものは shaders/sim/gpu_world.hlsl。
 //
-// 刻みの要約(1 刻み GW_SUMMARY_WORDS 語。フレームの i 番目の刻みは i × GW_SUMMARY_WORDS 語から。段 SummarizeWorld が原子的な足し算で書く):
-//   [0..1] 状態のハッシュの下位・上位(セルごとの混ぜた値の和。足す順に依らない = 同じ機械で同じ値)
-//   [2..3] エネルギーの合計の下位・上位(mJ の和の mod 2^64。下位の桁上がりは段が上位へ足す)
+// 刻みの要約(1 刻み GW_SUMMARY_WORDS 語。フレームの i 番目の刻みは i × GW_SUMMARY_WORDS 語から。段は整数の原子的な足し算だけで書く。T-1435):
+//   [0..1] エネルギーの合計の下位・上位(mJ の和の mod 2^64。下位の桁上がりは段が上位へ足す)
+//   [2..3] 液体の量の合計の下位・上位(表の相が液体の物質の µmol の和。D-709 の帳簿の量)
 //   [4] 本物のブロックの数(今は全部を刻むので = 計算したブロックの数)
 //   [5..7] 空き
+//   [8..] 状態の区画ごとの要約(区画 r は GW_SUMMARY_REGION_BASE + 2r から 2 語 = 2 つの道)。区画の並びは CPU の状態の区画の一覧
+//         (sim/multires_state.h の VisitNestState)のうちハッシュに入るもの。区画の値は語(セルの区画はセル)ごとの混ぜた値の和
+//         (足す順に依らない = 同じ機械で同じ値。D-709)。CPU が区画の一覧の順に混ぜて 1 つの状態のハッシュにする(GpuWorld::ReadFrame)
 // コマンドのリング(T-1436。GpuWorld が持つ UAV。仮の世界の commandQueue と同じ形。段は gpu_world.hlsl の EnqueueWorldCommands・ApplyWorldCommands):
 //   見出し GW_RING_HEADER_WORDS 語([0] 先頭 = 次に当てるコマンドの通し番号・[1] 末尾 = 次に足す通し番号。通し番号は 2^32 で一周)
 //   + GW_RING_CAPACITY 個 × GW_COMMAND_WORDS 語(sim::Command の 64 バイト。場所は通し番号 & (容量 - 1))。
 //   並びは (targetTick, sequence) の昇順(足す CPU が守る)。足すのは CPU の頼みで Enqueue だけ・先頭を進めるのは Apply だけ。
 //   保存点から戻す時は先頭 = 末尾にして待っていたコマンドを捨てる(R-8a の約束。今はまだ戻さない)
+// 出来事のリスト(T-1435。フレームの枠ごと。当てる段 ApplyWorldCommands がコマンドの順に書く = 分け方に依らない):
+//   見出し GW_EVENT_HEADER_WORDS 語([0] 書こうとした数。容量を超えた分は書かずに数えるだけ)+ GW_EVENT_CAPACITY 個 × GW_EVENT_WORDS 語
+//   [0..1] 刻みの下位・上位 [2] 種類(GW_EVENT_*)[3] コマンドの種類 [4] コマンドの番号(sequence)[5..7] 場所 x・y・z(世界の mm。int32)
 // 見る体積(1 セル GW_VIEW_CELL_WORDS 語。セルの番号 = x + N × (y + N × z)。仮の世界の抽出の 1 セルと同じ意味):
 //   [0] 温度(mK)[1..3] 見る物質 3 つの量(µmol。uint32 で飽和)
 #ifndef BICAMERAL_GPU_WORLD_HLSLI
 #define BICAMERAL_GPU_WORLD_HLSLI
 
-#include "fixed.hlsli"
+#include "reaction.hlsli"
 
 #ifdef __cplusplus
 namespace bicameral::gpuworld {
+    using namespace ::bicameral::fx;
+    using namespace ::bicameral::reaction;
 #endif
 
-    FX_CONST uint32_t GW_SUMMARY_WORDS = 8;
-    FX_CONST uint32_t GW_SUMMARY_HASH_LOW = 0;
-    FX_CONST uint32_t GW_SUMMARY_HASH_HIGH = 1;
-    FX_CONST uint32_t GW_SUMMARY_ENERGY_LOW = 2;
-    FX_CONST uint32_t GW_SUMMARY_ENERGY_HIGH = 3;
+    // --- 刻みの要約 ---
+    FX_CONST uint32_t GW_SUMMARY_WORDS = 32;
+    FX_CONST uint32_t GW_SUMMARY_ENERGY_LOW = 0;
+    FX_CONST uint32_t GW_SUMMARY_ENERGY_HIGH = 1;
+    FX_CONST uint32_t GW_SUMMARY_LIQUID_LOW = 2;
+    FX_CONST uint32_t GW_SUMMARY_LIQUID_HIGH = 3;
     FX_CONST uint32_t GW_SUMMARY_BLOCKS = 4;
+    FX_CONST uint32_t GW_SUMMARY_REGION_BASE = 8;
+    FX_CONST uint32_t GW_SUMMARY_MAX_REGIONS = (GW_SUMMARY_WORDS - GW_SUMMARY_REGION_BASE) / 2;
+
+    // 区画の要約の段(SummarizeWorldRegion)の読み方: 語の並び(u5)か、セルの密な並び(u1。GPU と同じ並びの列 DenseCellImage)
+    FX_CONST uint32_t GW_REGION_WORDS = 0;
+    FX_CONST uint32_t GW_REGION_CELLS = 1;
+
+    // 区画の要約の段の 1 スレッドが受け持つ語(セル)の数(原子的な足し算を波 × これの分だけ減らす。T-1435)
+    FX_CONST uint32_t GW_REGION_ITEMS_PER_THREAD = 4;
+
+    // 液体の物質の印(1 物質 1 ビット。要約の段が u5 で読む)の語の数の上限
+    FX_CONST uint32_t GW_LIQUID_MASK_WORDS = 64;
 
     FX_CONST uint32_t GW_VIEW_CELL_WORDS = 4;
     FX_CONST uint32_t GW_VIEW_SPECIES_COUNT = 3;
+    FX_CONST uint32_t GW_CELL_SIZE_MM = 500;  // 箱のレベル 0 のセル(0.5 m)
 
     // 段の 1 グループのスレッドの数(shaders/sim/gpu_world.hlsl の numthreads と同じ)
     FX_CONST uint32_t GW_GROUP_THREADS = 64;
@@ -44,6 +66,76 @@ namespace bicameral::gpuworld {
 
     // コマンドを当てる段の 1 グループのスレッドの数(ApplyWorldCommands。仮の世界の PROBE_APPLY_GROUP_SIZE と同じ = ADR-0125)
     FX_CONST uint32_t GW_APPLY_GROUP_THREADS = 256;
+
+    // --- 出来事のリスト(T-1435)---
+    FX_CONST uint32_t GW_EVENT_HEADER_WORDS = 8;
+    FX_CONST uint32_t GW_EVENT_COUNT = 0;
+    FX_CONST uint32_t GW_EVENT_CAPACITY = 256;
+    FX_CONST uint32_t GW_EVENT_WORDS = 8;
+    FX_CONST uint32_t GW_EVENT_LIST_WORDS = GW_EVENT_HEADER_WORDS + (GW_EVENT_CAPACITY * GW_EVENT_WORDS);
+    FX_CONST uint32_t GW_EVENT_PLACED = 1;  // 置くコマンドを当てた(場所 = 形の中心のセルの中心)
+    FX_CONST uint32_t GW_EVENT_POKED = 2;   // 温度を決める(つつく)コマンドを当てた(場所 = 形の中心のセルの中心)
+
+    // --- 区画の要約の混ぜ方(GPU の段と CPU の参照 sim::SummarizeGpuWorldNest が同じ関数を呼ぶ)---
+
+    // 32bit の混ぜ(murmur3 の仕上げ)
+    FX_FN uint32_t GwFinish(uint32_t value) {
+        value ^= value >> 16;
+        value *= 0x85EBCA6Bu;
+        value ^= value >> 13;
+        value *= 0xC2B2AE35u;
+        value ^= value >> 16;
+
+        return value;
+    }
+
+    FX_FN uint32_t GwMix(uint32_t state, uint32_t word) {
+        return GwFinish(state ^ (word + 0x9E3779B9u));
+    }
+
+    // 道 lane(0・1)の種
+    FX_FN uint32_t GwLaneSeed(uint32_t lane) {
+        return lane == 0 ? 0x2545F491u : 0x9E3779B9u;
+    }
+
+    // 区画の position 番目の語の混ぜた値(区画の要約はこの和)
+    FX_FN uint32_t GwRegionWordHash(uint32_t lane, uint32_t position, uint32_t word) {
+        return GwMix(GwMix(GwLaneSeed(lane), position), word);
+    }
+
+    // セルの区画の position 番目のセルの混ぜた値。物質の枠は数の分だけ(空きの枠の残りの値を読まない)
+    FX_FN uint32_t GwRegionCellHash(uint32_t lane, uint32_t position, RxCell cell) {
+        uint32_t state = GwMix(GwLaneSeed(lane), position);
+        const uint64_t energyBits = (uint64_t)cell.energy;
+        state = GwMix(state, (uint32_t)energyBits);
+        state = GwMix(state, (uint32_t)(energyBits >> 32));
+        state = GwMix(state, cell.speciesCount);
+
+        FX_UNROLL
+        for (uint32_t i = 0; i < RX_MAX_CELL_SPECIES; ++i) {
+            if (i < cell.speciesCount) {
+                state = GwMix(state, cell.species[i]);
+                state = GwMix(state, (uint32_t)cell.amounts[i]);
+                state = GwMix(state, (uint32_t)(cell.amounts[i] >> 32));
+            }
+        }
+
+        return GwFinish(state);
+    }
+
+    // セルの液体の物質の量(µmol の和)。mask = 液体の印(物質 s は mask[s / 32] の s % 32 ビット)を読む関数の約束: Liquid(s)
+    template <typename Mask>
+    FX_FN uint64_t GwLiquidAmount(Mask mask, RxCell cell) {
+        uint64_t total = 0;
+
+        FX_UNROLL
+        for (uint32_t i = 0; i < RX_MAX_CELL_SPECIES; ++i) {
+            if (i < cell.speciesCount && mask.Liquid(cell.species[i]))
+                total += cell.amounts[i];
+        }
+
+        return total;
+    }
 
 #ifdef __cplusplus
 }  // namespace bicameral::gpuworld

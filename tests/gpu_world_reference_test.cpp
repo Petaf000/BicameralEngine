@@ -6,7 +6,9 @@
 //   刻み 12: 1 セルの置くを 40 個(同じ刻みの多くのコマンド)
 // 32 刻み(8 フレーム × 4 刻み。枠 4 つ・待たずに投げてフェンスで遅れて読む)の後の世界の木を読み戻し、
 // CPU の参照(MakeGpuWorldNest → 刻みごとに StepLabBox)と、セルごとのエネルギー・物質の量の差が許容の内かを比べる。
-// 合格: 許容の内・初めの世界が組み立てのとおり・同じセルの順が保たれた・リングの空きが戻る・同じ機械で 2 回同じ(要約の列と木)。
+// 合格: 許容の内・初めの世界が組み立てのとおり・同じセルの順が保たれた・リングの空きが戻る・同じ機械で 2 回同じ(要約の列と木)・
+// 刻みの要約(T-1435)が CPU の状態の区画の一覧(VisitNestState)と同じ区画から作られ、読み戻した木を同じ関数で要約した値と同じ
+// (SummarizeGpuWorldNest。要約の段そのものの答え合わせ)・帳簿の量(エネルギー・液体)が CPU の参照と許容の内。
 // 許容の値はこの試験の一旦の決定(今の段は CPU と同じ関数なので差は 0 の見込み。新しいセルの法則が入ると差が出うる)。引数は gpu_test_options.h。
 #include <algorithm>
 #include <array>
@@ -64,6 +66,8 @@ namespace {
         sim::MultiresNest nest;
         uint32_t assertCount = 0;
         uint32_t freeSlotsAtEnd = 0;
+        std::vector<std::string> regions;        // 要約の区画(GpuWorld::SummarizedRegions)
+        std::vector<uint64_t> lastRegionHashes;  // 最後の刻みの区画ごとの要約
     };
 
     std::expected<Scene, std::string> MakeScene() {
@@ -200,6 +204,8 @@ namespace {
             return std::unexpected("世界の木を読めない");
 
         result.freeSlotsAtEnd = world.FreeCommandSlots();
+        result.regions = world.SummarizedRegions();
+        result.lastRegionHashes = world.LastRegionHashes();
 
         return result;
     }
@@ -325,6 +331,52 @@ namespace {
         return {};
     }
 
+    // 刻みの要約(T-1435): 区画の一覧が CPU と同じ・最後の要約が読み戻した木を同じ関数で要約した値と同じ・帳簿の量が CPU の参照と許容の内
+    std::expected<void, std::string> CheckSummary(const RunResult& run, const sim::MultiresNest& initial,
+                                                  const sim::MultiresNest& reference, const Scene& scene) {
+        const auto expected = sim::SummarizeGpuWorldNest(initial, scene.table);
+        if (!expected)
+            return std::unexpected(expected.error());
+
+        if (run.regions != expected->regionNames)
+            return std::unexpected(std::format("要約の区画が CPU の一覧と違う(GPU {} 個・CPU {} 個)",
+                                               run.regions.size(), expected->regionNames.size()));
+
+        const auto state = sim::SummarizeGpuWorldNest(run.nest, scene.table);
+        if (!state)
+            return std::unexpected(state.error());
+
+        const sim::WorldTickSummary& last = run.summaries.back();
+        for (size_t i = 0; i < run.regions.size(); ++i) {
+            if (run.lastRegionHashes.size() != run.regions.size() || run.lastRegionHashes[i] != state->regionHashes[i])
+                return std::unexpected(std::format("区画 {} の要約が読み戻した木と違う", run.regions[i]));
+        }
+
+        if (last.cellHash != state->stateHash || last.energy != state->energy ||
+            last.liquidAmount != state->liquidAmount || last.scheduledBlocks != state->realBlocks) {
+            return std::unexpected("最後の要約が読み戻した木の要約と違う");
+        }
+
+        // --- 帳簿の量: CPU の参照(D-709 の許容)---
+        const auto cpu = sim::SummarizeGpuWorldNest(reference, scene.table);
+        if (!cpu)
+            return std::unexpected(cpu.error());
+
+        const auto energyDifference = static_cast<uint64_t>(
+            std::llabs(static_cast<int64_t>(state->energy) - static_cast<int64_t>(cpu->energy)));
+        const uint64_t energyLimit = std::max<uint64_t>(
+            ENERGY_TOLERANCE_MILLIJOULES,
+            static_cast<uint64_t>(std::llabs(static_cast<int64_t>(cpu->energy))) / RELATIVE_TOLERANCE_DIVISOR);
+        const uint64_t liquidLimit = std::max(AMOUNT_TOLERANCE_MICROMOLES,
+                                              cpu->liquidAmount / RELATIVE_TOLERANCE_DIVISOR);
+        if (energyDifference > energyLimit || Difference(state->liquidAmount, cpu->liquidAmount) > liquidLimit)
+            return std::unexpected(
+                std::format("帳簿の量が CPU の参照と許容の外(エネルギーの差 {} mJ・液体 {} / {} µmol)",
+                            energyDifference, state->liquidAmount, cpu->liquidAmount));
+
+        return {};
+    }
+
     int Run(std::span<char*> arguments) {
         const auto options = test::ParseGpuTestOptions(arguments);
         if (!options) {
@@ -379,14 +431,21 @@ namespace {
             return 1;
         }
 
+        const sim::MultiresNest initial = sim::MakeGpuWorldNest(scene->table, WorldOptions(*options, *scene));
+        if (auto summary = CheckSummary(runs[0], initial, reference, *scene); !summary) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_reference_test: FAILED({})", summary.error());
+            return 1;
+        }
+
         if (!test::PassesValidation(*device, "gpu_world_reference_test"))
             return 1;
 
         const sim::WorldTickSummary& last = runs[0].summaries.back();
         Log(Channel::Gpu, Level::Info,
             "gpu_world_reference_test: OK(組み立ての世界 {}³ を {} 刻み。CPU の参照との差: エネルギー最大 {} mJ・"
-            "量の最大 {} µmol(許容の内)・2 回で同じ。最後のハッシュ {:016x})",
-            SIDE, TICK_COUNT, comparison.maxEnergyDifference, comparison.maxAmountDifference, last.WorldHash());
+            "量の最大 {} µmol(許容の内)・2 回で同じ・要約は区画 {} 個で読み戻した木と同じ。最後のハッシュ {:016x})",
+            SIDE, TICK_COUNT, comparison.maxEnergyDifference, comparison.maxAmountDifference, runs[0].regions.size(),
+            last.WorldHash());
 
         return 0;
     }

@@ -38,6 +38,9 @@ namespace bicameral::sim {
         uint64_t energy = 0;         // エネルギーの合計(mJ の和の mod 2^64)
         uint64_t sourceEnergy = 0;   // S(tick) を作った刻みに、つつきが足したエネルギー(mJ)
         int64_t bodyHeatEnergy = 0;  // S(tick) を作った刻みに、物の熱としてセルへ足したエネルギー(mJ)
+        uint64_t liquidAmount = 0;   // 液体の量の合計(µmol。表の相が液体の物質。T-1435)
+        uint64_t pushedAmount = 0;   // 押す物質の量の合計(µmol)
+        uint64_t bodyEnergy = 0;     // 体のエネルギーの合計(mJ。D-708 で特に厳しく守る)
 
         // --- 費用と上限(S(tick) を作った刻み)---
         uint32_t scheduledBlocks = 0;    // 計算したブロックの数

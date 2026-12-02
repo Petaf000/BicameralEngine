@@ -8,14 +8,18 @@
 //   RecordFrame: 新しいコマンドを枠の写しへ写し、GPU のコマンドのリング(common/gpu_world.hlsli。仮の世界のキューと同じ形)の末尾へ足す
 //     (EnqueueWorldCommands。コマンドは自分の刻みまでリングで待つ。CPU は中身を持たず、空きを数えるための刻みごとの数だけ持つ)
 //     → 刻みごとに [表の差し替え → リングの先頭からこの刻みのコマンドを 256 スレッドで当てる(ApplyWorldCommands)
-//        → 刻む(GpuLabBox::RecordTickFromBuffer をコマンドなしで = 反応 + 熱の伝導)→ 要約の段(SummarizeWorld)]
+//        → 刻む(GpuLabBox::RecordTickFromBuffer をコマンドなしで = 反応 + 熱の伝導)
+//        → 要約の段(SummarizeWorld = 帳簿の量・SummarizeWorldRegion = 状態の区画ごと。T-1435)]
 //     → 頼まれたフレームだけ見る体積を書く(ExtractWorldView)→ 要約・タイムスタンプ・デバッグのリングを枠の読み戻しへ写す
 //   ReadFrame: 枠のリストを GPU が終えた後(呼ぶ側がフェンスで数フレーム遅れて呼ぶ)に、刻みの要約・GPU の時間・出来事を読む。
+//     状態のハッシュは、CPU の状態の区画の一覧(VisitNestState)のうちハッシュに入る区画ごとの GPU の要約を、一覧の順に混ぜたもの
+//     (T-1435。区画の一覧は作る時に CPU の初めの木から作り、GPU の置き場 GpuMultires::StateRegionSpans と大きさを突き合わせる)。
+//     出来事(置いた・つついた。場所は世界の mm)は当てる段が GPU のリストに書く(T-1435)。
 //   世界の状態を毎刻み CPU へ読み戻さない・CPU と比べない(D-709。CPU とは許容誤差で別の試験が比べる)。
 //
 // 進め方: 1 刻み = 1 単位(コマンドを当てる単位 = 刻む単位)。
 // 初めの世界(GpuWorldOptions::start): 表の既定の材料で満たした箱(実験室と同じ)か、パッケージの世界の組み立て(world_cells)。
-// まだの所(骨組み): 保存点・戻す・写しの早送り(R-8a・R-8b)・GPU の出来事のリング(R-6b)・輪(R-11)・根が立方体に並ばない世界・
+// まだの所(骨組み): 保存点・戻す・写しの早送り(R-8a・R-8b)・輪(R-11)・根が立方体に並ばない世界・
 //   細かくする印(LAB_COMMAND_TYPE_REFINE。細かくする枠を持たないので当てない)・組み立ての層(settled_umol。箱の木は層を持たない)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #pragma once
@@ -58,6 +62,21 @@ namespace bicameral::sim {
     // (sim::PlaceLayoutRootBlock と同じ読み方。層は持たない)
     [[nodiscard]] MultiresNest MakeGpuWorldNest(const BakedReactionTable& table, const GpuWorldOptions& options);
 
+    // 刻みの要約の状態の部分と帳簿の量(T-1435)。GPU の要約の段と同じ値(区画の値は語ごとの混ぜた値の和・帳簿は本物のブロックのセルの和)
+    struct GpuWorldNestSummary {
+        std::vector<std::string> regionNames;  // ハッシュに入る区画(VisitNestState の順)
+        std::vector<uint64_t> regionHashes;    // 区画ごと(道 0 | 道 1 << 32)
+        uint64_t stateHash = 0;                // 区画ごとの値を一覧の順に混ぜたもの(WorldTickSummary::cellHash)
+        uint64_t energy = 0;                   // mJ の和の mod 2^64
+        uint64_t liquidAmount = 0;             // 表の相が液体の物質の µmol の和
+        uint32_t realBlocks = 0;
+    };
+
+    // CPU の参照(試験用): nest の要約を GPU の要約の段と同じ関数で。GPU から読み戻した木なら GPU の要約とビット単位で同じ
+    // (同じ機械・同じ状態。D-709 の CPU の参照ではなく、要約の段そのものの答え合わせ)。GPU が同じ並びで持たない区画があれば理由
+    [[nodiscard]] std::expected<GpuWorldNestSummary, std::string> SummarizeGpuWorldNest(
+        const MultiresNest& nest, const BakedReactionTable& table);
+
     class GpuWorld final : public World {
     public:
         static constexpr uint32_t FRAME_SLOT_COUNT = 4;
@@ -66,7 +85,7 @@ namespace bicameral::sim {
         static constexpr uint32_t COMMAND_CAPACITY = gpuworld::GW_RING_CAPACITY;
         // 見る体積の書き先の数(仮の世界の抽出の組と同じ。描画と書く側が別の書き先を使う)
         static constexpr uint32_t VIEW_TARGET_COUNT = 3;
-        static constexpr uint32_t CELL_SIZE_MM = 500;  // 箱のレベル 0 のセル(0.5 m)
+        static constexpr uint32_t CELL_SIZE_MM = gpuworld::GW_CELL_SIZE_MM;  // 箱のレベル 0 のセル(0.5 m)
 
         // 初めの世界(MakeGpuWorldNest)を最初のフレームで GPU へ写す
         [[nodiscard]] static std::expected<std::unique_ptr<GpuWorld>, std::string> Create(
@@ -107,6 +126,13 @@ namespace bicameral::sim {
         // 次の readBodies のフレームが上書きする)。CPU の参照と許容誤差で比べる試験が使う(D-709)
         [[nodiscard]] bool ReadState(MultiresNest& nest) const { return m_box.Read(nest); }
 
+        // 状態のハッシュに入る区画の名前(VisitNestState の順。CPU の一覧と同じかを試験が比べる。T-1435)
+        [[nodiscard]] std::vector<std::string> SummarizedRegions() const;
+        // 最後の ReadFrame の最後の刻みの、区画ごとの要約(SummarizedRegions の順。試験で違った区画を名指す)
+        [[nodiscard]] const std::vector<uint64_t>& LastRegionHashes() const { return m_lastRegionHashes; }
+        // 最後の ReadFrame の刻みごとの、要約の段(帳簿 + 区画)の GPU の時間(タイムスタンプの刻み。計測用)
+        [[nodiscard]] const std::vector<uint64_t>& LastSummaryGpuTicks() const { return m_lastSummaryTicks; }
+
     private:
         struct FrameSlot {
             ComPtr<ID3D12CommandAllocator> allocator;
@@ -120,7 +146,9 @@ namespace bicameral::sim {
             // --- 読み戻し ---
             ComPtr<ID3D12Resource> summaries;  // 刻みの要約(MAX_UNITS_PER_FRAME × GW_SUMMARY_WORDS 語。UAV)
             ComPtr<ID3D12Resource> summaryReadback;
-            ComPtr<ID3D12Resource> timestampReadback;  // (MAX_UNITS_PER_FRAME + 2) × 8 バイト
+            ComPtr<ID3D12Resource> timestampReadback;  // TIMESTAMPS_PER_SLOT × 8 バイト(gpu_world.cpp)
+            ComPtr<ID3D12Resource> events;             // 出来事のリスト(GW_EVENT_LIST_WORDS 語。UAV。当てる段の u5)
+            ComPtr<ID3D12Resource> eventReadback;
             uint64_t firstTick = 0;
             uint32_t tickCount = 0;
             std::vector<WorldEvent> cpuEvents;  // CPU が見つけた出来事(刻みを過ぎたコマンド)
@@ -138,12 +166,14 @@ namespace bicameral::sim {
         [[nodiscard]] bool TakeFrameCommands(FrameSlot& frame, const WorldFrameInput& input);
         void RecordRingClear(ID3D12GraphicsCommandList10* list);
         [[nodiscard]] bool RecordEnqueue(ID3D12GraphicsCommandList10* list, FrameSlot& frame);
-        void RecordApply(ID3D12GraphicsCommandList10* list, uint64_t tick);
+        void RecordApply(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick);
         // 刻み endTick の前までを記録したので、その刻みのコマンドの数をリングの空きへ返す
         void RetireQueuedTicks(uint64_t endTick);
         void RecordSummaryClear(ID3D12GraphicsCommandList10* list, FrameSlot& frame);
+        // 区画の一覧(VisitNestState)から GPU の置き場の一覧を作る(大きさが合わなければ false)
+        [[nodiscard]] bool MakeStateRegions();
         [[nodiscard]] bool RecordUnits(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input);
-        void RecordSummarize(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint32_t unit);
+        void RecordSummarize(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t unit);
         void RecordExtract(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input);
         void RecordReadbacks(ID3D12GraphicsCommandList10* list, uint32_t slot);
         [[nodiscard]] uint32_t ViewCellsPerSide() const;
@@ -161,6 +191,7 @@ namespace bicameral::sim {
         ComPtr<ID3D12PipelineState> m_enqueuePipeline;
         ComPtr<ID3D12PipelineState> m_applyPipeline;
         ComPtr<ID3D12PipelineState> m_summarizePipeline;
+        ComPtr<ID3D12PipelineState> m_summarizeRegionPipeline;
         ComPtr<ID3D12PipelineState> m_extractPipeline;
 
         // --- 枠・見る体積・コマンドのリング ---
@@ -169,6 +200,21 @@ namespace bicameral::sim {
         ComPtr<ID3D12Resource> m_summaryZeros;  // 要約の欄を 0 にする写しの元
         ComPtr<ID3D12QueryHeap> m_timestamps;   // 枠 × (MAX_UNITS_PER_FRAME + 2)
         ComPtr<ID3D12Resource> m_commandRing;   // コマンドのリング(UAV の u4。common/gpu_world.hlsli)
+
+        // --- 要約(T-1435): 液体の印(作る時の表から。最初のフレームで写す)・状態の区画の GPU の置き場 ---
+        std::vector<uint32_t> m_liquidMaskWords;
+        ComPtr<ID3D12Resource> m_liquidMaskUpload;
+        ComPtr<ID3D12Resource> m_liquidMask;
+
+        struct StateRegion {
+            std::string name;
+            uint32_t readAs = 0;  // GW_REGION_*
+            std::vector<GpuMultires::StateSpan> spans;
+        };
+
+        std::vector<StateRegion> m_regions;  // ハッシュに入る区画(VisitNestState の順)
+        std::vector<uint64_t> m_lastRegionHashes;
+        std::vector<uint64_t> m_lastSummaryTicks;
 
         // リングの CPU の側(中身は持たない): 末尾の通し番号・まだ当てていない刻みごとの数(空きを数える)・最後に足したコマンド(並びを守る)
         struct QueuedTick {
