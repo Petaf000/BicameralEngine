@@ -4,7 +4,8 @@
 //                      [--recollide n(-1 = しない)] [--recollide-min-motion m] [--slop m] [--proximity m](T-0091)
 //        physics_lab --beam [--seconds s]: たわむつなぎ目の測り(T-1411。beam_lab.cpp)
 //        physics_lab --sleep [--sleep-speed v] [--sleep-ticks n]: 物のスリープの測り(T-1461。sleep_lab.cpp)
-//        physics_lab --impact [--eta x] [--cap n] [--mean m]: 割れた欠片を物理に入れる測り(T-1491 O-5a。impact_lab.cpp)
+//        physics_lab --impact [--eta x] [--cap n] [--mean m] [--fix none|c0|fit|both|fitobj|bothobj|all]:
+//            割れた欠片を物理に入れる測り(T-1491 O-5a。impact_lab.cpp。既定の直しは fit)
 // 書き出し(--out があるとき): <場面>_bodies.csv(0.1 s ごとの位置と向き)・<場面>_stats.csv(刻みごとの量)。
 // 画像にするのは Linux 側の tools/physics_lab/plot_lab.py。
 #include <chrono>

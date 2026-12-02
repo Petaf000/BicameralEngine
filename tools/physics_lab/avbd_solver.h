@@ -75,6 +75,13 @@ namespace bicameral::lab {
         bool sleep = false;
         double sleepSpeed = 0.02;  // 島の全部の塊の 速さ + 角速度 × 外接球の半径 がこれ(m/s)の下で
         int sleepTicks = 30;       // これだけのティック続いたら島ごとスリープする
+
+        // --- 初めの重なり(T-1491b)---
+        // ジョイントの切れていない道でつながった動く塊どうし(1 つの物の中)は接触を取らない。
+        // false なら今まで通り、直接ジョイントでつながった組だけ外す
+        bool skipContactsInsideObject = false;
+        // AllowCurrentOverlap で許した食い込みを減らす速さ(m/s。押し出す速さは入れない)
+        double overlapRecoverySpeed = 0.25;
     };
 
     struct LabBody {
@@ -139,6 +146,7 @@ namespace bicameral::lab {
         double maxPenalty = 0;                 // この組の硬さの上限(N/m)
         std::array<ContactPoint, 8> points{};  // 接触の生成で 4 点まで + 途中の探し直しで 4 点まで
         int count = 0;
+        double allowance = 0;  // 許した初めの食い込み(m。この深さまでは誤差 0 とみなす。T-1491b)
     };
 
     constexpr double HARD_STIFFNESS = std::numeric_limits<double>::infinity();
@@ -192,9 +200,10 @@ namespace bicameral::lab {
     };
 
     struct StepStats {
-        double maxPenetration = 0;  // 刻みの初めの接触の最大の食い込み(m)
-        double maxSpeed = 0;        // 刻みの終わりの最大の速さ(m/s、重心の速さ + 角速度 × 外接球の半径)
-        double energy = 0;          // 運動 + 重力の位置エネルギー(J)
+        double maxPenetration = 0;        // 刻みの初めの接触の最大の食い込み(m)
+        double maxExcessPenetration = 0;  // 許した初めの食い込みを超えた分の最大(m。T-1491b)
+        double maxSpeed = 0;              // 刻みの終わりの最大の速さ(m/s、重心の速さ + 角速度 × 外接球の半径)
+        double energy = 0;                // 運動 + 重力の位置エネルギー(J)
         int contactCount = 0;
         int colorCount = 0;
 
@@ -292,6 +301,12 @@ namespace bicameral::lab {
         // --- スリープ(T-1461)---
         // 押す命令: 次の Step の頭で塊の島をウェイクさせ、速さを足す(m/s)
         void Push(int body, Vec3 deltaVelocity) { m_pushes.push_back({body, deltaVelocity}); }
+
+        // --- 初めの重なり(T-1491b)---
+        // 今の姿勢で重なっている組(ジョイントでつながっていない組)の深さを「許した食い込み」として持つ。
+        // 接触はその深さまでを誤差 0 とみなし(押し出さない)、許した分は overlapRecoverySpeed で減らす。割れた欠片を置いた直後に呼ぶ。
+        // 戻り値は許した組の数
+        int AllowCurrentOverlap();
         // スリープした塊を含む接触(ウェイクした時の λ と硬さの引き継ぎに使う)
         [[nodiscard]] const std::map<std::pair<int, int>, Manifold>& SleepingManifolds() const {
             return m_sleepingManifolds;
@@ -302,6 +317,10 @@ namespace bicameral::lab {
         void UpdateActivity();
         void UpdateContacts();
         void MatchByProximity(const LabBody& bodyA, const Manifold& old, Manifold& manifold) const;
+        // --- 初めの重なりと物の中の接触(T-1491b)---
+        double UpdateAllowance(std::pair<int, int> pair, double h);
+        void UpdateJointGroups();                             // 切れていないジョイントでつながった動く塊の組
+        [[nodiscard]] bool SkipsContact(int a, int b) const;  // 直接つながった組・同じ物の中の組
         void UpdateBetas();
         void RecollideMidStep();
         void LinearizePoint(const Manifold& manifold, ContactPoint& point) const;
@@ -350,6 +369,8 @@ namespace bicameral::lab {
         std::vector<LabBody> m_bodies;
         std::map<std::pair<int, int>, Manifold> m_manifolds;
         std::map<std::pair<int, int>, Manifold> m_sleepingManifolds;  // スリープした塊の接触(解かない。ウェイクで戻す)
+        std::vector<int> m_jointGroup;                                // 塊ごとの物の代表(T-1491b)
+        std::map<std::pair<int, int>, double> m_overlapAllowance;     // 組ごとの許した初めの食い込み(m。T-1491b)
         std::vector<std::pair<int, Vec3>> m_pushes;                   // 次のティックの頭の押す命令
         std::vector<char> m_wasActive;                                // 前のティックの active(消えた支えを見る)
         std::vector<std::vector<std::pair<Manifold*, bool>>> m_bodyManifolds;  // 物ごとの接触(true = 物が A)

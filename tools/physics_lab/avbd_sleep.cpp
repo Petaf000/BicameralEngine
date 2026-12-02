@@ -42,7 +42,7 @@ namespace bicameral::lab {
     bool AvbdSolver::WouldTouch(int a, int b) const {
         const LabBody& bodyA = m_bodies[a];
         const LabBody& bodyB = m_bodies[b];
-        if (IsJoined(a, b))
+        if (SkipsContact(a, b))
             return false;
 
         const double radiusA = BoundingRadius(bodyA);
