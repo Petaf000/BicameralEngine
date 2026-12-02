@@ -6,6 +6,8 @@
 - claude/56 の再開。未反映の決定は無し。ランナーは本体 + wt2〜wt6 とも稼働。
 - **入れた**: t-1482-world-apply-alloca(wt6 c5f52a03)。release ビルド OK・dxil_alloca_check・lab_box・gpu_lab_box・gpu_world・world_port 合格。
 - 配り: wt2 T-1479 → T-1441 / wt3 T-1470 / wt4 T-1461 → T-1473 / wt5 t-1454 の印 → T-1476 / wt6 T-1464(番号は COMMANDER)。
+- **入れた**: t-1464-wet-rule(wt6 60331d13・研究・濡れ = 深さ ≥ 1 mm を 1 つの判定〔仮〕・保存形の移流 → Q217)/ t-1454-liquid-core(wt5 dee9c48f)/ t-1461-object-sleep(wt4 09b7eb04)/ t-1470-c5-sleep(wt3 cd2e7c6c。perf.md・shaders・tests の CMakeLists の衝突は両方残した〔shaders の endforeach を足した〕)。release ビルド OK・float_check 系 5・dxil_alloca_check・world_port 合格・archmap OK。
+- 司令塔の一旦の決定(T-1454 §10): ページの面 C の余り 2 B は液体の P の暖めた始まりに仮に使う(面の登録の 1 か所で・押す物質の流れの余りとぶつかったら見直す)。ADR-0567 の範囲は C-3 で決める(Q215 に追記)。
 
 ## 2026-12-02 本体 35 回目(司令塔・並走)
 - 朝の答え D-727〜D-732 は前のチャットの終わりに記録済み(ADR-0563 Accepted (c)・ADR-0555 Rejected)。claude/54・55 に未反映の決定は無し。ランナーは本体 + wt2〜wt6 とも稼働。
