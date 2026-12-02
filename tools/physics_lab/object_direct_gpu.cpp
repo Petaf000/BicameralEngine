@@ -7,13 +7,19 @@
 // 時間: 分解 1 回・代入 1 回のタイムスタンプの中央値。物 1 / 100 / 1000 個を 1 回の発行で並べる。
 // 使い方: object_direct_gpu [--repeat n(既定 21)] [--warp] [--blocks a,b,...] [--variants v2,lanes64,...] [--levels-only]
 //         [--timed-only](形は CMakeLists の OBJECT_DIRECT_VARIANTS。T-1437)
+//         T-1444: --mixed [--count n] [--min-blocks a] [--max-blocks b] [--tree-shapes k] [--extra 塊 個数]
+//         [--orders sorted,shuffled,ascending] = 塊 a〜b の列と木を半分ずつ混ぜた物 n 個を 1 回の発行で(物ごとに段取りが違う)
 // 捨てる試作(main の土台の共通部分に足さない)。
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <format>
+#include <map>
+#include <memory>
 #include <optional>
+#include <random>
 #include <span>
 #include <string>
 #include <vector>
@@ -34,6 +40,16 @@ namespace {
     constexpr std::array<int, 4> INSTANCE_COUNTS = {1, 100, 300, 1000};
     constexpr size_t SCHEDULE_CAPACITY = 7680;  // object_direct_gpu.hlsl と同じ
 
+    struct MixedOptions {
+        int count = 1000;
+        int minBlocks = 2;
+        int maxBlocks = 64;
+        int treeShapes = 0;   // 0 = 木は全部違う形 / k = k 種類の形から選ぶ
+        int extraBlocks = 0;  // 長い物(列)を足す: 塊の数と個数
+        int extraCount = 0;
+        std::vector<std::string> orders = {"sorted", "shuffled"};
+    };
+
     struct Options {
         int repeat = 21;
         gpu::AdapterKind adapter = gpu::AdapterKind::Hardware;
@@ -41,6 +57,8 @@ namespace {
         std::vector<std::string> variants = {"v2"};
         bool levelsOnly = false;
         bool timedOnly = false;
+        bool mixed = false;  // 大きさの違う物を並べる(T-1444)
+        MixedOptions mixedOptions;
     };
 
     std::vector<std::string> SplitList(const std::string& list) {
@@ -74,6 +92,21 @@ namespace {
                 options.levelsOnly = true;
             else if (arg == "--timed-only")
                 options.timedOnly = true;
+            else if (arg == "--mixed")
+                options.mixed = true;
+            else if (arg == "--count" && i + 1 < argc)
+                options.mixedOptions.count = std::atoi(argv[++i]);
+            else if (arg == "--min-blocks" && i + 1 < argc)
+                options.mixedOptions.minBlocks = std::atoi(argv[++i]);
+            else if (arg == "--max-blocks" && i + 1 < argc)
+                options.mixedOptions.maxBlocks = std::atoi(argv[++i]);
+            else if (arg == "--tree-shapes" && i + 1 < argc)
+                options.mixedOptions.treeShapes = std::atoi(argv[++i]);
+            else if (arg == "--extra" && i + 2 < argc) {
+                options.mixedOptions.extraBlocks = std::atoi(argv[++i]);
+                options.mixedOptions.extraCount = std::atoi(argv[++i]);
+            } else if (arg == "--orders" && i + 1 < argc)
+                options.mixedOptions.orders = SplitList(argv[++i]);
         }
         return options;
     }
@@ -107,6 +140,26 @@ namespace {
                 .angular = largest[1] > 0 ? difference[1] / largest[1] : 0};
     }
 
+    // 1 回の発行で並べる物(T-1444)。objects は物ごとに 4 語: 段取りの始まり・語の始まり・分解と代入のグループの段の数
+    struct Batch {
+        std::vector<uint32_t> schedule;
+        std::vector<uint32_t> objects;
+        std::vector<int64_t> words;
+        int count = 0;
+        bool replicate = false;  // words は物 1 個ぶんで、count 個に写す
+    };
+
+    // 形の名前から 1 グループに詰める物の数(packN x T = T / N。ほかは 1。CMakeLists の OBJECT_DIRECT_DEFINES_* と同じ)
+    int ObjectsPerGroup(const std::string& variant) {
+        if (!variant.starts_with("pack"))
+            return 1;
+
+        const size_t x = variant.find('x');
+        const int lanes = std::atoi(variant.substr(4, x - 4).c_str());
+        const int threads = std::atoi(variant.substr(x + 1).c_str());
+        return std::max(1, threads / std::max(1, lanes));
+    }
+
     struct GpuTimes {
         double factorMs = 0;
         double solveMs = 0;
@@ -119,7 +172,7 @@ namespace {
         bool Create(ID3D12Device5* device, gpu::ImmediateQueue* queue, const std::string& variant) {
             m_device = device;
             m_queue = queue;
-            m_rootSignature = gpu::CreateRootSignature(device, {.uavCount = 2, .rootConstantCount = 2});
+            m_rootSignature = gpu::CreateRootSignature(device, {.uavCount = 3, .rootConstantCount = 2});
             if (!m_rootSignature)
                 return false;
 
@@ -129,6 +182,7 @@ namespace {
             const std::string solveVariant = slash == std::string::npos ? variant : variant.substr(slash + 1);
             for (const char* entry : {"FactorPass", "SolvePass"}) {
                 const std::string& entryVariant = std::string(entry) == "FactorPass" ? factorVariant : solveVariant;
+                m_objectsPerGroup.push_back(ObjectsPerGroup(entryVariant));
                 const auto bytecode = gpu::LoadShader(std::string("object_direct/") + entry + "_" + entryVariant +
                                                       ".cso");
                 if (!bytecode) {
@@ -154,32 +208,39 @@ namespace {
             return m_timestampReadback != nullptr;
         }
 
-        // 物 count 個(同じ連立の写し)を並べて走らせる。最後の回の語を読み戻す
-        std::optional<GpuTimes> Run(const ObjectPlan& plan, const std::vector<int64_t>& words, int count, int repeat,
-                                    std::vector<int64_t>& first, std::vector<int64_t>& last) {
-            const std::vector<uint32_t> schedule = plan.Schedule();
-            const uint64_t objectBytes = words.size() * sizeof(int64_t);
-            const uint64_t totalBytes = objectBytes * count;
+        // 物を並べて走らせる(batch の物の表・段取り・語。T-1444 で物ごとに段取りが違ってよい形にした)。最後の回の語を all に読み戻す
+        std::optional<GpuTimes> Run(const Batch& batch, int repeat, std::vector<int64_t>& all) {
+            const uint64_t uploadBytes = batch.words.size() * sizeof(int64_t);
+            const uint64_t totalBytes = batch.replicate ? uploadBytes * batch.count : uploadBytes;
             ComPtr<ID3D12Resource> work = gpu::CreateBuffer(m_device, totalBytes, gpu::BufferKind::UnorderedAccess);
-            ComPtr<ID3D12Resource> scheduleBuffer = gpu::CreateBuffer(m_device, schedule.size() * 4,
+            ComPtr<ID3D12Resource> scheduleBuffer = gpu::CreateBuffer(m_device, batch.schedule.size() * 4,
                                                                       gpu::BufferKind::UnorderedAccess);
-            ComPtr<ID3D12Resource> upload = gpu::CreateFilledUpload(m_device, Bytes(words));
-            ComPtr<ID3D12Resource> scheduleUpload = gpu::CreateFilledUpload(m_device, Bytes(schedule));
+            ComPtr<ID3D12Resource> objectBuffer = gpu::CreateBuffer(m_device, batch.objects.size() * 4,
+                                                                    gpu::BufferKind::UnorderedAccess);
+            ComPtr<ID3D12Resource> upload = gpu::CreateFilledUpload(m_device, Bytes(batch.words));
+            ComPtr<ID3D12Resource> scheduleUpload = gpu::CreateFilledUpload(m_device, Bytes(batch.schedule));
+            ComPtr<ID3D12Resource> objectUpload = gpu::CreateFilledUpload(m_device, Bytes(batch.objects));
             ComPtr<ID3D12Resource> readback = gpu::CreateBuffer(m_device, totalBytes, gpu::BufferKind::Readback);
-            if (!work || !scheduleBuffer || !upload || !scheduleUpload || !readback)
+            if (!work || !scheduleBuffer || !objectBuffer || !upload || !scheduleUpload || !objectUpload || !readback)
                 return std::nullopt;
 
             {
                 ID3D12GraphicsCommandList10* list = m_queue->Begin();
                 if (list == nullptr)
                     return std::nullopt;
-                for (int i = 0; i < count; ++i)
-                    list->CopyBufferRegion(work.Get(), objectBytes * i, upload.Get(), 0, objectBytes);
-                list->CopyBufferRegion(scheduleBuffer.Get(), 0, scheduleUpload.Get(), 0, schedule.size() * 4);
+                const int copies = batch.replicate ? batch.count : 1;
+                for (int i = 0; i < copies; ++i)
+                    list->CopyBufferRegion(work.Get(), uploadBytes * i, upload.Get(), 0, uploadBytes);
+                list->CopyBufferRegion(scheduleBuffer.Get(), 0, scheduleUpload.Get(), 0, batch.schedule.size() * 4);
+                list->CopyBufferRegion(objectBuffer.Get(), 0, objectUpload.Get(), 0, batch.objects.size() * 4);
                 if (!m_queue->ExecuteAndWait())
                     return std::nullopt;
             }
 
+            // グループの数(1 グループに詰める物の数は形で違う)
+            const auto groupsFor = [&](int pipeline) {
+                return static_cast<UINT>((batch.count + m_objectsPerGroup[pipeline] - 1) / m_objectsPerGroup[pipeline]);
+            };
             std::vector<double> factorRuns;
             std::vector<double> solveRuns;
             for (int r = 0; r <= repeat; ++r) {  // 1 回目は温め(数に入れない)
@@ -191,17 +252,18 @@ namespace {
                 list->SetComputeRootSignature(m_rootSignature.Get());
                 list->SetComputeRootUnorderedAccessView(0, work->GetGPUVirtualAddress());
                 list->SetComputeRootUnorderedAccessView(1, scheduleBuffer->GetGPUVirtualAddress());
-                list->SetComputeRoot32BitConstant(2, static_cast<UINT>(schedule.size()), 0);
-                list->SetComputeRoot32BitConstant(2, static_cast<UINT>(count), 1);
+                list->SetComputeRootUnorderedAccessView(2, objectBuffer->GetGPUVirtualAddress());
+                list->SetComputeRoot32BitConstant(3, static_cast<UINT>(batch.schedule.size()), 0);
+                list->SetComputeRoot32BitConstant(3, static_cast<UINT>(batch.count), 1);
                 const D3D12_RESOURCE_BARRIER uavBarrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
                                                         .UAV = {.pResource = nullptr}};
                 list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 list->SetPipelineState(m_pipelines[0].Get());
-                list->Dispatch(static_cast<UINT>(count), 1, 1);
+                list->Dispatch(groupsFor(0), 1, 1);
                 list->ResourceBarrier(1, &uavBarrier);
                 list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
                 list->SetPipelineState(m_pipelines[1].Get());
-                list->Dispatch(static_cast<UINT>(count), 1, 1);
+                list->Dispatch(groupsFor(1), 1, 1);
                 list->ResourceBarrier(1, &uavBarrier);
                 list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
                 list->ResolveQueryData(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, m_timestampReadback.Get(),
@@ -220,15 +282,9 @@ namespace {
                 solveRuns.push_back(static_cast<double>(stamps[2] - stamps[1]) / m_ticksPerMs);
             }
 
-            std::vector<int64_t> all(words.size() * count);
+            all.resize(totalBytes / sizeof(int64_t));
             if (!gpu::ReadBuffer(readback.Get(), std::as_writable_bytes(std::span(all))))
                 return std::nullopt;
-            first.assign(all.begin(), all.begin() + (ptrdiff_t)words.size());
-            last.assign(all.end() - (ptrdiff_t)words.size(), all.end());
-            // 全部の物が同じか(同じ入力なので同じはず)
-            m_allSame = true;
-            for (int i = 1; i < count && m_allSame; ++i)
-                m_allSame = std::memcmp(all.data() + words.size() * i, all.data(), objectBytes) == 0;
 
             return GpuTimes{.factorMs = Median(factorRuns),
                             .solveMs = Median(solveRuns),
@@ -236,13 +292,38 @@ namespace {
                             .solveMinMs = *std::ranges::min_element(solveRuns)};
         }
 
+        // 同じ連立の写しを count 個(全部同じ段取り)。first = 1 個目の物の語・allSame = 全部の物が同じ語か
+        std::optional<GpuTimes> RunUniform(const ObjectPlan& plan, const std::vector<int64_t>& words, int count,
+                                           int repeat, std::vector<int64_t>& first) {
+            Batch batch{.schedule = plan.Schedule(), .words = words, .count = count, .replicate = true};
+            for (int i = 0; i < count; ++i) {
+                const uint32_t offset = static_cast<uint32_t>(words.size() * i);
+                const uint32_t levels = static_cast<uint32_t>(plan.levelCount);
+                batch.objects.insert(batch.objects.end(), {0u, offset, levels, levels});
+            }
+
+            std::vector<int64_t> all;
+            const std::optional<GpuTimes> times = Run(batch, repeat, all);
+            if (!times)
+                return std::nullopt;
+
+            first.assign(all.begin(), all.begin() + (ptrdiff_t)words.size());
+            m_allSame = true;
+            for (int i = 1; i < count && m_allSame; ++i)
+                m_allSame = std::memcmp(all.data() + words.size() * i, all.data(), words.size() * sizeof(int64_t)) == 0;
+
+            return times;
+        }
+
         [[nodiscard]] bool AllSame() const { return m_allSame; }
+        [[nodiscard]] int ObjectsPerGroupOf(int pipeline) const { return m_objectsPerGroup[pipeline]; }
 
     private:
         ID3D12Device5* m_device = nullptr;
         gpu::ImmediateQueue* m_queue = nullptr;
         ComPtr<ID3D12RootSignature> m_rootSignature;
         std::vector<ComPtr<ID3D12PipelineState>> m_pipelines;
+        std::vector<int> m_objectsPerGroup;  // 分解・代入
         ComPtr<ID3D12QueryHeap> m_queryHeap;
         ComPtr<ID3D12Resource> m_timestampReadback;
         double m_ticksPerMs = 0;
@@ -324,16 +405,14 @@ namespace {
                     break;
 
                 std::vector<int64_t> firstRun;
-                std::vector<int64_t> lastObject;
-                const std::optional<GpuTimes> times = solver.Run(plan, input, count, repeat, firstRun, lastObject);
+                const std::optional<GpuTimes> times = solver.RunUniform(plan, input, count, repeat, firstRun);
                 if (!times) {
                     std::printf("GPU で走らせられない\n");
                     return false;
                 }
                 const bool allSame = solver.AllSame();
                 std::vector<int64_t> secondRun;
-                std::vector<int64_t> unused;
-                if (!solver.Run(plan, input, 1, 1, secondRun, unused)) {
+                if (!solver.RunUniform(plan, input, 1, 1, secondRun)) {
                     std::printf("GPU で走らせられない\n");
                     return false;
                 }
@@ -353,6 +432,213 @@ namespace {
                     times->factorMs + 2 * times->solveMs, sameAsCpu ? "はい" : "いいえ", mismatched,
                     sameTwice ? "はい" : "いいえ", allSame ? "はい" : "いいえ");
             }
+        }
+        return true;
+    }
+
+    // --- 大きさの違う物を 1 回の発行で並べる(T-1444)---
+    // 物ごとに段取り(塊の数・つながり方)が違う。段取りは同じ中身なら 1 つにまとめて、物の表から始まりを引く。
+    // 並べ方: sorted = 段の数・塊の数の多い順(1 グループに詰める物の段の数が揃い、重い物が先に走る)/ ascending = 少ない順 /
+    //         shuffled = 作った順(混ざったまま)
+    struct MixedObject {
+        int blocks = 0;
+        bool tree = false;
+        std::shared_ptr<const ObjectPlan> plan;
+        std::shared_ptr<const FixedObject> input;           // 整数の連立(右辺まで)
+        std::shared_ptr<const FixedObject> reference;       // CPU の手本の分解と代入の後
+        std::shared_ptr<const std::vector<Vec6>> solution;  // double の解(呼ぶ側の並び)
+    };
+
+    // 同じ形(列の塊の数と支え・木の種)は 1 度だけ写し取って、手本まで作る
+    class MixedCatalog {
+    public:
+        std::optional<MixedObject> Chain(int blocks, bool cantilever) {
+            return Make(
+                std::format("chain {} {}", blocks, cantilever ? 1 : 0), blocks, false,
+                [&](ObjectCapture& capture) { return CaptureBeamObject(false, cantilever, blocks, 30, capture); });
+        }
+
+        std::optional<MixedObject> Tree(int blocks, uint32_t seed) {
+            return Make(std::format("tree {} {}", blocks, seed), blocks, true,
+                        [&](ObjectCapture& capture) { return CaptureTreeObject(blocks, seed, 30, capture); });
+        }
+
+    private:
+        template <typename Capture>
+        std::optional<MixedObject> Make(const std::string& key, int blocks, bool tree, Capture&& capture) {
+            if (const auto found = m_made.find(key); found != m_made.end())
+                return found->second;
+
+            ObjectCapture captured;
+            if (!capture(captured) || captured.matrix.n != blocks) {
+                std::printf("%s: 連立を写し取れない(塊 %d)\n", key.c_str(), captured.matrix.n);
+                return std::nullopt;
+            }
+
+            auto plan = std::make_shared<ObjectPlan>(
+                BuildObjectPlan(captured.matrix.n, Edges(captured.matrix), ObjectOrder::Levels));
+            auto input = std::make_shared<FixedObject>();
+            LoadFixedMatrix(*plan, captured.matrix, *input);
+            LoadFixedRhs(*plan, captured.rhs, *input);
+            auto reference = std::make_shared<FixedObject>(*input);
+            FactorFixed(*plan, reference->words.data());
+            SolveFixed(*plan, reference->words.data());
+            MixedObject made{.blocks = blocks,
+                             .tree = tree,
+                             .plan = plan,
+                             .input = input,
+                             .reference = reference,
+                             .solution = std::make_shared<std::vector<Vec6>>(captured.solution)};
+            m_made.emplace(key, made);
+            return made;
+        }
+
+        std::map<std::string, MixedObject> m_made;
+    };
+
+    std::optional<std::vector<MixedObject>> MakeMixedObjects(const MixedOptions& options) {
+        MixedCatalog catalog;
+        std::mt19937 random(1444);
+        std::uniform_int_distribution<int> blockCount(options.minBlocks, options.maxBlocks);
+        std::vector<std::pair<int, uint32_t>> treeShapes;
+        for (int s = 0; s < options.treeShapes; ++s)
+            treeShapes.emplace_back(blockCount(random), (uint32_t)s);
+
+        std::vector<MixedObject> objects;
+        for (int i = 0; i < options.count; ++i) {
+            const bool tree = i % 2 == 1;
+            std::optional<MixedObject> made;
+            if (!tree)
+                made = catalog.Chain(blockCount(random), random() % 2 == 1);
+            else if (options.treeShapes > 0) {
+                const auto& [shapeBlocks, shapeSeed] = treeShapes[random() % treeShapes.size()];
+                made = catalog.Tree(shapeBlocks, shapeSeed);
+            } else
+                made = catalog.Tree(blockCount(random), (uint32_t)(1000 + i));
+
+            if (!made)
+                return std::nullopt;
+            objects.push_back(*made);
+        }
+
+        for (int i = 0; i < options.extraCount; ++i) {
+            const std::optional<MixedObject> made = catalog.Chain(options.extraBlocks, false);
+            if (!made)
+                return std::nullopt;
+            objects.push_back(*made);
+        }
+
+        return objects;
+    }
+
+    // 並べた順に、物の表・段取り(同じ中身は 1 つ)・語を作る
+    Batch MakeMixedBatch(const std::vector<MixedObject>& objects, const GpuObjectSolver& solver,
+                         std::vector<size_t>& wordOffsets, int& distinctSchedules) {
+        Batch batch{.count = (int)objects.size()};
+        std::map<std::vector<uint32_t>, uint32_t> scheduleOffsets;
+        wordOffsets.clear();
+        for (const MixedObject& object : objects) {
+            const std::vector<uint32_t> schedule = object.plan->Schedule();
+            auto [found, added] = scheduleOffsets.emplace(schedule, (uint32_t)batch.schedule.size());
+            if (added)
+                batch.schedule.insert(batch.schedule.end(), schedule.begin(), schedule.end());
+
+            wordOffsets.push_back(batch.words.size());
+            batch.objects.insert(batch.objects.end(),
+                                 {found->second, (uint32_t)batch.words.size(), (uint32_t)object.plan->levelCount, 0u});
+            batch.words.insert(batch.words.end(), object.input->words.begin(), object.input->words.end());
+        }
+
+        // グループの段の数(分解・代入で詰める物の数が違う)= 同じグループの物の段の数の最大
+        for (int pipeline = 0; pipeline < 2; ++pipeline) {
+            const int perGroup = solver.ObjectsPerGroupOf(pipeline);
+            for (size_t begin = 0; begin < objects.size(); begin += perGroup) {
+                const size_t end = std::min(objects.size(), begin + perGroup);
+                uint32_t levels = 0;
+                for (size_t i = begin; i < end; ++i)
+                    levels = std::max(levels, (uint32_t)objects[i].plan->levelCount);
+
+                for (size_t i = begin; i < end; ++i)
+                    batch.objects[i * 4 + 2 + pipeline] = levels;
+            }
+        }
+
+        distinctSchedules = (int)scheduleOffsets.size();
+        return batch;
+    }
+
+    void SortObjects(std::vector<MixedObject>& objects, const std::string& order) {
+        if (order == "shuffled")
+            return;
+
+        const bool descending = order == "sorted";
+        std::ranges::stable_sort(objects, [&](const MixedObject& a, const MixedObject& b) {
+            const auto keyA = std::make_pair(a.plan->levelCount, a.blocks);
+            const auto keyB = std::make_pair(b.plan->levelCount, b.blocks);
+            return descending ? keyA > keyB : keyA < keyB;
+        });
+    }
+
+    bool RunMixed(GpuObjectSolver& solver, const MixedOptions& mixed, const Options& options,
+                  const std::string& variant) {
+        const auto made = MakeMixedObjects(mixed);
+        if (!made)
+            return false;
+
+        // 温め: GPU の時計が上がるまで(最初の形は 1 回の温めでは 10 倍以上遅く出た)
+        {
+            std::vector<size_t> unusedOffsets;
+            int unusedCount = 0;
+            std::vector<int64_t> unused;
+            if (!solver.Run(MakeMixedBatch(*made, solver, unusedOffsets, unusedCount), 40, unused))
+                return false;
+        }
+
+        for (const std::string& order : mixed.orders) {
+            std::vector<MixedObject> objects = *made;
+            SortObjects(objects, order);
+            std::vector<size_t> wordOffsets;
+            int distinctSchedules = 0;
+            const Batch batch = MakeMixedBatch(objects, solver, wordOffsets, distinctSchedules);
+            std::vector<int64_t> firstRun;
+            const std::optional<GpuTimes> times = solver.Run(batch, options.repeat, firstRun);
+            std::vector<int64_t> secondRun;
+            if (!times || !solver.Run(batch, 1, secondRun)) {
+                std::printf("GPU で走らせられない\n");
+                return false;
+            }
+
+            // CPU の手本と比べる(ビット単位と、double の解との差)
+            int sameAsCpu = 0;
+            int totalBlocks = 0;
+            int trees = 0;
+            int largestLevels = 0;
+            Error worst;
+            for (size_t i = 0; i < objects.size(); ++i) {
+                const MixedObject& object = objects[i];
+                const std::span<const int64_t> words(firstRun.data() + wordOffsets[i], object.input->words.size());
+                sameAsCpu += std::ranges::equal(words, object.reference->words) ? 1 : 0;
+                totalBlocks += object.blocks;
+                trees += object.tree ? 1 : 0;
+                largestLevels = std::max(largestLevels, object.plan->levelCount);
+                FixedObject result = *object.input;
+                result.words.assign(words.begin(), words.end());
+                const Error error = Compare(ReadFixedSolution(*object.plan, result), *object.solution);
+                worst.linear = std::max(worst.linear, error.linear);
+                worst.angular = std::max(worst.angular, error.angular);
+            }
+
+            std::printf(
+                "  GPU[%s] 混ぜた物 %zu 個(塊 %d〜%d・長い物 %d × %d・列 %zu・木 %d・木の形 %s・塊の合計 %d・段取り %d "
+                "種・"
+                "段の最大 %d・語 %.1f MB)並べ方 %s: 分解 %.4f ms(最小 %.4f)・代入 %.4f ms(最小 %.4f)/ 1 刻み %.4f ms / "
+                "CPU とビット単位で同じ物 %d / %zu・2 回同じ %s・double の解との差の最大 並進 %.2e・回り %.2e\n",
+                variant.c_str(), objects.size(), mixed.minBlocks, mixed.maxBlocks, mixed.extraCount, mixed.extraBlocks,
+                objects.size() - trees, trees,
+                mixed.treeShapes > 0 ? std::format("{} 種", mixed.treeShapes).c_str() : "全部違う", totalBlocks,
+                distinctSchedules, largestLevels, batch.words.size() * 8 / 1048576.0, order.c_str(), times->factorMs,
+                times->factorMinMs, times->solveMs, times->solveMinMs, times->factorMs + times->solveMs, sameAsCpu,
+                objects.size(), firstRun == secondRun ? "はい" : "いいえ", worst.linear, worst.angular);
         }
         return true;
     }
@@ -384,6 +670,13 @@ namespace {
             if (!solver.Create(device->Get(), &*queue, variant)) {
                 std::printf("パイプラインを作れない(形 %s)\n", variant.c_str());
                 return 1;
+            }
+
+            if (options.mixed) {
+                if (!RunMixed(solver, options.mixedOptions, options, variant))
+                    return 1;
+
+                continue;
             }
 
             for (const Case& scene : cases) {
