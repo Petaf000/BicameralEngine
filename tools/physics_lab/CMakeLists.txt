@@ -8,11 +8,12 @@ add_library(physics_lab_core STATIC
   avbd_sleep.cpp
   beam_lab.cpp
   sleep_lab.cpp
+  impact_lab.cpp
   box_collision.cpp
   object_fixed.cpp
 )
 target_include_directories(physics_lab_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(physics_lab_core PUBLIC bicameral_physics bicameral_core bicameral_fixed)
+target_link_libraries(physics_lab_core PUBLIC bicameral_physics bicameral_core bicameral_fixed impact_split_core)  # impact_split_core: T-1491
 
 add_executable(physics_lab physics_lab.cpp)
 target_link_libraries(physics_lab PRIVATE physics_lab_core)

@@ -4,6 +4,7 @@
 //                      [--recollide n(-1 = しない)] [--recollide-min-motion m] [--slop m] [--proximity m](T-0091)
 //        physics_lab --beam [--seconds s]: たわむつなぎ目の測り(T-1411。beam_lab.cpp)
 //        physics_lab --sleep [--sleep-speed v] [--sleep-ticks n]: 物のスリープの測り(T-1461。sleep_lab.cpp)
+//        physics_lab --impact [--eta x] [--cap n] [--mean m]: 割れた欠片を物理に入れる測り(T-1491 O-5a。impact_lab.cpp)
 // 書き出し(--out があるとき): <場面>_bodies.csv(0.1 s ごとの位置と向き)・<場面>_stats.csv(刻みごとの量)。
 // 画像にするのは Linux 側の tools/physics_lab/plot_lab.py。
 #include <chrono>
@@ -22,6 +23,7 @@
 #include "core/aliases.h"
 #include "core/log.h"
 #include "core/singleton.h"
+#include "impact_lab.h"
 #include "integer_solver.h"
 #include "sim/physics_scene.h"
 #include "sleep_lab.h"
@@ -375,6 +377,12 @@ namespace {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--impact") {
+        const int impactExit = RunImpactLab(std::span(argv, (size_t)argc));
+        SingletonFinalizer::Finalize();
+        return impactExit;
+    }
+
     if (argc > 1 && std::string(argv[1]) == "--sleep") {
         const int sleepExit = RunSleepLab(std::span(argv, (size_t)argc));
         SingletonFinalizer::Finalize();
