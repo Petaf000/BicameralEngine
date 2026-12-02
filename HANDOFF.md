@@ -8,6 +8,7 @@
 - 配り: wt2 T-1479 → T-1441 / wt3 T-1470 / wt4 T-1461 → T-1473 / wt5 t-1454 の印 → T-1476 / wt6 T-1464(番号は COMMANDER)。
 - **入れた**: t-1464-wet-rule(wt6 60331d13・研究・濡れ = 深さ ≥ 1 mm を 1 つの判定〔仮〕・保存形の移流 → Q217)/ t-1454-liquid-core(wt5 dee9c48f)/ t-1461-object-sleep(wt4 09b7eb04)/ t-1470-c5-sleep(wt3 cd2e7c6c。perf.md・shaders・tests の CMakeLists の衝突は両方残した〔shaders の endforeach を足した〕)。release ビルド OK・float_check 系 5・dxil_alloca_check・world_port 合格・archmap OK。
 - **入れた**: t-1491-impact-split-cpu(wt4 fb89540a。O-5a の 1 本目 = 割れた直後の塊の重なりが残る・欠片が多いと発散 → wt4 が直し 2 つ〔t-1491b〕)。tools/physics_lab/object_fixed.cpp の整形のずれを直した。release ビルド OK。wt6 は R-7(T-1500)。
+- **入れた**: t-1476-liquid-core-pages(wt5 8a5b2938。T-1476 Done = 液体のコア 1・ページの上の C3・濡れ IsWet・40.3 万セル 1.16 ms〔(b) 1.42 ms〕)。release ビルド OK・gpu_liquid_pages・float_check 系・dxil_alloca_check・world_port 合格・archmap OK。CLAUDE.md §4 に float_check の仮の例外(液体の圧の解きだけ)と f16 の丸め(ToHalfNearest)を書いた。残り: ほかの f16 の欄も同じ丸めの減りの見込み(共通の詰め方の候補)・lip.py との突き合わせ・壁の場面・液体 2 種。wt5 は T-1477。
 - 司令塔の一旦の決定(T-1454 §10): ページの面 C の余り 2 B は液体の P の暖めた始まりに仮に使う(面の登録の 1 か所で・押す物質の流れの余りとぶつかったら見直す)。ADR-0567 の範囲は C-3 で決める(Q215 に追記)。
 
 ## 2026-12-02 本体 35 回目(司令塔・並走)
