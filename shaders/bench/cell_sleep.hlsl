@@ -7,6 +7,7 @@
 //   ⓪ SlListBuild: ページのヘッダーを見て、起きているページを一覧へ。スリープ中でも ウェイクの要求(隣の変化・預かり)/
 //      コマンド・出来事の箱に触れる / 決まった間隔(ページ番号 + ティック ≡ 0 mod N_w)/ 強制の箱 なら起こす
 //   ⓪' SlWake:     起きたばかりのページに 預かり(境の面ごとの物質・熱)と 溜めた日の熱(D-729)を当てる
+//                  (セルを 1 回だけ読み書き。順位はビットマスクの数えで決め、ウェーブの順に頼らない。T-1471)
 //   ①  SlEvents:   扉を開ける命令・爆風・日の熱(起きているページだけ。毎ティック)
 //   ②  SlFace / ③ SlLimit / ④ SlApply: C-2b と同じ式 + 伝導。④ はセルごとの「変わった量」をページの最大へ、
 //      スリープ中の隣との面の流れの相手側を その隣の預かりへ 32bit の原子的な足し算で
@@ -17,12 +18,13 @@
 
 RWByteAddressBuffer pagesRead : register(u0);
 RWByteAddressBuffer pagesWrite : register(u1);
-RWByteAddressBuffer limits : register(u2);        // 1 セル u32: 出る倍率(下 16 bit)・入る倍率(上 16 bit)。Q15
-RWByteAddressBuffer stats : register(u3);         // SL_STAT_*・64 B から 起きているページの数のリング(1024)
-RWByteAddressBuffer headers : register(u4);       // ページのヘッダー 32 B(SL_H_*)
-RWByteAddressBuffer deposits : register(u5);      // ページごとの預かり 6 面 × 12 語(SL_DEPOSIT_*)
-RWByteAddressBuffer pageList : register(u6);      // 起きているページの番号
-RWByteAddressBuffer dispatchArgs : register(u7);  // 間接の Dispatch の引数(x = 起きているページの数・1・1)
+RWByteAddressBuffer limits : register(u2);    // 1 セル u32: 出る倍率(下 16 bit)・入る倍率(上 16 bit)。Q15
+RWByteAddressBuffer stats : register(u3);     // SL_STAT_*・64 B から 起きているページの数のリング(1024)
+RWByteAddressBuffer headers : register(u4);   // ページのヘッダー 32 B(SL_H_*)
+RWByteAddressBuffer deposits : register(u5);  // ページごとの預かり 6 面 × 12 語(SL_DEPOSIT_*)
+RWByteAddressBuffer pageList : register(u6);  // 起きているページの番号(前半)・起きたばかりのページの番号(後半)
+RWByteAddressBuffer dispatchArgs
+    : register(u7);  // 間接の Dispatch の引数(0: 起きているページの数・1・1 / 16: 起きたばかりのページの数・1・1)
 RWByteAddressBuffer faceFlux
     : register(u8);  // ページごとに 自分へ面を通って入った量(預かりと同じ並び)。最後に起きていたティックの値
                      // = スリープ中は「スリープした時の流れ f0」
@@ -106,6 +108,7 @@ static const uint SL_H_FIRST_CHANGE = 20;  // markTick 以後に最初に変わ�
 static const uint SL_H_FIRST_WAKE = 24;    // markTick 以後に最初に(決まった間隔以外で)起きた ティック
 static const uint SL_H_SLEEP_TICK = 28;    // スリープした最初のティック(凍った流れ F0 を起きた時にまとめて当てる)
 
+static const uint SL_WOKE_ARGS = 16;  // dispatchArgs の中の 起きたばかりのページの間接の引数
 static const uint SL_ASLEEP = 1;
 static const uint SL_JUST_WOKE = 2;
 
@@ -144,7 +147,9 @@ static const uint SL_STAT_WAKE_NEIGHBOR = 20;
 static const uint SL_STAT_WAKE_DEPOSIT = 24;
 static const uint SL_STAT_WAKE_COMMAND = 28;
 static const uint SL_STAT_WAKE_PERIODIC = 32;
-static const uint SL_STAT_RING = 64;  // 起きているページの数(ティック & 1023)
+static const uint SL_STAT_RING = 64;              // 起きているページの数(ティック & 1023)
+static const uint SL_STAT_PAGE_MAX = 8192;        // markTick 以後のページごとの変わった量の最大(×16。T-1471)
+static const uint SL_STAT_PAGE_MAX_COUNT = 2048;  // 記録するページの数
 
 static const int3 SL_FACE_OFFSETS[6] = {int3(1, 0, 0),  int3(0, 1, 0),  int3(0, 0, 1),
                                         int3(-1, 0, 0), int3(0, -1, 0), int3(0, 0, -1)};
@@ -490,8 +495,11 @@ void StoreInitCell(RWByteAddressBuffer pages, uint slot, SlInitCell init, uint2 
     // 数えるところと間接の引数(最初のページだけ)
     if (page == 0u) {
         stats.Store4(index * 16u, uint4(0u, 0u, 0u, 0u));
-        if (index == 0u)
+        stats.Store4(SL_STAT_PAGE_MAX + index * 16u, uint4(0u, 0u, 0u, 0u));
+        if (index == 0u) {
             dispatchArgs.Store4(0, uint4(0u, 1u, 1u, 0u));
+            dispatchArgs.Store4(SL_WOKE_ARGS, uint4(0u, 1u, 1u, 0u));
+        }
     }
 }
 
@@ -537,6 +545,9 @@ bool Forced(uint3 page) {
             headers.InterlockedMin(base + SL_H_FIRST_WAKE, tick);
 
         stats.InterlockedAdd(SL_STAT_WAKES, 1u);
+        uint wokeAt = 0;  // ⓪' は起きたばかりのページだけを回す(T-1471)
+        dispatchArgs.InterlockedAdd(SL_WOKE_ARGS, 1u, wokeAt);
+        pageList.Store((PageCount() + wokeAt) * 4u, page);
         if ((wake & SL_WAKE_NEIGHBOR) != 0u)
             stats.InterlockedAdd(SL_STAT_WAKE_NEIGHBOR, 1u);
         if ((wake & SL_WAKE_DEPOSIT) != 0u)
@@ -598,44 +609,44 @@ void AddTemperature(uint slot, int delta) {
     pagesRead.Store(address, (word & 0xFFFF0000u) | (uint)next);
 }
 
-// 面 face の 64 セルの i 番目
-uint3 FaceCell(uint3 page, uint face, uint i) {
+// 面 face の上にあるセルか(local はページの中の位置)
+bool OnPageFace(uint3 local, uint face) {
     const uint axis = face % 3u;
-    const uint side = face < 3u ? 7u : 0u;
-    const uint a = i & 7u;
-    const uint b = i >> 3u;
-    const uint3 local = axis == 0u ? uint3(side, a, b) : (axis == 1u ? uint3(a, side, b) : uint3(a, b, side));
-    return page * 8u + local;
+    return local[axis] == (face < 3u ? 7u : 0u);
+}
+
+// 面の上のセルの、面の 64 セルの中の番号(a + 8b。a・b は面の 2 軸を x < y < z の順に)
+uint FaceIndexOf(uint3 local, uint face) {
+    const uint axis = face % 3u;
+    if (axis == 0u)
+        return local.y + local.z * 8u;
+    if (axis == 1u)
+        return local.x + local.z * 8u;
+    return local.x + local.y * 8u;
+}
+
+// 64 bit のマスク(2 語)のうち、i より前の立っているビットの数
+uint RankInMask(uint low, uint high, uint i) {
+    if (i < 32u)
+        return countbits(low & ((1u << i) - 1u));
+    return countbits(low) + countbits(high & ((1u << (i - 32u)) - 1u));
+}
+
+// total を count 個に等しく分けた rank 番目の分(端数は前から 1 つずつ。符号は total と同じ)
+int ShareOf(int total, uint rank, uint count) {
+    const int share = total / (int)count;
+    const int rest = total - share * (int)count;
+    return share + ((int)rank < abs(rest) ? (rest > 0 ? 1 : -1) : 0);
 }
 
 groupshared int gsLeftover[SL_DEPOSIT_SPECIES];
 groupshared uint gsWakeActive;
-groupshared uint gsOpen[64];
 groupshared int
     gsNet[SL_DEPOSIT_SPECIES];  // スリープの間の凍った流れの和(6 面の F0 × ティック数。流れ抜ける分は打ち消す)
-groupshared uint gsWaveOpen[16];
-
-// 預かりの物質を面の開いたセル(count 個。rank はその中の順)へ等しく配る(端数は前のセルから 1 つずつ)。
-// 置けなかった分は gsLeftover へ
-void SpreadDeposit(uint3 cell, int total, uint id, uint rank, uint count) {
-    const int share = total / (int)count;
-    const int rest = total - share * (int)count;
-    const int want = share + ((int)rank < abs(rest) ? (rest > 0 ? 1 : -1) : 0);
-    if (want == 0)
-        return;
-
-    const uint slot = CellSlot(cell);
-    SlCell value = UnpackCell(pagesRead.Load2(PlaneAddress(slot, SL_PLANE_A, 8u)),
-                              pagesRead.Load4(PlaneAddress(slot, SL_PLANE_B, 16u)));
-    const int applied = ChangeAmount(value, id, want);
-    uint2 ids;
-    uint4 amounts;
-    PackCell(value, ids, amounts);
-    pagesRead.Store2(PlaneAddress(slot, SL_PLANE_A, 8u), ids);
-    pagesRead.Store4(PlaneAddress(slot, SL_PLANE_B, 16u), amounts);
-    if (applied != want)
-        InterlockedAdd(gsLeftover[id], want - applied);
-}
+groupshared int gsDeposit[SL_DEPOSIT_PAGE_WORDS];  // このページの預かり(6 面 × 12 語)
+groupshared uint gsFaceOpen[12];                   // 面ごとの開いたセル(64 bit × 6)
+groupshared uint gsPageOpen[16];                   // ページの開いたセル(512 bit。SV_GroupIndex の順)
+groupshared uint gsAnything;                       // 当てるものがあるか(預かり・凍った流れの和・溜めた日の熱)
 
 // 液体の預かり(インターフェースだけ。液体のコアが T-1453 で決まった後に、置かれ方〔下から〕で配る)
 void SpreadLiquidDeposit(uint page, uint face, int volume, int heat) {
@@ -672,9 +683,13 @@ void PlaceLeftovers(uint page) {
     }
 }
 
+// 1 グループ = 1 ページ。起きたばかりでないページはすぐ返る(バリアは 1 つだけ)。
+// T-1471: 面ごとのバリア(6 回)と面ごとの 64 × 64 の順位の数えをやめ、開いたセルを面ごと・ページのビットマスクに
+// 1 度で集めて、各セルが自分の属す面(角は 2〜3)と凍った流れの和の分を足し合わせ、セルを 1 回だけ読み書きする。
+// 順位は SV_GroupIndex とビットの数えで決まるので、ウェーブの大きさ・順に頼らない。
 [numthreads(8, 8, 8)] void SlWake(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID,
                                   uint index : SV_GroupIndex) {
-    const uint page = ListedPage(group);
+    const uint page = pageList.Load((PageCount() + group.x) * 4u);  // 起きたばかりのページの一覧
     const uint base = page * SL_HEADER_BYTES;
     if (index == 0u)
         gsWakeActive = headers.Load(base + SL_H_FLAGS) & SL_JUST_WOKE;
@@ -682,98 +697,127 @@ void PlaceLeftovers(uint page) {
         gsLeftover[index] = 0;
         gsNet[index] = 0;
     }
+    if (index < 12u)
+        gsFaceOpen[index] = 0u;
+    if (index < 16u)
+        gsPageOpen[index] = 0u;
+    if (index == 1u)
+        gsAnything = 0u;
+    if (index < SL_DEPOSIT_PAGE_WORDS)
+        gsDeposit[index] = (int)deposits.Load((page * SL_DEPOSIT_PAGE_WORDS + index) * 4u);
     GroupMemoryBarrierWithGroupSync();
-    const bool active = gsWakeActive != 0u;
+    if (gsWakeActive == 0u)  // グループで同じ値(バリアの後に読む)
+        return;
 
-    // 溜めた日の熱(D-729): スリープの間の分をまとめて(このティックの分は ① が当てる)
-    const uint3 cell = ListedCell(page, local);
-    if (active && (flags & SL_FLAG_SUN) != 0u) {
-        const uint slot = CellSlot(cell);
-        if (SunExposed(cell, pagesRead.Load2(PlaneAddress(slot, SL_PLANE_A, 8u))))
-            AddTemperature(slot, (int)SunUnits(sunPrev, headers.Load(base + SL_H_SUN)));
-    }
-    AllMemoryBarrierWithGroupSync();
-
+    // --- 当てるものがあるか: 預かり・凍った流れの和(6 面の F0 × スリープしたティック数)・溜めた日の熱 ---
+    // 無ければセルを読まずに返る(静かな所がまとめて起きる時の山を小さくする。T-1471)
     const uint asleepTicks = tick - headers.Load(base + SL_H_SLEEP_TICK);
-    if (active && index < 6u * SL_DEPOSIT_SPECIES && index % SL_DEPOSIT_SPECIES != 0u)
-        InterlockedAdd(gsNet[index % SL_DEPOSIT_SPECIES],
-                       (int)asleepTicks * FrozenInflow(page, index / SL_DEPOSIT_SPECIES, index % SL_DEPOSIT_SPECIES));
-
-    // 預かり + スリープの間の凍った流れ: 面ごとに 64 セルへ(物質は開いたセルだけ・順は番号で決める。角のセルは 2〜3 の面に属すので面ごとにバリア)
-    const uint3 pageCoord = PageCoord(page);
-    [unroll] for (uint face = 0; face < 6u; ++face) {
-        const uint3 target = FaceCell(pageCoord, face, index & 63u);
-        if (active && index < 64u)
-            gsOpen[index] = IsOpen(LoadSummary(pagesRead, CellSlot(target))) ? 1u : 0u;
-        GroupMemoryBarrierWithGroupSync();
-
-        if (active && index < 64u) {
-            uint rank = 0;
-            uint count = 0;
-            for (uint j = 0; j < 64u; ++j) {
-                count += gsOpen[j];
-                rank += j < index ? gsOpen[j] : 0u;
-            }
-
-            const uint word = (page * SL_DEPOSIT_PAGE_WORDS + face * SL_DEPOSIT_FACE_WORDS) * 4u;
-            for (uint id = 1; id < SL_DEPOSIT_SPECIES; ++id) {
-                const int total = (int)deposits.Load(word + id * 4u);
-                if (total == 0)
-                    continue;
-
-                if (count == 0u) {
-                    if (index == 0u)
-                        InterlockedAdd(gsLeftover[id], total);
-                } else if (gsOpen[index] != 0u) {
-                    SpreadDeposit(target, total, id, rank, count);
-                }
-            }
-
-            const int heat = (int)deposits.Load(word + SL_DEPOSIT_HEAT * 4u);
-            const int perCell = (heat + (heat >= 0 ? 8192 : -8192)) / 16384;  // 64 セル × Q8
-            AddTemperature(CellSlot(target), perCell);
-            if (index == 0u)
-                SpreadLiquidDeposit(page, face, (int)deposits.Load(word + SL_DEPOSIT_LIQUID * 4u),
-                                    (int)deposits.Load(word + SL_DEPOSIT_LIQUID_HEAT * 4u));
-        }
-        AllMemoryBarrierWithGroupSync();
+    if (index < 6u * SL_DEPOSIT_SPECIES && index % SL_DEPOSIT_SPECIES != 0u) {
+        const int frozen = FrozenInflow(page, index / SL_DEPOSIT_SPECIES, index % SL_DEPOSIT_SPECIES);
+        if (frozen != 0)
+            InterlockedAdd(gsNet[index % SL_DEPOSIT_SPECIES], (int)asleepTicks * frozen);
     }
-
-    // 凍った流れの和をページの開いたセルへ等しく配る(順はウェーブの中の順 + 前のウェーブの数で決める)
-    const bool open = active && IsOpen(LoadSummary(pagesRead, CellSlot(cell)));
-    const uint waveSize = WaveGetLaneCount();
-    const uint wave = index / waveSize;
-    const uint before = WavePrefixCountBits(open);
-    const uint waveTotal = WaveActiveCountBits(open);
-    if (WaveIsFirstLane())
-        gsWaveOpen[wave] = waveTotal;
+    if (index < SL_DEPOSIT_PAGE_WORDS && gsDeposit[index] != 0)
+        InterlockedOr(gsAnything, 1u);
+    if (index == 0u && (flags & SL_FLAG_SUN) != 0u && SunUnits(sunPrev, headers.Load(base + SL_H_SUN)) != 0u)
+        InterlockedOr(gsAnything, 1u);
     GroupMemoryBarrierWithGroupSync();
 
-    uint rank = before;
-    uint count = 0;
-    for (uint w = 0; w < 512u / waveSize; ++w) {
-        count += gsWaveOpen[w];
-        rank += w < wave ? gsWaveOpen[w] : 0u;
+    bool anything = gsAnything != 0u;
+    [unroll] for (uint k = 1; k < SL_DEPOSIT_SPECIES; ++k) anything = anything || gsNet[k] != 0;
+    if (!anything) {  // グループで同じ値
+        if (index == 0u)
+            headers.Store(base + SL_H_FLAGS, headers.Load(base + SL_H_FLAGS) & ~SL_JUST_WOKE);
+        return;
     }
-    for (uint id = 1; id < SL_DEPOSIT_SPECIES; ++id) {
-        const int net = gsNet[id];
-        if (net == 0)
+
+    // --- 預かりの前の状態: 開いたセルのマスク・日の熱・凍った流れの和 ---
+    const uint3 cell = ListedCell(page, local);
+    const uint slot = CellSlot(cell);
+    const uint2 ids = pagesRead.Load2(PlaneAddress(slot, SL_PLANE_A, 8u));
+    const uint4 amounts = pagesRead.Load4(PlaneAddress(slot, SL_PLANE_B, 16u));
+    const bool open = IsOpen(Summarize(ids, amounts));
+    if (open)
+        InterlockedOr(gsPageOpen[index >> 5u], 1u << (index & 31u));
+    [unroll] for (uint face = 0; face < 6u; ++face) {
+        const uint i = FaceIndexOf(local, face);
+        if (open && OnPageFace(local, face))
+            InterlockedOr(gsFaceOpen[face * 2u + (i >> 5u)], 1u << (i & 31u));
+    }
+
+    // 溜めた日の熱(D-729): スリープの間の分をまとめて(このティックの分は ① が当てる)。上のセルを読むのはここだけ
+    int heat = 0;
+    if ((flags & SL_FLAG_SUN) != 0u && SunExposed(cell, ids))
+        heat += (int)SunUnits(sunPrev, headers.Load(base + SL_H_SUN));
+
+    if (index < 6u)
+        SpreadLiquidDeposit(page, index, gsDeposit[index * SL_DEPOSIT_FACE_WORDS + SL_DEPOSIT_LIQUID],
+                            gsDeposit[index * SL_DEPOSIT_FACE_WORDS + SL_DEPOSIT_LIQUID_HEAT]);
+    GroupMemoryBarrierWithGroupSync();
+
+    // --- このセルの分: 属す面の預かり(物質は面の開いたセルへ等しく・熱は 64 セルへ)+ 凍った流れの和(ページの開いたセルへ)---
+    int want[SL_DEPOSIT_SPECIES] = {0, 0, 0, 0, 0, 0, 0, 0};
+    [unroll] for (uint face2 = 0; face2 < 6u; ++face2) {
+        if (!OnPageFace(local, face2))
             continue;
 
-        if (count == 0u) {
-            if (index == 0u)
-                InterlockedAdd(gsLeftover[id], net);
-        } else if (open) {
-            SpreadDeposit(cell, net, id, rank, count);
+        const uint i = FaceIndexOf(local, face2);
+        const uint word = face2 * SL_DEPOSIT_FACE_WORDS;
+        const int faceHeat = gsDeposit[word + SL_DEPOSIT_HEAT];
+        heat += (faceHeat + (faceHeat >= 0 ? 8192 : -8192)) / 16384;  // 64 セル × Q8
+
+        const uint low = gsFaceOpen[face2 * 2u];
+        const uint high = gsFaceOpen[face2 * 2u + 1u];
+        const uint count = countbits(low) + countbits(high);
+        [unroll] for (uint id = 1; id < SL_DEPOSIT_SPECIES; ++id) {
+            const int total = gsDeposit[word + id];
+            if (count == 0u && i == 0u)
+                InterlockedAdd(gsLeftover[id], total);
+            else if (count != 0u && open)
+                want[id] += ShareOf(total, RankInMask(low, high, i), count);
         }
     }
-    AllMemoryBarrierWithGroupSync();
 
-    if (active && index < SL_DEPOSIT_PAGE_WORDS)
+    uint pageRank = 0;
+    uint pageCount = 0;
+    [unroll] for (uint w = 0; w < 16u; ++w) {
+        const uint bits = countbits(gsPageOpen[w]);
+        pageCount += bits;
+        pageRank += w < (index >> 5u) ? bits : 0u;
+    }
+    pageRank += countbits(gsPageOpen[index >> 5u] & ((1u << (index & 31u)) - 1u));
+    [unroll] for (uint id2 = 1; id2 < SL_DEPOSIT_SPECIES; ++id2) {
+        if (pageCount == 0u && index == 0u)
+            InterlockedAdd(gsLeftover[id2], gsNet[id2]);
+        else if (pageCount != 0u && open)
+            want[id2] += ShareOf(gsNet[id2], pageRank, pageCount);
+    }
+
+    // --- セルを 1 回だけ書く(置けなかった分は gsLeftover へ)---
+    SlCell value = UnpackCell(ids, amounts);
+    bool touched = false;
+    [unroll] for (uint id3 = 1; id3 < SL_DEPOSIT_SPECIES; ++id3) {
+        if (want[id3] == 0)
+            continue;
+
+        const int applied = ChangeAmount(value, id3, want[id3]);
+        if (applied != want[id3])
+            InterlockedAdd(gsLeftover[id3], want[id3] - applied);
+        touched = true;
+    }
+    if (touched) {
+        uint2 newIds;
+        uint4 newAmounts;
+        PackCell(value, newIds, newAmounts);
+        pagesRead.Store2(PlaneAddress(slot, SL_PLANE_A, 8u), newIds);
+        pagesRead.Store4(PlaneAddress(slot, SL_PLANE_B, 16u), newAmounts);
+    }
+    AddTemperature(slot, heat);
+    if (index < SL_DEPOSIT_PAGE_WORDS)
         deposits.Store((page * SL_DEPOSIT_PAGE_WORDS + index) * 4u, 0u);
     AllMemoryBarrierWithGroupSync();
 
-    if (active && index == 0u) {
+    if (index == 0u) {
         PlaceLeftovers(page);
         headers.Store(base + SL_H_FLAGS, headers.Load(base + SL_H_FLAGS) & ~SL_JUST_WOKE);
     }
@@ -1107,11 +1151,6 @@ void DepositDeviation(uint page, uint face, uint word) {
 groupshared uint gsChange;
 groupshared uint gsFaceChange[6];
 
-bool OnPageFace(uint3 local, uint face) {
-    const uint axis = face % 3u;
-    return local[axis] == (face < 3u ? 7u : 0u);
-}
-
 [numthreads(8, 8, 8)] void SlApply(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID,
                                    uint index : SV_GroupIndex) {
     const uint page = ListedPage(group);
@@ -1138,6 +1177,8 @@ bool OnPageFace(uint3 local, uint face) {
         headers.Store(base + SL_H_CHANGE, gsChange);
         if ((flags & SL_FLAG_RECORD) != 0u && gsChange >= 16u && tick >= markTick)
             headers.InterlockedMin(base + SL_H_FIRST_CHANGE, tick);
+        if ((flags & SL_FLAG_RECORD) != 0u && tick >= markTick && page < SL_STAT_PAGE_MAX_COUNT)
+            stats.InterlockedMax(SL_STAT_PAGE_MAX + page * 4u, gsChange);
     }
 
     // 面の流れを記録: 熱は 6 面とも自分の入り(スリープした時の値として残る)。物質は + 側の 3 面の F0 を、向こうも
@@ -1207,4 +1248,5 @@ groupshared uint gsSleep;
     [numthreads(1, 1, 1)] void SlTickEnd() {
     stats.Store(SL_STAT_RING + (tick & 1023u) * 4u, dispatchArgs.Load(0));
     dispatchArgs.Store4(0, uint4(0u, 1u, 1u, 0u));
+    dispatchArgs.Store4(SL_WOKE_ARGS, uint4(0u, 1u, 1u, 0u));
 }
