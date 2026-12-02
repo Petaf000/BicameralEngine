@@ -9,6 +9,7 @@
 #   bench_cap.py <深さ> <λ> <上限の回数> <jacobi|column> ・ mode_cap.py <上限> = ⑤ 解きの回数を固定した時
 #   deep.py deep|long = ⑤ 深い水(縦 25 セル)・長い水路(128 m)で回数を固定した時
 #   pond.py settle|dam <1 辺> [摩擦の段] = ④ 池の形(静まる・堤を抜く)
+#   gpu_compare.py <フォルダ> = T-1453 の GPU の試作(gpu_liquid_pressure_bench の CSV)をこの参照と並べる
 # 床は y = 0。張り出し(滝の下の空気など)は扱わない: 水面の高さを柱の満ち具合の和で取る(エンジンに入れる時は局所の高さの関数が要る。未確認)。
 import numpy as np, math, sys, time
 
