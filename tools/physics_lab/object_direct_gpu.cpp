@@ -9,6 +9,9 @@
 //         [--timed-only](形は CMakeLists の OBJECT_DIRECT_VARIANTS。T-1437)
 //         T-1444: --mixed [--count n] [--min-blocks a] [--max-blocks b] [--tree-shapes k] [--extra 塊 個数]
 //         [--orders sorted,shuffled,ascending] = 塊 a〜b の列と木を半分ずつ混ぜた物 n 個を 1 回の発行で(物ごとに段取りが違う)
+//         T-1492: --mixed に --tick-iterations n を付けると、1 ティックの物の解きを 2 つの形で並べて測る(ADR-0586):
+//         (A) 反復ごとに 分解 + 代入 / (B2) 分解 1 回 + 反復ごとに代入。左辺の組み立て・接触の項は入らない(同じ語の上で
+//         分解をくり返すので値は意味を持たない。時間だけ見る)
 // 捨てる試作(main の土台の共通部分に足さない)。
 #include <algorithm>
 #include <chrono>
@@ -57,7 +60,8 @@ namespace {
         std::vector<std::string> variants = {"v2"};
         bool levelsOnly = false;
         bool timedOnly = false;
-        bool mixed = false;  // 大きさの違う物を並べる(T-1444)
+        bool mixed = false;      // 大きさの違う物を並べる(T-1444)
+        int tickIterations = 0;  // 0 より大きければ 1 ティックの (A)・(B2) の時間も測る(T-1492)
         MixedOptions mixedOptions;
     };
 
@@ -94,6 +98,8 @@ namespace {
                 options.timedOnly = true;
             else if (arg == "--mixed")
                 options.mixed = true;
+            else if (arg == "--tick-iterations" && i + 1 < argc)
+                options.tickIterations = std::max(0, std::atoi(argv[++i]));
             else if (arg == "--count" && i + 1 < argc)
                 options.mixedOptions.count = std::atoi(argv[++i]);
             else if (arg == "--min-blocks" && i + 1 < argc)
@@ -209,7 +215,8 @@ namespace {
         }
 
         // 物を並べて走らせる(batch の物の表・段取り・語。T-1444 で物ごとに段取りが違ってよい形にした)。最後の回の語を all に読み戻す
-        std::optional<GpuTimes> Run(const Batch& batch, int repeat, std::vector<int64_t>& all) {
+        // tickIterations > 0 なら、分解・代入の代わりに 1 ティックの (A)・(B2) を測り、factorMs = (A)・solveMs = (B2) に入れる(T-1492)
+        std::optional<GpuTimes> Run(const Batch& batch, int repeat, std::vector<int64_t>& all, int tickIterations = 0) {
             const uint64_t uploadBytes = batch.words.size() * sizeof(int64_t);
             const uint64_t totalBytes = batch.replicate ? uploadBytes * batch.count : uploadBytes;
             ComPtr<ID3D12Resource> work = gpu::CreateBuffer(m_device, totalBytes, gpu::BufferKind::UnorderedAccess);
@@ -257,14 +264,31 @@ namespace {
                 list->SetComputeRoot32BitConstant(3, static_cast<UINT>(batch.count), 1);
                 const D3D12_RESOURCE_BARRIER uavBarrier{.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV,
                                                         .UAV = {.pResource = nullptr}};
+                const auto pass = [&](int pipeline) {
+                    list->SetPipelineState(m_pipelines[pipeline].Get());
+                    list->Dispatch(groupsFor(pipeline), 1, 1);
+                    list->ResourceBarrier(1, &uavBarrier);
+                };
                 list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
-                list->SetPipelineState(m_pipelines[0].Get());
-                list->Dispatch(groupsFor(0), 1, 1);
-                list->ResourceBarrier(1, &uavBarrier);
-                list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
-                list->SetPipelineState(m_pipelines[1].Get());
-                list->Dispatch(groupsFor(1), 1, 1);
-                list->ResourceBarrier(1, &uavBarrier);
+                if (tickIterations > 0) {
+                    // --- (A) 反復ごとに分解 + 代入 ---
+                    for (int iteration = 0; iteration < tickIterations; ++iteration) {
+                        pass(0);
+                        pass(1);
+                    }
+
+                    list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+
+                    // --- (B2) 分解 1 回 + 反復ごとに代入 ---
+                    pass(0);
+                    for (int iteration = 0; iteration < tickIterations; ++iteration)
+                        pass(1);
+                } else {
+                    pass(0);
+                    list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                    pass(1);
+                }
+
                 list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
                 list->ResolveQueryData(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, m_timestampReadback.Get(),
                                        0);
@@ -639,6 +663,20 @@ namespace {
                 distinctSchedules, largestLevels, batch.words.size() * 8 / 1048576.0, order.c_str(), times->factorMs,
                 times->factorMinMs, times->solveMs, times->solveMinMs, times->factorMs + times->solveMs, sameAsCpu,
                 objects.size(), firstRun == secondRun ? "はい" : "いいえ", worst.linear, worst.angular);
+
+            // --- 1 ティックの (A)・(B2)(T-1492・ADR-0586)---
+            if (options.tickIterations > 0) {
+                std::vector<int64_t> unused;
+                const std::optional<GpuTimes> tick = solver.Run(batch, options.repeat, unused, options.tickIterations);
+                if (!tick)
+                    return false;
+
+                std::printf(
+                    "  1 ティック(反復 %d・物 %zu 個・塊 %d): (A) 毎反復の分解 %.4f ms(最小 %.4f)/ (B2) 分解 1 回 "
+                    "%.4f ms(最小 %.4f)/ 比 %.2f\n",
+                    options.tickIterations, objects.size(), totalBlocks, tick->factorMs, tick->factorMinMs,
+                    tick->solveMs, tick->solveMinMs, tick->factorMs / std::max(tick->solveMs, 1e-9));
+            }
         }
         return true;
     }
