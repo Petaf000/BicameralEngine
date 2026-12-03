@@ -23,11 +23,11 @@ namespace bicameral::sim {
     namespace {
 
         constexpr uint64_t SUMMARY_BYTES = uint64_t{gpuworld::GW_SUMMARY_WORDS} * 4;
-        constexpr uint64_t FRAME_SUMMARY_BYTES = SUMMARY_BYTES * GpuWorld::MAX_UNITS_PER_FRAME;
+        constexpr uint64_t FRAME_SUMMARY_BYTES = SUMMARY_BYTES * GpuWorld::MAX_TICKS_PER_FRAME;
         constexpr uint64_t FRAME_COMMAND_BYTES = uint64_t{GpuWorld::COMMAND_CAPACITY} * COMMAND_BYTES;
-        // 始め・単位ごとの終わり・リストの終わり・単位ごとの要約の段の始め(SUMMARY_STAMP_BASE から)
+        // 始め・単位ごとの終わり・リストの終わり・刻みごとの要約の段の始め(SUMMARY_STAMP_BASE から)
         constexpr uint32_t SUMMARY_STAMP_BASE = GpuWorld::MAX_UNITS_PER_FRAME + 2;
-        constexpr uint32_t TIMESTAMPS_PER_SLOT = SUMMARY_STAMP_BASE + GpuWorld::MAX_UNITS_PER_FRAME;
+        constexpr uint32_t TIMESTAMPS_PER_SLOT = SUMMARY_STAMP_BASE + GpuWorld::MAX_TICKS_PER_FRAME;
         constexpr uint64_t EVENT_LIST_BYTES = uint64_t{gpuworld::GW_EVENT_LIST_WORDS} * 4;
         constexpr uint64_t EVENT_HEADER_BYTES = uint64_t{gpuworld::GW_EVENT_HEADER_WORDS} * 4;
         constexpr uint64_t LIQUID_MASK_BYTES = uint64_t{gpuworld::GW_LIQUID_MASK_WORDS} * 4;
@@ -51,6 +51,33 @@ namespace bicameral::sim {
         static_assert(gpuworld::GW_COMMAND_WORDS * 4 == COMMAND_BYTES);
         static_assert(RING_HEADER_BYTES <= FRAME_SUMMARY_BYTES);  // 見出しを 0 にする元は要約の 0 の写しを使う
         static_assert(EVENT_HEADER_BYTES <= FRAME_SUMMARY_BYTES);
+
+        // 刻みの中の位置(T-1513。1 刻み = GpuWorld::UNITS_PER_TICK 単位)
+        struct UnitPosition {
+            uint64_t tick = 0;
+            uint32_t unit = 0;
+        };
+
+        // (tick, unit) から count 単位進めた所
+        [[nodiscard]] constexpr UnitPosition AdvanceUnits(uint64_t tick, uint32_t unit, uint32_t count) {
+            const uint64_t position = uint64_t{unit} + count;
+            return {.tick = tick + (position / GpuWorld::UNITS_PER_TICK),
+                    .unit = static_cast<uint32_t>(position % GpuWorld::UNITS_PER_TICK)};
+        }
+
+        // 刻みの中の単位 firstUnit から count 単位のうち、刻む単位(= 終える刻み・要約)の数
+        [[nodiscard]] constexpr uint32_t TickUnitCount(uint32_t firstUnit, uint32_t count) {
+            return ((firstUnit + count) / GpuWorld::UNITS_PER_TICK) - (firstUnit / GpuWorld::UNITS_PER_TICK);
+        }
+
+        // 要約 summaryIndex を書いた単位の、フレームの中の番号
+        [[nodiscard]] constexpr uint32_t SummaryUnitIndex(uint32_t firstUnit, uint32_t summaryIndex) {
+            return GpuWorld::TICK_UNIT - firstUnit + (summaryIndex * GpuWorld::UNITS_PER_TICK);
+        }
+
+        static_assert(GpuWorld::TICK_UNIT == GpuWorld::UNITS_PER_TICK - 1);  // 刻む単位は刻みの最後(要約は S(tick + 1))
+        static_assert(TickUnitCount(0, 2) == 1 && TickUnitCount(1, 1) == 1 && TickUnitCount(0, 1) == 0 &&
+                      TickUnitCount(1, 4) == 2 && SummaryUnitIndex(0, 0) == 1 && SummaryUnitIndex(1, 1) == 2);
 
         [[nodiscard]] constexpr uint32_t DivideUp(uint32_t value, uint32_t divisor) {
             return (value + divisor - 1) / divisor;
@@ -463,7 +490,7 @@ namespace bicameral::sim {
     // --- フレームを記録する ---
 
     bool GpuWorld::ValidateInput(uint32_t slot, const WorldFrameInput& input) const {
-        const bool inRange = slot < FRAME_SLOT_COUNT && input.firstUnit == 0 &&
+        const bool inRange = slot < FRAME_SLOT_COUNT && input.firstUnit < UNITS_PER_TICK &&
                              input.unitCount <= MAX_UNITS_PER_FRAME && input.extractionTarget < VIEW_TARGET_COUNT &&
                              input.commands.size() <= FreeCommandSlots();
         if (!inRange) {
@@ -481,9 +508,11 @@ namespace bicameral::sim {
         if (!ValidateSaveInput(input))
             return false;
 
-        // 差し替えはこのフレームの刻みのものだけ(刻みの境の前に当てる)
+        // 差し替えはこのフレームに当てる単位がある刻みのものだけ(その刻みの当てる単位の前に当てる)
+        const uint64_t firstApplyTick = NextApplyTick(input.firstTick, input.firstUnit);
+        const UnitPosition end = AdvanceUnits(input.firstTick, input.firstUnit, input.unitCount);
         for (const WorldTableSwap& swap : input.tableSwaps) {
-            const bool inFrame = swap.tick >= input.firstTick && swap.tick < input.firstTick + input.unitCount;
+            const bool inFrame = swap.tick >= firstApplyTick && swap.tick < NextApplyTick(end.tick, end.unit);
             if (swap.table == nullptr)
                 continue;
 
@@ -635,7 +664,9 @@ namespace bicameral::sim {
             return nullptr;
 
         frame.firstTick = input.firstTick;
-        frame.tickCount = input.unitCount;
+        frame.firstUnit = input.firstUnit;
+        frame.unitCount = input.unitCount;
+        frame.summaryCount = TickUnitCount(input.firstUnit, input.unitCount);
 
         if (FAILED(frame.allocator->Reset()) || FAILED(frame.list->Reset(frame.allocator.Get(), nullptr))) {
             Log(Channel::Sim, Level::Error, "GpuWorld のリストを記録し直せない(slot {})", slot);
@@ -669,7 +700,8 @@ namespace bicameral::sim {
         if (!RecordUnits(list, slot, input))
             return nullptr;
 
-        RetireQueuedTicks(input.firstTick + input.unitCount);
+        const UnitPosition end = AdvanceUnits(input.firstTick, input.firstUnit, input.unitCount);
+        RetireQueuedTicks(NextApplyTick(end.tick, end.unit));
         if (input.extract)
             RecordExtract(list, slot, input);
 
@@ -760,11 +792,30 @@ namespace bicameral::sim {
         CopiedToUav(list, frame.events.Get());
     }
 
-    // 刻みごと: 表の差し替え → リングからコマンドを当てる → 刻む → 要約 → タイムスタンプ
+    // 単位ごと(T-1513): 単位 0 = 表の差し替え → リングからコマンドを当てる / 単位 1 = 刻む → 要約。単位ごとの終わりにタイムスタンプ
     bool GpuWorld::RecordUnits(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input) {
         FrameSlot& frame = m_slots[slot];
-        for (uint32_t unit = 0; unit < input.unitCount; ++unit) {
-            const uint64_t tick = input.firstTick + unit;
+        uint32_t summaryIndex = 0;
+        for (uint32_t index = 0; index < input.unitCount; ++index) {
+            const UnitPosition position = AdvanceUnits(input.firstTick, input.firstUnit, index);
+            const uint64_t tick = position.tick;
+            if (position.unit == TICK_UNIT) {
+                // (E, 1) から始めるフレーム: 前の段(足したコマンド・保存点の置き場)を読み書きし終えてから刻む
+                if (index == 0)
+                    GlobalUavBarrier(list);
+
+                // コマンドは単位 0 が当てたので、箱の刻みにはコマンドなしで(細かくする印も無い = 細かくする枠を持たない箱)
+                if (!m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, {}, 0)) {
+                    Log(Channel::Sim, Level::Error, "GpuWorld の刻み {} を記録できない", tick);
+                    return false;
+                }
+
+                RecordSummarize(list, slot, summaryIndex++);
+                list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                               (slot * TIMESTAMPS_PER_SLOT) + index + 1);
+                continue;
+            }
+
             for (const WorldTableSwap& swap : input.tableSwaps) {
                 if (swap.table == nullptr || swap.tick != tick)
                     continue;
@@ -780,29 +831,22 @@ namespace bicameral::sim {
                 m_tableSnapshot.reset();  // 次の保存点は新しい表の写しを持つ
             }
 
-            // コマンドは当てる段が当てたので、箱の刻みにはコマンドなしで(細かくする印も無い = 細かくする枠を持たない箱)
             RecordApply(list, frame, tick);
-            if (!m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, {}, 0)) {
-                Log(Channel::Sim, Level::Error, "GpuWorld の刻み {} を記録できない", tick);
-                return false;
-            }
-
-            RecordSummarize(list, slot, unit);
-            list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (slot * TIMESTAMPS_PER_SLOT) + unit + 1);
+            list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (slot * TIMESTAMPS_PER_SLOT) + index + 1);
         }
 
         return true;
     }
 
     // 要約の段: 帳簿の量(本物のブロックのセル)→ 状態の区画ごと(置き場ごとに 1 回。区画どうしは原子的な足し算なので間にバリアは要らない)
-    void GpuWorld::RecordSummarize(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t unit) {
+    void GpuWorld::RecordSummarize(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex) {
         GlobalUavBarrier(list);  // 刻みの段が書いたセルを読む
         list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
-                       (slot * TIMESTAMPS_PER_SLOT) + SUMMARY_STAMP_BASE + unit);
+                       (slot * TIMESTAMPS_PER_SLOT) + SUMMARY_STAMP_BASE + summaryIndex);
 
         GpuMultires& nest = m_box.Nest();
         const D3D12_GPU_VIRTUAL_ADDRESS summary = m_slots[slot].summaries->GetGPUVirtualAddress() +
-                                                  (uint64_t{unit} * SUMMARY_BYTES);
+                                                  (uint64_t{summaryIndex} * SUMMARY_BYTES);
         const uint32_t blocks = nest.BlockCapacity();
         nest.SetExternalViews(summary, m_liquidMask->GetGPUVirtualAddress());
         nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_summarizePipeline.Get(), blocks,
@@ -848,7 +892,8 @@ namespace bicameral::sim {
         if (!input.afterExtract)
             return;
 
-        WorldExtractContext context{.tick = input.firstTick + input.unitCount,
+        // 書いた刻みの境界: 単位の後ろのカーソルの刻み((E, 1) で止めたなら E = 当てた後・刻む前の状態)
+        WorldExtractContext context{.tick = AdvanceUnits(input.firstTick, input.firstUnit, input.unitCount).tick,
                                     .slot = slot,
                                     .view = view,
                                     .debugRing = m_ring.GpuAddress(),
@@ -859,12 +904,12 @@ namespace bicameral::sim {
     void GpuWorld::RecordReadbacks(ID3D12GraphicsCommandList10* list, uint32_t slot) {
         FrameSlot& frame = m_slots[slot];
         const uint32_t firstQuery = slot * TIMESTAMPS_PER_SLOT;
-        list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + frame.tickCount + 1);
-        list->ResolveQueryData(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery, frame.tickCount + 2,
+        list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + frame.unitCount + 1);
+        list->ResolveQueryData(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery, frame.unitCount + 2,
                                frame.timestampReadback.Get(), 0);
-        if (frame.tickCount > 0) {
+        if (frame.summaryCount > 0) {
             list->ResolveQueryData(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + SUMMARY_STAMP_BASE,
-                                   frame.tickCount, frame.timestampReadback.Get(), uint64_t{SUMMARY_STAMP_BASE} * 8);
+                                   frame.summaryCount, frame.timestampReadback.Get(), uint64_t{SUMMARY_STAMP_BASE} * 8);
         }
 
         gpu::RecordCopyToReadback(list, frame.summaries.Get(), frame.summaryReadback.Get());
@@ -944,18 +989,18 @@ namespace bicameral::sim {
         SortEvents(result.events);
 
         // --- 刻みの要約(刻み i の要約は S(firstTick + i + 1))。状態のハッシュは区画ごとの値を区画の一覧の順に混ぜる ---
-        std::vector<uint32_t> words(size_t{frame.tickCount} * gpuworld::GW_SUMMARY_WORDS);
+        std::vector<uint32_t> words(size_t{frame.summaryCount} * gpuworld::GW_SUMMARY_WORDS);
         if (!words.empty() && gpu::ReadBuffer(frame.summaryReadback.Get(), std::as_writable_bytes(std::span(words)))) {
-            for (uint32_t unit = 0; unit < frame.tickCount; ++unit) {
+            for (uint32_t index = 0; index < frame.summaryCount; ++index) {
                 const std::span<const uint32_t> summary = std::span<const uint32_t>(words).subspan(
-                    size_t{unit} * gpuworld::GW_SUMMARY_WORDS, gpuworld::GW_SUMMARY_WORDS);
+                    size_t{index} * gpuworld::GW_SUMMARY_WORDS, gpuworld::GW_SUMMARY_WORDS);
                 m_lastRegionHashes.clear();
                 for (uint32_t region = 0; region < m_regions.size(); ++region) {
                     const uint32_t word = gpuworld::GW_SUMMARY_REGION_BASE + (2 * region);
                     m_lastRegionHashes.push_back(JoinWords(summary[word], summary[word + 1]));
                 }
 
-                result.summaries.push_back({.tick = frame.firstTick + unit + 1,
+                result.summaries.push_back({.tick = frame.firstTick + index + 1,
                                             .cellHash = CombineRegionHashes(m_lastRegionHashes),
                                             .energy = JoinWords(summary[gpuworld::GW_SUMMARY_ENERGY_LOW],
                                                                 summary[gpuworld::GW_SUMMARY_ENERGY_HIGH]),
@@ -965,17 +1010,21 @@ namespace bicameral::sim {
             }
         }
 
-        // --- GPU の時間(単位ごと・要約の段 = 要約の始めから単位の終わりまで)---
+        // --- GPU の時間(単位ごと・要約の段 = 要約の始めから刻む単位の終わりまで)---
         std::vector<uint64_t> stamps(TIMESTAMPS_PER_SLOT);
         m_lastSummaryTicks.clear();
+        result.firstUnit = frame.firstUnit;
         if (gpu::ReadBuffer(frame.timestampReadback.Get(), std::as_writable_bytes(std::span(stamps)))) {
-            for (uint32_t unit = 0; unit < frame.tickCount; ++unit) {
-                result.unitGpuTicks.push_back(stamps[unit + 1] - stamps[unit]);
-                m_lastSummaryTicks.push_back(stamps[unit + 1] - stamps[SUMMARY_STAMP_BASE + unit]);
+            for (uint32_t index = 0; index < frame.unitCount; ++index)
+                result.unitGpuTicks.push_back(stamps[index + 1] - stamps[index]);
+
+            for (uint32_t index = 0; index < frame.summaryCount; ++index) {
+                const uint32_t unitEnd = SummaryUnitIndex(frame.firstUnit, index) + 1;
+                m_lastSummaryTicks.push_back(stamps[unitEnd] - stamps[SUMMARY_STAMP_BASE + index]);
             }
 
             result.gpuBeginTimestamp = stamps.front();
-            result.gpuEndTimestamp = stamps[frame.tickCount + 1];
+            result.gpuEndTimestamp = stamps[frame.unitCount + 1];
         }
 
         result.debugAssertCount = m_ring.Drain(MAX_LOGGED_DEBUG_MESSAGES, slot).assertCount;

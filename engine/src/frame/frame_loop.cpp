@@ -535,7 +535,6 @@ namespace bicameral::frame {
             [[nodiscard]] std::vector<sim::Command> TakeLiveCommands(uint64_t applyTick, uint64_t endApplyTick,
                                                                      uint32_t limit);
             void CheckAutoRewind();
-            void CheckAutoRewindRefused();
             void UndoBrushStroke();
             void RedoBrushStroke();
             [[nodiscard]] std::expected<uint64_t, std::string> PlanStrokeRewind(uint64_t firstTick) const;
@@ -648,13 +647,6 @@ namespace bicameral::frame {
             uint32_t m_savePointCount = 0;          // 刻み 0 の保存点(TICK_ZERO_SAVE_SLOT)を含めた数
             uint64_t m_rewindRequest = UINT64_MAX;  // 次に投げるフレームで戻す保存点の刻み
             uint32_t m_rewindCount = 0;
-            std::string
-                m_noSavePointReason;  // 世界が保存点を持たない理由(空なら持てる。今はどの世界も持てる = R-8a・T-1512 の後)
-            // --auto-rewind を保存点の無い世界で(T-1501): 筆の元に戻すと巻き戻しを頼み、理由つきで断られたか
-            bool m_autoUndoAsked = false;
-            bool m_autoUndoRefused = false;
-            bool m_autoRewindAsked = false;
-            bool m_autoRewindRefused = false;
             bool m_extractAfterRewind = false;  // 止めている間に戻したら、戻した状態を抽出だけのリストで見せる
             // 今の流れで GPU のキューへ足したコマンド(刻みの順。再生ファイルを流していない時)と、巻き戻した後に足し直すコマンド
             std::vector<sim::Command> m_commandHistory;
@@ -2431,7 +2423,7 @@ namespace bicameral::frame {
         // 記録中は巻き戻せる(記録を戻した刻みまで切り詰めて書き直す。T-0278・ADR-0101)
         std::string FrameLoop::RewindUnavailableReason() const {
             if (m_savePointCount == 0)
-                return m_noSavePointReason.empty() ? "保存点なし(--save-points 0)" : m_noSavePointReason;
+                return "保存点なし(--save-points 0)";
 
             if (m_physicsCheck)
                 return "--check-physics の間は巻き戻さない";
@@ -2460,7 +2452,6 @@ namespace bicameral::frame {
             if (!reason.empty() || !rng::contains(SavePointTicks(), tick)) {
                 Log(Channel::Sim, Level::Warning, "刻み {} へ巻き戻せない: {}", tick,
                     reason.empty() ? "その保存点が無い" : reason);
-                m_autoRewindRefused = m_autoRewindRefused || (m_options.autoRewind && !reason.empty());
                 return;
             }
 
@@ -2632,7 +2623,6 @@ namespace bicameral::frame {
             if (firstTick != UINT64_MAX) {
                 const auto plan = PlanStrokeRewind(firstTick);
                 if (!plan) {
-                    m_autoUndoRefused = m_autoUndoRefused || m_options.autoRewind;
                     brush.NoteUndoFailed(plan.error());
                     return;
                 }
@@ -2968,42 +2958,12 @@ namespace bicameral::frame {
             if (!m_options.autoRewind || m_rewindCount > 0 || m_rewindRequest != UINT64_MAX)
                 return;
 
-            if (!m_noSavePointReason.empty()) {
-                CheckAutoRewindRefused();
-                return;
-            }
-
             if (m_autoReload && !m_lastTableSwapTick)
                 return;
 
             const std::vector<uint64_t> ticks = SavePointTicks();
             if (ticks.size() >= 2)
                 RequestRewind(ticks.front());
-        }
-
-        // --auto-rewind を保存点の無い世界(--new-world。R-8a 待ち)で(T-1501): 編集の状態で筆の運びを 1 つ置き、世界へ送った後に
-        // 元に戻す(戻る保存点が無い)→ 刻み 0 への巻き戻しを頼む。どちらも理由つきで断られれば OK(終わりに確かめる)。
-        // --editor が無ければ巻き戻しだけ
-        void FrameLoop::CheckAutoRewindRefused() {
-            constexpr uint64_t STROKE_FRAME = 10;
-            constexpr uint64_t UNDO_FRAME = 40;
-            constexpr uint64_t REWIND_FRAME = 60;
-
-            if (m_editor && m_frameNumber == STROKE_FRAME) {
-                const AutoPlayStrokes strokes = MakeAutoPlayStrokes();
-                rng::move(m_editor->Brush().StrokeOnce(strokes.a, strokes.solid, m_nextSequence),
-                          std::back_inserter(m_pendingCommands));
-            }
-
-            if (m_editor && !m_autoUndoAsked && m_frameNumber >= UNDO_FRAME && m_pendingCommands.empty()) {
-                m_autoUndoAsked = true;
-                m_editor->Brush().RequestUndo();
-            }
-
-            if (!m_autoRewindAsked && m_frameNumber >= REWIND_FRAME) {
-                m_autoRewindAsked = true;
-                RequestRewind(0);
-            }
         }
 
         // --- 計測 ---
@@ -3343,15 +3303,7 @@ namespace bicameral::frame {
                 return 1;
             }
 
-            if (m_options.autoRewind && m_rewindCount == 0 && !m_noSavePointReason.empty()) {
-                const bool refused = m_autoRewindRefused && (!m_editor || m_autoUndoRefused);
-                Log(Channel::Sim, refused ? Level::Info : Level::Error,
-                    "--auto-rewind: 保存点の無い世界で巻き戻し{}が理由つきで断られた({}){}",
-                    m_editor ? "と元に戻す" : "", m_noSavePointReason,
-                    refused ? "。OK" : "……はずが、断られなかった・頼めなかった");
-                if (!refused)
-                    return 1;
-            } else if (m_options.autoRewind && m_rewindCount == 0) {
+            if (m_options.autoRewind && m_rewindCount == 0) {
                 Log(Channel::Sim, Level::Error, "--auto-rewind: 巻き戻せなかった(保存点が 2 つできなかった)");
                 return 1;
             }

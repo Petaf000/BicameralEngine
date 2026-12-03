@@ -184,7 +184,7 @@ namespace {
             }
 
             const sim::WorldFrameInput input{.firstTick = uint64_t{frame} * TICKS_PER_FRAME,
-                                             .unitCount = TICKS_PER_FRAME,
+                                             .unitCount = TICKS_PER_FRAME * world.UnitsPerTick(),
                                              .commands = scene.frameCommands[frame],
                                              .readBodies = frame == FRAME_COUNT - 1};
             ID3D12CommandList* list = world.RecordFrame(slot, input);
