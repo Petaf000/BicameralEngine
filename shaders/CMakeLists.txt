@@ -358,6 +358,9 @@ foreach(_entry IN ITEMS Clear:clear Settle:settle Hydrostatic:hydrostatic Predic
   list(GET _pair 0 _function)
   list(GET _pair 1 _name)
   bicameral_add_shader(bench/liquid_levels.hlsl PROFILE cs_6_8 ENTRY Ll${_function} NAME liquid_levels_${_name})
+  # T-1478 の切り分け: 粗いセルの量を細かい単位で持つ形(端数のフィールドと同じ精度)
+  bicameral_add_shader(bench/liquid_levels.hlsl PROFILE cs_6_8 ENTRY Ll${_function} NAME liquid_levels_fine_${_name}
+                       DEFINES LL_FINE_COARSE=1)
 endforeach()
 
 # セルのページのスリープの捨てる試作(T-1470 = C-5。design-cells §5。呼ぶ順は tests/gpu_cell_sleep_bench.cpp)

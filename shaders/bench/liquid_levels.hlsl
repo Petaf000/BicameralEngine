@@ -5,12 +5,17 @@
 // 量は各セルの体積の割合(1.0 = 60000・design-cells §1)。レベルをまたぐ面の量は細かいセルの単位で 8 の倍数に丸め(最も近い)、
 // 粗い側は ÷ 8(ADR-0551 の 4)= 量は厳密。解きは 32bit の浮動小数点だけ(D-728 の (c))。
 // 呼ぶ順は tests/gpu_liquid_levels_bench.cpp。shaders/bench/ は float_check の外(計測だけ)。
+// LL_FINE_COARSE = 1(T-1478 の切り分け): 粗いセルの量を細かい単位で持つ(満ち = 8 × 60000 = design-cells §6.2 の端数のフィールドと同じ量の精度)。
+// レベルをまたぐ面は細かい単位の最も近い整数(8 の倍数に丸めない)・粗いセルどうしの面は 8 の倍数(粗い単位の整数と同じ)。
 
 #define LL_GROUP 256
 #define LL_COLUMN_GROUP 64
 #define LL_REDUCE_GROUP 1024
 #define LL_FULL 60000u
 #define LL_NONE 0xFFFFFFFFu
+#ifndef LL_FINE_COARSE
+#define LL_FINE_COARSE 0
+#endif
 
 static const float LL_G = 9.80665f;
 static const float LL_DT = 1.0f / 60.0f;
@@ -85,6 +90,15 @@ RWStructuredBuffer<uint> stats : register(u20);  // [0] 柱の上からオーバ
 groupshared float s_sum[LL_REDUCE_GROUP];
 
 // --- セルと面 ---
+// セルの量の単位の数(LL_FINE_COARSE の粗いセルは細かい単位で持つ = 8 倍)
+uint UnitScale(uint cell) {
+    return LL_FINE_COARSE != 0 && cells[cell].coarse != 0 ? 8u : 1u;
+}
+
+uint FullOf(uint cell) {
+    return LL_FULL * UnitScale(cell);
+}
+
 float Depth(uint cell) {
     return columnEta[cells[cell].column] - cells[cell].center;
 }
@@ -188,15 +202,17 @@ float BetaOf() {
     for (uint index = 0; index < info.count; ++index) {
         const uint cell = columnCells[info.first + index];
         const uint total = amountNext[cell] + carry;
-        carry = total > LL_FULL ? total - LL_FULL : 0;
+        const uint full = FullOf(cell);
+        carry = total > full ? total - full : 0;
         amount[cell] = total - carry;
         sum += total - carry;
     }
 
+    const uint bottom = columnCells[info.first];
     if (carry != 0)
-        InterlockedAdd(stats[0], carry * (cells[columnCells[info.first]].coarse != 0 ? 8u : 1u));
+        InterlockedAdd(stats[0], carry * (cells[bottom].coarse != 0 && LL_FINE_COARSE == 0 ? 8u : 1u));
 
-    columnEta[column] = (float)sum * (info.edge / (float)LL_FULL);
+    columnEta[column] = (float)sum * (info.edge / (float)FullOf(bottom));
 }
 
 [numthreads(LL_GROUP, 1, 1)] void LlHydrostatic(uint3 id : SV_DispatchThreadID) {
@@ -444,7 +460,7 @@ groupshared float s_columnSum[LL_COLUMN_GROUP];
         const bool wet = amount[face.cellA] != 0 || amount[face.cellB] != 0;
         const float slope = columnEta[cells[face.cellB].column] - columnEta[cells[face.cellA].column];
         speed = wet ? speed - LL_DT * LL_G * slope / face.distance : 0.0f;
-    } else if (amount[face.cellB] == 0 && amount[face.cellA] < LL_FULL) {
+    } else if (amount[face.cellB] == 0 && amount[face.cellA] < FullOf(face.cellA)) {
         speed = 0;
     }
 
@@ -468,26 +484,30 @@ LlTransfer TransferOf(uint index) {
     transfer.upward = speed > 0;
     transfer.donor = transfer.upward ? face.cellA : face.cellB;
     transfer.receiver = transfer.upward ? face.cellB : face.cellA;
-    transfer.donorScale = face.ratio != 1 && cells[transfer.donor].coarse != 0 ? 8u : 1u;
-    transfer.receiverScale = face.ratio != 1 && cells[transfer.receiver].coarse != 0 ? 8u : 1u;
+    const bool scaled = LL_FINE_COARSE == 0 && face.ratio != 1;
+    transfer.donorScale = scaled && cells[transfer.donor].coarse != 0 ? 8u : 1u;
+    transfer.receiverScale = scaled && cells[transfer.receiver].coarse != 0 ? 8u : 1u;
+    const uint full = FullOf(transfer.donor);
+    // 同じレベルの粗いセルどうしの面は、細かい単位で持つ時は 8 倍(粗い単位の整数の量 × 8)
+    const uint faceUnits = face.ratio == 1 ? UnitScale(face.cellA) : 1u;
     const uint have = amount[transfer.donor];
     const float smallEdge = min(cells[face.cellA].edge, cells[face.cellB].edge);
     const float units = abs(speed) * LL_DT * face.area / (smallEdge * smallEdge * smallEdge) * (float)LL_FULL;
     if (face.axis == 1) {
         // 縦(同じレベルだけ): 上へは満ちたセルからだけ・下へは入っている分まで
-        const uint nearest = (uint)(units + 0.5f);
-        transfer.donorUnits = transfer.upward ? (have >= LL_FULL ? nearest : 0) : min(nearest, have);
+        const uint nearest = (uint)(units + 0.5f) * faceUnits;
+        transfer.donorUnits = transfer.upward ? (have >= full ? nearest : 0) : min(nearest, have);
         return transfer;
     }
 
     // 横: 出し手の水の高さのうち、面の縦の範囲が濡れている割合
     const float donorEdge = cells[transfer.donor].edge;
     const float offset = transfer.upward ? face.offsetA : face.offsetB;
-    const float wet = saturate(((float)min(have, LL_FULL) / (float)LL_FULL * donorEdge - offset) / face.height);
+    const float wet = saturate(((float)min(have, full) / (float)full * donorEdge - offset) / face.height);
     const float smallUnits = units * wet;
     // 細かい単位で最も近い整数(レベルをまたぐ面は 8 の倍数)→ 出し手の単位へ
-    const uint step = face.ratio;
-    const uint rounded = (uint)(smallUnits / (float)step + 0.5f) * step;
+    const uint step = LL_FINE_COARSE != 0 ? 1u : face.ratio;
+    const uint rounded = (uint)(smallUnits / (float)step + 0.5f) * step * faceUnits;
     transfer.donorUnits = rounded / transfer.donorScale;
     return transfer;
 }
@@ -512,7 +532,7 @@ uint MovedOf(LlTransfer transfer, uint ratio) {
     const uint have = amount[transfer.donor];
     const uint outgoing = outflowTotal[transfer.donor];
     uint moved = outgoing > have ? (uint)(((uint64_t)transfer.donorUnits * have) / outgoing) : transfer.donorUnits;
-    if (ratio != 1 && transfer.donorScale == 1)
+    if (LL_FINE_COARSE == 0 && ratio != 1 && transfer.donorScale == 1)
         moved -= moved % 8u;
 
     return moved;
