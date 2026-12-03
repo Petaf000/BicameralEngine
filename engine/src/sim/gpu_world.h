@@ -25,6 +25,9 @@
 //   プールへ写す(VRAM は変わった量だけ使う)。戻すと待っていたコマンドを捨て、保存点の境界の表へ戻す。
 // スナップショットの早送り(R-8b・T-1528。gpu_world_adopt.cpp): WorldFrameInput::adoptFrom = 同じ作りの別の GpuWorld の S(firstTick) を
 //   GPU → GPU で写す(セーブポイントと同じ状態の置き場 + 写す元の表)。写す元は読むだけ。
+// 新しいセルのページの器(T-1539・T-1541・ADR-0593・ADR-0598): GpuWorldOptions::cellPages でページの見出し + 密な並びと疎なフィールドの
+//   置き場の束を持つ(最初のフレームで空の像を写す)。中身を書く段はまだ無い(C の列)。状態の置き場(StateSpans)に入るので、
+//   セーブポイントと早送りは木の置き場と同じ形(1 KiB のチャンク・前と同じチャンクは共有)でこれも写す。
 // まだの所(骨組み): 輪(R-11)・根が立方体に並ばない世界・
 //   細かくする印(LAB_COMMAND_TYPE_REFINE。細かくする枠を持たないので当てない)・組み立ての層(settled_umol。箱の木は層を持たない)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
@@ -42,6 +45,7 @@
 #include "common/gpu_world.hlsli"
 #include "gpu/com_ptr.h"
 #include "gpu/debug_ring.h"
+#include "sim/cell_page_store.h"
 #include "sim/gpu_lab_box.h"
 #include "sim/world.h"
 
@@ -72,6 +76,10 @@ namespace bicameral::sim {
         // プールのスロット(1 KiB のチャンク)の数。0 = 自動(どの保存点も全部変わっても入る数。ただし SAVE_POOL_AUTO_LIMIT_BYTES まで)。
         // 小さくすると VRAM は減るが、変わった量がプールに入らない保存点は失敗する(SavePointTick が UINT64_MAX = 戻れない)
         uint32_t savePointPoolChunks = 0;
+
+        // --- 新しいセルのページの器(T-1541・ADR-0598)---
+        // ページのプールの大きさと疎なフィールドの容量。poolPages = 0 なら持たない(既定。状態の置き場も今のまま)
+        CellPageStoreSizes cellPages{};
     };
 
     // 初めの世界の木(CPU。GpuWorld が最初のフレームで GPU へ写すもの = CPU の参照の試験の出発点)。根は x → y → z の順に枠 0 から・
@@ -128,6 +136,15 @@ namespace bicameral::sim {
 
         [[nodiscard]] ID3D12CommandList* RecordFrame(uint32_t slot, const WorldFrameInput& input) override;
         [[nodiscard]] WorldFrameReadback ReadFrame(uint32_t slot) override;
+
+        // --- 状態の置き場(T-1541): 木の置き場(GpuMultires::SaveSpans)+ セルのページの器(持つ時。見出し + 密な並び・置き場の束)。
+        // セーブポイント・早送りが写す並び
+        [[nodiscard]] std::vector<GpuMultires::StateSpan> StateSpans() const;
+        // セルのページの器のバッファ(持たなければ nullptr。並びは common/cell_page_store.hlsli・CPU の参照は CellPageStore)
+        [[nodiscard]] ID3D12Resource* CellPageSide() const { return m_cellPageSide.Get(); }
+        [[nodiscard]] ID3D12Resource* CellPageBundle() const { return m_cellPageBundle.Get(); }
+        [[nodiscard]] uint64_t CellPageSideBytes() const { return m_cellPageSideBytes; }
+        [[nodiscard]] uint64_t CellPageBundleBytes() const { return m_cellPageBundleBytes; }
 
         // --- World: 保存点(T-1512。gpu_world_save_point.cpp)---
         // 保存点が全部変わっても入るプールの自動の上限(これを超える世界では自動の数を縮める = 古い保存点が失敗しうる)
@@ -216,6 +233,7 @@ namespace bicameral::sim {
                  const GpuWorldOptions& options);
 
         [[nodiscard]] bool CreateResources(ID3D12Device5* device);
+        [[nodiscard]] bool CreateCellPageStore(ID3D12Device5* device);  // gpu_world_save_point.cpp
         [[nodiscard]] bool ValidateInput(uint32_t slot, const WorldFrameInput& input) const;
         // 新しいコマンドを枠へ移す(刻みを過ぎたコマンドは捨てて出来事に)。並びがリングの末尾より前なら false(何も変えない)
         [[nodiscard]] bool TakeFrameCommands(FrameSlot& frame, const WorldFrameInput& input);
@@ -312,9 +330,17 @@ namespace bicameral::sim {
         uint32_t m_queuedCommandCount = 0;
         std::optional<Command> m_lastEnqueued;
 
+        // --- セルのページの器(T-1541): 見出し + 密な並び・置き場の束と、最初のフレームで写す空の像 ---
+        ComPtr<ID3D12Resource> m_cellPageSide;
+        ComPtr<ID3D12Resource> m_cellPageBundle;
+        ComPtr<ID3D12Resource> m_cellPageSideUpload;
+        ComPtr<ID3D12Resource> m_cellPageBundleUpload;
+        uint64_t m_cellPageSideBytes = 0;
+        uint64_t m_cellPageBundleBytes = 0;
+
         // --- 保存点(T-1512)---
         std::vector<SaveRow> m_saveRows;
-        std::vector<GpuMultires::StateSpan> m_saveSpans;  // 世界の状態の置き場(GpuMultires::SaveSpans)
+        std::vector<GpuMultires::StateSpan> m_saveSpans;  // 世界の状態の置き場(StateSpans)
         std::vector<uint32_t> m_saveSpanFirstChunk;       // 置き場ごとの最初のチャンクの通し番号
         uint32_t m_saveChunks = 0;
         uint32_t m_savePool = 0;
