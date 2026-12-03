@@ -1,6 +1,7 @@
 // replay_file.cpp — 再生ファイルの読み書き。形と約束は replay_file.h。
 #include "save/replay_file.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -362,6 +363,28 @@ namespace bicameral::save {
             machine.adapterName, machine.vendorId, machine.deviceId, machine.subSysId, machine.revision,
             machine.software ? "・ソフトウェア" : "", driver >> 48, (driver >> 32) & 0xFFFF, (driver >> 16) & 0xFFFF,
             driver & 0xFFFF, machine.engineBuild, machine.shaderVersion);
+    }
+
+    std::string SerializeReplayMachine(const ReplayMachine& machine) {
+        ReplayFile holder;
+        holder.machine = machine;
+        holder.machine.adapterName.resize(std::min(machine.adapterName.size(), REPLAY_MAX_ADAPTER_NAME_BYTES));
+        std::vector<std::byte> bytes;
+        AppendMachine(bytes, holder);
+
+        return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    }
+
+    std::expected<ReplayMachine, std::string> ParseReplayMachine(std::string_view bytes) {
+        ReplayFile holder;
+        ByteReader reader(std::as_bytes(std::span(bytes.data(), bytes.size())), 0);
+        if (auto machine = ParseMachine(reader, holder); !machine)
+            return std::unexpected(machine.error());
+
+        if (!reader.AtEnd() || holder.simulation != ReplaySimulation::Unknown)
+            return std::unexpected("機械の指紋のバイト列の大きさが合わない");
+
+        return holder.machine;
     }
 
     // --- 書く ---

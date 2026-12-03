@@ -86,14 +86,53 @@ namespace {
         return total;
     }
 
-    // 版 5 の記録のバイト列から箱の形(種の後ろの 16 バイト。T-0173)を抜いて、版 4 までと同じ並びにする(版の語は呼ぶ側が書く)
+    // 版 7 の記録のバイト列から箱の形(種の後ろの 16 バイト。T-0173)と、版 7 のハッシュの種類と機械の指紋(表の数の前の 8 バイト。
+    // 指紋が空・表が無い記録だけ。T-1533)を抜いて、版 4 までと同じ並びにする(版の語は呼ぶ側が書く)
     std::vector<std::byte> WithoutShape(const std::vector<std::byte>& bytes) {
         constexpr size_t SHAPE_OFFSET = 4 + 4 + 8;
         constexpr size_t SHAPE_BYTES = 16;
+        constexpr size_t WORLD_BYTES = 8;  // ハッシュの種類 u32 + 指紋のバイト数 u32(指紋は空)
+        constexpr size_t TABLE_COUNT_BYTES = 8;
         std::vector<std::byte> old(bytes.begin(), bytes.begin() + SHAPE_OFFSET);
-        old.insert(old.end(), bytes.begin() + SHAPE_OFFSET + SHAPE_BYTES, bytes.end());
+        old.insert(old.end(), bytes.begin() + SHAPE_OFFSET + SHAPE_BYTES,
+                   bytes.end() - static_cast<ptrdiff_t>(WORLD_BYTES + TABLE_COUNT_BYTES));
+        old.insert(old.end(), bytes.end() - static_cast<ptrdiff_t>(TABLE_COUNT_BYTES), bytes.end());
 
         return old;
+    }
+
+    // 版 7(T-1533): ハッシュの種類と機械の指紋が往復する・版 6 の形(この 2 つが無い)も読める・壊れた指紋の長さを拒む
+    void TestWorldRecording() {
+        const LabRecording recording{.tableVersion = 0x1111,
+                                     .tickCount = 2,
+                                     .hashes = {7, 8},
+                                     .tables = {{.version = 0x1111, .bytes = "first"}},
+                                     .hashKind = LabHashKind::GpuWorldSummary,
+                                     .machine = std::string("fingerprint\0bytes", 17)};
+        std::vector<std::byte> bytes = SerializeLabRecording(recording);
+        EXPECT(bytes.size() % sizeof(uint64_t) == 0 && bytes[4] == std::byte{7});
+        const auto parsed = ParseLabRecording(bytes);
+        EXPECT(parsed.has_value() && parsed->hashKind == LabHashKind::GpuWorldSummary &&
+               parsed->machine == recording.machine && parsed->hashes == recording.hashes &&
+               parsed->tables.size() == 1 && parsed->tables[0].bytes == "first");
+
+        // 版 6 の形: ハッシュの列の後ろの 8 + 24(指紋 17 → 24)バイトを抜く。CPU のハッシュ・指紋なしとして読む
+        constexpr size_t HEADER_BYTES = 4 + 4 + 8 + 16 + 8 + 8 + 8 + 8;
+        const size_t worldOffset = HEADER_BYTES + (2 * sizeof(uint64_t));
+        std::vector<std::byte> old(bytes.begin(), bytes.begin() + static_cast<ptrdiff_t>(worldOffset));
+        old.insert(old.end(), bytes.begin() + static_cast<ptrdiff_t>(worldOffset + 8 + 24), bytes.end());
+        old[4] = std::byte{6};
+        const auto parsedOld = ParseLabRecording(old);
+        EXPECT(parsedOld.has_value() && parsedOld->hashKind == LabHashKind::CpuNest && parsedOld->machine.empty() &&
+               parsedOld->tables.size() == 1);
+
+        // 知らないハッシュの種類・長すぎる指紋
+        std::vector<std::byte> badKind = bytes;
+        badKind[worldOffset] = std::byte{9};
+        EXPECT(!ParseLabRecording(badKind).has_value());
+        std::vector<std::byte> hugeMachine = bytes;
+        hugeMachine[worldOffset + 5] = std::byte{0x7F};
+        EXPECT(!ParseLabRecording(hugeMachine).has_value());
     }
 
     // 木を真ん中の 2×2×2 に置き(刻み 0)、刻み IGNITE_TICK に 1 つに火を付ける実験のコマンド
@@ -660,7 +699,7 @@ namespace {
         std::vector<std::byte> bytes = SerializeLabRecording(recording);
         const auto parsed = ParseLabRecording(bytes);
         EXPECT(parsed.has_value() && SameLabShape(parsed->shape, SHAPE) && parsed->commands.size() == 1);
-        EXPECT(bytes[4] == std::byte{6});
+        EXPECT(bytes[4] == std::byte{7});
         bytes[4] = std::byte{5};
         EXPECT(!ParseLabRecording(bytes).has_value());
         EXPECT(!SameLabShape(SHAPE, FIXED));
@@ -908,6 +947,7 @@ int main() {
     TestGauge(*table, materials);
     TestLargeBox(*table, materials);
     TestVersionFourRecording();
+    TestWorldRecording();
     TestRefinedBox(*table, materials);
     TestRefinedGauge(*table, materials);
 

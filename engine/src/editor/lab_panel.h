@@ -34,6 +34,10 @@
 
 namespace bicameral::editor {
 
+    // --auto-lab で途中に替える表(世界の表の木の燃焼の活性化エネルギーを下げた本物の表。物質の一覧は同じ)。新しい世界の側も使う
+    [[nodiscard]] std::expected<script::LoadedReactionTable, std::string> MakeLabAutoSwappedTable(
+        const script::LoadedReactionTable& world);
+
     enum class RangeKind : uint8_t {
         Cell,
         Box,
@@ -98,12 +102,19 @@ namespace bicameral::editor {
         void BuildWorld();
         void BuildWorldControls();
         void BuildWorldStepControls();
+        void BuildWorldSlice();
         void BuildWorldCell() const;
         [[nodiscard]] sim::LabCellRange WorldPlaceRange() const;
         void RunAutoWorld();
         [[nodiscard]] std::expected<void, std::string> RunAutoWorldBox(size_t shapeIndex,
                                                                        std::span<const sim::SpeciesAmount> wood);
         [[nodiscard]] std::expected<void, std::string> ReplayWorldInNewSession(const sim::LabRecording& recorded);
+        void BuildWorldRecording();
+        // 記録の表の中身から、箱が持たない表を作り直して足す(別の起動の記録)
+        [[nodiscard]] std::expected<void, std::string> AddWorldRecordedTables(sim::LabWorldSession& session,
+                                                                              const sim::LabRecording& recording) const;
+        // 記録の機械の指紋を今の機械と比べた 1 行(違えば「ずれは不具合とは限らない」)
+        [[nodiscard]] std::string DescribeRecordedMachine(const sim::LabRecording& recording) const;
 
         ComPtr<ID3D12Device5> m_device;
         std::shared_ptr<const script::LoadedReactionTable> m_loaded;  // 世界と同じ表と中身(UseTable)

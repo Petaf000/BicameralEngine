@@ -343,6 +343,10 @@ namespace bicameral::sim {
     }
 
     std::expected<void, std::string> LabSession::Replay(const LabRecording& recording) {
+        // --- 新しい世界の実験室の記録(GpuWorld の要約のハッシュ。T-1533)は CPU のハッシュと突き合わせられない ---
+        if (recording.hashKind != LabHashKind::CpuNest)
+            return std::unexpected("新しい世界の実験室の記録(GpuWorld のハッシュ)は --new-world の実験室で開く");
+
         // --- 箱の形が同じこと(GPU の箱は作った時の形のまま。T-0173)---
         if (!SameLabShape(recording.shape, Shape())) {
             return std::unexpected(std::format("記録の箱の形({}×{}×{})がこの実験室の箱({}×{}×{})と違う",
