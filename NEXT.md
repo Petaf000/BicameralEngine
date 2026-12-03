@@ -1,8 +1,7 @@
 # NEXT.md — 次にやること(上から順に)
 
 **2026-12-03 本体 36 回目の止め所(チャットが長くなったので止めた)。次のチャットはプロジェクトの claude/57-stop-point-2026-12-03.md を先に読む。**
-**まず入れるもの(runner/ready に来た順)**: t-1515-world-apply-alloca(wt6。main の dxil_alloca_check の落ち = gpu_world_apply の alloca 10 を 0 に)→ t-1485-image-probe(wt2。image_probe_volume/slice の前からの落ち)→ t-1512-r8a-savepoints(wt6。新しい世界の保存点)。
-**走っている作業役(止め所の時)**: wt2 T-1485 / wt6 T-1515 → T-1512。wt3・wt4・wt5 は空き。
+**t-1515・t-1512 は止め所の後に入れた(dxil_alloca_check 直った)。残る印: t-1485-image-probe(wt2・Status Review)= 入れる前に判断(claude/57)。作業ツリーは全部空き。**
 **次の巡目の候補**: wt5 T-1506(滝・張り出しの研究)か T-1478(輪の境目 + スリープとの結び)/ wt3 T-1490(C-6 を本物の物理の上で・W-5 の後)か C-3(温度・液体・柔らかい圧を GPU の同じ段に)/ wt4 T-1505(反復 20 で発散)か O-5b T-1492(GPU)/ R-8b 以降。
 **答え待ち(仮で進めている)**: Q215・Q216・Q217・Q218・Q219・Q220・Q221・Q222。番号: 本体 D-733・Q223 / 司令塔 T-1516・ADR-0584。
 

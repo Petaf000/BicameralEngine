@@ -21,7 +21,8 @@
 - **入れた**: t-1504-impact-settle(wt4 83e9d3b9 = T-1503 凸の当たり roundedpc〔→ Q221〕+ T-1504 止まるまでの測り〔打ち切り・既定は変えない・転がりの抵抗が無い → Q222・反復 20 で発散 → T-1505〕)。ctest physics_lab_impact・physics_lab_impact_convex 合格。design-objects §7 に注意。
 - **入れた**: t-1477-liquid-local-height(wt5 be9b1e10。T-1477 の工学 = 局所の水面 η_run・縦の面の水面・保存形の移流・満ち = 空き 1 mm 未満〔ADR-0581 Proposed〕・40.3 万セル 1.30 ms。滝・張り出しは T-1506〔研究〕へ。(b) 64bit では堤を流していない)/ t-1489-c6-gpu(wt3 95c2a5e0。C-6 を GPU で・CPU のモデルとビット単位で一致・粗くするティックの山 0.17〜0.43 ms・予算 6 ms に余裕・前置和と配る部品を土台の共通部品にするかは印だけ)。
 - t-1477・t-1489 の後の release ビルド OK・float_check 系・world_port・gpu_world 合格。gpu_liquid_pages は 1 回目に 305 s で時間切れ・流し直しで 13.9 s 合格(1 回目はパイプラインの作成か GPU の重なりの見込み・未確認)。
-- **main の不具合**: dxil_alloca_check が落ちる = gpu_world_apply の alloca 10(t-1501 から。司令塔が t-1501 の試験に dxil_alloca_check を入れ忘れた)。wt6 が t-1515-world-apply-alloca で直し中。
+- **入れた(止め所の後)**: t-1512-r8a-savepoints(wt6 f953297e = T-1515 gpu_world_apply の alloca 10 → 0〔probe_place.hlsli の回しに FX_UNROLL〕・probe_tick_apply 9 → 1 + T-1512 R-8a 新しい世界の保存点〔1 KiB のチャンクで前と同じ所は共有・変わった所だけ写す・ADR-0583 Proposed・プールは全部変わっても入る数を予約 上限 256 MiB〕)。release ビルド OK・**dxil_alloca_check 合格(直った)**・gpu_world・gpu_world_reference・window_newworld_* 4・window_place 4・window_replay 2・world_port 合格。T-1513(新しい世界の --auto-play が終わらない = 1 刻みを 2 単位に)は Todo。frame_loop の CheckAutoRewindRefused・m_noSavePointReason は使われなくなった(消すかは次)。
+- (直した)**main の不具合**: dxil_alloca_check が落ちる = gpu_world_apply の alloca 10(t-1501 から。司令塔が t-1501 の試験に dxil_alloca_check を入れ忘れた)。wt6 が t-1515-world-apply-alloca で直し中。
 - 司令塔の一旦の決定(T-1454 §10): ページの面 C の余り 2 B は液体の P の暖めた始まりに仮に使う(面の登録の 1 か所で・押す物質の流れの余りとぶつかったら見直す)。ADR-0567 の範囲は C-3 で決める(Q215 に追記)。
 
 ## 2026-12-02 本体 35 回目(司令塔・並走)
