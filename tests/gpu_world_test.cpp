@@ -527,7 +527,9 @@ namespace {
         if (!tight || !(*tight)->CreateSavePoints(device, 2))
             return std::unexpected("小さいプールの世界を作れない");
 
-        SaveDriver tightDriver{.queue = &*queue, .fence = fence.Get(), .world = &**tight};
+        // 同じフェンスを使うので値は続きから(0 から数えると前の値で待たずに読んでしまう)
+        SaveDriver tightDriver{
+            .queue = &*queue, .fence = fence.Get(), .world = &**tight, .fenceValue = driver.fenceValue};
         const std::array<std::pair<uint64_t, uint32_t>, 2> tightSaves = {{{0, 0}, {8, 1}}};
         auto tightFirst = tightDriver.Run(0, scene.placeCommands, sim::WORLD_NO_SAVE_POINT, tightSaves);
         if (!tightFirst)
