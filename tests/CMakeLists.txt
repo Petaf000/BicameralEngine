@@ -881,6 +881,10 @@ bicameral_add_gpu_test(gpu_cell_sleep_bench)
 # 走らせ方: job.py run -Preset release -Exe cell_coarsen_bench [-- --only steady,burst,flicker]
 add_executable(cell_coarsen_bench cell_coarsen_bench.cpp)
 
+# 器が尽きたら粗く の GPU 版(T-1489。shaders/bench/cell_coarsen.hlsl・CPU のモデル cell_coarsen_order.h と毎ティック突き合わせ・1 ティックの時間)。
+# 確かめを含む計測なので ctest には登録しない。走らせ方: job.py run -Preset release -Exe gpu_cell_coarsen_bench [-- --only steady,burst,flicker]
+bicameral_add_gpu_test(gpu_cell_coarsen_bench)
+
 bicameral_add_gpu_test(gpu_work_graph_test)
 bicameral_add_gpu_test_case(gpu_work_graph_direct gpu_work_graph_test gpu --queue direct)
 bicameral_add_gpu_test_case(gpu_work_graph_compute gpu_work_graph_test gpu --queue compute)
