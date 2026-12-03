@@ -122,7 +122,7 @@ views:
       - { id: worldcopy, group: simlib, label: "WorldCopy<br/>世界の写しの早送り: S(t) を別の世界へ写し、条件まで早送りして測る",
           code: "engine/src/sim/world_copy.cpp::WorldCopy::RecordNext", ticket: T-0412,
           doc: docs/decisions/ADR-0198-world-copy-fast-forward.md,
-          note: "写すのは保存点から戻すのと同じ道(ProbeFrameInput::adoptFrom。写す元は読むだけ)。刻みごとの要約と、決まった間隔のセルと熱の読み戻しを条件に渡す。gpu_world_copy" }
+          note: "世界の口 sim::World だけを使う(T-1529)。写すのは WorldFrameInput::adoptFrom(写す元は読むだけ)。ティックごとの要約と、決まった間隔の問い合わせ(WorldQuery: 最高温度・しきい値以上の体積・物質の量。範囲は mm の箱。sim/world_query)の答えを条件に渡す。gpu_world_copy・gpu_play_metric" }
       - { id: worldcopyrunner, group: framelib, label: "WorldCopyRunner<br/>写しの早送りを本物の刻みの合間(予算の余り)で回す",
           code: "engine/src/frame/world_copy_runner.cpp::WorldCopyRunner::Update", ticket: T-0412,
           doc: docs/decisions/ADR-0198-world-copy-fast-forward.md,
