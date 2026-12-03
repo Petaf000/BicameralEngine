@@ -500,6 +500,7 @@ void GasApplyCell(LqThread self, bool merged) {
             pagesWrite.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);
             if (keepF32) {
                 velocity.Store(cell * 12u, coefficients[cell].x);
+                velocity.Store(cell * 12u + 4u, coefficients[cell].y);  // 縦の移流(T-1506・ADR-0587)
                 velocity.Store(cell * 12u + 8u, coefficients[cell].z);
             }
         }
