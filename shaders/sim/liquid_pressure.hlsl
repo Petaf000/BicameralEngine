@@ -1,7 +1,7 @@
 // liquid_pressure.hlsl — 液体の陰解法の圧力(C3)の入口(T-1476・T-1454 §1。式は liquid_pressure.hlsli)。
 // 1 グループ = 1 ページ = 512 スレッド(LqSettle だけ 1 スレッド = 1 柱)。ウェイクしている液体のページの一覧(awakeList)で回す。
 // 1 ティック: Height → Resolve(局所の水面 η_run)→ Predict(②)→ Assemble → Residual(+ ページの縦 8 の前処理)→ Reduce →(Direction → Reduce → Update → Reduce)× 回数
-//             → Velocity(L4: 面 E の f16・面 C の P の暖めた始まり・面 D の写し)→ Outflow(③)→ Apply(④ + 運動量の移流)
+//             → Velocity(L4: 面 E の f16・面 C の P の暖めた始まり・面 D の写し)→ Outflow(③)→ Apply(④ + 運動量の移流 3 軸。ADR-0587)
 //             → Settle(オーバーフロー・A・B)。
 // 初め: Capture → Settle → 読みと書きを入れ替える。float_check の例外のファイル(ADR-0567・liquid_pressure.hlsli の頭)。
 #include "sim/liquid_pressure.hlsli"
@@ -17,7 +17,7 @@
     directionNew[self.cell] = 0;
     if (thread.x == 0u)
         partials[self.slot] = 0;
-    if (group.x == 0u && thread.x < 3u)
+    if (group.x == 0u && thread.x < 4u)
         stats[thread.x] = 0;
 }
 
@@ -412,23 +412,25 @@ uint2 PackFaces(float3 v, uint marks) {
     outflowTotal[self.cell] = total;
 }
 
-// 運動量の移流(横の面・保存形)を書きのページの面 E へ(面 E はこのセルだけが書く。速さのスクラッチは隣が TransferOf で読むので触らない)。
+// 運動量の移流(3 軸・保存形。縦は LQ_FLAG_NO_VERTICAL_CARRY で切れる)を書きのページの面 E へ(面 E はこのセルだけが書く。速さのスクラッチは隣が TransferOf で読むので触らない)。
 // f32 で持ち越す比べの時は coefficients を置き場にして LqSettle がスクラッチへ写す(coefficients は次の Assemble まで使わない)
 void CarryMomentum(LqThread self) {
     if ((flags & LQ_FLAG_NO_CARRY) != 0u)
         return;
 
+    const bool vertical = (flags & LQ_FLAG_NO_VERTICAL_CARRY) == 0u;
     const float speedX = CarriedVelocity(self.cell, self.p, 0);
+    const float speedY = vertical ? CarriedVelocity(self.cell, self.p, 1) : LoadVelocity(self.cell, 1);
     const float speedZ = CarriedVelocity(self.cell, self.p, 2);
     const uint address = PlaneAddress(self.cell, LQ_PLANE_E, 8u);
     const uint2 e = pagesWrite.Load2(address);
-    pagesWrite.Store2(address,
-                      uint2(ToHalfNearest(speedX) | (e.x & 0xFFFF0000u), ToHalfNearest(speedZ) | (e.y & 0xFFFF0000u)));
-    coefficients[self.cell] = uint4(asuint(speedX), 0u, asuint(speedZ), 0u);
+    const uint bitsY = vertical ? ToHalfNearest(speedY) << 16u : e.x & 0xFFFF0000u;
+    pagesWrite.Store2(address, uint2(ToHalfNearest(speedX) | bitsY, ToHalfNearest(speedZ) | (e.y & 0xFFFF0000u)));
+    coefficients[self.cell] = uint4(asuint(speedX), asuint(speedY), asuint(speedZ), 0u);
 
     // 速い面(|v| dt / dx > 1)は D-712 の速い所の刻みへ回す候補。今は数えて計器に出すだけ
     const float limit = cellEdge / LQ_DT;
-    const uint fast = (abs(speedX) > limit ? 1u : 0u) + (abs(LoadVelocity(self.cell, 1)) > limit ? 1u : 0u) +
+    const uint fast = (abs(speedX) > limit ? 1u : 0u) + (abs(speedY) > limit ? 1u : 0u) +
                       (abs(speedZ) > limit ? 1u : 0u);
     if (fast != 0u)
         InterlockedAdd(stats[2], fast);
@@ -465,7 +467,7 @@ void CarryMomentum(LqThread self) {
     CarryMomentum(self);
 }
 
-    // --- オーバーフローを上へ・面 A・B を書く(1 スレッド = 1 柱を下から。ページが無い所で柱は切れる。壁は飛び越える = T-1477 の残り)---
+    // --- オーバーフローを上へ・面 A・B を書く(1 スレッド = 1 柱を下から。ページが無い所で柱は切れる。壁は飛び越える = T-1526。量は stats[3])---
     [numthreads(LQ_COLUMN_GROUP, 1, 1)] void LqSettle(uint3 id : SV_DispatchThreadID) {
     const uint3 world = WorldCells();
     const uint column = id.x;
@@ -489,6 +491,9 @@ void CarryMomentum(LqThread self) {
             uint2 ids = pagesRead.Load2(PlaneAddress(cell, LQ_PLANE_A, 8u));
             uint4 amounts = pagesRead.Load4(PlaneAddress(cell, LQ_PLANE_B, 16u));
             if (wallId != 0 && IdAt(ids, 0) == wallId) {
+                if (carry != 0u)
+                    InterlockedAdd(stats[3], carry);  // 壁を飛び越えたオーバーフロー(計器)
+
                 pagesWrite.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);
                 pagesWrite.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);
                 continue;
@@ -502,6 +507,7 @@ void CarryMomentum(LqThread self) {
             pagesWrite.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);
             if (keepF32) {
                 velocity.Store(cell * 12u, coefficients[cell].x);
+                velocity.Store(cell * 12u + 4u, coefficients[cell].y);
                 velocity.Store(cell * 12u + 8u, coefficients[cell].z);
             }
         }

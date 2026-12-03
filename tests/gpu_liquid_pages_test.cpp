@@ -14,6 +14,7 @@
 // 測り(--measure): 液体 約 39 万セル(22×2×22 ページ)の ms/ティック(中央値 30 ティック)。--int で解きの数の形 (b) も。
 // 走らせ方: `job.py test -Filter gpu_liquid_pages` / `job.py run -Preset release -Exe gpu_liquid_pages_test -- --measure [--int]`
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -21,6 +22,7 @@
 #include <format>
 #include <numeric>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "common/state_field.hlsli"
@@ -54,9 +56,11 @@ namespace {
     constexpr uint32_t REDUCE_MODE_CONSTANT = 7;
     constexpr uint32_t FLAGS_CONSTANT = 11;
     constexpr uint32_t FLAG_VELOCITY_F32 = 1;
-    constexpr uint32_t FLAG_HEIGHT_LAGGED = 2;  // η_run のページの上端を前のティックの値で(比べ)
-    constexpr uint32_t FLAG_NO_CARRY = 4;       // 運動量の移流なし(比べ = T-1476 の形)
-    constexpr uint32_t RUN_COLUMNS = 64;        // ページの柱の数(runTops の 1 ページ分)
+    constexpr uint32_t FLAG_HEIGHT_LAGGED = 2;      // η_run のページの上端を前のティックの値で(比べ)
+    constexpr uint32_t FLAG_NO_CARRY = 4;           // 運動量の移流なし(比べ = T-1476 の形)
+    constexpr uint32_t FLAG_NO_VERTICAL_CARRY = 8;  // 縦の面の運動量の移流なし(比べ = T-1477 の形)
+    constexpr uint32_t FLAG_FALL_WHOLE_FACE = 16;   // 支えの無い水の下向きの移しを面いっぱいで(比べ = T-1477 の形)
+    constexpr uint32_t RUN_COLUMNS = 64;            // ページの柱の数(runTops の 1 ページ分)
     constexpr uint32_t ITERATIONS = 8;
     constexpr uint32_t MAX_QUERIES = 1024;
     constexpr float WET_DEPTH_METERS = 0.001f;  // 濡れの線(T-1464 の仮。液体の表の値)
@@ -514,6 +518,7 @@ namespace {
         uint32_t lost = 0;
         uint32_t noSlot = 0;
         uint32_t fastFaces = 0;  // |v| dt / dx > 1 の面(初めからの累計)
+        uint32_t wallJump = 0;   // 壁を飛び越えたオーバーフロー(量。初めからの累計)
         float dotStart = 0;
         float dotEnd = 0;
     };
@@ -591,6 +596,7 @@ namespace {
         snapshot.lost = stats[0];
         snapshot.noSlot = stats[1];
         snapshot.fastFaces = stats[2];
+        snapshot.wallJump = stats[3];
         snapshot.dotStart = std::bit_cast<float>(scalars[4]);
         snapshot.dotEnd = std::bit_cast<float>(scalars[5]);
         return snapshot;
@@ -1140,7 +1146,8 @@ namespace {
         uint32_t lost = 0;
         uint32_t noSlot = 0;
         uint32_t fastFaces = 0;
-        std::vector<double> series[3];  // 場面ごとの毎秒の記録
+        uint32_t wallJump = 0;
+        std::vector<double> series[12];  // 場面ごとの毎秒の記録
     };
 
     // 毎秒の記録を取りながら流す
@@ -1172,43 +1179,165 @@ namespace {
             record.lost = snapshot->lost;
             record.noSlot = snapshot->noSlot;
             record.fastFaces = snapshot->fastFaces;
+            record.wallJump = snapshot->wallJump;
             sample(*snapshot, record);
         }
 
         return record;
     }
 
+    // セル (x, y, z) の軸 axis の + 側の面の速さ(面 E の f16)
+    float FaceVelocity(const Scene& scene, const Snapshot& snapshot, uint32_t x, uint32_t y, uint32_t z,
+                       uint32_t axis) {
+        return HalfToFloat(LoadAt<uint16_t>(snapshot.pages, scene.Address(x, y, z, PLANE_E, 8) + axis * 2));
+    }
+
+    // 柱の下から満ちたセル(空きが濡れの線より薄い)を辿った水面(m)= 滝つぼの本当の水面(落ちている幕を水面に数えない。T-1506)
+    double RunSurface(const Scene& scene, const Snapshot& snapshot, uint32_t x, uint32_t z) {
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            const uint32_t amount = snapshot.amounts[scene.Index(x, y, z)];
+            if (amount + WetUnits(scene) <= FULL)
+                return (y + static_cast<double>(amount) / FULL) * scene.dx;
+        }
+
+        return scene.Y() * scene.dx;
+    }
+
+    // 速い面(|v| dt / dx > 1・どちらかのセルが濡れている)を軸ごとに数える。[0..2] 軸ごと・[3] 縦の面の |v| の最大(m/s)
+    std::array<double, 4> FastFaces(const Scene& scene, const Snapshot& snapshot) {
+        std::array<double, 4> found{};
+        const double limit = scene.dx / TICK_SECONDS;
+        const uint32_t wet = WetUnits(scene);
+        const uint32_t size[3] = {scene.X(), scene.Y(), scene.Z()};
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = 0; x < scene.X(); ++x) {
+                    for (uint32_t axis = 0; axis < 3; ++axis) {
+                        const uint32_t p[3] = {x, y, z};
+                        if (p[axis] + 1 >= size[axis])
+                            continue;
+
+                        const uint32_t nx = x + (axis == 0), ny = y + (axis == 1), nz = z + (axis == 2);
+                        const bool wetFace = snapshot.amounts[scene.Index(x, y, z)] >= wet ||
+                                             snapshot.amounts[scene.Index(nx, ny, nz)] >= wet;
+                        const double speed = std::abs(FaceVelocity(scene, snapshot, x, y, z, axis));
+                        if (!wetFace)
+                            continue;
+
+                        found[axis] += speed > limit ? 1.0 : 0.0;
+                        if (axis == 1)
+                            found[3] = std::max(found[3], speed);
+                    }
+                }
+            }
+        }
+
+        return found;
+    }
+
     // 滝の毎秒: [0] 宙(崖の外・高さ 6〜13 m)の液体の量(セル)・[1] 宙で止まったセル(濡れていて下の面の速さ > −0.5 m/s・下が満ちていない)・
-    // [2] 滝つぼの水面の差(落ち口から 2 m より先の柱・m)
+    // [2] 滝つぼの水面の差(落ち口から 2 m より先の柱・一番上の濡れたセル = T-1477 の測り方・m)・
+    // [3] 速い面(横)・[4] 速い面(縦)・[5] 縦の面の |v| の最大(m/s)・[6] 滝つぼの水面の差(下から満ちたセルを辿る・m)・
+    // [7] 宙で止まったセルのうち崖に接する所(x = 落ち口 + 1)・
+    // [8] 高さ 6.5 m の面の下向きの速さの最大 ÷ 溜めの水面からのベルヌーイ √(2 g Δh)・
+    // [9] 2 秒以上同じ量のまま宙に残る濡れたセル(T-1477 の合格の線の測り)・
+    // [10] 滝つぼの水面の差(下から辿る・幕が着く所 ±2 m を除く。着く所 = 高さ 2〜6 m の宙の水が一番多い x)・[11] 着く所の x(m・落ち口から)
     std::expected<SceneRecord, std::string> RunWaterfall(Context& context, Solve solve) {
         const Scene scene = WaterfallScene();
         const uint32_t wet = WetUnits(scene);
+        std::vector<uint32_t> earlier[2];
+        uint32_t heldShown = 0;
         return RunScene(context, solve, scene, 60, 60, [&](const Snapshot& snapshot, SceneRecord& record) {
+            constexpr uint32_t SPEED_Y = 12;  // +y の面 = 高さ 6.5 m
+            double fall = 0;
+            double held = 0;
+            std::vector<double> landing(scene.X(), 0.0);
+            std::vector<double> runs(scene.X() * scene.Z(), 0.0);
             double air = 0;
             double stuck = 0;
+            double stuckCliff = 0;
             double low = 1e9;
             double high = -1e9;
+            double runLow = 1e9;
+            double runHigh = -1e9;
             for (uint32_t z = 0; z < scene.Z(); ++z) {
                 for (uint32_t x = FALL_LIP_X + 1; x < scene.X(); ++x) {
                     for (uint32_t y = 12; y < FALL_PLATEAU_Y; ++y) {
                         const uint32_t amount = snapshot.amounts[scene.Index(x, y, z)];
                         air += static_cast<double>(amount) / FULL;
                         const bool belowFull = snapshot.amounts[scene.Index(x, y - 1, z)] >= FULL;
-                        if (amount >= wet && !belowFull && UpwardVelocity(scene, snapshot, x, y - 1, z) > -0.5f)
-                            stuck += 1;
+                        const bool stops = amount >= wet && !belowFull &&
+                                           UpwardVelocity(scene, snapshot, x, y - 1, z) > -0.5f;
+                        stuck += stops ? 1.0 : 0.0;
+                        stuckCliff += stops && x == FALL_LIP_X + 1 ? 1.0 : 0.0;
+                        const uint64_t index = scene.Index(x, y, z);
+                        const bool same = !earlier[1].empty() && earlier[0][index] == amount &&
+                                          earlier[1][index] == amount;
+                        held += amount >= wet && same ? 1.0 : 0.0;
+                        if (amount >= wet && same && heldShown < 6) {
+                            ++heldShown;
+                            Log(Channel::Gpu, Level::Info,
+                                "記録 宙に残るセル ({}, {}, {}) 量 {}・下 {}・上 {}・下の面の速さ {:.3f} m/s・横 {}/{}",
+                                x, y, z, amount, snapshot.amounts[scene.Index(x, y - 1, z)],
+                                snapshot.amounts[scene.Index(x, y + 1, z)],
+                                UpwardVelocity(scene, snapshot, x, y - 1, z),
+                                x + 1 < scene.X() ? snapshot.amounts[scene.Index(x + 1, y, z)] : 0u,
+                                snapshot.amounts[scene.Index(x - 1, y, z)]);
+                        }
                     }
+
+                    const double run = RunSurface(scene, snapshot, x, z);
+                    runs[x + scene.X() * z] = run;
+                    for (uint32_t y = 4; y < 12; ++y) {
+                        if ((y + 1) * scene.dx > run)
+                            landing[x] += static_cast<double>(snapshot.amounts[scene.Index(x, y, z)]) / FULL;
+                    }
+
+                    if (snapshot.amounts[scene.Index(x, SPEED_Y, z)] >= wet ||
+                        snapshot.amounts[scene.Index(x, SPEED_Y + 1, z)] >= wet)
+                        fall = std::max(fall, -static_cast<double>(FaceVelocity(scene, snapshot, x, SPEED_Y, z, 1)));
 
                     if (x >= FALL_LIP_X + 5) {
                         const double surface = TopSurface(scene, snapshot, x, z, 0, 12);
                         low = std::min(low, surface);
                         high = std::max(high, surface);
+                        runLow = std::min(runLow, run);
+                        runHigh = std::max(runHigh, run);
                     }
                 }
             }
 
+            const auto fast = FastFaces(scene, snapshot);
             record.series[0].push_back(air);
             record.series[1].push_back(stuck);
             record.series[2].push_back(high - low);
+            record.series[3].push_back(fast[0] + fast[2]);
+            record.series[4].push_back(fast[1]);
+            record.series[5].push_back(fast[3]);
+            record.series[6].push_back(runHigh - runLow);
+            record.series[7].push_back(stuckCliff);
+            const double reservoir = TopSurface(scene, snapshot, 20, 4, FALL_PLATEAU_Y, scene.Y());
+            const double head = reservoir - (SPEED_Y + 1) * scene.dx;
+            record.series[8].push_back(head > 0 ? fall / std::sqrt(2.0 * GRAVITY * head) : 0.0);
+            record.series[9].push_back(held);
+            const uint32_t land = static_cast<uint32_t>(
+                std::max_element(landing.begin() + FALL_LIP_X + 1, landing.end()) - landing.begin());
+            double farLow = 1e9;
+            double farHigh = -1e9;
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = FALL_LIP_X + 5; x < scene.X(); ++x) {
+                    if (x + 4 >= land && x <= land + 4)
+                        continue;
+
+                    farLow = std::min(farLow, runs[x + scene.X() * z]);
+                    farHigh = std::max(farHigh, runs[x + scene.X() * z]);
+                }
+            }
+
+            record.series[10].push_back(farHigh > farLow ? farHigh - farLow : 0.0);
+            record.series[11].push_back((land - FALL_LIP_X - 0.5) * scene.dx);
+            earlier[1] = std::move(earlier[0]);
+            earlier[0] = snapshot.amounts;
         });
     }
 
@@ -1253,8 +1382,13 @@ namespace {
             });
     }
 
+    constexpr double PLATE_FILM_METERS = 0.05;  // 板の上に残る膜(セルの 1 割。これより薄い水は水面に数えない)
+
     // ② 張り出しの下の水路: 16 m × 8 m × 4 m。x 6〜10 m の高さ 2〜2.5 m に天井(壁)。左 x < 6 m の水 left m・右 right m から 30 秒。
-    // 毎秒 [0] 水面の差(張り出しの下は天井の下・天井より上に水があれば天井の上の水面。m)・[1] 平均の水面(m)・[2] 天井の下の空気(セル)
+    // 毎秒 [0] 水面の差(張り出しの下は天井の下・天井より上に水があれば天井の上の水面。m)・[1] 平均の水面(m)・[2] 天井の下の空気(セル)・
+    // [3] 天井の板の上の水(セル)・[4] 水面の差(張り出しの下はいつも天井の下の水面 = 板の上の水を数えない。m)・[5] その平均(m)。
+    // [0] の張り出しの下は、板の上の水が膜(PLATE_FILM_METERS)より厚ければ板の上の水面・薄ければ天井の下の水面(T-1506: 板の上に残る数 mm の
+    // 膜を水面に数えていたのが T-1477 の 39 % の根)
     std::expected<SceneRecord, std::string> RunOverhang(Context& context, Solve solve, double left, double right) {
         Scene scene{.pagesX = 4, .pagesY = 2, .pagesZ = 1, .dx = 0.5, .frictionShift = 7, .listStride = 3};
         FillScene(scene, [&](double x, double) { return x < 6.0 ? left : right; });
@@ -1267,20 +1401,31 @@ namespace {
             double high = -1e9;
             double sum = 0;
             double air = 0;
+            double plate = 0;
+            double belowLow = 1e9;
+            double belowHigh = -1e9;
+            double belowSum = 0;
             uint32_t count = 0;
             for (uint32_t z = 0; z < scene.Z(); ++z) {
                 for (uint32_t x = 0; x < scene.X(); ++x) {
                     double surface = TopSurface(scene, snapshot, x, z, 0, scene.Y());
+                    double below = surface;
                     if (under(x)) {
                         const double above = TopSurface(scene, snapshot, x, z, 5, scene.Y());
-                        surface = above > 5 * scene.dx ? above : TopSurface(scene, snapshot, x, z, 0, 4);
+                        below = TopSurface(scene, snapshot, x, z, 0, 4);
+                        surface = above > 5 * scene.dx + PLATE_FILM_METERS ? above : below;
                         for (uint32_t y = 0; y < 4; ++y)
                             air += 1.0 - static_cast<double>(snapshot.amounts[scene.Index(x, y, z)]) / FULL;
+                        for (uint32_t y = 5; y < scene.Y(); ++y)
+                            plate += static_cast<double>(snapshot.amounts[scene.Index(x, y, z)]) / FULL;
                     }
 
                     low = std::min(low, surface);
                     high = std::max(high, surface);
                     sum += surface;
+                    belowLow = std::min(belowLow, below);
+                    belowHigh = std::max(belowHigh, below);
+                    belowSum += below;
                     ++count;
                 }
             }
@@ -1288,6 +1433,9 @@ namespace {
             record.series[0].push_back(high - low);
             record.series[1].push_back(sum / count);
             record.series[2].push_back(air);
+            record.series[3].push_back(plate);
+            record.series[4].push_back(belowHigh - belowLow);
+            record.series[5].push_back(belowSum / count);
         });
     }
 
@@ -1357,44 +1505,80 @@ namespace {
         return {};
     }
 
+    void LogWaterfall(const std::string& name, const char* label, const SceneRecord& fall) {
+        Log(Channel::Gpu, Level::Info,
+            "記録 {}: 滝 {} 宙の量(セル)10/30/60 秒 {:.1f}/{:.1f}/{:.1f}・宙で止まったセル 最大 {:.0f}(崖に接する所 "
+            "{:.0f})・"
+            "滝つぼの水面の差 一番上の濡れ 最大 {:.3f} m / 下から辿る 最大 {:.3f} m(5 秒から)・60 秒 {:.3f} / {:.3f} "
+            "m・"
+            "速い面の累計 {}・速い面(横/縦)最大 {:.0f}/{:.0f}・縦の |v| 最大 {:.1f} m/s・"
+            "6.5 m の落ちる速さ ÷ ベルヌーイ 5/10/30 秒 {:.2f}/{:.2f}/{:.2f}・2 秒同じ量で宙に残るセル 最大 {:.0f}・"
+            "着く所 5/30 秒 {:.1f}/{:.1f} m・着く所 ±2 m を除く滝つぼの水面の差 最大 {:.3f} m(5 秒から)・60 秒 {:.3f} "
+            "m",
+            name, label, fall.series[0][10], fall.series[0][30], fall.series[0][60], MaxFrom(fall.series[1], 3),
+            MaxFrom(fall.series[7], 3), MaxFrom(fall.series[2], 5), MaxFrom(fall.series[6], 5), fall.series[2][60],
+            fall.series[6][60], fall.fastFaces, MaxFrom(fall.series[3], 0), MaxFrom(fall.series[4], 0),
+            MaxFrom(fall.series[5], 0), fall.series[8][5], fall.series[8][10], fall.series[8][30],
+            MaxFrom(fall.series[9], 2), fall.series[11][5], fall.series[11][30], MaxFrom(fall.series[10], 5),
+            fall.series[10][60]);
+        std::string seconds;
+        for (const uint32_t second : {1u, 2u, 3u, 5u, 10u, 20u, 30u, 60u})
+            seconds += std::format(" {}s 宙 {:.1f}・止 {:.0f}・縦 {:.1f}・速 {:.0f}/{:.0f};", second,
+                                   fall.series[0][second], fall.series[1][second], fall.series[5][second],
+                                   fall.series[3][second], fall.series[4][second]);
+        Log(Channel::Gpu, Level::Info, "記録 {}: 滝 {} 毎秒:{}", name, label, seconds);
+    }
+
     std::expected<void, std::string> CheckLocalHeight(Context& context, Solve solve) {
         const std::string name = SolveName(solve);
         const uint32_t flags = context.flags;
 
-        // ① 滝(同じティックで辿る η / 1 ティック遅れの η)
+        // ① 滝(既定 = 3 軸の移流・支えの無い水は満ち具合の分だけ下へ / 比べ: T-1506 の 2 つの直しを 1 つずつ外す)
         auto fall = RunWaterfall(context, solve);
-        context.flags = flags | FLAG_HEIGHT_LAGGED;
-        auto lagged = RunWaterfall(context, solve);
+        context.flags = flags | FLAG_FALL_WHOLE_FACE;
+        auto whole = RunWaterfall(context, solve);
+        context.flags = flags | FLAG_NO_VERTICAL_CARRY | FLAG_FALL_WHOLE_FACE;
+        auto plain = RunWaterfall(context, solve);
         context.flags = flags;
-        if (!fall || !lagged)
-            return std::unexpected(!fall ? fall.error() : lagged.error());
+        if (!fall || !whole || !plain)
+            return std::unexpected(!fall ? fall.error() : (!whole ? whole.error() : plain.error()));
 
-        double lagDifference = 0;
-        for (size_t index = 0; index < fall->series[2].size() && index < lagged->series[2].size(); ++index)
-            lagDifference = std::max(lagDifference, std::abs(fall->series[0][index] - lagged->series[0][index]));
-
-        Expect(fall->conserved && lagged->conserved && fall->lost == 0,
+        Expect(fall->conserved && whole->conserved && plain->conserved && fall->lost == 0,
                std::format("{}: 滝 60 秒の液体の総量が毎秒ビット単位で同じ(柱の上から失った量 {})", name, fall->lost));
-        Log(Channel::Gpu, Level::Info,
-            "記録 {}: 滝 宙の量(セル)10/30/60 秒 {:.1f}/{:.1f}/{:.1f}・宙で止まったセル 最大 {:.0f}(3 秒から)・"
-            "滝つぼの水面の差 最大 {:.3f} m(5 秒から)・60 秒 {:.3f} m・速い面の累計 {}",
-            name, fall->series[0][10], fall->series[0][30], fall->series[0][60], MaxFrom(fall->series[1], 3),
-            MaxFrom(fall->series[2], 5), fall->series[2][60], fall->fastFaces);
-        Log(Channel::Gpu, Level::Info,
-            "記録 {}: 滝 1 ティック遅れの η: 宙の量 10/30/60 秒 {:.1f}/{:.1f}/{:.1f}・宙で止まったセル 最大 {:.0f}・"
-            "滝つぼの水面の差 最大 {:.3f} m・宙の量の差 最大 {:.2f} セル",
-            name, lagged->series[0][10], lagged->series[0][30], lagged->series[0][60], MaxFrom(lagged->series[1], 3),
-            MaxFrom(lagged->series[2], 5), lagDifference);
+        LogWaterfall(name, "既定", *fall);
+        LogWaterfall(name, "下向きを面いっぱい(縦の移流あり)", *whole);
+        LogWaterfall(name, "T-1477 の形(縦の移流なし・面いっぱい)", *plain);
+        // 合格の線(T-1506)。2 秒同じ量で宙に残るセル・滝つぼの水面の差は線に入らないので記録だけ(T-1525・T-1527)
+        Expect(fall->fastFaces == 0, std::format("{}: 滝 |v| dt / dx > 1 の面が 60 秒で 0(累計 {}・T-1477 の形は {})",
+                                                 name, fall->fastFaces, plain->fastFaces));
+        Expect(std::abs(fall->series[8][10] - 1.0) <= 0.25 && std::abs(fall->series[8][30] - 1.0) <= 0.25,
+               std::format("{}: 滝 高さ 6.5 m の落ちる速さ ÷ ベルヌーイ 10/30 秒 {:.2f}/{:.2f}(±25 %。面いっぱいでは "
+                           "{:.2f}/{:.2f})",
+                           name, fall->series[8][10], fall->series[8][30], whole->series[8][10], whole->series[8][30]));
 
         // ② 張り出しの下の水路(空気が残る 1.75 m / 天井に掛かる 2.75 m)
-        for (const auto [left, right] : {std::pair{3.0, 1.0}, std::pair{4.0, 2.0}}) {
+        for (const auto [left, right, probe] : {std::tuple{3.0, 1.0, 0u}, std::tuple{4.0, 2.0, 0u},
+                                                std::tuple{3.0, 1.0, FLAG_NO_VERTICAL_CARRY | FLAG_FALL_WHOLE_FACE}}) {
+            context.flags = flags | probe;
             auto channel = RunOverhang(context, solve, left, right);
+            context.flags = flags;
             if (!channel)
                 return std::unexpected(channel.error());
+
+            Log(Channel::Gpu, Level::Info,
+                "記録 {}: 張り出し(左 {} m・右 {} m・flags {})板の上の水 1/5/10/30 秒 {:.1f}/{:.1f}/{:.1f}/{:.1f} "
+                "セル・"
+                "壁を飛び越えたオーバーフロー 累計 {:.1f} セル・天井の下で測った水面の差 30 秒 {:.3f} %(平均 {:.3f} m)",
+                name, left, right, probe, channel->series[3][1], channel->series[3][5], channel->series[3][10],
+                channel->series[3][30], static_cast<double>(channel->wallJump) / FULL,
+                channel->series[4].back() / channel->series[5].back() * 100.0, channel->series[5].back());
 
             const double spread = channel->series[0].back() / channel->series[1].back() * 100.0;
             Expect(channel->conserved,
                    std::format("{}: 張り出し(左 {} m・右 {} m)の液体の総量が毎秒ビット単位で同じ", name, left, right));
+            if (probe == 0)
+                Expect(spread < 2.0, std::format("{}: 張り出し(左 {} m・右 {} m)30 秒後の水面の差 {:.3f} %(< 2 %)",
+                                                 name, left, right, spread));
             Log(Channel::Gpu, Level::Info,
                 "記録 {}: 張り出し(左 {} m・右 {} m)30 秒後 水面の差 {:.3f} %・平均の水面 {:.3f} m・天井の下の空気 "
                 "{:.1f} セル・"
@@ -1402,19 +1586,28 @@ namespace {
                 name, left, right, spread, channel->series[1].back(), channel->series[2].back(), channel->lost);
         }
 
-        // ③ 宙の塊(0.1 秒ごと 6 秒)
-        auto blob = RunBlob(context, solve, 60, 6);
-        if (!blob)
-            return std::unexpected(blob.error());
+        // ③ 宙の塊(0.1 秒ごと 6 秒。既定 / 縦の移流なし)
+        for (const uint32_t probe : {0u, FLAG_FALL_WHOLE_FACE, FLAG_NO_VERTICAL_CARRY | FLAG_FALL_WHOLE_FACE}) {
+            context.flags = flags | probe;
+            auto blob = RunBlob(context, solve, 60, 6);
+            context.flags = flags;
+            if (!blob)
+                return std::unexpected(blob.error());
 
-        const double drop = blob->series[1][0] - blob->series[1][5];
-        const double freeFall = 0.5 * GRAVITY * 0.5 * 0.5;
-        const double airShare = blob->series[0][50] / blob->series[0][0] * 100.0;
-        Expect(blob->conserved, std::format("{}: 宙の塊の液体の総量が毎回ビット単位で同じ", name));
-        Log(Channel::Gpu, Level::Info,
-            "記録 {}: 宙の塊 0.5 秒の重心の落ち {:.3f} m ÷ 自由落下 {:.3f}・宙の量 1/2/5 秒 {:.1f}/{:.1f}/{:.1f} セル"
-            "(5 秒 {:.2f} %)",
-            name, drop, drop / freeFall, blob->series[0][10], blob->series[0][20], blob->series[0][50], airShare);
+            const double drop = blob->series[1][0] - blob->series[1][5];
+            const double freeFall = 0.5 * GRAVITY * 0.5 * 0.5;
+            const double airShare = blob->series[0][50] / blob->series[0][0] * 100.0;
+            Expect(blob->conserved, std::format("{}: 宙の塊の液体の総量が毎回ビット単位で同じ(flags {})", name, probe));
+            if (probe == 0)
+                Expect(std::abs(drop / freeFall - 1.0) <= 0.2,
+                       std::format("{}: 宙の塊 0.5 秒の重心の落ち ÷ 自由落下 {:.3f}(±20 %)", name, drop / freeFall));
+            Log(Channel::Gpu, Level::Info,
+                "記録 {}: 宙の塊(flags {})0.5 秒の重心の落ち {:.3f} m ÷ 自由落下 {:.3f}・宙の量 1/2/5 秒 "
+                "{:.1f}/{:.1f}/{:.1f} セル(5 秒 {:.2f} %)",
+                name, probe, drop, drop / freeFall, blob->series[0][10], blob->series[0][20], blob->series[0][50],
+                airShare);
+        }
+
         return {};
     }
 

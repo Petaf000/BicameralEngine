@@ -28,8 +28,10 @@
 #define LQ_FLAG_VELOCITY_F32 1u  // 面の速さを f32 のスクラッチで持ち越す(f16 の丸めの比べだけ。既定は面 E の f16)
 // η_run がページの上端を越える所を上のページの前のティックの値で(比べ。既定は同じティックで辿る)
 #define LQ_FLAG_HEIGHT_LAGGED 2u
-#define LQ_FLAG_NO_CARRY 4u     // 運動量の移流を切る(比べだけ。T-1476 の形)
-#define LQ_RUN_CONTINUES -1.0f  // η_run がページの上端まで満ちたまま(LqResolve が上のページを辿る)
+#define LQ_FLAG_NO_CARRY 4u           // 運動量の移流を切る(比べだけ。T-1476 の形)
+#define LQ_FLAG_FALL_WHOLE_FACE 16u   // 支えの無い水の下向きの移しを面いっぱいで(比べだけ。T-1477 の形)
+#define LQ_FLAG_NO_VERTICAL_CARRY 8u  // 縦の面の運動量の移流を切る(比べだけ。T-1477 の形 = 横の面だけ運ぶ)
+#define LQ_RUN_CONTINUES -1.0f        // η_run がページの上端まで満ちたまま(LqResolve が上のページを辿る)
 
 static const uint LQ_FULL = 60000u;  // 量の 1.0(design-cells §1 の注)
 static const uint LQ_PAGE_BYTES = 24576u;
@@ -87,7 +89,8 @@ RWByteAddressBuffer scalars : register(u14);
 RWStructuredBuffer<uint> outflowTotal : register(u15);
 RWStructuredBuffer<uint> amountNext : register(u16);  // 移した後・オーバーフローの前(u32)
 RWStructuredBuffer<uint> stats
-    : register(u17);  // [0] 柱の上から失った量・[1] 枠が無く入れられなかった回数・[2] |v| dt / dx > 1 の面
+    : register(
+          u17);  // [0] 柱の上から失った量・[1] 枠が無く入れられなかった回数・[2] |v| dt / dx > 1 の面・[3] 壁を飛び越えたオーバーフロー
 // ページの柱ごとの η_run の要約(ページのプールの番号 × 64 + 柱)。前半 = ページの中だけで辿った下端のセルの値(続くなら LQ_RUN_CONTINUES)・
 // 後半 = 辿り終えた下端のセルの値(LQ_FLAG_HEIGHT_LAGGED の時に次のティックの下のページが読む)
 RWStructuredBuffer<float> runTops : register(u18);
@@ -553,6 +556,19 @@ struct LqTransfer {
     bool upward;  // a → b
 };
 
+// 縦の面(a = 下)の上の水が支えられているか: a が満ちている、または a が濡れていて a の下が満ちている・床・壁(水面の層の上に乗った水)。
+// 面の両側のセルの計算で同じ値になるよう、a とその下だけを読む
+bool Supported(LqPair pair) {
+    const uint lower = LiquidOf(pair.cellA);
+    if (IsFull(lower))
+        return true;
+    if (!IsWet(lower))
+        return false;
+
+    const uint floorCell = CellAt(pair.pointA - int3(0, 1, 0));
+    return floorCell == LQ_NONE || IsSolid(floorCell) || IsFull(LiquidOf(floorCell));
+}
+
 LqTransfer TransferOf(LqPair pair, uint axis) {
     LqTransfer transfer;
     const float speed = LoadVelocity(pair.cellA, axis);
@@ -560,7 +576,11 @@ LqTransfer TransferOf(LqPair pair, uint axis) {
     const uint have = LiquidOf(transfer.upward ? pair.cellA : pair.cellB);
     // 最も近い整数(切り捨ては波を遅らせる = T-1453)
     const float magnitude = abs(speed) * (LQ_DT / cellEdge) * (float)LQ_FULL;
-    if (axis == 1u) {
+    // 下向き: 水が下に支えられていれば(下のセルが満ちている = 丸めで欠けたセルも満ち、または下のセルが濡れていて、その下が満ちているか床)
+    // 水はセルの底に溜まっている = 面いっぱい(柱の和と同じ)。支えが無ければ落ちている水で、面のうち水が掛かるのは満ち具合の分(横の面と同じ。
+    // T-1506: 面いっぱいで移すと、薄い幕の水は毎ティック下のセルの底へ移った扱いになり速さ ÷ 満ち具合で落ち、移流した速さが追いつかない)
+    const bool supported = (flags & LQ_FLAG_FALL_WHOLE_FACE) != 0u || axis != 1u || transfer.upward || Supported(pair);
+    if (axis == 1u && supported) {
         const uint nearest = (uint)(magnitude + 0.5f);
         transfer.amount = transfer.upward ? (have >= LQ_FULL ? nearest : 0u) : min(nearest, have);
     } else {
@@ -588,7 +608,8 @@ float MovedOf(LqPair pair, uint axis) {
     return transfer.upward ? moved : -moved;
 }
 
-// --- 運動量の移流(保存形・横の面だけ。T-1464 の lip.py の carry_momentum と同じ式)---
+// --- 運動量の移流(保存形・3 軸。T-1464 の lip.py の carry_momentum と同じ式。縦は T-1506: 運ばないと流れ続ける幕の面が
+// 毎ティック g dt ずつ速くなり続け〔∂v/∂t = g のまま・v ∂v/∂y が無い〕、水が入ったばかりのセルの下の面は 0 から加速し直す)---
 // 面 f(セル a の + 側)の質量 = 両側のセルの移す前の量の平均。a の中を通る量 = a の − 側の面と f の量の平均で、流れてくる側の面の速さを運ぶ
 // (b の中も同じ)。新しい速さ = (質量 × 速さ + 入る運動量 − 出る運動量)÷ 移した後の質量。量の単位は 1/LQ_FULL のまま(比なので消える)
 float CarriedVelocity(uint cell, int3 p, uint axis) {
