@@ -1386,13 +1386,13 @@ endfunction()
 bicameral_add_image_test(probe_volume 240 --auto-ignite --view volume)
 bicameral_add_image_test(probe_slice 240 --auto-ignite --view slice --camera 0,0,80)
 # 新しい世界(GpuWorld)を窓で(R-7・T-1500): 同じ火つけの 4 秒後を写す(基準の画像はまだ無い = 写すだけ。R-7 で初めて取る絵 = ユーザーに見せる候補)。
-# 新しい世界の箱は見る体積 64³ の真ん中の 32³(木箱はその中)。--new-world は仮の名前
+# 新しい世界の見る体積は箱そのもの 32³(世界のセル 16〜47。木箱はその中。T-1501)なので、カメラの距離は仮の世界の半分。--new-world は仮の名前
 add_test(NAME image_newworld_fire_capture
          COMMAND bicameral --new-world --world sample --frames 3000 --auto-ignite --screenshot-tick 240
-                 --screenshot ${IMAGE_ACTUAL_DIR}/newworld_fire.bmp --view volume)
+                 --screenshot ${IMAGE_ACTUAL_DIR}/newworld_fire.bmp --view volume --camera 35,25,75)
 add_test(NAME image_newworld_slice_capture
          COMMAND bicameral --new-world --world sample --frames 3000 --auto-ignite --screenshot-tick 240
-                 --screenshot ${IMAGE_ACTUAL_DIR}/newworld_slice.bmp --view slice --camera 0,0,80)
+                 --screenshot ${IMAGE_ACTUAL_DIR}/newworld_slice.bmp --view slice --camera 0,0,40)
 set_tests_properties(image_newworld_fire_capture image_newworld_slice_capture PROPERTIES LABELS gpu TIMEOUT 600)
 # 新しい世界の窓の操作の記録 → 再生(window_replay_* と同じ形。目標 fps を変えた別の起動で、刻みごとのハッシュが全部一致)。
 # 再生ファイルに世界の作りはまだ残らない(R-10)ので再生にも --new-world
@@ -1403,6 +1403,11 @@ add_test(NAME window_newworld_play COMMAND bicameral --new-world --replay ${WIND
 set_tests_properties(window_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_newworld TIMEOUT 600)
 set_tests_properties(window_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "再生: OK")
+# 新しい世界のエディタ(T-1501): 保存点なし(R-8a 待ち)で編集の状態から起動し、置いた筆の運びの元に戻すと刻み 0 への巻き戻しが
+# 理由つきで断られる(--auto-rewind が確かめる。断られなければ 1)
+add_test(NAME window_newworld_editor COMMAND bicameral --new-world --world sample --editor --auto-rewind --frames 90)
+set_tests_properties(window_newworld_editor PROPERTIES LABELS gpu TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "--auto-rewind: 保存点の無い世界で巻き戻しと元に戻すが理由つきで断られた.*OK")
 # 比べ方そのもの(読み書き・許容・差の画像)の試験。GPU 無し(CI でも回る)
 add_test(NAME image_compare_selftest COMMAND ${Python3_EXECUTABLE} ${IMAGE_COMPARE} selftest)
 bicameral_add_gpu_test(gpu_debug_device_test)

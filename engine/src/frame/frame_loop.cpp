@@ -74,10 +74,11 @@ namespace bicameral::frame {
         constexpr uint32_t MAX_SIM_SLOT_COUNT = 4;
         // 見る体積の書き先の数 = 抽出の 3 組の約束(ファイルの先頭。世界の ViewVolume().targetCount と同じ。CreateWorldParts が確かめる)
         constexpr uint32_t VIEW_TARGET_COUNT = 3;
-        // 新しい世界(--new-world。T-1500): 箱 32³ セル(16 m 角。今の箱の上限 = 1 軸 4 根)を、見る体積 64³(32 m 角 = 仮の世界と同じ・
-        // 窓の描画が読む大きさ)の真ん中に置く。サンプルの世界の木箱(中央 8³)は箱に入る
+        // 新しい世界(--new-world。T-1500): 箱 32³ セル(16 m 角。今の箱の上限 = 1 軸 4 根)を、世界のセル 16〜47(仮の世界の 64³ の
+        // 真ん中と同じ世界の場所)に置く。見る体積は箱そのもの(N = 32・原点は箱の角。T-1501・ADR-0579。描画は N を定数から読む = T-1441)。
+        // サンプルの世界の木箱(中央 8³)は箱に入る
         constexpr uint32_t NEW_WORLD_ROOTS_PER_AXIS = 4;
-        constexpr uint32_t NEW_WORLD_VIEW_CELLS = 64;
+        constexpr uint32_t NEW_WORLD_VIEW_CELLS = 0;  // 0 = 箱と同じ
         constexpr uint32_t NEW_WORLD_BOX_ORIGIN_CELLS = 16;
         constexpr uint32_t INITIAL_CLIENT_WIDTH = 1280;
         constexpr uint32_t INITIAL_CLIENT_HEIGHT = 720;
@@ -106,6 +107,11 @@ namespace bicameral::frame {
         constexpr uint32_t TRACE_KEY_RADIUS_CELLS = 8;  // 最後につついたセルの周り ±何セル
         constexpr uint64_t AUTO_TRACE_FRAME = 30;       // --auto-trace が T を押すフレーム
         constexpr uint64_t AUTO_PUSH_FRAME = 60;        // --auto-push が押すフレーム(T-0098)
+        // 自動の操作の場所は世界の mm(T-1501。見る体積が変わっても同じ場所に当たる。括弧は仮の世界 64³・セル 0.5 m・原点 0 のセル)
+        // --auto-ignite・--auto-click の最初の 1 回: サンプルの世界の木箱の壁(セル (28, 32, 32)。初めの世界は world_cells.luau)
+        constexpr sim::WorldPointMm AUTO_IGNITE_POINT = {.x = 14250, .y = 16250, .z = 16250};
+        // --auto-push: 積み木の 5 段目(x = 10 m・y = 5.5 m・z = 16.25 m)を z = 0 から +z へ
+        constexpr sim::WorldPointMm AUTO_PUSH_ORIGIN = {.x = 10000, .y = 5500, .z = 0};
         constexpr uint64_t
             AUTO_REBUILD_TICKS = 60;  // --auto-rebuild: 作り直した世界をこの刻みまで流してから確かめる(T-0453)
 
@@ -459,6 +465,7 @@ namespace bicameral::frame {
             void QueueClicks();
             void UpdateSurfacePicker();
             void ApplyPeekChange();
+            void AddAutoClick(std::vector<render::CellCoordinate>& cells) const;
             void QueuePushes();
             [[nodiscard]] std::vector<sim::Command> TakeCommands(SimCursor start);
             [[nodiscard]] std::vector<sim::Command> TakeClickCommands(uint64_t applyTick, uint32_t limit);
@@ -510,6 +517,7 @@ namespace bicameral::frame {
             [[nodiscard]] std::vector<sim::Command> TakeLiveCommands(uint64_t applyTick, uint64_t endApplyTick,
                                                                      uint32_t limit);
             void CheckAutoRewind();
+            void CheckAutoRewindRefused();
             void UndoBrushStroke();
             void RedoBrushStroke();
             [[nodiscard]] std::expected<uint64_t, std::string> PlanStrokeRewind(uint64_t firstTick) const;
@@ -622,6 +630,12 @@ namespace bicameral::frame {
             uint32_t m_savePointCount = 0;          // 刻み 0 の保存点(TICK_ZERO_SAVE_SLOT)を含めた数
             uint64_t m_rewindRequest = UINT64_MAX;  // 次に投げるフレームで戻す保存点の刻み
             uint32_t m_rewindCount = 0;
+            std::string m_noSavePointReason;  // 世界が保存点を持たない理由(新しい世界 = R-8a 待ち。空なら持てる)
+            // --auto-rewind を保存点の無い世界で(T-1501): 筆の元に戻すと巻き戻しを頼み、理由つきで断られたか
+            bool m_autoUndoAsked = false;
+            bool m_autoUndoRefused = false;
+            bool m_autoRewindAsked = false;
+            bool m_autoRewindRefused = false;
             bool m_extractAfterRewind = false;  // 止めている間に戻したら、戻した状態を抽出だけのリストで見せる
             // 今の流れで GPU のキューへ足したコマンド(刻みの順。再生ファイルを流していない時)と、巻き戻した後に足し直すコマンド
             std::vector<sim::Command> m_commandHistory;
@@ -1371,15 +1385,8 @@ namespace bicameral::frame {
 
             const bool autoClick = m_options.autoClick && m_frameNumber % AUTO_CLICK_INTERVAL_FRAMES == 0;
             const bool autoIgnite = m_options.autoIgnite && m_frameNumber == 0;  // 下の最初の 1 回と同じ場所
-            if (autoClick || autoIgnite) {
-                // 見る体積の z の真ん中の面の決まった場所を順に押す(人がいない確認用。表示やカメラに依らない。N = 64 なら前の PROBE_VIEW_Z と同じ面)。
-                // 最初の 1 回は木箱の壁 (28, 32)(初めの世界。sim/probe_sim.cpp)に火をつける(T-0089)
-                const uint32_t cellsPerSide = m_world->ViewVolume().cellsPerSide;
-                const auto step = static_cast<uint32_t>(m_frameNumber / AUTO_CLICK_INTERVAL_FRAMES);
-                const uint32_t u = step == 0 ? 28 : (step * 37 % 16 + 1) * cellsPerSide / 18;
-                const uint32_t v = step == 0 ? 32 : (step * 11 % 16 + 1) * cellsPerSide / 18;
-                cells.push_back(render::CellOnSlice(2, cellsPerSide / 2, u, v));
-            }
+            if (autoClick || autoIgnite)
+                AddAutoClick(cells);
 
             QueuePushes();
 
@@ -1392,18 +1399,47 @@ namespace bicameral::frame {
             }
         }
 
+        // 人がいない確認のクリック(--auto-click・--auto-ignite)。最初の 1 回は木箱の壁(世界の mm。T-0089・T-1501)に火をつけ、
+        // 後は見る体積の z の真ん中の面の決まった場所を順に押す(表示やカメラに依らない。見る体積の大きさの割合なので、どの見る体積でも中)
+        void FrameLoop::AddAutoClick(std::vector<render::CellCoordinate>& cells) const {
+            const sim::WorldViewVolume volume = m_world->ViewVolume();
+            const uint32_t cellsPerSide = volume.cellsPerSide;
+            const auto step = static_cast<uint32_t>(m_frameNumber / AUTO_CLICK_INTERVAL_FRAMES);
+            if (step != 0) {
+                const uint32_t u = (step * 37 % 16 + 1) * cellsPerSide / 18;
+                const uint32_t v = (step * 11 % 16 + 1) * cellsPerSide / 18;
+                cells.push_back(render::CellOnSlice(2, cellsPerSide / 2, u, v));
+                return;
+            }
+
+            const auto cell = volume.CellOf(AUTO_IGNITE_POINT);
+            if (!cell) {
+                Log(Channel::Sim, Level::Error, "--auto-ignite: 木箱の壁 ({}, {}, {}) mm が見る体積の外",
+                    AUTO_IGNITE_POINT.x, AUTO_IGNITE_POINT.y, AUTO_IGNITE_POINT.z);
+                return;
+            }
+
+            cells.push_back({.x = (*cell)[0], .y = (*cell)[1], .z = (*cell)[2]});
+        }
+
         // Shift + 左クリックの光線(と --auto-push)を押すコマンドに(T-0098)。光線は見る体積のセルの座標なので、見る体積の原点と
         // セルの大きさで世界の mm → 物理の座標(2^-20 m。世界の座標と原点・向きが同じ)へ直す(R-4b。前は仮の世界の 1 セル = 2^19 の固定。T-0619)。
         // どの物に当たるかは GPU が決める(CPU は物の場所を知らない。D-107)
         void FrameLoop::QueuePushes() {
             std::vector<render::CameraRay> rays = m_viewController.TakePushRays();
-            if (m_options.autoPush && m_frameNumber == AUTO_PUSH_FRAME) {
-                // 積み木の 5 段目(物理の座標 x = 10 m・y = 5.5 m・z = 16.25 m。格子の (20, 11, 32.5))を −z の側から
-                rays.push_back({.origin = {20.0f, 11.0f, 0.0f}, .direction = {0.0f, 0.0f, 1.0f}});
-            }
-
             const sim::WorldViewVolume volume = m_world->ViewVolume();
             const auto cellMm = static_cast<double>(volume.cellSizeMm);
+            if (m_options.autoPush && m_frameNumber == AUTO_PUSH_FRAME) {
+                // 世界の mm → 見る体積のセルの座標(下で mm へ戻す。仮の世界では前の (20, 11, 0) と同じ値)
+                const auto toCells = [&](int64_t pointMm, int64_t originMm) {
+                    return static_cast<float>(static_cast<double>(pointMm - originMm) / cellMm);
+                };
+                rays.push_back({.origin = {toCells(AUTO_PUSH_ORIGIN.x, volume.originMm.x),
+                                           toCells(AUTO_PUSH_ORIGIN.y, volume.originMm.y),
+                                           toCells(AUTO_PUSH_ORIGIN.z, volume.originMm.z)},
+                                .direction = {0.0f, 0.0f, 1.0f}});
+            }
+
             for (const render::CameraRay& ray : rays) {
                 const float length = std::sqrt((ray.direction.x * ray.direction.x) +
                                                (ray.direction.y * ray.direction.y) +
@@ -2331,8 +2367,8 @@ namespace bicameral::frame {
             const uint32_t total = requested + 1 + (playSlot ? 1 : 0);
             if (m_probe == nullptr) {
                 // 新しい世界の保存点は R-8a(T-1500 の時点ではまだ)。巻き戻し・元に戻す・プレイの止めは理由つきで使えない
-                Log(Channel::Sim, Level::Warning,
-                    "新しい世界はまだ保存点を持たない(R-8a)。巻き戻し・元に戻すは使えない");
+                m_noSavePointReason = "新しい世界はまだ保存点を持たない(R-8a)";
+                Log(Channel::Sim, Level::Warning, "{}。巻き戻し・元に戻すは使えない", m_noSavePointReason);
                 return true;
             }
 
@@ -2364,7 +2400,7 @@ namespace bicameral::frame {
         // 記録中は巻き戻せる(記録を戻した刻みまで切り詰めて書き直す。T-0278・ADR-0101)
         std::string FrameLoop::RewindUnavailableReason() const {
             if (m_savePointCount == 0)
-                return "保存点なし(--save-points 0)";
+                return m_noSavePointReason.empty() ? "保存点なし(--save-points 0)" : m_noSavePointReason;
 
             if (m_physicsCheck)
                 return "--check-physics の間は巻き戻さない";
@@ -2393,6 +2429,7 @@ namespace bicameral::frame {
             if (!reason.empty() || !rng::contains(SavePointTicks(), tick)) {
                 Log(Channel::Sim, Level::Warning, "刻み {} へ巻き戻せない: {}", tick,
                     reason.empty() ? "その保存点が無い" : reason);
+                m_autoRewindRefused = m_autoRewindRefused || (m_options.autoRewind && !reason.empty());
                 return;
             }
 
@@ -2564,6 +2601,7 @@ namespace bicameral::frame {
             if (firstTick != UINT64_MAX) {
                 const auto plan = PlanStrokeRewind(firstTick);
                 if (!plan) {
+                    m_autoUndoRefused = m_autoUndoRefused || m_options.autoRewind;
                     brush.NoteUndoFailed(plan.error());
                     return;
                 }
@@ -2827,8 +2865,8 @@ namespace bicameral::frame {
 
         // --auto-play の置く物 A・B・C(T-0497)。気体の区画のある世界(⑤ の場面。T-0672)では、置いた物が区画の欄に届くように
         // 区画の真ん中(C は x の向きに区画の 1/4 ずらす)へ、場面の材料(木が無ければ草・木炭が無ければ水)で置く。
-        // 形は世界の mm(R-4b・T-1442)。区画はパッケージの世界の組み立ての格子のセルで書かれているので、見る体積のセルの中心と大きさで mm に
-        // (場面を m で書くのは遊びの指標の場面と一緒に R-9)
+        // 形は世界の mm(R-4b・T-1442)。区画はパッケージの世界の組み立ての格子のセル(世界の原点から・1 辺は世界のセル 0.5 m)で
+        // 書かれているので、そのセルの中心を mm に(見る体積の原点には依らない。T-1501。場面を m で書くのは遊びの指標の場面と一緒に R-9)
         FrameLoop::AutoPlayStrokes FrameLoop::MakeAutoPlayStrokes() const {
             const auto& materials = m_world->Table().templates.materials;
             const auto pick = [&](std::string_view preferred, std::string_view fallback) {
@@ -2852,14 +2890,16 @@ namespace bicameral::frame {
             const auto center = [&](uint32_t axis) {
                 return gas->minCell[axis] + (gas->sizeCells[axis] / 2);
             };
-            const sim::WorldViewVolume volume = m_world->ViewVolume();
+            // 組み立ての格子 = 原点 0・セルの大きさは見る体積と同じ(どちらの世界もレベル 0 のセル 0.5 m)
+            sim::WorldViewVolume layout = m_world->ViewVolume();
+            layout.originMm = {};
             const uint32_t shift = gas->sizeCells[0] / 4;
-            const sim::WorldPointMm middle = volume.CellCenter(center(0), center(1), center(2));
-            const sim::WorldPointMm shifted = volume.CellCenter(center(0) + shift, center(1), center(2));
-            const uint32_t radiusMm = 2 * volume.cellSizeMm;
+            const sim::WorldPointMm middle = layout.CellCenter(center(0), center(1), center(2));
+            const sim::WorldPointMm shifted = layout.CellCenter(center(0) + shift, center(1), center(2));
+            const uint32_t radiusMm = 2 * layout.cellSizeMm;
 
             return {.a = {.center = middle, .size1Mm = radiusMm},
-                    .b = {.center = middle, .size1Mm = volume.cellSizeMm, .replace = false},
+                    .b = {.center = middle, .size1Mm = layout.cellSizeMm, .replace = false},
                     .c = {.center = shifted, .size1Mm = radiusMm},
                     .solid = solid,
                     .extra = extra};
@@ -2897,12 +2937,42 @@ namespace bicameral::frame {
             if (!m_options.autoRewind || m_rewindCount > 0 || m_rewindRequest != UINT64_MAX)
                 return;
 
+            if (!m_noSavePointReason.empty()) {
+                CheckAutoRewindRefused();
+                return;
+            }
+
             if (m_autoReload && !m_lastTableSwapTick)
                 return;
 
             const std::vector<uint64_t> ticks = SavePointTicks();
             if (ticks.size() >= 2)
                 RequestRewind(ticks.front());
+        }
+
+        // --auto-rewind を保存点の無い世界(--new-world。R-8a 待ち)で(T-1501): 編集の状態で筆の運びを 1 つ置き、世界へ送った後に
+        // 元に戻す(戻る保存点が無い)→ 刻み 0 への巻き戻しを頼む。どちらも理由つきで断られれば OK(終わりに確かめる)。
+        // --editor が無ければ巻き戻しだけ
+        void FrameLoop::CheckAutoRewindRefused() {
+            constexpr uint64_t STROKE_FRAME = 10;
+            constexpr uint64_t UNDO_FRAME = 40;
+            constexpr uint64_t REWIND_FRAME = 60;
+
+            if (m_editor && m_frameNumber == STROKE_FRAME) {
+                const AutoPlayStrokes strokes = MakeAutoPlayStrokes();
+                rng::move(m_editor->Brush().StrokeOnce(strokes.a, strokes.solid, m_nextSequence),
+                          std::back_inserter(m_pendingCommands));
+            }
+
+            if (m_editor && !m_autoUndoAsked && m_frameNumber >= UNDO_FRAME && m_pendingCommands.empty()) {
+                m_autoUndoAsked = true;
+                m_editor->Brush().RequestUndo();
+            }
+
+            if (!m_autoRewindAsked && m_frameNumber >= REWIND_FRAME) {
+                m_autoRewindAsked = true;
+                RequestRewind(0);
+            }
         }
 
         // --- 計測 ---
@@ -3242,7 +3312,15 @@ namespace bicameral::frame {
                 return 1;
             }
 
-            if (m_options.autoRewind && m_rewindCount == 0) {
+            if (m_options.autoRewind && m_rewindCount == 0 && !m_noSavePointReason.empty()) {
+                const bool refused = m_autoRewindRefused && (!m_editor || m_autoUndoRefused);
+                Log(Channel::Sim, refused ? Level::Info : Level::Error,
+                    "--auto-rewind: 保存点の無い世界で巻き戻し{}が理由つきで断られた({}){}",
+                    m_editor ? "と元に戻す" : "", m_noSavePointReason,
+                    refused ? "。OK" : "……はずが、断られなかった・頼めなかった");
+                if (!refused)
+                    return 1;
+            } else if (m_options.autoRewind && m_rewindCount == 0) {
                 Log(Channel::Sim, Level::Error, "--auto-rewind: 巻き戻せなかった(保存点が 2 つできなかった)");
                 return 1;
             }
