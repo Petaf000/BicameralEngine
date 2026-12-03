@@ -62,6 +62,11 @@ namespace bicameral::lab {
             double sleepSpeed = 0.02;
             int sleepTicks = 30;
 
+            // --- 解きの値(T-1504。0 以下なら SolverParameters の既定)---
+            int iterations = 0;
+            int substeps = 0;
+            double marginM = -1;  // 先読みの余裕(collisionMargin)
+
             // --- 割れた直後の重なりの直し(T-1491b)---
             bool allowOverlap = false;  // (1) 置いた時の重なりを初めの誤差 C0 として持つ(押し出さずにゆっくり直す)
             bool fitBoxes = false;  // (2) 塊の箱をボクセルに合わせて縮める(中心をずらす・AABB の方が小さければそちら)
@@ -109,6 +114,7 @@ namespace bicameral::lab {
             double initialPenetrationM = 0;  // 置いた直後(割れて最初のティック)の食い込み
             double laterPenetrationM = 0;    // POP_WINDOW の後の食い込みの最大(積もった欠片の重なり)
             int endAwake = 0;                // 最後のティックにウェイクしている塊の数
+            std::string lastMover;           // 最後に閾値を超えて動いていた塊(T-1504。止まるまでが長い理由を見る)
             double endSpeed = 0;             // 最後のティックの最大の速さ
             double hullBuildMs = 0;
         };
@@ -175,6 +181,15 @@ namespace bicameral::lab {
             parameters.sleepSpeed = options.sleepSpeed;
             parameters.sleepTicks = options.sleepTicks;
             parameters.skipContactsInsideObject = options.insideObject;
+            if (options.iterations > 0)
+                parameters.iterations = options.iterations;
+
+            if (options.substeps > 0)
+                parameters.substeps = options.substeps;
+
+            if (options.marginM >= 0)
+                parameters.collisionMargin = options.marginM;
+
             return parameters;
         }
 
@@ -561,6 +576,28 @@ namespace bicameral::lab {
             return hash;
         }
 
+        // 一番速い塊: 番号・欠片・重心の速さ・回る速さ × 外接球の半径・高さ(T-1504)
+        std::string DescribeFastest(const std::vector<LabBody>& bodies, const std::vector<uint32_t>& pieceOfBody) {
+            int fastest = -1;
+            double best = -1;
+            for (size_t i = 0; i < bodies.size(); ++i) {
+                const LabBody& body = bodies[i];
+                const double speed = Length(body.velocity) + Length(body.angularVelocity) * Length(body.halfExtent);
+                if (body.IsAwake() && speed > best) {
+                    best = speed;
+                    fastest = (int)i;
+                }
+            }
+
+            if (fastest < 0)
+                return "-";
+
+            const LabBody& body = bodies[(size_t)fastest];
+            return std::format("{}(欠片 {})・{:.3f} m/s・回り {:.3f} m/s・y {:.3f} m", fastest,
+                               pieceOfBody[(size_t)fastest], Length(body.velocity),
+                               Length(body.angularVelocity) * Length(body.halfExtent), body.position.y);
+        }
+
         // 割れた後を走らせて測る
         void RunFragments(AvbdSolver& solver, int dynamicCount, double startEnergy, const ImpactOptions& options,
                           const std::vector<uint32_t>& pieceOfBody, ImpactResult& result) {
@@ -597,8 +634,10 @@ namespace bicameral::lab {
 
                 result.endAwake = stats.awakeBodies;
                 result.endSpeed = stats.maxSpeed;
-                if (stats.maxSpeed >= options.sleepSpeed)
+                if (stats.maxSpeed >= options.sleepSpeed) {
                     result.settleTick = tick + 1;
+                    result.lastMover = DescribeFastest(solver.Bodies(), pieceOfBody);
+                }
 
                 if (result.allAsleepTick >= 0)
                     result.rewoken += stats.wokenBodies;
@@ -705,13 +744,13 @@ namespace bicameral::lab {
                 "m/s / "
                 "止まった {} → 全部スリープ {}(差 {})・再ウェイク {} / {:.0f} µs/ティック / 凸 {}(頂点 ≤ {}・作り "
                 "{:.1f} ms)/ 食い込み 置いた時 {:.1f} mm・積もった後 {:.1f} mm / 最後 ウェイク {}・{:.3f} m/s / "
-                "一番深い {}",
+                "最後に動いた {} / 一番深い {}",
                 passed ? "OK  " : "FAIL", name, r.impactTick, r.impactSpeed, r.lostEnergyJ, r.splitEnergyJ,
                 r.chunksAfterSplit, r.chunksAfterMerge, r.smallBefore, r.smallAfter, r.pieces, r.largestPiece, r.joints,
                 r.energyExcessJ, tolerance, r.maxPenetrationM * 1000, r.maxExcessPenetrationM * 1000, r.allowedPairs,
                 r.maxKick, r.settleTick, r.allAsleepTick, r.allAsleepTick - r.settleTick, r.rewoken,
                 r.microsecondsPerTick, r.hulls, r.maxHullVertices, r.hullBuildMs, r.initialPenetrationM * 1000,
-                r.laterPenetrationM * 1000, r.endAwake, r.endSpeed, r.deepest);
+                r.laterPenetrationM * 1000, r.endAwake, r.endSpeed, r.lastMover, r.deepest);
             return passed;
         }
 
@@ -762,6 +801,16 @@ namespace bicameral::lab {
                 base.meanM = std::stod(arguments[++i]);
             else if (name == "--fix")
                 fix = arguments[++i];
+            else if (name == "--iterations")
+                base.iterations = std::stoi(arguments[++i]);
+            else if (name == "--substeps")
+                base.substeps = std::stoi(arguments[++i]);
+            else if (name == "--margin")
+                base.marginM = std::stod(arguments[++i]);
+            else if (name == "--sleep-speed")
+                base.sleepSpeed = std::stod(arguments[++i]);
+            else if (name == "--sleep-ticks")
+                base.sleepTicks = std::stoi(arguments[++i]);
         }
 
         const double plateMass = 2.0 * 1.0 * 0.1 * DENSITY;
