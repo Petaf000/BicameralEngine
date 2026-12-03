@@ -2912,9 +2912,14 @@ namespace bicameral::frame {
                 return gas->minCell[axis] + (gas->sizeCells[axis] / 2);
             };
             // 組み立ての格子 = 原点 0・セルの大きさは見る体積と同じ(どちらの世界もレベル 0 のセル 0.5 m)
-            sim::WorldViewVolume layout = m_world->ViewVolume();
+            const sim::WorldViewVolume view = m_world->ViewVolume();
+            sim::WorldViewVolume layout = view;
             layout.originMm = {};
-            const uint32_t shift = gas->sizeCells[0] / 4;
+            // C は真ん中から気体の区画の 1/4 だけ +x へ。ただし世界の見る体積(新しい世界は箱。箱の外の置くは当たらない)の中に
+            // 球が収まる所まで(T-1513: 新しい世界の箱 32³ では区画の 1/4 = 16 セルが箱の外に出て、C が当たらなかった)
+            const int64_t viewEndCell = (view.originMm.x / view.cellSizeMm) + view.cellsPerSide;
+            const int64_t room = viewEndCell - 1 - 2 - int64_t{center(0)};  // 球の半径 2 セル
+            const auto shift = static_cast<uint32_t>(std::clamp<int64_t>(room, 0, gas->sizeCells[0] / 4));
             const sim::WorldPointMm middle = layout.CellCenter(center(0), center(1), center(2));
             const sim::WorldPointMm shifted = layout.CellCenter(center(0) + shift, center(1), center(2));
             const uint32_t radiusMm = 2 * layout.cellSizeMm;
