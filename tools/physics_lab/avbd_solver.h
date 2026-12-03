@@ -69,6 +69,9 @@ namespace bicameral::lab {
         // 物の左辺に入る行(物の塊の接触・物のジョイントの硬い行)は反復の間に硬さを増やさない(λ だけ進める。T-1505 の案 B。
         // 固めた左辺がいつも今の硬さと合う。硬さは小刻みをまたいだ引き継ぎ〔下限〕のまま)
         bool objectFreezePenalty = false;
+        // objectFreezePenalty の時、反復の間に止めた硬さの増え(β|C| の和)を小刻みの終わりにまとめて入れる(T-1505 の案 B2。
+        // 小刻みの中では固めた左辺と合い、ティックをまたいで AVBD と同じように硬くなる)
+        bool objectDeferPenalty = false;
         // 反復ごとの硬さ・λ・動きを記録する(T-1505 の調べ。m_tick がこの間のティックだけ。-1 = しない)
         int traceFromTick = -1;
         int traceToTick = -1;
@@ -142,6 +145,7 @@ namespace bicameral::lab {
         Vec3 localB;
         std::array<double, 3> lambda{};
         std::array<double, 3> penalty{};
+        std::array<double, 3> deferredPenalty{};  // 小刻みの終わりに足す硬さの増え(objectDeferPenalty。T-1505)
         bool stick = false;
 
         // --- 刻みの初めの線形化 ---
@@ -195,9 +199,10 @@ namespace bicameral::lab {
         // --- 刻みの中 ---
         std::array<double, 6> lambda{};
         std::array<double, 6> penalty{};
-        std::array<double, 6> c0{};     // 刻みの初めの値(硬い行の誤差を α で弱める元)
-        std::array<double, 6> force{};  // 最後の力(N・N·m)
-        double minPenalty = 0;          // 硬い行の硬さの下限と上限(接触と同じ決め方)
+        std::array<double, 6> deferredPenalty{};  // 小刻みの終わりに足す硬さの増え(objectDeferPenalty。T-1505)
+        std::array<double, 6> c0{};               // 刻みの初めの値(硬い行の誤差を α で弱める元)
+        std::array<double, 6> force{};            // 最後の力(N・N·m)
+        double minPenalty = 0;                    // 硬い行の硬さの下限と上限(接触と同じ決め方)
         double maxPenalty = 0;
         double beta = 0;
 
@@ -364,6 +369,7 @@ namespace bicameral::lab {
         [[nodiscard]] bool Tracing() const;
         void BeginTrace(IterationTrace& trace) const;
         void TraceIteration(int iteration, IterationTrace& trace) const;
+        void ApplyDeferredPenalty();  // objectDeferPenalty: 小刻みの終わりに止めた硬さの増えを入れる
 
         // --- つなぎ目(T-1411)---
         void WarmStartJoints();

@@ -235,8 +235,12 @@ namespace bicameral::lab {
                 }
 
                 joint.lambda[row] = joint.penalty[row] * c + joint.lambda[row];
-                if (frozen)
+                if (frozen) {
+                    if (m_parameters.objectDeferPenalty)
+                        joint.deferredPenalty[row] += joint.beta * std::abs(c);
+
                     continue;
+                }
 
                 joint.penalty[row] = std::min(joint.penalty[row] + joint.beta * std::abs(c), joint.maxPenalty);
             }

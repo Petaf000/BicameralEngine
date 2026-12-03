@@ -75,6 +75,7 @@ namespace bicameral::lab {
             double betaPerKilogram = -1;   // 硬さの増え方 β(負なら既定)
             double refactorRatio = -1;     // objectRefactorPenaltyRatio(負なら既定)
             bool freezePenalty = false;    // objectFreezePenalty(T-1505 の案 B)
+            bool deferPenalty = false;     // objectDeferPenalty(T-1505 の案 B2。freezePenalty を付ける)
             int traceFromTick = -1;        // 欠片の場面のこのティックから反復ごとに記録する
             int traceToTick = -1;
             int onlyScene = -1;  // 7 場面のうちこの番号(0〜6)だけ流す(-1 = 全部)
@@ -211,7 +212,9 @@ namespace bicameral::lab {
             if (options.refactorRatio >= 0)
                 parameters.objectRefactorPenaltyRatio = options.refactorRatio;
 
-            parameters.objectFreezePenalty = parameters.objectFreezePenalty || options.freezePenalty;
+            parameters.objectFreezePenalty = parameters.objectFreezePenalty || options.freezePenalty ||
+                                             options.deferPenalty;
+            parameters.objectDeferPenalty = parameters.objectDeferPenalty || options.deferPenalty;
 
             if (options.betaPerKilogram >= 0)
                 parameters.betaPerKilogram = options.betaPerKilogram;
@@ -853,6 +856,8 @@ namespace bicameral::lab {
                 base.refactorEvery = std::stoi(arguments[++i]) != 0;
             else if (name == "--refactor-threshold")
                 base.refactorThreshold = std::stod(arguments[++i]);
+            else if (name == "--defer-penalty")
+                base.deferPenalty = std::stoi(arguments[++i]) != 0;
             else if (name == "--freeze-penalty")
                 base.freezePenalty = std::stoi(arguments[++i]) != 0;
             else if (name == "--refactor-ratio")

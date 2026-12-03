@@ -195,8 +195,31 @@ namespace bicameral::lab {
             }
         }
 
+        ApplyDeferredPenalty();
         MeasureJointForces();
         Finish();
+    }
+
+    void AvbdSolver::ApplyDeferredPenalty() {
+        if (!m_parameters.objectDeferPenalty)
+            return;
+
+        for (auto& [key, manifold] : m_manifolds) {
+            for (int k = 0; k < manifold.count; ++k) {
+                ContactPoint& point = manifold.points[k];
+                for (int row = 0; row < 3; ++row) {
+                    point.penalty[row] = std::min(point.penalty[row] + point.deferredPenalty[row], manifold.maxPenalty);
+                    point.deferredPenalty[row] = 0;
+                }
+            }
+        }
+
+        for (Joint& joint : m_joints) {
+            for (int row = 0; row < 6; ++row) {
+                joint.penalty[row] = std::min(joint.penalty[row] + joint.deferredPenalty[row], joint.maxPenalty);
+                joint.deferredPenalty[row] = 0;
+            }
+        }
     }
 
     void AvbdSolver::UpdateActivity() {
@@ -725,7 +748,7 @@ namespace bicameral::lab {
         const SolverParameters& p = m_parameters;
         for (auto& [key, manifold] : m_manifolds) {
             const bool frozen = p.objectFreezePenalty && (InObject(manifold.bodyA) || InObject(manifold.bodyB));
-            const double beta = frozen ? 0.0 : manifold.beta;
+            const double beta = manifold.beta;
             for (int k = 0; k < manifold.count; ++k) {
                 ContactPoint& point = manifold.points[k];
                 const double frictionBound = manifold.friction * std::abs(point.lambda[0]);
@@ -735,8 +758,15 @@ namespace bicameral::lab {
                     const double upper = row == 0 ? 0 : frictionBound;
                     const double c = ConstraintValue(manifold, point, row, alpha);
                     point.lambda[row] = std::clamp(point.penalty[row] * c + point.lambda[row], lower, upper);
-                    if (point.lambda[row] > lower && point.lambda[row] < upper)
+                    if (point.lambda[row] <= lower || point.lambda[row] >= upper)
+                        continue;
+
+                    if (frozen) {
+                        if (p.objectDeferPenalty)
+                            point.deferredPenalty[row] += beta * std::abs(c);
+                    } else {
                         point.penalty[row] = std::min(point.penalty[row] + beta * std::abs(c), manifold.maxPenalty);
+                    }
                 }
 
                 const double tangentialDrift = std::sqrt(point.c0[1] * point.c0[1] + point.c0[2] * point.c0[2]);
