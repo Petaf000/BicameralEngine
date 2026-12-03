@@ -64,6 +64,7 @@ target_link_libraries(bicameral_reaction PUBLIC bicameral_fixed)
 # --- multires: 多重解像度の入れ子の細分の CPU リファレンス(17。T-0017)。GPU を知らない。浮動小数点は禁止 ---
 # 細かくする・粗くする・影の引き戻しの本体は shaders/common/multires.hlsli(HLSL と共通)。
 add_library(bicameral_multires STATIC
+  src/sim/cell_page_store.cpp  # 新しいセルのページの見出し・密な並び・疎なフィールドの器の CPU の参照(T-1539・ADR-0593)
   src/sim/cell_view.cpp  # セルの見立ての相の表(MakeCellView を CPU で呼ぶ。T-0713。MR の伝導の当てる段が読む。T-0714)
   src/sim/implicit_conduction.cpp
   src/sim/equilibrium.cpp  # 釣り合う家族の共通部品(多重格子の段・決まった回数・面の形・閉じた領域。T-0853)
