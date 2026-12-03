@@ -1564,6 +1564,31 @@ namespace {
         return {};
     }
 
+    // 上端の溢れ(T-1534): 16 m × 4 m × 4 m(高さは 1 ページ = 4 m)。左半分は上端まで満ち・右半分は空で 10 秒。上端で溢れた量を失わないか
+    std::expected<void, std::string> CheckTopOverflow(Context& context, Solve solve) {
+        const std::string name = SolveName(solve);
+        const uint32_t flags = context.flags;
+        for (const uint32_t probe : {0u, FLAG_OVERFLOW_JUMP}) {
+            Scene scene{.pagesX = 4, .pagesY = 1, .pagesZ = 1, .dx = 0.5, .frictionShift = 7, .listStride = 3};
+            FillScene(scene, [](double x, double) { return x < 8.0 ? 4.0 : 0.0; });
+            context.flags = flags | probe;
+            auto record = RunScene(context, solve, scene, 10, 60, [](const Snapshot&, SceneRecord&) {});
+            context.flags = flags;
+            if (!record)
+                return std::unexpected(record.error());
+
+            if (probe == 0)
+                Expect(record->conserved && record->lost == 0,
+                       std::format("{}: 上端まで満ちた水が崩れる 10 秒で総量が同じ・上端から失った量 {}(0。T-1534)",
+                                   name, record->lost));
+            else
+                Log(Channel::Gpu, Level::Info, "記録 {}: 上端の溢れ flags {} 上端から失った量 {} 単位", name, probe,
+                    record->lost);
+        }
+
+        return {};
+    }
+
     std::expected<void, std::string> CheckLocalHeight(Context& context, Solve solve) {
         const std::string name = SolveName(solve);
         const uint32_t flags = context.flags;
@@ -1749,6 +1774,8 @@ namespace {
                 return film;
         }
 
+        if (auto top = CheckTopOverflow(context, Solve::Float32); !top)
+            return top;
         if (auto local = CheckLocalHeight(context, Solve::Float32); !local)
             return local;
 

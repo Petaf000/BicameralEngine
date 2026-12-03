@@ -246,11 +246,12 @@ void SetLiquid(inout uint2 ids, inout uint4 amounts, uint value) {
     }
 }
 
-// --- オーバーフロー(T-1526): 柱を下から運ぶ溢れは、上が壁のセルで止めてそのセルに持つ(u16 の上限まで)。持った溢れは次のティックの
-// 圧の解きが体積の補正として開いた面から押し出す(LqAssemble の OverfillSpeed)。上限を超えた分だけ今まで通り壁を飛び越える(stats[3])
+// --- オーバーフロー(T-1526・T-1534): 柱を下から運ぶ溢れは、上が壁・世界の上端・ページの無い所のセルで止めてそのセルに持つ(u16 の上限まで)。
+// 持った溢れは次のティックの圧の解きが体積の補正として開いた面から押し出す(LqAssemble の OverfillSpeed)。
+// 上限を超えた分だけ、壁は飛び越え(stats[3])・上端とページの無い所は失う(stats[0])。上のページが無い所は、ページを配る段(T-1540)ができたら要求を出す
 bool CeilingAbove(int3 p) {
     const uint above = CellAt(p + int3(0, 1, 0));
-    return (flags & LQ_FLAG_OVERFLOW_JUMP) == 0u && above != LQ_NONE && IsSolid(above);
+    return (flags & LQ_FLAG_OVERFLOW_JUMP) == 0u && (above == LQ_NONE || IsSolid(above));
 }
 
 uint KeptAmount(uint total, int3 p) {
