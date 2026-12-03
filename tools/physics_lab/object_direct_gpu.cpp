@@ -171,6 +171,8 @@ namespace {
         double solveMs = 0;
         double factorMinMs = 0;
         double solveMinMs = 0;
+        double fusedMs = 0;  // T-1522: (B2) の右辺の組み立てと代入を 1 パスにした 1 ティック
+        double fusedMinMs = 0;
     };
 
     class GpuObjectSolver {
@@ -186,7 +188,8 @@ namespace {
             const size_t slash = variant.find('/');
             const std::string factorVariant = variant.substr(0, slash);
             const std::string solveVariant = slash == std::string::npos ? variant : variant.substr(slash + 1);
-            for (const char* entry : {"FactorPass", "SolvePass"}) {
+            // 0 分解・1 代入・2 右辺 + 代入・3 右辺・4 左辺(後ろ 3 つは T-1522 の 1 ティックの測り。代入の形で走らせる)
+            for (const char* entry : {"FactorPass", "SolvePass", "SolveFusedPass", "RhsPass", "LhsPass"}) {
                 const std::string& entryVariant = std::string(entry) == "FactorPass" ? factorVariant : solveVariant;
                 m_objectsPerGroup.push_back(ObjectsPerGroup(entryVariant));
                 const auto bytecode = gpu::LoadShader(std::string("object_direct/") + entry + "_" + entryVariant +
@@ -202,11 +205,11 @@ namespace {
                 m_pipelines.push_back(pipeline);
             }
 
-            const D3D12_QUERY_HEAP_DESC heapDesc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = 3};
+            const D3D12_QUERY_HEAP_DESC heapDesc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = 4};
             if (FAILED(device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&m_queryHeap))))
                 return false;
 
-            m_timestampReadback = gpu::CreateBuffer(device, 3 * sizeof(uint64_t), gpu::BufferKind::Readback);
+            m_timestampReadback = gpu::CreateBuffer(device, 4 * sizeof(uint64_t), gpu::BufferKind::Readback);
             uint64_t frequency = 0;
             if (FAILED(queue->Native()->GetTimestampFrequency(&frequency)))
                 return false;
@@ -250,6 +253,7 @@ namespace {
             };
             std::vector<double> factorRuns;
             std::vector<double> solveRuns;
+            std::vector<double> fusedRuns;
             for (int r = 0; r <= repeat; ++r) {  // 1 回目は温め(数に入れない)
                 const bool lastRun = r == repeat;
                 ID3D12GraphicsCommandList10* list = m_queue->Begin();
@@ -271,39 +275,54 @@ namespace {
                 };
                 list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
                 if (tickIterations > 0) {
-                    // --- (A) 反復ごとに分解 + 代入 ---
+                    // --- (A) 反復ごとに 左辺の組み立て + 分解 + 右辺の組み立て + 代入(T-1522 で組み立てを足した)---
                     for (int iteration = 0; iteration < tickIterations; ++iteration) {
+                        pass(4);
                         pass(0);
+                        pass(3);
                         pass(1);
                     }
 
                     list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
 
-                    // --- (B2) 分解 1 回 + 反復ごとに代入 ---
+                    // --- (B2) 左辺の組み立て + 分解 1 回 + 反復ごとに右辺の組み立て + 代入 ---
+                    pass(4);
+                    pass(0);
+                    for (int iteration = 0; iteration < tickIterations; ++iteration) {
+                        pass(3);
+                        pass(1);
+                    }
+
+                    list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
+
+                    // --- (B2) の右辺と代入を 1 パスに(T-1522 の案 2)---
+                    pass(4);
                     pass(0);
                     for (int iteration = 0; iteration < tickIterations; ++iteration)
-                        pass(1);
+                        pass(2);
                 } else {
                     pass(0);
                     list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
                     pass(1);
+                    list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
                 }
 
-                list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
-                list->ResolveQueryData(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, m_timestampReadback.Get(),
+                list->EndQuery(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
+                list->ResolveQueryData(m_queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4, m_timestampReadback.Get(),
                                        0);
                 if (lastRun)
                     gpu::RecordCopyToReadback(list, work.Get(), readback.Get());
                 if (!m_queue->ExecuteAndWait())
                     return std::nullopt;
 
-                std::vector<uint64_t> stamps(3);
+                std::vector<uint64_t> stamps(4);
                 if (!gpu::ReadBuffer(m_timestampReadback.Get(), std::as_writable_bytes(std::span(stamps))))
                     return std::nullopt;
                 if (r == 0)
                     continue;
                 factorRuns.push_back(static_cast<double>(stamps[1] - stamps[0]) / m_ticksPerMs);
                 solveRuns.push_back(static_cast<double>(stamps[2] - stamps[1]) / m_ticksPerMs);
+                fusedRuns.push_back(static_cast<double>(stamps[3] - stamps[2]) / m_ticksPerMs);
             }
 
             all.resize(totalBytes / sizeof(int64_t));
@@ -313,7 +332,9 @@ namespace {
             return GpuTimes{.factorMs = Median(factorRuns),
                             .solveMs = Median(solveRuns),
                             .factorMinMs = *std::ranges::min_element(factorRuns),
-                            .solveMinMs = *std::ranges::min_element(solveRuns)};
+                            .solveMinMs = *std::ranges::min_element(solveRuns),
+                            .fusedMs = Median(fusedRuns),
+                            .fusedMinMs = *std::ranges::min_element(fusedRuns)};
         }
 
         // 同じ連立の写しを count 個(全部同じ段取り)。first = 1 個目の物の語・allSame = 全部の物が同じ語か
@@ -672,10 +693,12 @@ namespace {
                     return false;
 
                 std::printf(
-                    "  1 ティック(反復 %d・物 %zu 個・塊 %d): (A) 毎反復の分解 %.4f ms(最小 %.4f)/ (B2) 分解 1 回 "
-                    "%.4f ms(最小 %.4f)/ 比 %.2f\n",
+                    "  1 ティック(反復 %d・物 %zu 個・塊 %d・組み立てを含む): (A) 毎反復の分解 %.4f ms(最小 %.4f)/ "
+                    "(B2) "
+                    "分解 1 回 %.4f ms(最小 %.4f)/ (B2) 右辺 + 代入を 1 パス %.4f ms(最小 %.4f)/ A÷B2 %.2f\n",
                     options.tickIterations, objects.size(), totalBlocks, tick->factorMs, tick->factorMinMs,
-                    tick->solveMs, tick->solveMinMs, tick->factorMs / std::max(tick->solveMs, 1e-9));
+                    tick->solveMs, tick->solveMinMs, tick->fusedMs, tick->fusedMinMs,
+                    tick->factorMs / std::max(tick->solveMs, 1e-9));
             }
         }
         return true;

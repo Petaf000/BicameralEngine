@@ -303,18 +303,58 @@ void FactorPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     }
 }
 
-// 前と後ろの代入(右辺 → X)。列ごとに 1 スレッド
-[numthreads(THREADS, 1, 1)]
-void SolvePass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
-    if (group.x * OBJECTS_PER_GROUP >= g_objectCount)
-        return;
+// --- T-1522: 1 ティックの測りの組み立ての代わり(値は変えない。時間だけ)---
+// 書き戻す値は前と同じ(物の数が 0xFFFFFFFF の時だけ和が入る = コンパイラに計算を消させない)
+int64_t KeepOnly(int64_t value, int64_t computed) {
+    return value + (g_objectCount == 0xFFFFFFFFu ? computed : 0);
+}
 
+// 右辺の組み立ての代わり: 列 k ごとに、対角のブロック(接触の項の代わり。36 語 ≒ 接触 4 点 × 3 行 × 3 語)と、
+// 行・列のブロック(物の中のジョイントの J f の代わり)を今の X に掛けて和を取る
+void BuildRhs(Layout layout, uint lane) {
+    for (uint k = lane; k < layout.n; k += OBJECT_LANES) {
+        const uint rowEnd = Table(layout.s, S_ROW_START, k + 1);
+        const uint lowerEnd = Table(layout.s, S_LOWER_START, k + 1);
+        [unroll] for (uint r = 0; r < 6; ++r) {
+            FxU128 sum = ObjWideZero();
+            [unroll] for (uint t = 0; t < 6; ++t)
+                sum = ObjWideMulAdd(sum, g_words[layout.a + k * 36 + r * 6 + t], g_words[layout.x + k * 6 + t]);
+
+            for (uint p = Table(layout.s, S_ROW_START, k); p < rowEnd; ++p) {
+                const uint block = Table(layout.s, S_ROW_LIST, p);
+                const uint m = Table(layout.s, S_BLOCK_COLUMN, block);
+                [unroll] for (uint t = 0; t < 6; ++t)
+                    sum = ObjWideMulAdd(sum, g_words[layout.a + block * 36 + r * 6 + t], g_words[layout.x + m * 6 + t]);
+            }
+
+            for (uint q = Table(layout.s, S_LOWER_START, k); q < lowerEnd; ++q) {
+                const uint block = Table(layout.s, S_LOWER_LIST, q);
+                const uint i = Table(layout.s, S_BLOCK_ROW, block);
+                [unroll] for (uint t = 0; t < 6; ++t)
+                    sum = ObjWideMulAdd(sum, g_words[layout.a + block * 36 + t * 6 + r], g_words[layout.x + i * 6 + t]);
+            }
+
+            const uint index = layout.rhs + k * 6 + r;
+            g_words[index] = KeepOnly(g_words[index], ObjSubtractSum(0, sum));
+        }
+    }
+}
+
+// 前と後ろの代入(右辺 → X)。列ごとに 1 スレッド。withRhs なら同じパスの頭で右辺を組み立てる(T-1522 の案 2)
+void SolveObjects(uint3 group, uint thread, bool withRhs) {
     const uint slot = thread / OBJECT_LANES;
     const uint lane = thread % OBJECT_LANES;
     const uint object = group.x * OBJECTS_PER_GROUP + slot;
     const bool objectActive = object < g_objectCount;
     LoadSchedule(thread);
     const Layout layout = MakeLayout(object, 3);
+    if (withRhs) {
+        if (objectActive)
+            BuildRhs(layout, lane);
+
+        DeviceMemoryBarrierWithGroupSync();
+    }
+
     for (uint level = 0; level < layout.groupLevels; ++level) {
         const bool levelActive = objectActive && level < layout.levels;
         const uint columnBegin = levelActive ? Table(layout.s, S_LEVEL_COLUMN_START, level) : 0;
@@ -374,5 +414,56 @@ void SolvePass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
         }
 
         DeviceMemoryBarrierWithGroupSync();
+    }
+}
+
+[numthreads(THREADS, 1, 1)]
+void SolvePass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (group.x * OBJECTS_PER_GROUP >= g_objectCount)
+        return;
+
+    SolveObjects(group, thread, false);
+}
+
+// 右辺の組み立て + 代入を 1 つのパスで(T-1522 の案 2)
+[numthreads(THREADS, 1, 1)]
+void SolveFusedPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (group.x * OBJECTS_PER_GROUP >= g_objectCount)
+        return;
+
+    SolveObjects(group, thread, true);
+}
+
+// 右辺の組み立てだけ(案 2 と比べる元)
+[numthreads(THREADS, 1, 1)]
+void RhsPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (group.x * OBJECTS_PER_GROUP >= g_objectCount)
+        return;
+
+    LoadSchedule(thread);
+    const uint object = group.x * OBJECTS_PER_GROUP + thread / OBJECT_LANES;
+    if (object < g_objectCount)
+        BuildRhs(MakeLayout(object, 3), thread % OBJECT_LANES);
+}
+
+// 左辺の組み立ての代わり: ブロックごとに 36 語を読んで、2 乗の和を取って書き戻す(k J Jᵀ の積の数と同じ程度)
+[numthreads(THREADS, 1, 1)]
+void LhsPass(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    if (group.x * OBJECTS_PER_GROUP >= g_objectCount)
+        return;
+
+    LoadSchedule(thread);
+    const uint object = group.x * OBJECTS_PER_GROUP + thread / OBJECT_LANES;
+    if (object >= g_objectCount)
+        return;
+
+    const Layout layout = MakeLayout(object, 3);
+    for (uint block = thread % OBJECT_LANES; block < layout.blocks; block += OBJECT_LANES) {
+        FxU128 sum = ObjWideZero();
+        [unroll] for (uint e = 0; e < 36; ++e)
+            sum = ObjWideMulAdd(sum, g_words[layout.a + block * 36 + e], g_words[layout.a + block * 36 + e]);
+
+        const uint index = layout.a + block * 36;
+        g_words[index] = KeepOnly(g_words[index], ObjSubtractSum(0, sum));
     }
 }

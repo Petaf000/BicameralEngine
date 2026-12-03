@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <tuple>
 
 #include "core/aliases.h"
 #include "core/log.h"
@@ -158,18 +159,37 @@ namespace bicameral::lab {
             const int every = std::max(1, m_parameters.objectSolveEvery);
             const bool solveObjects = iteration >= iterations - 1 || iteration % every == every - 1;
             const bool refactor = !objectsFactored || !m_parameters.objectFactorOnce;  // 小刻みの最初の物の解きで分解
+            std::vector<std::pair<Vec3, Vec3>> before;  // objectJacobi: 物の塊の、この反復の前の Δ
+            if (m_parameters.objectJacobi) {
+                for (const LabBody& body : m_bodies)
+                    before.emplace_back(body.deltaLinear, body.deltaAngular);
+            }
+
             for (ObjectSystem& object : m_objects) {
                 if (solveObjects)
                     SolveObject(object, alpha, refactor || ObjectStiffnessGrew(object));
             }
 
             objectsFactored = objectsFactored || solveObjects;
+            std::vector<std::pair<Vec3, Vec3>> solved;  // 物の解きの結果を色の解きの後まで預ける
+            if (m_parameters.objectJacobi) {
+                for (size_t i = 0; i < m_bodies.size(); ++i) {
+                    solved.emplace_back(m_bodies[i].deltaLinear, m_bodies[i].deltaAngular);
+                    if (InObject((int)i))
+                        std::tie(m_bodies[i].deltaLinear, m_bodies[i].deltaAngular) = before[i];
+                }
+            }
 
             for (int color = 0; color < m_colorCount; ++color) {
                 for (size_t i = 0; i < m_bodies.size(); ++i) {
                     if (m_bodies[i].color == color && m_bodyObject[i] < 0)
                         SolveBody((int)i, alpha);
                 }
+            }
+
+            for (size_t i = 0; i < solved.size(); ++i) {
+                if (InObject((int)i))
+                    std::tie(m_bodies[i].deltaLinear, m_bodies[i].deltaAngular) = solved[i];
             }
 
             if (iteration < iterations) {

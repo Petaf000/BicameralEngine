@@ -77,6 +77,7 @@ namespace bicameral::lab {
             bool freezePenalty = false;    // objectFreezePenalty(T-1505 の案 B)
             bool deferPenalty = false;     // objectDeferPenalty(T-1505 の案 B2。freezePenalty を付ける)
             int objectSolveEvery = 1;      // 物の連立を k 反復に 1 回(T-1492)
+            bool objectJacobi = false;     // 物の連立と色の解きを前の反復の値で(T-1522)
             int traceFromTick = -1;        // 欠片の場面のこのティックから反復ごとに記録する
             int traceToTick = -1;
             int onlyScene = -1;  // 7 場面のうちこの番号(0〜6)だけ流す(-1 = 全部)
@@ -217,6 +218,7 @@ namespace bicameral::lab {
                                              options.deferPenalty;
             parameters.objectDeferPenalty = parameters.objectDeferPenalty || options.deferPenalty;
             parameters.objectSolveEvery = options.objectSolveEvery;
+            parameters.objectJacobi = options.objectJacobi;
 
             if (options.betaPerKilogram >= 0)
                 parameters.betaPerKilogram = options.betaPerKilogram;
@@ -858,6 +860,8 @@ namespace bicameral::lab {
                 base.refactorEvery = std::stoi(arguments[++i]) != 0;
             else if (name == "--refactor-threshold")
                 base.refactorThreshold = std::stod(arguments[++i]);
+            else if (name == "--object-jacobi")
+                base.objectJacobi = std::stoi(arguments[++i]) != 0;
             else if (name == "--object-every")
                 base.objectSolveEvery = std::stoi(arguments[++i]);
             else if (name == "--defer-penalty")
