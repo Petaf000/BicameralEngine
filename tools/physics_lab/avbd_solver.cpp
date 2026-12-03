@@ -12,6 +12,7 @@
 #include <numeric>
 
 #include "core/aliases.h"
+#include "core/log.h"
 
 namespace bicameral::lab {
 
@@ -140,6 +141,11 @@ namespace bicameral::lab {
 
         const int iterations = m_parameters.iterations;
         const int total = iterations + (m_parameters.postStabilize ? 1 : 0);
+        IterationTrace trace;
+        const bool tracing = Tracing();
+        if (tracing)
+            BeginTrace(trace);
+
         for (int iteration = 0; iteration < total; ++iteration) {
             if (iteration == m_parameters.recollideIteration)
                 RecollideMidStep();
@@ -150,7 +156,7 @@ namespace bicameral::lab {
 
             const bool refactor = iteration == 0 || !m_parameters.objectFactorOnce;
             for (ObjectSystem& object : m_objects)
-                SolveObject(object, alpha, refactor);
+                SolveObject(object, alpha, refactor || ObjectStiffnessGrew(object));
 
             for (int color = 0; color < m_colorCount; ++color) {
                 for (size_t i = 0; i < m_bodies.size(); ++i) {
@@ -163,6 +169,9 @@ namespace bicameral::lab {
                 UpdateDuals(alpha);
                 UpdateJointDuals(alpha);
             }
+
+            if (tracing)
+                TraceIteration(iteration, trace);
 
             if (iteration != iterations - 1)
                 continue;
@@ -715,7 +724,8 @@ namespace bicameral::lab {
     void AvbdSolver::UpdateDuals(double alpha) {
         const SolverParameters& p = m_parameters;
         for (auto& [key, manifold] : m_manifolds) {
-            const double beta = manifold.beta;
+            const bool frozen = p.objectFreezePenalty && (InObject(manifold.bodyA) || InObject(manifold.bodyB));
+            const double beta = frozen ? 0.0 : manifold.beta;
             for (int k = 0; k < manifold.count; ++k) {
                 ContactPoint& point = manifold.points[k];
                 const double frictionBound = manifold.friction * std::abs(point.lambda[0]);
@@ -734,6 +744,121 @@ namespace bicameral::lab {
                               tangentialDrift < p.stickThreshold;
             }
         }
+    }
+
+    // --- 反復ごとの記録(T-1505)---
+    bool AvbdSolver::Tracing() const {
+        const int64_t tick = (int64_t)m_tick;
+        return m_parameters.traceFromTick >= 0 && tick >= m_parameters.traceFromTick &&
+               tick <= m_parameters.traceToTick;
+    }
+
+    void AvbdSolver::BeginTrace(IterationTrace& trace) const {
+        for (const auto& [key, manifold] : m_manifolds) {
+            trace.contactCount.push_back(manifold.count);
+            for (int k = 0; k < manifold.count; ++k) {
+                for (int row = 0; row < 3; ++row)
+                    trace.contactPenalty.push_back(manifold.points[k].penalty[row]);
+            }
+        }
+
+        for (const Joint& joint : m_joints) {
+            for (int row = 0; row < 6; ++row)
+                trace.jointPenalty.push_back(joint.penalty[row]);
+        }
+
+        for (const LabBody& body : m_bodies)
+            trace.delta.push_back(body.deltaLinear);
+    }
+
+    // 1 反復の終わり: 接触(物の塊に触れる組とほか)・硬いジョイントの行の硬さの最大と初めとの比・|λ|・|C|、塊の動き
+    void AvbdSolver::TraceIteration(int iteration, IterationTrace& trace) const {
+        struct RowSummary {
+            double penalty = 0;
+            double ratio = 0;
+            double lambda = 0;
+            double value = 0;
+            int added = 0;  // 探し直しで足した点(分解した左辺に入っていない)
+        };
+        RowSummary objectContacts;
+        RowSummary otherContacts;
+        size_t cursor = 0;
+        size_t manifoldIndex = 0;
+        for (const auto& [key, manifold] : m_manifolds) {
+            const bool touchesObject = (m_bodyObject.size() > (size_t)manifold.bodyA &&
+                                        m_bodyObject[manifold.bodyA] >= 0) ||
+                                       (m_bodyObject.size() > (size_t)manifold.bodyB &&
+                                        m_bodyObject[manifold.bodyB] >= 0);
+            RowSummary& summary = touchesObject ? objectContacts : otherContacts;
+            const int known = manifoldIndex < trace.contactCount.size() ? trace.contactCount[manifoldIndex] : 0;
+            for (int k = 0; k < manifold.count; ++k) {
+                const ContactPoint& point = manifold.points[k];
+                for (int row = 0; row < 3; ++row) {
+                    summary.penalty = std::max(summary.penalty, point.penalty[row]);
+                    summary.lambda = std::max(summary.lambda, std::abs(point.lambda[row]));
+                    summary.value = std::max(summary.value, std::abs(ConstraintValue(manifold, point, row, 1.0)));
+                    if (k < known)
+                        summary.ratio = std::max(summary.ratio,
+                                                 point.penalty[row] / trace.contactPenalty[cursor + k * 3 + row]);
+                }
+
+                if (k >= known)
+                    ++summary.added;
+            }
+
+            cursor += (size_t)known * 3;
+            ++manifoldIndex;
+        }
+
+        RowSummary joints;
+        for (size_t index = 0; index < m_joints.size(); ++index) {
+            const Joint& joint = m_joints[index];
+            if (joint.broken || JointAsleep(joint))
+                continue;
+
+            const JointRows rows = EvaluateJoint(joint, false);
+            for (int row = 0; row < 6; ++row) {
+                if (!Joint::IsHard(joint.stiffness[row]))
+                    continue;
+
+                const double start = trace.jointPenalty[index * 6 + row];
+                joints.penalty = std::max(joints.penalty, joint.penalty[row]);
+                joints.ratio = std::max(joints.ratio, start > 0 ? joint.penalty[row] / start : 0.0);
+                joints.lambda = std::max(joints.lambda, std::abs(joint.lambda[row]));
+                joints.value = std::max(joints.value, std::abs(RowValue(joint, rows, row, 1.0)));
+            }
+        }
+
+        double objectMove = 0;
+        double otherMove = 0;
+        double largestDelta = 0;
+        int largestBody = -1;
+        for (size_t i = 0; i < m_bodies.size(); ++i) {
+            const LabBody& body = m_bodies[i];
+            if (!body.IsAwake())
+                continue;
+
+            const double move = Length(body.deltaLinear - trace.delta[i]);
+            const bool inObject = i < m_bodyObject.size() && m_bodyObject[i] >= 0;
+            (inObject ? objectMove : otherMove) = std::max(inObject ? objectMove : otherMove, move);
+            if (Length(body.deltaLinear) > largestDelta) {
+                largestDelta = Length(body.deltaLinear);
+                largestBody = (int)i;
+            }
+
+            trace.delta[i] = body.deltaLinear;
+        }
+
+        Log(Channel::Physics, Level::Info,
+            "trace ティック {} 反復 {}: 接触(物) k {:.3g} 比 {:.3g} λ {:.3g} C {:.3g} 足した点 {} / 接触(ほか) k "
+            "{:.3g} 比 "
+            "{:.3g} λ {:.3g} C {:.3g} / ジョイント k {:.3g} 比 {:.3g} λ {:.3g} C {:.3g} / 動き 物 {:.3g} ほか {:.3g} / "
+            "最大の Δ {:.3g} m(塊 {}・物 {})",
+            m_tick, iteration, objectContacts.penalty, objectContacts.ratio, objectContacts.lambda,
+            objectContacts.value, objectContacts.added, otherContacts.penalty, otherContacts.ratio,
+            otherContacts.lambda, otherContacts.value, joints.penalty, joints.ratio, joints.lambda, joints.value,
+            objectMove, otherMove, largestDelta, largestBody,
+            largestBody >= 0 && (size_t)largestBody < m_bodyObject.size() ? m_bodyObject[largestBody] : -1);
     }
 
     void AvbdSolver::Finish() {
