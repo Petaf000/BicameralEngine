@@ -885,6 +885,11 @@ add_executable(cell_coarsen_bench cell_coarsen_bench.cpp)
 # 確かめを含む計測なので ctest には登録しない。走らせ方: job.py run -Preset release -Exe gpu_cell_coarsen_bench [-- --only steady,burst,flicker]
 bicameral_add_gpu_test(gpu_cell_coarsen_bench)
 
+# 温度・気体・液体を GPU の同じパスに(T-1519 = C-3。shaders/bench/cell_same_pass.hlsl と液体の本物のパス。別々とまとめたがビット単位で同じ・
+# 1 ティックの時間・パスの数・固定費)。確かめを含む計測なので ctest には登録しない。
+# 走らせ方: job.py run -Preset release -Exe gpu_cell_same_pass_bench [-- --ticks 120] [--sides 1,11,22]
+bicameral_add_gpu_test(gpu_cell_same_pass_bench)
+
 bicameral_add_gpu_test(gpu_work_graph_test)
 bicameral_add_gpu_test_case(gpu_work_graph_direct gpu_work_graph_test gpu --queue direct)
 bicameral_add_gpu_test_case(gpu_work_graph_compute gpu_work_graph_test gpu --queue compute)
