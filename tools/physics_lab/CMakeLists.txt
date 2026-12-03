@@ -29,7 +29,7 @@ set_tests_properties(physics_lab_impact_convex PROPERTIES TIMEOUT 300)
 # 時間(塊 16〜256・物 1 / 100 / 1000 個)と、CPU の手本(object_fixed.cpp)とのビット単位の一致・double との差を測る。
 # シェーダーはここで DXC にかける(shaders/ の共通部分に足さない)。出力は bin/shaders/object_direct/<入口>.cso。
 # 走らせ方: job.py run -Preset release -Exe object_direct_gpu
-set(OBJECT_DIRECT_ENTRIES FactorPass SolvePass)
+set(OBJECT_DIRECT_ENTRIES FactorPass SolvePass SolveFusedPass RhsPass LhsPass)  # 後ろ 3 つは T-1522 の 1 ティックの測り
 # 形の違い(T-1437): <入口>_<形>.cso。v2 = T-1425 の形(段取りを groupshared 30 KB へ・64 スレッド)
 set(OBJECT_DIRECT_VARIANTS v2 dev64 dev32 lanes64 lanes128 pack16x64 pack16x128 pack32x128 pack8x64 lanes64x128 lanes96 pack16x96)
 set(OBJECT_DIRECT_DEFINES_v2 -D THREADS=64)

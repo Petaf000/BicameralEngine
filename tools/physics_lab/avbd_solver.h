@@ -74,6 +74,9 @@ namespace bicameral::lab {
         bool objectDeferPenalty = false;
         // 物の連立を k 反復に 1 回だけ解く(最後の反復と仕上げは必ず解く。T-1492: GPU では反復ごとの代入の待ち時間が費用を決める)
         int objectSolveEvery = 1;
+        // 物の連立と、物に入っていない塊の色の解きを同じ反復の中で互いに前の反復の値で解く(Jacobi。T-1522 の案 5:
+        // GPU で 2 つを重ねて走らせ、反復の待ち時間を足し算でなく大きい方にする)
+        bool objectJacobi = false;
         // 反復ごとの硬さ・λ・動きを記録する(T-1505 の調べ。m_tick がこの間のティックだけ。-1 = しない)
         int traceFromTick = -1;
         int traceToTick = -1;
