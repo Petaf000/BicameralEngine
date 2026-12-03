@@ -341,7 +341,7 @@ namespace bicameral::sim {
         m_summarizeRegionPipeline = gpu::CreateComputePipeline(device, root, *summarizeRegion);
         m_extractPipeline = gpu::CreateComputePipeline(device, root, *extract);
         if (!m_enqueuePipeline || !m_applyPipeline || !m_summarizePipeline || !m_summarizeRegionPipeline ||
-            !m_extractPipeline)
+            !m_extractPipeline || !CreateAdoptPipeline(device))
             return false;
 
         m_commandRing = gpu::CreateBuffer(device, RING_BYTES, gpu::BufferKind::UnorderedAccess);
@@ -501,8 +501,10 @@ namespace bicameral::sim {
         }
 
         if (input.adoptFrom != nullptr) {
-            Log(Channel::Sim, Level::Error, "GpuWorld は写しの早送りをまだ持たない(R-8b)");
-            return false;
+            if (auto source = CheckAdoptSource(input); !source) {
+                Log(Channel::Sim, Level::Error, "GpuWorld のスナップショットの早送り: {}", source.error());
+                return false;
+            }
         }
 
         if (!ValidateSaveInput(input))
@@ -652,8 +654,8 @@ namespace bicameral::sim {
         ReadSaveStatus(frame);    // 呼ぶ側が読まなかった枠でも、写した保存点の失敗を落とさない
         frame.savedRow = WORLD_NO_SAVE_POINT;
 
-        // 戻すと待っていたコマンドは捨てる(呼ぶ側が戻した刻みからのコマンドを足し直す = 並びの確かめも初めから)
-        if (input.restoreFrom != WORLD_NO_SAVE_POINT) {
+        // 戻す・写すと待っていたコマンドは捨てる(呼ぶ側がその刻みからのコマンドを足し直す = 並びの確かめも初めから)
+        if (input.restoreFrom != WORLD_NO_SAVE_POINT || input.adoptFrom != nullptr) {
             m_ringTail = 0;
             m_queuedTicks.clear();
             m_queuedCommandCount = 0;
@@ -688,6 +690,10 @@ namespace bicameral::sim {
             m_uploaded = true;
             GlobalUavBarrier(list);
         }
+
+        // --- スナップショットの早送り: 写す元の S(firstTick) をこの世界へ(セーブポイントの前 = 写した状態をそのまま写せる)---
+        if (input.adoptFrom != nullptr && !RecordAdopt(list, frame, *static_cast<const GpuWorld*>(input.adoptFrom)))
+            return nullptr;
 
         // --- 保存点: 戻す / 写す(単位とコマンドの前 = S(firstTick))---
         if (!RecordSavePoints(list, frame, input))

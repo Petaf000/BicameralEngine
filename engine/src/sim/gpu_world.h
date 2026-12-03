@@ -23,7 +23,9 @@
 // 初めの世界(GpuWorldOptions::start): 表の既定の材料で満たした箱(実験室と同じ)か、パッケージの世界の組み立て(world_cells)。
 // 保存点(R-8a・T-1512・ADR-0583。gpu_world_save_point.cpp): 状態を 1 KiB のチャンクに切り、前の保存点と同じチャンクは共有して変わったチャンクだけ
 //   プールへ写す(VRAM は変わった量だけ使う)。戻すと待っていたコマンドを捨て、保存点の境界の表へ戻す。
-// まだの所(骨組み): 写しの早送り(R-8b)・輪(R-11)・根が立方体に並ばない世界・
+// スナップショットの早送り(R-8b・T-1528。gpu_world_adopt.cpp): WorldFrameInput::adoptFrom = 同じ作りの別の GpuWorld の S(firstTick) を
+//   GPU → GPU で写す(セーブポイントと同じ状態の置き場 + 写す元の表)。写す元は読むだけ。
+// まだの所(骨組み): 輪(R-11)・根が立方体に並ばない世界・
 //   細かくする印(LAB_COMMAND_TYPE_REFINE。細かくする枠を持たないので当てない)・組み立ての層(settled_umol。箱の木は層を持たない)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #pragma once
@@ -235,6 +237,12 @@ namespace bicameral::sim {
         // 世界の長さのコマンド(つつく・置く)を箱のセルの形へ直す(GW_COMMAND_TYPE_*。箱の外・押すは無し。ほかの型はそのまま)
         [[nodiscard]] std::optional<Command> ToBoxCommand(const Command& command) const;
 
+        // --- スナップショットの早送り(gpu_world_adopt.cpp)---
+        [[nodiscard]] bool CreateAdoptPipeline(ID3D12Device5* device);
+        // 写す元(adoptFrom)が同じ作りの GpuWorld か(違えば理由)
+        [[nodiscard]] std::expected<const GpuWorld*, std::string> CheckAdoptSource(const WorldFrameInput& input) const;
+        [[nodiscard]] bool RecordAdopt(ID3D12GraphicsCommandList10* list, FrameSlot& frame, const GpuWorld& source);
+
         // --- 保存点(gpu_world_save_point.cpp)---
         [[nodiscard]] bool ValidateSaveInput(const WorldFrameInput& input) const;
         // フレームの先頭(コマンドを足す前): 置き場を空にする(最初だけ)→ 捨てる → 戻す / 写す → 締め
@@ -262,6 +270,7 @@ namespace bicameral::sim {
         ComPtr<ID3D12PipelineState> m_summarizePipeline;
         ComPtr<ID3D12PipelineState> m_summarizeRegionPipeline;
         ComPtr<ID3D12PipelineState> m_extractPipeline;
+        ComPtr<ID3D12PipelineState> m_adoptPipeline;  // スナップショットの早送り(R-8b)
 
         // --- 枠・見る体積・コマンドのリング ---
         std::array<FrameSlot, FRAME_SLOT_COUNT> m_slots;

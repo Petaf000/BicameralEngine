@@ -400,6 +400,8 @@ namespace {
         sim::GpuWorld* world = nullptr;
         uint64_t fenceValue = 0;
         uint32_t frame = 0;
+        uint64_t endTick = TICK_COUNT;          // Run が止まる刻み
+        const sim::World* adoptNext = nullptr;  // 次のフレームで写す元(スナップショットの早送り。1 回だけ)
 
         // 刻み firstTick から TICKS_PER_FRAME 刻み。要約を summaries へ
         std::expected<void, std::string> Step(uint64_t firstTick, std::span<const sim::Command> commands,
@@ -410,7 +412,8 @@ namespace {
                                              .unitCount = TICKS_PER_FRAME * world->UnitsPerTick(),
                                              .commands = commands,
                                              .saveTo = saveTo,
-                                             .restoreFrom = restoreFrom};
+                                             .restoreFrom = restoreFrom,
+                                             .adoptFrom = std::exchange(adoptNext, nullptr)};
             ID3D12CommandList* list = world->RecordFrame(slot, input);
             if (list == nullptr)
                 return std::unexpected(std::format("刻み {} のフレームを記録できない", firstTick));
@@ -431,7 +434,7 @@ namespace {
             uint64_t from, std::span<const sim::Command> commands, uint32_t restoreFrom,
             std::span<const std::pair<uint64_t, uint32_t>> saves = {}) {
             std::vector<sim::WorldTickSummary> summaries;
-            for (uint64_t tick = from; tick < TICK_COUNT; tick += TICKS_PER_FRAME) {
+            for (uint64_t tick = from; tick < endTick; tick += TICKS_PER_FRAME) {
                 uint32_t saveTo = sim::WORLD_NO_SAVE_POINT;
                 for (const auto& [saveTick, row] : saves)
                     saveTo = saveTick == tick ? row : saveTo;
@@ -545,6 +548,59 @@ namespace {
         return SameAfter(reference.summaries, *tightRerun, 0, "小さいプールで刻み 0 へ戻す");
     }
 
+    // --- スナップショットの早送り(R-8b・T-1528)---
+
+    // 本物を刻み ADOPT_TICK まで流し、写しが本物の S(ADOPT_TICK) を写して同じコマンドで終わりまで流す → 写しの要約は最初から流した要約と同じ
+    // (写し = 本物・同じ機械)。本物はその後も同じ(写す元は読むだけ)。写しは本物と別の世界(同じ作り)
+    std::expected<void, std::string> CheckAdopt(ID3D12Device5* device, const test::GpuTestOptions& options,
+                                                const sim::BakedReactionTable& table, const Scene& scene,
+                                                const RunResult& reference) {
+        constexpr uint64_t ADOPT_TICK = 8;
+
+        auto queue = gpu::ImmediateQueue::Create(device, options.queueType);
+        ComPtr<ID3D12Fence> fence;
+        if (!queue || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+            return std::unexpected("キューかフェンスを作れない");
+
+        sim::GpuWorldOptions worldOptions = scene.worldOptions;
+        worldOptions.listType = options.queueType;
+        auto real = sim::GpuWorld::Create(device, table, worldOptions);
+        auto copy = sim::GpuWorld::Create(device, table, worldOptions);
+        if (!real || !copy)
+            return std::unexpected("世界を作れない");
+
+        // --- 本物: 刻み ADOPT_TICK まで ---
+        SaveDriver realDriver{.queue = &*queue, .fence = fence.Get(), .world = &**real, .endTick = ADOPT_TICK};
+        auto before = realDriver.Run(0, scene.placeCommands, sim::WORLD_NO_SAVE_POINT);
+        if (!before)
+            return std::unexpected(before.error());
+
+        // --- 写し: 本物の S(ADOPT_TICK) を写し、刻み ADOPT_TICK からのコマンドで終わりまで(最初のフレームで初めの箱も写すが上書きされる)---
+        std::vector<sim::Command> commands;
+        std::ranges::copy_if(scene.placeCommands, std::back_inserter(commands),
+                             [&](const sim::Command& command) { return command.targetTick >= ADOPT_TICK; });
+        SaveDriver copyDriver{.queue = &*queue,
+                              .fence = fence.Get(),
+                              .world = &**copy,
+                              .fenceValue = realDriver.fenceValue,
+                              .adoptNext = &**real};
+        auto copied = copyDriver.Run(ADOPT_TICK, commands, sim::WORLD_NO_SAVE_POINT);
+        if (!copied)
+            return std::unexpected(copied.error());
+
+        if (auto same = SameAfter(reference.summaries, *copied, ADOPT_TICK, "写し"); !same)
+            return same;
+
+        // --- 本物の続き: 写されても変わらない ---
+        realDriver.fenceValue = copyDriver.fenceValue;
+        realDriver.endTick = TICK_COUNT;
+        auto after = realDriver.Run(ADOPT_TICK, {}, sim::WORLD_NO_SAVE_POINT);
+        if (!after)
+            return std::unexpected(after.error());
+
+        return SameAfter(reference.summaries, *after, ADOPT_TICK, "写された本物の続き");
+    }
+
     // --- 刻みの途中で区切る(T-1513: 1 刻み = 当てる単位 + 刻む単位)---
 
     // 3 単位ずつ投げる(フレームが (E, 1) から始まる・(E, 1) で終わるのが交互に来る = 窓の編集の状態の止まり方)。
@@ -656,6 +712,12 @@ namespace {
         // --- 保存点と戻す(R-8a・T-1512)---
         if (auto saved = CheckSavePoints(device->Get(), *options, *table, *scene, runs[0]); !saved) {
             Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(保存点: {})", saved.error());
+            return 1;
+        }
+
+        // --- スナップショットの早送り(R-8b・T-1528)---
+        if (auto adopted = CheckAdopt(device->Get(), *options, *table, *scene, runs[0]); !adopted) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(スナップショットの早送り: {})", adopted.error());
             return 1;
         }
 
