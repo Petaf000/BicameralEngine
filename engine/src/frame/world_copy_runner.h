@@ -52,7 +52,7 @@ namespace bicameral::frame {
         // 本物のシミュのリストを投げた後に呼ぶ。cursor = 本物の次に投げる単位・droppedTicks = 本物が追いつけず捨てた刻みの累計・
         // tickBudgetMilliseconds = この機械の今の等速の 1 刻みの予算(依頼に予算が無い時の重さの検査に使う)
         // makeCreate は写しを作る時だけ呼ぶ(今の表などを写した CreateCopy を返す)
-        void Update(gpu::Queue& compute, const sim::ProbeSim& world, SimCursor cursor, uint64_t tableVersion,
+        void Update(gpu::Queue& compute, const sim::World& world, SimCursor cursor, uint64_t tableVersion,
                     double spareMilliseconds, uint64_t droppedTicks, double tickBudgetMilliseconds,
                     const std::function<CreateCopy()>& makeCreate);
 
@@ -71,7 +71,7 @@ namespace bicameral::frame {
         void Collect(gpu::Queue& compute);
         [[nodiscard]] bool Prepare(gpu::Queue& compute, uint64_t tableVersion,
                                    const std::function<CreateCopy()>& makeCreate);
-        void Start(gpu::Queue& compute, const sim::ProbeSim& world, SimCursor cursor, uint64_t droppedTicks);
+        void Start(gpu::Queue& compute, const sim::World& world, SimCursor cursor, uint64_t droppedTicks);
         void Advance(gpu::Queue& compute, double spareMilliseconds);
         void Submit(gpu::Queue& compute, const std::vector<ID3D12CommandList*>& lists);
         void RefreshProgress(const gpu::Queue& compute);

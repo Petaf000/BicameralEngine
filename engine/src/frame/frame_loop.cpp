@@ -432,7 +432,7 @@ namespace bicameral::frame {
                 } else {
                     Log(Channel::Sim, Level::Info,
                         "新しい世界: "
-                        "覗き窓・面に沿っての印・写しの早送り・トレース・伝導のグラフのカウンタ・遊びの指標は仮"
+                        "覗き窓・面に沿っての印・トレース・伝導のグラフのカウンタ・遊びの指標は仮"
                         "の世界だけ("
                         "止めた。R-8 以降)");
                 }
@@ -758,6 +758,19 @@ namespace bicameral::frame {
             return sim::ProbeSim::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, reactionTable, simOptions);
         }
 
+        // 新しい世界の形(窓の世界とスナップショットの写しが同じ形を使う。T-1529)
+        sim::GpuWorldOptions NewWorldOptions(const sim::BakedReactionTable& reactionTable) {
+            return {
+                .shape = {.rootsX = NEW_WORLD_ROOTS_PER_AXIS,
+                          .rootsY = NEW_WORLD_ROOTS_PER_AXIS,
+                          .rootsZ = NEW_WORLD_ROOTS_PER_AXIS,
+                          .refineBlocks = 0},
+                .viewSpecies = sim::ProbeViewSpecies(reactionTable),
+                .start = sim::GpuWorldStart::Layout,
+                .boxOriginCells = {NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_BOX_ORIGIN_CELLS},
+                .viewCellsPerSide = NEW_WORLD_VIEW_CELLS};
+        }
+
         struct CreatedWorld {
             std::unique_ptr<sim::World> world;
             sim::ProbeWorld* probe = nullptr;  // 仮の世界なら world と同じもの
@@ -776,16 +789,7 @@ namespace bicameral::frame {
                 return CreatedWorld{.world = std::move(probe), .probe = raw};
             }
 
-            const sim::GpuWorldOptions worldOptions{
-                .shape = {.rootsX = NEW_WORLD_ROOTS_PER_AXIS,
-                          .rootsY = NEW_WORLD_ROOTS_PER_AXIS,
-                          .rootsZ = NEW_WORLD_ROOTS_PER_AXIS,
-                          .refineBlocks = 0},
-                .viewSpecies = sim::ProbeViewSpecies(reactionTable),
-                .start = sim::GpuWorldStart::Layout,
-                .boxOriginCells = {NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_BOX_ORIGIN_CELLS},
-                .viewCellsPerSide = NEW_WORLD_VIEW_CELLS};
-            auto world = sim::GpuWorld::Create(device, reactionTable, worldOptions);
+            auto world = sim::GpuWorld::Create(device, reactionTable, NewWorldOptions(reactionTable));
             if (!world)
                 return std::unexpected(std::format("新しい世界: {}", world.error()));
 
@@ -2116,11 +2120,10 @@ namespace bicameral::frame {
                     m_worldCopy.Cancel();
             }
 
-            if (m_probe != nullptr) {
-                m_worldCopy.Update(m_compute, m_probe->Probe(), m_scheduler.Cursor(), m_tableReload.AppliedVersion(),
-                                   m_scheduler.SpareMilliseconds(), m_scheduler.DroppedTicks(),
-                                   TickBudgetMilliseconds(), [this] { return WorldCopyFactory(); });
-            }
+            // どちらの世界も口のまま写す(T-1529)
+            m_worldCopy.Update(m_compute, *m_world, m_scheduler.Cursor(), m_tableReload.AppliedVersion(),
+                               m_scheduler.SpareMilliseconds(), m_scheduler.DroppedTicks(), TickBudgetMilliseconds(),
+                               [this] { return WorldCopyFactory(); });
 
             UpdatePlayMetrics();
         }
@@ -2203,6 +2206,21 @@ namespace bicameral::frame {
                 };
             }
 
+            // 新しい世界: 同じ形の GpuWorld(初めの箱は写す元で上書きされる。VRAM は口が数えない = 0)
+            if (m_probe == nullptr) {
+                return [device = m_device.Get(),
+                        table = m_world->Table()]() -> std::expected<sim::WorldCopy, std::string> {
+                    auto created = sim::GpuWorld::Create(device, table, NewWorldOptions(table));
+                    if (!created)
+                        return std::unexpected(std::format("スナップショットの世界を作れない: {}", created.error()));
+
+                    if (auto over = VramOverBudget(device, "スナップショットの世界"))
+                        return std::unexpected(std::move(*over));
+
+                    return sim::WorldCopy::Create(std::move(*created), 0);
+                };
+            }
+
             const sim::BakedReactionTable& initial = m_tableReload.Find(m_tableReload.InitialVersion())->table;
 
             return [device = m_device.Get(), table = m_world->Table(), layout = initial.worldLayout,
@@ -2213,14 +2231,19 @@ namespace bicameral::frame {
                                                 .physicsOptions = {.broadphaseGraph = broadphaseGraph},
                                                 .physicsParameters = sim::PhysicsParametersFor(table.environment)};
                 sim::SetLayoutRegions(layout, simOptions);  // 世界を作った時と同じ区画(T-0671)
+                // 初めの世界は写す元の状態で上書きするので空でよい(表の世界の組み立てを作り直さない)
+                const std::vector<reaction::RxCell> blank = sim::MakeBlankProbeWorld();
+                simOptions.initialWorld = blank;
 
-                auto created = sim::WorldCopy::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, table, simOptions);
-                if (created) {
-                    if (auto over = VramOverBudget(device, "スナップショットの世界"))
-                        return std::unexpected(std::move(*over));  // 作った物はここで捨てる(VRAM を返す)
-                }
+                auto created = sim::ProbeSim::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, table, simOptions);
+                if (!created)
+                    return std::unexpected(std::format("スナップショットの世界を作れない: {}", created.error()));
 
-                return created;
+                if (auto over = VramOverBudget(device, "スナップショットの世界"))
+                    return std::unexpected(std::move(*over));  // 作った物はここで捨てる(VRAM を返す)
+
+                const uint64_t bytes = created->DefaultHeapBytes();
+                return sim::WorldCopy::Create(std::make_unique<sim::ProbeWorld>(std::move(*created)), bytes);
             };
         }
 

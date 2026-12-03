@@ -1,6 +1,6 @@
 // play_metric_measure.h — 遊びの指標を測る(T-0432・ADR-0206。指標の形は sim/play_metric.h)。
 //
-// 指標の場面 = 表の世界の組み立ての初めの世界 S(0)。それを持つ「元の世界」(ProbeSim。刻み 0 のまま進めない)を 1 つ作り、
+// 指標の場面 = 表の世界の組み立ての初めの世界 S(0)。それを持つ「元の世界」(ProbeWorld。刻み 0 のまま進めない)を 1 つ作り、
 // 写しの早送り(sim::WorldCopy・ADR-0198)で指標ごとに S(0) を写して、つつきを当てて止め方の条件まで早送りする。
 // 同じ写しを指標の数だけ使い直す(VRAM は世界 2 つ分)。本物の世界には触らない(D-403。元の世界は本物と別)。
 // CPU リファレンス(MeasurePlayMetricReference)は ProbeReference で同じ場面を全部のセルで刻み、同じ判定(PlayMetricObserver)をする。
@@ -23,9 +23,25 @@
 
 #include "sim/play_metric.h"
 #include "sim/probe_sim.h"
+#include "sim/probe_world.h"
 #include "sim/world_copy.h"
 
 namespace bicameral::sim {
+
+    // --- 仮の世界の 64³ のセルで量を測る小さな道具(CPU リファレンス。T-1529 で world_copy.h から移した。R-9 で問い合わせへ)---
+
+    // 物質 species の世界全体の量(µmol の和)
+    [[nodiscard]] uint64_t ProbeSpeciesAmount(std::span<const reaction::RxCell> cells, uint32_t species);
+
+    // 最高温度(mK)と、temperatureMillikelvin 以上のセルの数
+    [[nodiscard]] uint32_t ProbeMaxTemperature(std::span<const reaction::HcThermalCache> thermal);
+    [[nodiscard]] uint32_t ProbeCellsAtOrAbove(std::span<const reaction::HcThermalCache> thermal,
+                                               uint32_t temperatureMillikelvin);
+
+    // 指標の量を問う世界の問い合わせ(T-1529。範囲は仮の世界のセル 0.5 m・原点 0 で mm に直す。セルの数は体積で問う)
+    [[nodiscard]] WorldQuery MakePlayMetricWorldQuery(const PlayMetric& metric);
+    // 問い合わせの答えを指標の量へ(セルの数 = 体積 ÷ 仮の世界のセル 1 個の体積)
+    [[nodiscard]] uint64_t PlayMetricQuantityFromAnswer(const PlayMetric& metric, uint64_t answer);
 
     // 指標の量を 1 つの読み戻しから測る
     [[nodiscard]] uint64_t MeasurePlayMetricQuantity(const PlayMetric& metric, std::span<const reaction::RxCell> cells,
@@ -39,6 +55,8 @@ namespace bicameral::sim {
         // 始めの刻みからの刻み tick の読み戻し。止めるなら true
         bool Observe(uint64_t tick, std::span<const reaction::RxCell> cells,
                      std::span<const reaction::HcThermalCache> thermal);
+        // 同じ判定を、測った量で(写しの問い合わせの答えから。T-1529)
+        bool ObserveQuantity(uint64_t tick, uint64_t quantity);
 
         // 止めた刻み(始めからの刻み)と着いたかで値を作る。量は止めた刻みの読み戻しの量
         [[nodiscard]] PlayMetricValue Value(bool reached, uint64_t ticks) const;
@@ -89,7 +107,7 @@ namespace bicameral::sim {
         [[nodiscard]] uint64_t CurrentTick() const { return m_copy->Tick(); }
         // 測っている指標の写しの結果(早送りした刻みと GPU の時間。予算の余りに入る刻みの数を見積もる)
         [[nodiscard]] const WorldCopyResult& CurrentResult() const { return m_copy->Result(); }
-        [[nodiscard]] uint64_t VramBytes() const { return m_source->DefaultHeapBytes() + m_copy->VramBytes(); }
+        [[nodiscard]] uint64_t VramBytes() const { return m_source->Probe().DefaultHeapBytes() + m_copy->VramBytes(); }
 
     private:
         PlayMetricMeasurer() = default;
@@ -98,7 +116,7 @@ namespace bicameral::sim {
 
         void FinishMetric();
 
-        std::unique_ptr<ProbeSim> m_source;  // 初めの世界 S(0)(進めない)
+        std::unique_ptr<ProbeWorld> m_source;  // 初めの世界 S(0)(進めない)
         std::unique_ptr<WorldCopy> m_copy;
         std::vector<PlayMetric> m_metrics;
         std::vector<PlayMetricValue> m_values;

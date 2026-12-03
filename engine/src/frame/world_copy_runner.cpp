@@ -27,9 +27,9 @@ namespace bicameral::frame {
         m_progress.message = "止めた";
     }
 
-    void WorldCopyRunner::Update(gpu::Queue& compute, const sim::ProbeSim& world, SimCursor cursor,
-                                 uint64_t tableVersion, double spareMilliseconds, uint64_t droppedTicks,
-                                 double tickBudgetMilliseconds, const std::function<CreateCopy()>& makeCreate) {
+    void WorldCopyRunner::Update(gpu::Queue& compute, const sim::World& world, SimCursor cursor, uint64_t tableVersion,
+                                 double spareMilliseconds, uint64_t droppedTicks, double tickBudgetMilliseconds,
+                                 const std::function<CreateCopy()>& makeCreate) {
         m_droppedTicks = droppedTicks;
         m_tickBudgetMilliseconds = tickBudgetMilliseconds;
         UpdateAuto(cursor);
@@ -102,8 +102,7 @@ namespace bicameral::frame {
         return false;
     }
 
-    void WorldCopyRunner::Start(gpu::Queue& compute, const sim::ProbeSim& world, SimCursor cursor,
-                                uint64_t droppedTicks) {
+    void WorldCopyRunner::Start(gpu::Queue& compute, const sim::World& world, SimCursor cursor, uint64_t droppedTicks) {
         const editor::CopyRequest request = *std::exchange(m_request, std::nullopt);
         m_active = request;
         if (m_active.tickBudgetMilliseconds <= 0.0)
@@ -198,9 +197,9 @@ namespace bicameral::frame {
         if (m_auto != AutoStage::Running)
             return;
 
-        for (const sim::ProbeTickHash& hash : result.hashes) {
-            m_copyHashes[hash.tick] = hash.WorldHash();
-            m_copyBlocks[hash.tick] = hash.scheduledBlocks;
+        for (const sim::WorldTickSummary& summary : result.summaries) {
+            m_copyHashes[summary.tick] = summary.WorldHash();
+            m_copyBlocks[summary.tick] = summary.scheduledBlocks;
         }
 
         m_auto = result.failed || m_copyHashes.empty() ? AutoStage::Failed : AutoStage::Comparing;
@@ -213,15 +212,16 @@ namespace bicameral::frame {
         const sim::WorldCopyResult& result = m_copy->Result();
         const auto frequency = static_cast<double>(compute.TimestampFrequency());
         std::vector<WeightTick> ticks;
-        ticks.reserve(result.hashes.size());
-        for (size_t index = 0; index < result.hashes.size() && index < result.tickGpuTimestampTicks.size(); ++index) {
+        ticks.reserve(result.summaries.size());
+        for (size_t index = 0; index < result.summaries.size() && index < result.tickGpuTimestampTicks.size();
+             ++index) {
             const uint64_t gpuTicks = result.tickGpuTimestampTicks[index];
             if (gpuTicks == 0)
                 continue;  // 数えられなかった刻み
 
-            ticks.push_back({.tick = result.hashes[index].tick,
+            ticks.push_back({.tick = result.summaries[index].tick,
                              .gpuMilliseconds = static_cast<double>(gpuTicks) * 1000.0 / frequency,
-                             .scheduledBlocks = result.hashes[index].scheduledBlocks});
+                             .scheduledBlocks = result.summaries[index].scheduledBlocks});
         }
 
         // スローの窓: 写しの始めから slowOffsetTicks 刻み目の刻みから(WeightTick::tick は作った状態の刻みなので + 1)
@@ -256,14 +256,18 @@ namespace bicameral::frame {
     }
 
     sim::WorldCopyQuery WorldCopyRunner::MakeQuery(const editor::CopyRequest& request) {
-        sim::WorldCopyQuery query{.maxTicks = request.maxTicks, .sampleIntervalTicks = request.sampleIntervalTicks};
+        // 測る量は世界全体への問い合わせ 1 つ(T-1529。量の条件なら物質の量・ほかは最高温度)
+        const bool amount = request.condition == editor::CopyCondition::SpeciesAtOrBelow;
+        const sim::WorldQuery question{
+            .kind = amount ? sim::WorldQueryKind::SpeciesAmount : sim::WorldQueryKind::MaxTemperature,
+            .species = request.species};
+        sim::WorldCopyQuery query{
+            .maxTicks = request.maxTicks, .sampleIntervalTicks = request.sampleIntervalTicks, .questions = {question}};
         query.until = [samples = m_samples, request](const sim::WorldCopySample& sample) {
-            if (sample.cells.empty())
+            if (sample.answers.empty())
                 return false;
 
-            const bool amount = request.condition == editor::CopyCondition::SpeciesAtOrBelow;
-            const uint64_t value = amount ? sim::ProbeSpeciesAmount(sample.cells, request.species)
-                                          : sim::ProbeMaxTemperature(sample.thermal);
+            const uint64_t value = sample.answers[0];
             samples->emplace_back(sample.tick, value);
             switch (request.condition) {
                 case editor::CopyCondition::BelowTemperature: return value < request.temperatureMillikelvin;

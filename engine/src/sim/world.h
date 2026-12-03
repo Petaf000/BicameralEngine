@@ -4,7 +4,7 @@
 //   - 書く口はコマンドの列だけ(WorldFrameInput::commands。D-107)
 //   - 進め方: 1 刻み = UnitsPerTick() 個の単位。単位 0 はいつも「コマンドを当てる単位」(編集の状態の (E, 1)・プレイの P がこの約束に乗る。T-0509)
 //   - 操作: 保存点へ写す / 戻す・写しの早送り(同じ作りの別の世界から写す)・表の差し替え・見る体積を書く
-//   - 読む口: ReadFrame(刻みの要約・出来事・GPU の時間)・見る体積(ViewVolume / ViewTarget)。問い合わせは R-8b・R-9 で足す
+//   - 読む口: ReadFrame(刻みの要約・出来事・GPU の時間・問い合わせの答え。T-1529)・見る体積(ViewVolume / ViewTarget)
 // 1 フレームに数回しか呼ばないので仮想関数の費用は無視できる。
 // 今の実装は仮の世界の包み(sim/probe_world)だけ。新しい世界(GpuWorld。R-6)も同じ口に差す。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
@@ -64,6 +64,10 @@ namespace bicameral::sim {
 
         // 反応表の差し替え(刻みの適用の単位の前)
         std::span<const WorldTableSwap> tableSwaps;
+
+        // 問い合わせ(T-1529): 単位の後ろの状態に問い、答えを ReadFrame の queryAnswers へ(フレームがティックの境界で終わる時だけ。
+        // 同時に GPU にあってよい問い合わせのフレームは 1 つ = 読み戻しの置き場は 1 つ)
+        std::span<const WorldQuery> queries;
     };
 
     class World {

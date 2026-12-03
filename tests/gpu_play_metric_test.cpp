@@ -133,8 +133,8 @@ namespace {
         for (size_t index = 0; index < measurer.Results().size(); ++index) {
             const WorldCopyResult& result = measurer.Results()[index];
             std::vector<uint64_t>& hashes = measured.cellHashes[measurer.Metrics()[index].key];
-            for (const ProbeTickHash& hash : result.hashes)
-                hashes.push_back(hash.hash);
+            for (const WorldTickSummary& summary : result.summaries)
+                hashes.push_back(summary.cellHash);
 
             measured.gpuTimestampTicks += result.gpuTimestampTicks;
             measured.ticksRun += result.ticksRun;
