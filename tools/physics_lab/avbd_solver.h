@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "box_collision.h"
+#include "convex_collision.h"
 #include "lab_math.h"
 #include "object_fixed.h"
 #include "sim/physics_scene.h"
@@ -97,6 +98,8 @@ namespace bicameral::lab {
         Vec3 angularVelocity;
         bool active = false;
         Vec3 externalForce;  // 重力の外の決まった力(N。場面の重り。T-1411)
+        // 凸の当たり(T-1503。局所の座標。null なら halfExtent の箱。両方にある組だけ凸で当てる。箱は当たりの外接の目安に残す)
+        std::shared_ptr<const ConvexCompound> convex;
 
         // --- スリープ(T-1461)---
         bool asleep = false;
@@ -297,6 +300,10 @@ namespace bicameral::lab {
             m_bodies[body].velocity = velocity;
             m_bodies[body].angularVelocity = angularVelocity;
         }
+        // 凸の当たりを入れる(T-1503。局所の座標。両方に凸がある組だけ凸で当てる)
+        void SetConvexShape(int body, std::shared_ptr<const ConvexCompound> shape) {
+            m_bodies[body].convex = std::move(shape);
+        }
 
         // --- スリープ(T-1461)---
         // 押す命令: 次の Step の頭で塊の島をウェイクさせ、速さを足す(m/s)
@@ -361,6 +368,9 @@ namespace bicameral::lab {
 
         [[nodiscard]] double SubstepTime() const;
         [[nodiscard]] BoxShape ShapeOf(const LabBody& body) const;
+        // 組の当たり: 両方に凸の形があれば凸どうし(T-1503)、無ければ箱どうし。pose は姿勢(中心と回り)だけ使う
+        [[nodiscard]] bool CollidePair(const LabBody& a, const BoxShape& poseA, const LabBody& b, const BoxShape& poseB,
+                                       double margin, ContactGeometry& geometry) const;
         [[nodiscard]] double ConstraintValue(const Manifold& manifold, const ContactPoint& point, int row,
                                              double alpha) const;
 

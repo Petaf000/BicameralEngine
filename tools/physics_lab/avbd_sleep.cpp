@@ -54,7 +54,7 @@ namespace bicameral::lab {
             return false;
 
         ContactGeometry geometry;
-        return CollideBoxes(ShapeOf(bodyA), ShapeOf(bodyB), margin, geometry);
+        return CollidePair(bodyA, ShapeOf(bodyA), bodyB, ShapeOf(bodyB), margin, geometry);
     }
 
     void AvbdSolver::WakeIsland(int island) {

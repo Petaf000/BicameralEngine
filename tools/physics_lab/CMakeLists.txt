@@ -10,6 +10,7 @@ add_library(physics_lab_core STATIC
   sleep_lab.cpp
   impact_lab.cpp
   box_collision.cpp
+  convex_collision.cpp
   object_fixed.cpp
 )
 target_include_directories(physics_lab_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -20,6 +21,9 @@ target_link_libraries(physics_lab PRIVATE physics_lab_core)
 # T-1491 O-5a: 割れた欠片の物理(直し fit = 塊の箱をボクセルに合わせる)の 7 場面と 2 回同じ。CPU だけ・release で 10 秒前後
 add_test(NAME physics_lab_impact COMMAND physics_lab --impact)
 set_tests_properties(physics_lab_impact PROPERTIES TIMEOUT 300)
+# T-1503: 塊の当たりを丸めた凸のまとまり(ボクセルの中心の凸包 + ボクセルの半分。寄せた塊は寄せる前の塊ごと)にした 7 場面
+add_test(NAME physics_lab_impact_convex COMMAND physics_lab --impact --fix roundedpc)
+set_tests_properties(physics_lab_impact_convex PROPERTIES TIMEOUT 300)
 
 # object_direct_gpu: 物の列 O-2c(T-1425。研究)。物の中のつなぎ目の直接の解き(整数の LDLᵀ)を 1 物 = 1 グループの Compute で走らせ、
 # 時間(塊 16〜256・物 1 / 100 / 1000 個)と、CPU の手本(object_fixed.cpp)とのビット単位の一致・double との差を測る。

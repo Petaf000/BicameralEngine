@@ -5,6 +5,7 @@
 //           ③ D-732: 小さい欠片を寄せる上限で塊の数・止まり方がどう変わるか ④ D-727: 割れを 1〜2 ティック遅らせた時の差 ⑤ 2 回流して同じか。
 // 手本の簡単化(捨てる試作): 落ちる間の板は 1 つの箱で走らせ(1 回目)、当たったティックの頭の板の状態から欠片の場面を作り直す(2 回目)。
 // 塊の当たりは主軸の箱(OBB・重心が中心)、慣性は箱の式。試験の場面で、ゲームの中身ではない(D-006)。
+// T-1503: --fix convex / convexpc で、塊の当たりをボクセルの角の凸包(頂点 ≤ 32。convex_collision)にする。剛体の姿勢・慣性は fit の箱のまま。
 #include "impact_lab.h"
 
 #include <algorithm>
@@ -47,6 +48,12 @@ namespace bicameral::lab {
         constexpr int ROCK = 1;
         constexpr int FIRST_CHUNK = 2;
 
+        // 塊の当たりの形(T-1503): 箱 / 塊ごとの凸包 / 寄せた塊は寄せる前の塊ごとの凸のまとまり
+        enum class ConvexMode { Box, Hull, Pieces };
+        // 凸包の点: ボクセルの角 / ボクセルの中心の凸包をボクセルの半分で丸める(隣の塊の芯どうしは重ならない)
+        enum class HullPoints { Corners, RoundedCenters };
+        constexpr int MAX_HULL_VERTICES = 32;
+
         struct ImpactOptions {
             double eta = 0.01;   // もろさ η: 割るのに使うエネルギー = η × 失った力学的エネルギー(未確認の値)
             double meanM = 0.1;  // 物質の欠片の平均の大きさ(D-732。これより小さい塊を寄せる)
@@ -55,11 +62,20 @@ namespace bicameral::lab {
             double sleepSpeed = 0.02;
             int sleepTicks = 30;
 
+            // --- 解きの値(T-1504。0 以下なら SolverParameters の既定)---
+            int iterations = 0;
+            int substeps = 0;
+            double marginM = -1;  // 先読みの余裕(collisionMargin)
+
             // --- 割れた直後の重なりの直し(T-1491b)---
             bool allowOverlap = false;  // (1) 置いた時の重なりを初めの誤差 C0 として持つ(押し出さずにゆっくり直す)
             bool fitBoxes = false;  // (2) 塊の箱をボクセルに合わせて縮める(中心をずらす・AABB の方が小さければそちら)
             bool insideObject =
                 false;  // (3) 1 つの欠片(物)の中の塊どうしは接触を取らない(硬いジョイントで形が決まっている)
+
+            // --- 凸の当たり(T-1503)---
+            ConvexMode convex = ConvexMode::Box;
+            HullPoints hullPoints = HullPoints::Corners;
         };
 
         // 板の状態(1 回目の走りのティックの頭)
@@ -91,6 +107,16 @@ namespace bicameral::lab {
             int rewoken = 0;         // 全部スリープした後にウェイクした塊の延べ数
             double microsecondsPerTick = 0;
             uint64_t hash = 0;
+
+            // --- 凸の当たり(T-1503)---
+            int hulls = 0;
+            int maxHullVertices = 0;
+            double initialPenetrationM = 0;  // 置いた直後(割れて最初のティック)の食い込み
+            double laterPenetrationM = 0;    // POP_WINDOW の後の食い込みの最大(積もった欠片の重なり)
+            int endAwake = 0;                // 最後のティックにウェイクしている塊の数
+            std::string lastMover;           // 最後に閾値を超えて動いていた塊(T-1504。止まるまでが長い理由を見る)
+            double endSpeed = 0;             // 最後のティックの最大の速さ
+            double hullBuildMs = 0;
         };
 
         // --- 座標: 物の中(impact_split。z が厚さ)→ 世界の板の局所(y が上)。x 軸の回りに −90° の回転 ---
@@ -155,6 +181,15 @@ namespace bicameral::lab {
             parameters.sleepSpeed = options.sleepSpeed;
             parameters.sleepTicks = options.sleepTicks;
             parameters.skipContactsInsideObject = options.insideObject;
+            if (options.iterations > 0)
+                parameters.iterations = options.iterations;
+
+            if (options.substeps > 0)
+                parameters.substeps = options.substeps;
+
+            if (options.marginM >= 0)
+                parameters.collisionMargin = options.marginM;
+
             return parameters;
         }
 
@@ -308,6 +343,8 @@ namespace bicameral::lab {
             std::vector<uint32_t> chunkOfBody;
             std::vector<Vec3> velocity;
             std::vector<Vec3> angularVelocity;
+            std::vector<Mat3> axes;            // 塊の局所 → 板の局所(列が局所の軸。凸包を局所へ移す。T-1503)
+            std::vector<imp::Vec3> boxCenter;  // 塊の剛体の原点(物の中の座標)
         };
 
         // 塊の当たりの箱(物の中の座標)
@@ -414,6 +451,8 @@ namespace bicameral::lab {
                 fragments.chunkOfBody.push_back(i);
                 fragments.velocity.push_back(plate.velocity + Cross(plate.angularVelocity, offset));
                 fragments.angularVelocity.push_back(plate.angularVelocity);
+                fragments.axes.push_back(local);
+                fragments.boxCenter.push_back(box.center);
             }
 
             return fragments;
@@ -449,6 +488,80 @@ namespace bicameral::lab {
             return count;
         }
 
+        // --- T-1503: 塊の当たりを凸包にする(地面と岩は箱の凸)。Pieces なら寄せる前の塊(splitChunkOf)ごとに凸を分ける ---
+        void SetConvexShapes(AvbdSolver& solver, const FragmentScene& fragments, const imp::VoxelObject& object,
+                             const std::vector<uint32_t>& splitChunkOf, ConvexMode mode, HullPoints hullPoints,
+                             ImpactResult& result) {
+            const auto start = chr::steady_clock::now();
+            for (int body = 0; body < FIRST_CHUNK; ++body) {
+                const ConvexHull box = BoxHull(solver.Bodies()[body].halfExtent);
+                solver.SetConvexShape(body, std::make_shared<const ConvexCompound>(ConvexCompound{box}));
+            }
+
+            // 塊ごと・凸ごとのボクセルの角(格子の点)
+            std::vector<int> bodyOfChunk(object.chunks.size(), -1);
+            for (size_t b = 0; b < fragments.chunkOfBody.size(); ++b)
+                bodyOfChunk[fragments.chunkOfBody[b]] = (int)b;
+
+            std::vector<std::map<uint32_t, std::vector<LatticePoint>>> corners(fragments.chunkOfBody.size());
+            auto centers = corners;
+            for (size_t index = 0; index < object.chunkOf.size(); ++index) {
+                const uint32_t owner = object.chunkOf[index];
+                if (owner == imp::NO_CHUNK || bodyOfChunk[owner] < 0)
+                    continue;
+
+                int x = 0;
+                int y = 0;
+                int z = 0;
+                object.Decode(index, x, y, z);
+                const uint32_t piece = mode == ConvexMode::Pieces ? splitChunkOf[index] : owner;
+                // 格子は ボクセルの半分 刻み(角 = 2x、中心 = 2x + 1)
+                centers[(size_t)bodyOfChunk[owner]][piece].push_back({2 * x + 1, 2 * y + 1, 2 * z + 1});
+                auto& list = corners[(size_t)bodyOfChunk[owner]][piece];
+
+                for (int corner = 0; corner < 8; ++corner)
+                    list.push_back({2 * (x + (corner & 1)), 2 * (y + (corner >> 1 & 1)), 2 * (z + (corner >> 2 & 1))});
+            }
+
+            for (size_t b = 0; b < corners.size(); ++b) {
+                const Mat3 toLocal = Transpose(fragments.axes[b]);
+                const imp::Vec3 origin = fragments.boxCenter[b];
+                const auto local = [&](const LatticePoint& p) {
+                    const double step = object.voxelM / 2;
+                    const imp::Vec3 point{(double)p[0] * step, (double)p[1] * step, (double)p[2] * step};
+                    return toLocal * FromObject(point - origin);
+                };
+
+                ConvexCompound compound;
+                for (auto& [piece, points] : corners[b]) {
+                    rng::sort(points);
+                    points.erase(std::unique(points.begin(), points.end()), points.end());
+                    // 丸め: 中心の凸包が立体にならない(1〜2 列の細い塊)時は角の凸包に戻す
+                    ConvexHull rounded;
+                    if (hullPoints == HullPoints::RoundedCenters)
+                        rounded = BuildLatticeHull(centers[b][piece], MAX_HULL_VERTICES, local);
+
+                    if (rounded.faces.size() >= 4) {
+                        rounded.rounding = object.voxelM / 2;
+                        rounded.radius += object.voxelM / 2;
+                        compound.push_back(std::move(rounded));
+                    } else {
+                        compound.push_back(BuildLatticeHull(points, MAX_HULL_VERTICES, local));
+                    }
+
+                    result.maxHullVertices = std::max(result.maxHullVertices, (int)compound.back().vertices.size());
+                }
+
+                result.hulls += (int)compound.size();
+                solver.SetConvexShape(FIRST_CHUNK + (int)b,
+                                      std::make_shared<const ConvexCompound>(std::move(compound)));
+            }
+
+            result.hullBuildMs = (double)chr::duration_cast<chr::microseconds>(chr::steady_clock::now() - start)
+                                     .count() /
+                                 1000;
+        }
+
         uint64_t HashBodies(const std::vector<LabBody>& bodies) {
             uint64_t hash = 1469598103934665603ull;
             for (const LabBody& body : bodies) {
@@ -461,6 +574,28 @@ namespace bicameral::lab {
             }
 
             return hash;
+        }
+
+        // 一番速い塊: 番号・欠片・重心の速さ・回る速さ × 外接球の半径・高さ(T-1504)
+        std::string DescribeFastest(const std::vector<LabBody>& bodies, const std::vector<uint32_t>& pieceOfBody) {
+            int fastest = -1;
+            double best = -1;
+            for (size_t i = 0; i < bodies.size(); ++i) {
+                const LabBody& body = bodies[i];
+                const double speed = Length(body.velocity) + Length(body.angularVelocity) * Length(body.halfExtent);
+                if (body.IsAwake() && speed > best) {
+                    best = speed;
+                    fastest = (int)i;
+                }
+            }
+
+            if (fastest < 0)
+                return "-";
+
+            const LabBody& body = bodies[(size_t)fastest];
+            return std::format("{}(欠片 {})・{:.3f} m/s・回り {:.3f} m/s・y {:.3f} m", fastest,
+                               pieceOfBody[(size_t)fastest], Length(body.velocity),
+                               Length(body.angularVelocity) * Length(body.halfExtent), body.position.y);
         }
 
         // 割れた後を走らせて測る
@@ -492,8 +627,17 @@ namespace bicameral::lab {
                     result.maxKick = std::max(result.maxKick, stats.kick);
                 }
 
-                if (stats.maxSpeed >= options.sleepSpeed)
+                if (tick == 0)
+                    result.initialPenetrationM = stats.maxPenetration;
+                else if (tick >= POP_WINDOW)
+                    result.laterPenetrationM = std::max(result.laterPenetrationM, stats.maxPenetration);
+
+                result.endAwake = stats.awakeBodies;
+                result.endSpeed = stats.maxSpeed;
+                if (stats.maxSpeed >= options.sleepSpeed) {
                     result.settleTick = tick + 1;
+                    result.lastMover = DescribeFastest(solver.Bodies(), pieceOfBody);
+                }
 
                 if (result.allAsleepTick >= 0)
                     result.rewoken += stats.wokenBodies;
@@ -544,6 +688,7 @@ namespace bicameral::lab {
                                                                workspace);
             result.chunksAfterSplit = (uint32_t)object.AliveChunks();
 
+            const std::vector<uint32_t> splitChunkOf = object.chunkOf;  // 寄せる前の塊(T-1503 の Pieces)
             MergeSmallChunks(object, joints, options, result);
             result.chunksAfterMerge = (uint32_t)rng::count_if(object.chunks,
                                                               [](const imp::Chunk& c) { return c.voxelCount > 0; });
@@ -564,6 +709,9 @@ namespace bicameral::lab {
             AvbdSolver solver(fragments.scene, Parameters(options));
             for (size_t b = 0; b < fragments.chunkOfBody.size(); ++b)
                 solver.SetVelocity(FIRST_CHUNK + (int)b, fragments.velocity[b], fragments.angularVelocity[b]);
+
+            if (options.convex != ConvexMode::Box)
+                SetConvexShapes(solver, fragments, object, splitChunkOf, options.convex, options.hullPoints, result);
 
             result.joints = AddJoints(solver, fragments, joints, object, splitPlate);
             if (options.allowOverlap)
@@ -594,12 +742,15 @@ namespace bicameral::lab {
                 "{} → {})・欠片 {}・一番大きい欠片 {} 塊・ジョイント {} / "
                 "超過 {:.2f} J(目安 {:.1f})・食い込み {:.1f} mm(許した分を超えた {:.1f} mm・許した組 {})・飛び {:.2f} "
                 "m/s / "
-                "止まった {} → 全部スリープ {}(差 {})・再ウェイク {} / {:.0f} µs/ティック / 一番深い {}",
+                "止まった {} → 全部スリープ {}(差 {})・再ウェイク {} / {:.0f} µs/ティック / 凸 {}(頂点 ≤ {}・作り "
+                "{:.1f} ms)/ 食い込み 置いた時 {:.1f} mm・積もった後 {:.1f} mm / 最後 ウェイク {}・{:.3f} m/s / "
+                "最後に動いた {} / 一番深い {}",
                 passed ? "OK  " : "FAIL", name, r.impactTick, r.impactSpeed, r.lostEnergyJ, r.splitEnergyJ,
                 r.chunksAfterSplit, r.chunksAfterMerge, r.smallBefore, r.smallAfter, r.pieces, r.largestPiece, r.joints,
                 r.energyExcessJ, tolerance, r.maxPenetrationM * 1000, r.maxExcessPenetrationM * 1000, r.allowedPairs,
                 r.maxKick, r.settleTick, r.allAsleepTick, r.allAsleepTick - r.settleTick, r.rewoken,
-                r.microsecondsPerTick, r.deepest);
+                r.microsecondsPerTick, r.hulls, r.maxHullVertices, r.hullBuildMs, r.initialPenetrationM * 1000,
+                r.laterPenetrationM * 1000, r.endAwake, r.endSpeed, r.lastMover, r.deepest);
             return passed;
         }
 
@@ -633,7 +784,8 @@ namespace bicameral::lab {
 
     }  // namespace
 
-    // --fix none|c0|fit|both|fitobj|bothobj|all(T-1491b の直し。c0 = (1)・fit = (2)・obj = (3) 物の中の接触を取らない。
+    // --fix none|c0|fit|both|fitobj|bothobj|convex|convexpc|all(T-1491b の直し。c0 = (1)・fit = (2)・obj = (3) 物の中の接触を取らない。
+    // convex = fit の剛体に塊ごとの凸包の当たり・convexpc = 寄せた塊は寄せる前の塊ごとの凸のまとまり(T-1503)。
     // 既定 fit(7 場面が全部合格した組。T-1491 の 2 本目)。all は全部を流して比べ、不合格は既定の分だけ数える)
     int RunImpactLab(std::span<char*> arguments) {
         ImpactOptions base;
@@ -649,6 +801,16 @@ namespace bicameral::lab {
                 base.meanM = std::stod(arguments[++i]);
             else if (name == "--fix")
                 fix = arguments[++i];
+            else if (name == "--iterations")
+                base.iterations = std::stoi(arguments[++i]);
+            else if (name == "--substeps")
+                base.substeps = std::stoi(arguments[++i]);
+            else if (name == "--margin")
+                base.marginM = std::stod(arguments[++i]);
+            else if (name == "--sleep-speed")
+                base.sleepSpeed = std::stod(arguments[++i]);
+            else if (name == "--sleep-ticks")
+                base.sleepTicks = std::stoi(arguments[++i]);
         }
 
         const double plateMass = 2.0 * 1.0 * 0.1 * DENSITY;
@@ -656,13 +818,17 @@ namespace bicameral::lab {
         const auto withFix = [&](const std::string& name) {
             ImpactOptions options = base;
             options.allowOverlap = name == "c0" || name.starts_with("both");
-            options.fitBoxes = name.starts_with("fit") || name.starts_with("both");
+            const bool convex = name.starts_with("convex") || name.starts_with("rounded");
+            options.fitBoxes = name.starts_with("fit") || name.starts_with("both") || convex;
             options.insideObject = name.ends_with("obj");
+            options.convex = !convex ? ConvexMode::Box : (name.ends_with("pc") ? ConvexMode::Pieces : ConvexMode::Hull);
+            options.hullPoints = name.starts_with("rounded") ? HullPoints::RoundedCenters : HullPoints::Corners;
             return options;
         };
 
         int failures = 0;
-        for (const std::string name : {"none", "c0", "fit", "both", "fitobj", "bothobj"}) {
+        for (const std::string name :
+             {"none", "c0", "fit", "both", "fitobj", "bothobj", "convex", "convexpc", "rounded", "roundedpc"}) {
             if (fix != "all" && fix != name)
                 continue;
 
