@@ -7,9 +7,9 @@
 // データの流れ(1 フレーム = 1 本のリストに数刻み。毎刻み GPU を待たない。design-rehome §2.3 の「使えない」形を避ける):
 //   RecordFrame: 新しいコマンドを枠の写しへ写し、GPU のコマンドのリング(common/gpu_world.hlsli。仮の世界のキューと同じ形)の末尾へ足す
 //     (EnqueueWorldCommands。コマンドは自分の刻みまでリングで待つ。CPU は中身を持たず、空きを数えるための刻みごとの数だけ持つ)
-//     → 刻みごとに [表の差し替え → リングの先頭からこの刻みのコマンドを 256 スレッドで当てる(ApplyWorldCommands)
-//        → 刻む(GpuLabBox::RecordTickFromBuffer をコマンドなしで = 反応 + 熱の伝導)
-//        → 要約の段(SummarizeWorld = 帳簿の量・SummarizeWorldRegion = 状態の区画ごと。T-1435)]
+//     → 刻みごとに [単位 0: 表の差し替え → リングの先頭からこの刻みのコマンドを 256 スレッドで当てる(ApplyWorldCommands)
+//        → 単位 1: 刻む(GpuLabBox::RecordTickFromBuffer をコマンドなしで = 反応 + 熱の伝導)
+//        → 要約の段(SummarizeWorld = 帳簿の量・SummarizeWorldRegion = 状態の区画ごと。T-1435)]。フレームは単位の途中で区切れる
 //     → 頼まれたフレームだけ見る体積を書く(ExtractWorldView)→ 要約・タイムスタンプ・デバッグのリングを枠の読み戻しへ写す
 //   ReadFrame: 枠のリストを GPU が終えた後(呼ぶ側がフェンスで数フレーム遅れて呼ぶ)に、刻みの要約・GPU の時間・出来事を読む。
 //     状態のハッシュは、CPU の状態の区画の一覧(VisitNestState)のうちハッシュに入る区画ごとの GPU の要約を、一覧の順に混ぜたもの
@@ -17,11 +17,15 @@
 //     出来事(置いた・つついた。場所は世界の mm)は当てる段が GPU のリストに書く(T-1435)。
 //   世界の状態を毎刻み CPU へ読み戻さない・CPU と比べない(D-709。CPU とは許容誤差で別の試験が比べる)。
 //
-// 進め方: 1 刻み = 1 単位(コマンドを当てる単位 = 刻む単位)。
+// 進め方: 1 刻み = 2 単位(T-1513)。単位 0 = 表の差し替え + コマンドを当てる・単位 1 = 刻む + 要約。口の約束
+//   「単位 0 はいつもコマンドを当てる単位」(world.h)を仮の世界と同じに守る = 編集の状態は (E, 1) で止まり、置いた物は当たって
+//   見えるが刻み E はまだ進まない(T-0509)。保存点・戻すは刻みの境界(単位 0 の前)だけ。
 // 初めの世界(GpuWorldOptions::start): 表の既定の材料で満たした箱(実験室と同じ)か、パッケージの世界の組み立て(world_cells)。
 // 保存点(R-8a・T-1512・ADR-0583。gpu_world_save_point.cpp): 状態を 1 KiB のチャンクに切り、前の保存点と同じチャンクは共有して変わったチャンクだけ
 //   プールへ写す(VRAM は変わった量だけ使う)。戻すと待っていたコマンドを捨て、保存点の境界の表へ戻す。
-// まだの所(骨組み): 写しの早送り(R-8b)・輪(R-11)・根が立方体に並ばない世界・
+// スナップショットの早送り(R-8b・T-1528。gpu_world_adopt.cpp): WorldFrameInput::adoptFrom = 同じ作りの別の GpuWorld の S(firstTick) を
+//   GPU → GPU で写す(セーブポイントと同じ状態の置き場 + 写す元の表)。写す元は読むだけ。
+// まだの所(骨組み): 輪(R-11)・根が立方体に並ばない世界・
 //   細かくする印(LAB_COMMAND_TYPE_REFINE。細かくする枠を持たないので当てない)・組み立ての層(settled_umol。箱の木は層を持たない)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #pragma once
@@ -93,7 +97,13 @@ namespace bicameral::sim {
     class GpuWorld final : public World {
     public:
         static constexpr uint32_t FRAME_SLOT_COUNT = 4;
-        static constexpr uint32_t MAX_UNITS_PER_FRAME = 64;
+        // 1 刻みの単位(T-1513): 単位 0 = 当てる・単位 1 = 刻む + 要約
+        static constexpr uint32_t UNITS_PER_TICK = 2;
+        static constexpr uint32_t APPLY_UNIT = 0;
+        static constexpr uint32_t TICK_UNIT = 1;
+        static constexpr uint32_t MAX_UNITS_PER_FRAME = 128;
+        static constexpr uint32_t MAX_TICKS_PER_FRAME = MAX_UNITS_PER_FRAME /
+                                                        UNITS_PER_TICK;  // 1 フレームの要約の数の上限
         // リング(まだ当てていないコマンド)の上限
         static constexpr uint32_t COMMAND_CAPACITY = gpuworld::GW_RING_CAPACITY;
         // 見る体積の書き先の数(仮の世界の抽出の組と同じ。描画と書く側が別の書き先を使う)
@@ -109,8 +119,8 @@ namespace bicameral::sim {
         // --- World: 進め方 ---
         [[nodiscard]] uint32_t FrameSlotCount() const override { return FRAME_SLOT_COUNT; }
         [[nodiscard]] uint32_t MaxUnitsPerFrame() const override { return MAX_UNITS_PER_FRAME; }
-        [[nodiscard]] uint32_t UnitsPerTick() const override { return 1; }
-        // 1 刻み = 1 単位なので、単位 0 から記録すればその刻みのコマンドはまだ当てていない
+        [[nodiscard]] uint32_t UnitsPerTick() const override { return UNITS_PER_TICK; }
+        // 単位 0(当てる単位)から記録すればその刻みのコマンドはまだ当てていない
         [[nodiscard]] uint64_t NextApplyTick(uint64_t tick, uint32_t unit) const override {
             return unit == 0 ? tick : tick + 1;
         }
@@ -172,13 +182,15 @@ namespace bicameral::sim {
             std::vector<Command> newCommands;
 
             // --- 読み戻し ---
-            ComPtr<ID3D12Resource> summaries;  // 刻みの要約(MAX_UNITS_PER_FRAME × GW_SUMMARY_WORDS 語。UAV)
+            ComPtr<ID3D12Resource> summaries;  // 刻みの要約(MAX_TICKS_PER_FRAME × GW_SUMMARY_WORDS 語。UAV)
             ComPtr<ID3D12Resource> summaryReadback;
             ComPtr<ID3D12Resource> timestampReadback;  // TIMESTAMPS_PER_SLOT × 8 バイト(gpu_world.cpp)
             ComPtr<ID3D12Resource> events;             // 出来事のリスト(GW_EVENT_LIST_WORDS 語。UAV。当てる段の u5)
             ComPtr<ID3D12Resource> eventReadback;
             uint64_t firstTick = 0;
-            uint32_t tickCount = 0;
+            uint32_t firstUnit = 0;             // 最初の単位の、刻みの中の番号
+            uint32_t unitCount = 0;             // 投げた単位の数
+            uint32_t summaryCount = 0;          // 終えた刻みの数(単位 1 の数。要約 i は S(firstTick + i + 1))
             std::vector<WorldEvent> cpuEvents;  // CPU が見つけた出来事(刻みを過ぎたコマンド)
 
             // このリストを GPU が終えるまで持つもの(差し替えた前の表・フックが置いたもの)
@@ -215,7 +227,7 @@ namespace bicameral::sim {
         // 区画の一覧(VisitNestState)から GPU の置き場の一覧を作る(大きさが合わなければ false)
         [[nodiscard]] bool MakeStateRegions();
         [[nodiscard]] bool RecordUnits(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input);
-        void RecordSummarize(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t unit);
+        void RecordSummarize(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex);
         void RecordExtract(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input);
         void RecordReadbacks(ID3D12GraphicsCommandList10* list, uint32_t slot);
         [[nodiscard]] uint32_t ViewCellsPerSide() const;
@@ -224,6 +236,12 @@ namespace bicameral::sim {
         [[nodiscard]] std::array<uint32_t, 3> BoxOffsetInView() const;
         // 世界の長さのコマンド(つつく・置く)を箱のセルの形へ直す(GW_COMMAND_TYPE_*。箱の外・押すは無し。ほかの型はそのまま)
         [[nodiscard]] std::optional<Command> ToBoxCommand(const Command& command) const;
+
+        // --- スナップショットの早送り(gpu_world_adopt.cpp)---
+        [[nodiscard]] bool CreateAdoptPipeline(ID3D12Device5* device);
+        // 写す元(adoptFrom)が同じ作りの GpuWorld か(違えば理由)
+        [[nodiscard]] std::expected<const GpuWorld*, std::string> CheckAdoptSource(const WorldFrameInput& input) const;
+        [[nodiscard]] bool RecordAdopt(ID3D12GraphicsCommandList10* list, FrameSlot& frame, const GpuWorld& source);
 
         // --- 保存点(gpu_world_save_point.cpp)---
         [[nodiscard]] bool ValidateSaveInput(const WorldFrameInput& input) const;
@@ -252,12 +270,13 @@ namespace bicameral::sim {
         ComPtr<ID3D12PipelineState> m_summarizePipeline;
         ComPtr<ID3D12PipelineState> m_summarizeRegionPipeline;
         ComPtr<ID3D12PipelineState> m_extractPipeline;
+        ComPtr<ID3D12PipelineState> m_adoptPipeline;  // スナップショットの早送り(R-8b)
 
         // --- 枠・見る体積・コマンドのリング ---
         std::array<FrameSlot, FRAME_SLOT_COUNT> m_slots;
         std::array<ComPtr<ID3D12Resource>, VIEW_TARGET_COUNT> m_views;
         ComPtr<ID3D12Resource> m_summaryZeros;  // 要約の欄を 0 にする写しの元
-        ComPtr<ID3D12QueryHeap> m_timestamps;   // 枠 × (MAX_UNITS_PER_FRAME + 2)
+        ComPtr<ID3D12QueryHeap> m_timestamps;   // 枠 × TIMESTAMPS_PER_SLOT(gpu_world.cpp)
         ComPtr<ID3D12Resource> m_commandRing;   // コマンドのリング(UAV の u4。common/gpu_world.hlsli)
 
         // --- 要約(T-1435): 液体の印(作る時の表から。最初のフレームで写す)・状態の区画の GPU の置き場 ---

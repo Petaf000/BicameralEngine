@@ -156,7 +156,8 @@ namespace bicameral::sim {
             return true;
 
         const auto rows = static_cast<uint32_t>(m_saveRows.size());
-        const bool valid = !(saving && restoring) && (!saving || input.saveTo < rows) &&
+        // 刻みの境界(単位 0 の前)だけ。(E, 1) からは写さない・戻さない(当てた後の状態は S(E) ではない。T-1513)
+        const bool valid = input.firstUnit == 0 && !(saving && restoring) && (!saving || input.saveTo < rows) &&
                            (!restoring ||
                             (input.restoreFrom < rows && m_saveRows[input.restoreFrom].tick == input.firstTick));
         if (!valid) {

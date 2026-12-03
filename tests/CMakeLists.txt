@@ -1429,12 +1429,21 @@ add_test(NAME window_newworld_play_strict
          COMMAND bicameral --replay ${WINDOW_NEWWORLD_OTHER_FILE} --replay-strict --target-fps 30)
 set_tests_properties(window_newworld_play_strict PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld_other
   TIMEOUT 600 PASS_REGULAR_EXPRESSION "再生: FAILED.ハッシュ 一致 [0-9]+ / 不一致 1 ")
-# 新しい世界のエディタ(T-1501。R-8a = T-1512 で保存点を持った): プレイで起動し、刻み 0 と 40 の保存点ができたら刻み 0 へ巻き戻す
-# (戻した後の一致は window_newworld_rewind が記録と突き合わせる)。--auto-play(編集の状態の置く・元に戻す・やめる)は
-# 1 刻み 1 単位の世界の編集の止まり方 (E, 1) が要る = T-1513
+# 新しい世界のエディタ(T-1513。window_play_record と同じ手順): 編集の状態で置く(刻みは (E, 1) で止まる)・元に戻す・やり直す・
+# プレイ・やめる・2 回のプレイのハッシュ列が同じ。記録を再生しても同じハッシュ列(1 刻み = 当てる単位 + 刻む単位。T-1513)
+set(WINDOW_NEWWORLD_PLAY_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_editor.bcreplay)
 add_test(NAME window_newworld_editor
+         COMMAND bicameral --new-world --world sample --editor --auto-play --frames 2400 --record ${WINDOW_NEWWORLD_PLAY_FILE})
+add_test(NAME window_newworld_editor_play COMMAND bicameral --replay ${WINDOW_NEWWORLD_PLAY_FILE} --target-fps 30)
+set_tests_properties(window_newworld_editor PROPERTIES LABELS gpu FIXTURES_SETUP window_newworld_editor TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "--auto-play: .*OK")
+set_tests_properties(window_newworld_editor_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld_editor TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "再生: OK")
+# 新しい世界のエディタの巻き戻し(T-1501・T-1512): プレイで起動し、刻み 0 と 40 の保存点ができたら刻み 0 へ巻き戻す
+# (戻した後の一致は window_newworld_rewind が記録と突き合わせる)
+add_test(NAME window_newworld_editor_rewind
          COMMAND bicameral --new-world --world sample --editor --play --auto-rewind --save-interval 40 --frames 300)
-set_tests_properties(window_newworld_editor PROPERTIES LABELS gpu TIMEOUT 600
+set_tests_properties(window_newworld_editor_rewind PROPERTIES LABELS gpu TIMEOUT 600
   PASS_REGULAR_EXPRESSION "巻き戻し: 刻み [0-9]+.*→ 保存点の刻み 0")
 # 新しい世界の巻き戻し(R-8a・T-1512。window_replay_rewind と同じ形): 再生しながら刻み 0 と 40 で写し、刻み 0 へ戻して再生し直しても記録と同じハッシュ列
 add_test(NAME window_newworld_rewind
