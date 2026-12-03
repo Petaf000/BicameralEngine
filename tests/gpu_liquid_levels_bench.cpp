@@ -273,6 +273,8 @@ namespace {
         ComPtr<ID3D12RootSignature> rootSignature;
         gpu::RootSignatureLayout layout;
         std::vector<ComPtr<ID3D12PipelineState>> pipelines;
+        std::vector<ComPtr<ID3D12PipelineState>> otherPipelines;  // 粗いセルの量の持ち方がもう一方の形(入れ替えて使う)
+        bool fineCoarse = false;  // 粗いセルの量を細かい単位で持つ(T-1478 の切り分け。liquid_levels_fine_*)
         uint32_t iterations = 8;
         uint32_t segment = 0;
     };
@@ -326,17 +328,20 @@ namespace {
         if (!context.rootSignature)
             return std::unexpected("ルート署名を作れない");
 
-        for (const char* entry : ENTRY_NAMES) {
-            const std::string name = std::string("bench/liquid_levels_") + entry + ".cso";
-            const auto bytecode = gpu::LoadShader(name);
-            if (!bytecode)
-                return std::unexpected(bytecode.error());
+        for (const char* variant : {"bench/liquid_levels_", "bench/liquid_levels_fine_"}) {
+            auto& target = std::string_view(variant).ends_with("fine_") ? context.otherPipelines : context.pipelines;
+            for (const char* entry : ENTRY_NAMES) {
+                const std::string name = std::string(variant) + entry + ".cso";
+                const auto bytecode = gpu::LoadShader(name);
+                if (!bytecode)
+                    return std::unexpected(bytecode.error());
 
-            auto pipeline = gpu::CreateComputePipeline(device, context.rootSignature.Get(), *bytecode);
-            if (!pipeline)
-                return std::unexpected("パイプラインを作れない: " + name);
+                auto pipeline = gpu::CreateComputePipeline(device, context.rootSignature.Get(), *bytecode);
+                if (!pipeline)
+                    return std::unexpected("パイプラインを作れない: " + name);
 
-            context.pipelines.push_back(pipeline);
+                target.push_back(pipeline);
+            }
         }
 
         return context;
@@ -540,11 +545,16 @@ namespace {
         return snapshot;
     }
 
-    // 細かい単位の量の和(粗いセルは 8 倍)+ 上から失った量
-    uint64_t TotalAmount(const Mesh& mesh, const Snapshot& snapshot) {
+    // セルの量の単位の数(粗いセルを細かい単位で持つ形では 8。liquid_levels.hlsl の UnitScale)
+    uint32_t UnitScale(bool fineCoarse, const Mesh& mesh, size_t cell) {
+        return fineCoarse && mesh.cells[cell].coarse != 0 ? 8u : 1u;
+    }
+
+    // 細かい単位の量の和(粗い単位で持つ粗いセルは 8 倍)+ 上から失った量
+    uint64_t TotalAmount(bool fineCoarse, const Mesh& mesh, const Snapshot& snapshot) {
         uint64_t total = snapshot.lost;
         for (size_t cell = 0; cell < mesh.cells.size(); ++cell)
-            total += uint64_t{snapshot.amounts[cell]} * (mesh.cells[cell].coarse != 0 ? 8u : 1u);
+            total += uint64_t{snapshot.amounts[cell]} * (mesh.cells[cell].coarse != 0 && !fineCoarse ? 8u : 1u);
 
         return total;
     }
@@ -573,21 +583,27 @@ namespace {
     }
 
     // 水位(m)と単位幅の流量 q(m²/s。左の面の 速さ × 濡れた高さ = bench.py の q_at)
-    std::pair<double, double> ReadGauge(const Mesh& mesh, const Snapshot& snapshot, const Gauge& gauge) {
+    std::pair<double, double> ReadGauge(bool fineCoarse, const Mesh& mesh, const Snapshot& snapshot,
+                                        const Gauge& gauge) {
         const ColumnInfo& info = mesh.columns[gauge.column];
-        uint64_t sum = 0;
-        for (uint32_t row = 0; row < info.count; ++row)
-            sum += snapshot.amounts[mesh.columnCells[info.first + row]];
+        double sum = 0;
+        for (uint32_t row = 0; row < info.count; ++row) {
+            const uint32_t cell = mesh.columnCells[info.first + row];
+            sum += static_cast<double>(snapshot.amounts[cell]) / UnitScale(fineCoarse, mesh, cell);
+        }
 
+        const auto fillOf = [&](uint32_t cell) {
+            return static_cast<double>(snapshot.amounts[cell]) / (double{FULL} * UnitScale(fineCoarse, mesh, cell));
+        };
         double flow = 0;
         for (const uint32_t face : gauge.leftFaces) {
             const FaceInfo& faceInfo = mesh.faces[face];
-            const double fillA = static_cast<double>(snapshot.amounts[faceInfo.cellA]) / FULL;
-            const double fillB = static_cast<double>(snapshot.amounts[faceInfo.cellB]) / FULL;
+            const double fillA = fillOf(faceInfo.cellA);
+            const double fillB = fillOf(faceInfo.cellB);
             flow += snapshot.velocity[face] * std::clamp(0.5 * (fillA + fillB), 0.0, 1.0) * faceInfo.height;
         }
 
-        return {static_cast<double>(sum) * info.edge / FULL, flow};
+        return {sum * info.edge / FULL, flow};
     }
 
     struct RunResult {
@@ -606,6 +622,8 @@ namespace {
         Mesh mesh = BuildMesh(segments);
         FillMesh(mesh,
                  [&](double x) { return depth + (x < half ? HUMP * 0.5 * (1.0 + std::cos(PI * x / half)) : 0.0); });
+        for (size_t cell = 0; cell < mesh.cells.size(); ++cell)
+            mesh.amounts[cell] *= UnitScale(context.fineCoarse, mesh, cell);
 
         auto world = CreateWorld(context, std::move(mesh));
         if (!world)
@@ -628,14 +646,14 @@ namespace {
             if (!snapshot)
                 return std::unexpected(snapshot.error());
 
-            const uint64_t total = TotalAmount(built, *snapshot);
+            const uint64_t total = TotalAmount(context.fineCoarse, built, *snapshot);
             startTotal = tick == 0 ? total : startTotal;
             result.conserved = result.conserved && total == startTotal;
             if (tick == 0)
                 continue;
 
-            const auto [heightA, flowA] = ReadGauge(built, *snapshot, gaugeA);
-            const auto [heightB, flowB] = ReadGauge(built, *snapshot, gaugeB);
+            const auto [heightA, flowA] = ReadGauge(context.fineCoarse, built, *snapshot, gaugeA);
+            const auto [heightB, flowB] = ReadGauge(context.fineCoarse, built, *snapshot, gaugeB);
             const double etaA = heightA - depth;
             result.etaA.push_back(etaA);
             result.incoming = std::max(result.incoming, (etaA + flowA / speed) / 2.0);
@@ -647,7 +665,7 @@ namespace {
 
     int failureCount = 0;
 
-    std::expected<void, std::string> RunTable(Context& context) {
+    std::expected<void, std::string> RunTable(Context& context, bool withFine) {
         struct Solver {
             const char* name;
             uint32_t iterations;
@@ -655,36 +673,47 @@ namespace {
         };
 
         constexpr Solver SOLVERS[] = {{"Jacobi", 8, 0}, {"Jacobi", 16, 0}, {"縦 8", 4, 8}, {"縦 8", 8, 8}};
+        // --fine(T-1478 の切り分け): 縦 8・8 回と Jacobi 16 回を、粗いセルの量を 8 の倍数で送る形 / 細かい単位で持つ形の両方で
+        constexpr Solver FINE_SOLVERS[] = {{"縦 8", 8, 8}, {"Jacobi", 16, 0}, {"縦 8", 32, 8}};
+        const std::span<const Solver> solvers = withFine ? std::span<const Solver>(FINE_SOLVERS)
+                                                         : std::span<const Solver>(SOLVERS);
         Log(Channel::Gpu, Level::Info,
             "| 前処理・回数 | 深さ | λ | 入った波(一様 0.5 m)| 一様 1 m で残る | 跳ね返り(差)| ÷ 入った波 | ÷ 一様 1 m "
             "| "
             "通った波 境目 / 一様 1 m | 量 |");
         Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|---|---|");
-        for (const Solver& solver : SOLVERS) {
-            context.iterations = solver.iterations;
-            context.segment = solver.segment;
-            for (const double depth : {2.0, 2.25, 2.5}) {
-                for (const double wavelength : {4.0, 8.0}) {
-                    auto fine = RunChannel(context, {{96.0, 0.5}}, depth, wavelength);
-                    auto coarse = RunChannel(context, {{96.0, 1.0}}, depth, wavelength);
-                    auto cross = RunChannel(context, {{64.0, 0.5}, {32.0, 1.0}}, depth, wavelength);
-                    if (!fine || !coarse || !cross)
-                        return std::unexpected(!fine ? fine.error() : (!coarse ? coarse.error() : cross.error()));
+        for (const Solver& solver : solvers) {
+            for (const bool fineCoarse : withFine ? std::vector<bool>{false, true} : std::vector<bool>{false}) {
+                if (fineCoarse != context.fineCoarse) {
+                    std::swap(context.pipelines, context.otherPipelines);
+                    context.fineCoarse = fineCoarse;
+                }
+                context.iterations = solver.iterations;
+                context.segment = solver.segment;
+                for (const double depth : {2.0, 2.25, 2.5}) {
+                    for (const double wavelength : {4.0, 8.0}) {
+                        auto fine = RunChannel(context, {{96.0, 0.5}}, depth, wavelength);
+                        auto coarse = RunChannel(context, {{96.0, 1.0}}, depth, wavelength);
+                        auto cross = RunChannel(context, {{64.0, 0.5}, {32.0, 1.0}}, depth, wavelength);
+                        if (!fine || !coarse || !cross)
+                            return std::unexpected(!fine ? fine.error() : (!coarse ? coarse.error() : cross.error()));
 
-                    double difference = 0;
-                    for (size_t tick = 0; tick < std::min(fine->etaA.size(), cross->etaA.size()); ++tick)
-                        difference = std::max(difference, std::abs(fine->etaA[tick] - cross->etaA[tick]));
+                        double difference = 0;
+                        for (size_t tick = 0; tick < std::min(fine->etaA.size(), cross->etaA.size()); ++tick)
+                            difference = std::max(difference, std::abs(fine->etaA[tick] - cross->etaA[tick]));
 
-                    const bool conserved = fine->conserved && coarse->conserved && cross->conserved;
-                    failureCount += conserved ? 0 : 1;
-                    Log(Channel::Gpu, Level::Info,
-                        "| {} {} 回 | {} | {:.0f} m | {:.1f} mm | {:.1f} mm | {:.2f} mm | **{:.1f} %** | {:.1f} % | "
-                        "{:.0f} % / {:.0f} % | {} |",
-                        solver.name, solver.iterations, depth, wavelength, fine->incoming * 1e3, coarse->incoming * 1e3,
-                        difference * 1e3, 100.0 * difference / fine->incoming,
-                        100.0 * difference / std::max(coarse->incoming, 1e-9),
-                        100.0 * cross->transmitted / fine->incoming, 100.0 * coarse->transmitted / coarse->incoming,
-                        conserved ? "厳密" : "ずれ");
+                        const bool conserved = fine->conserved && coarse->conserved && cross->conserved;
+                        failureCount += conserved ? 0 : 1;
+                        Log(Channel::Gpu, Level::Info,
+                            "| {} {} 回 | {} | {:.0f} m | {:.1f} mm | {:.1f} mm | {:.2f} mm | **{:.1f} %** | {:.1f} % "
+                            "| "
+                            "{:.0f} % / {:.0f} % | {} |",
+                            std::format("{}{}", solver.name, fineCoarse ? "(細かい単位)" : ""), solver.iterations,
+                            depth, wavelength, fine->incoming * 1e3, coarse->incoming * 1e3, difference * 1e3,
+                            100.0 * difference / fine->incoming, 100.0 * difference / std::max(coarse->incoming, 1e-9),
+                            100.0 * cross->transmitted / fine->incoming, 100.0 * coarse->transmitted / coarse->incoming,
+                            conserved ? "厳密" : "ずれ");
+                    }
                 }
             }
         }
@@ -693,9 +722,13 @@ namespace {
     }
 
     int Run(std::vector<char*> arguments) {
+        const bool withFine = std::erase_if(arguments, [](const char* argument) {
+                                  return std::string_view(argument) == "--fine";
+                              }) != 0;
         const auto options = test::ParseGpuTestOptions(std::span(arguments));
         if (!options) {
-            Log(Channel::Gpu, Level::Error, "使い方: gpu_liquid_levels_bench [--warp] [--queue direct|compute]");
+            Log(Channel::Gpu, Level::Error,
+                "使い方: gpu_liquid_levels_bench [--warp] [--queue direct|compute] [--fine]");
             return 2;
         }
 
@@ -715,7 +748,7 @@ namespace {
             return 1;
         }
 
-        if (auto table = RunTable(*context); !table) {
+        if (auto table = RunTable(*context, withFine); !table) {
             Log(Channel::Gpu, Level::Error, "gpu_liquid_levels_bench: {}", table.error());
             return 1;
         }
