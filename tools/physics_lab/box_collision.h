@@ -21,6 +21,7 @@ namespace bicameral::lab {
         Vec3 pointB;            // B の表面の点(世界)
         double separation = 0;  // normal · (pointB − pointA)。負なら食い込み
         uint32_t feature = 0;
+        Vec3 normal;  // 点ごとの法線(凸のまとまり。T-1503)。0 なら ContactGeometry::normal
     };
 
     struct ContactGeometry {

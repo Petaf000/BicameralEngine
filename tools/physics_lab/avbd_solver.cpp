@@ -46,6 +46,10 @@ namespace bicameral::lab {
             return Length(body.halfExtent);
         }
 
+        Vec3 PointNormal(const ContactGeometry& geometry, const ContactPointGeometry& point) {
+            return Dot(point.normal, point.normal) > 0 ? point.normal : geometry.normal;
+        }
+
     }  // namespace
 
     double MechanicalEnergy(const LabBody& body, double gravity) {
@@ -87,6 +91,15 @@ namespace bicameral::lab {
 
     BoxShape AvbdSolver::ShapeOf(const LabBody& body) const {
         return {body.position, RotationMatrix(body.rotation), body.halfExtent};
+    }
+
+    bool AvbdSolver::CollidePair(const LabBody& a, const BoxShape& poseA, const LabBody& b, const BoxShape& poseB,
+                                 double margin, ContactGeometry& geometry) const {
+        if (a.convex && b.convex)
+            return CollideCompounds(*a.convex, poseA.center, poseA.rotation, *b.convex, poseB.center, poseB.rotation,
+                                    margin, geometry);
+
+        return CollideBoxes(poseA, poseB, margin, geometry);
     }
 
     void AvbdSolver::Step() {
@@ -215,7 +228,7 @@ namespace bicameral::lab {
                     continue;
 
                 ContactGeometry geometry;
-                if (!CollideBoxes(ShapeOf(bodyA), ShapeOf(bodyB), margin, geometry))
+                if (!CollidePair(bodyA, ShapeOf(bodyA), bodyB, ShapeOf(bodyB), margin, geometry))
                     continue;
 
                 const double massA = bodyA.IsDynamic() ? bodyA.mass : 0;
@@ -244,7 +257,7 @@ namespace bicameral::lab {
                     m_stats.maxExcessPenetration = std::max(m_stats.maxExcessPenetration,
                                                             -source.separation - manifold.allowance);
                     ContactPoint point{.feature = source.feature,
-                                       .normal = geometry.normal,
+                                       .normal = PointNormal(geometry, source),
                                        .localA = inverseA * (source.pointA - bodyA.position),
                                        .localB = inverseB * (source.pointB - bodyB.position)};
                     point.penalty = {startPenalty, startPenalty, startPenalty};
@@ -316,7 +329,7 @@ namespace bicameral::lab {
                     continue;
 
                 ContactGeometry geometry;
-                if (!CollideBoxes(ShapeOf(bodyA), ShapeOf(bodyB), 0, geometry))
+                if (!CollidePair(bodyA, ShapeOf(bodyA), bodyB, ShapeOf(bodyB), 0, geometry))
                     continue;
 
                 double depth = 0;
@@ -471,7 +484,7 @@ namespace bicameral::lab {
             const BoxShape shapeA = pose(a);
             const BoxShape shapeB = pose(b);
             ContactGeometry geometry;
-            if (!CollideBoxes(shapeA, shapeB, m_parameters.collisionMargin, geometry))
+            if (!CollidePair(a, shapeA, b, shapeB, m_parameters.collisionMargin, geometry))
                 continue;
 
             const Mat3 inverseA = Transpose(shapeA.rotation);
@@ -486,7 +499,7 @@ namespace bicameral::lab {
                     continue;
 
                 ContactPoint point{.feature = source.feature,
-                                   .normal = geometry.normal,
+                                   .normal = PointNormal(geometry, source),
                                    .localA = inverseA * (source.pointA - shapeA.center),
                                    .localB = inverseB * (source.pointB - shapeB.center)};
                 point.penalty = {manifold.minPenalty, manifold.minPenalty, manifold.minPenalty};
