@@ -13,7 +13,15 @@
 //   見出し GW_RING_HEADER_WORDS 語([0] 先頭 = 次に当てるコマンドの通し番号・[1] 末尾 = 次に足す通し番号。通し番号は 2^32 で一周)
 //   + GW_RING_CAPACITY 個 × GW_COMMAND_WORDS 語(sim::Command の 64 バイト。場所は通し番号 & (容量 - 1))。
 //   並びは (targetTick, sequence) の昇順(足す CPU が守る)。足すのは CPU の頼みで Enqueue だけ・先頭を進めるのは Apply だけ。
-//   保存点から戻す時は先頭 = 末尾にして待っていたコマンドを捨てる(R-8a の約束。今はまだ戻さない)
+//   保存点から戻す時は見出しを 0 にして(先頭 = 末尾)待っていたコマンドを捨てる(R-8a・T-1512。呼ぶ側が戻した刻みからのコマンドを足し直す)
+// 保存点の置き場(T-1512・ADR-0583。段は shaders/sim/gpu_world_save.hlsl。全部で 1 つの UAV。語の数は GwSaveStoreWords):
+//   世界の状態(GpuMultires::SaveSpans の置き場を順に並べた列)を GW_SAVE_CHUNK_WORDS 語のチャンクに切り、保存点ごとに「チャンク → プールのスロット」の表を持つ。
+//   写す時は前の保存点(参照)の同じチャンクと比べ、同じならスロットを共有(参照の数 + 1)、違えば空きのスタックから新しいスロットを取って写す
+//   = 変わったチャンクだけ VRAM を使う。保存点を捨てると参照の数を減らし、0 になったスロットを空きへ返す。スロットの場所は原子的な取り合いで
+//   決まる(順は決まらない)が、戻す時は表を引くので世界の結果に効かない(D-709)。プールが尽きたら、その保存点は失敗の印を立てる(戻れない)。
+//   [0, GW_SAVE_HEADER_WORDS) 見出し: [0] プールのスロットの数 [1] 状態のチャンクの数 [2] 保存点の数 [3] 空きのスタックの頂(int。写す段が負まで下げ、
+//     締めの段が 0 に戻す)[4] 使っているスロットの数(締めの段が書く)[GW_SAVE_FAILED_BASE + 保存点] 失敗の印
+//   → 表(保存点 × チャンク。スロット番号か GW_SAVE_NO_SLOT)→ スロットごとの参照の数 → 空きのスタック → プール(スロット × GW_SAVE_CHUNK_WORDS 語)
 // 出来事のリスト(T-1435。フレームの枠ごと。当てる段 ApplyWorldCommands がコマンドの順に書く = 分け方に依らない):
 //   見出し GW_EVENT_HEADER_WORDS 語([0] 書こうとした数。容量を超えた分は書かずに数えるだけ)+ GW_EVENT_CAPACITY 個 × GW_EVENT_WORDS 語
 //   [0..1] 刻みの下位・上位 [2] 種類(GW_EVENT_*)[3] コマンドの種類 [4] コマンドの番号(sequence)[5..7] 場所 x・y・z(世界の mm。int32)
@@ -171,6 +179,38 @@ namespace bicameral::gpuworld {
         }
 
         return total;
+    }
+
+    // --- 保存点の置き場(T-1512・ADR-0583。上の説明)---
+    FX_CONST uint32_t GW_SAVE_CHUNK_WORDS = 256;  // 1 KiB
+    FX_CONST uint32_t GW_SAVE_WORDS_PER_THREAD = GW_SAVE_CHUNK_WORDS / GW_GROUP_THREADS;
+    FX_CONST uint32_t GW_SAVE_HEADER_WORDS = 256;
+    FX_CONST uint32_t GW_SAVE_POOL_SLOTS = 0;
+    FX_CONST uint32_t GW_SAVE_CHUNKS = 1;
+    FX_CONST uint32_t GW_SAVE_ROWS = 2;
+    FX_CONST uint32_t GW_SAVE_TOP = 3;
+    FX_CONST uint32_t GW_SAVE_USED = 4;
+    FX_CONST uint32_t GW_SAVE_FAILED_BASE = 16;
+    FX_CONST uint32_t GW_SAVE_MAX_ROWS = GW_SAVE_HEADER_WORDS - GW_SAVE_FAILED_BASE;
+    FX_CONST uint32_t GW_SAVE_NO_SLOT = 0xFFFFFFFFu;
+    FX_CONST uint32_t GW_SAVE_NO_ROW = 0xFFFFu;    // 写す段の参照なし
+    FX_CONST uint32_t GW_SAVE_MAX_GROUPS = 65535;  // 1 回の起動のグループの数の上限
+
+    // 置き場の中の語の位置(rows = 保存点の数・chunks = 状態のチャンクの数・pool = スロットの数)
+    FX_FN uint32_t GwSaveTableWord(uint32_t chunks, uint32_t row, uint32_t chunk) {
+        return GW_SAVE_HEADER_WORDS + (row * chunks) + chunk;
+    }
+
+    FX_FN uint32_t GwSaveRefWord(uint32_t rows, uint32_t chunks, uint32_t slot) {
+        return GW_SAVE_HEADER_WORDS + (rows * chunks) + slot;
+    }
+
+    FX_FN uint32_t GwSaveFreeWord(uint32_t rows, uint32_t chunks, uint32_t pool, uint32_t index) {
+        return GW_SAVE_HEADER_WORDS + (rows * chunks) + pool + index;
+    }
+
+    FX_FN uint32_t GwSavePoolWord(uint32_t rows, uint32_t chunks, uint32_t pool, uint32_t slot, uint32_t word) {
+        return GW_SAVE_HEADER_WORDS + (rows * chunks) + (2 * pool) + (slot * GW_SAVE_CHUNK_WORDS) + word;
     }
 
 #ifdef __cplusplus
