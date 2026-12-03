@@ -184,6 +184,9 @@ namespace bicameral::sim {
         // 区画 name の GPU の置き場(CPU の値の並びの順に 1〜2 個。セルは GPU と同じ並びの列 = DenseCellImage)。
         // GPU が CPU と同じ並びで持たない区画(種 = 活性の一覧・溢れ・登録した欄)は空。置き場は段の間 UAV のまま(読むだけの段が結ぶ)
         [[nodiscard]] std::vector<StateSpan> StateRegionSpans(std::string_view name) const;
+        // 刻みの境界の状態を全部持つ置き場(RecordReadback が読むバッファと同じ: ブロック・セル・端数・数える欄・木の語・端数の空き・帳簿)。
+        // GpuWorld の保存点が写す(T-1512)。活性の一覧(RecordStepActive)と外の置き場(層・欄 = HasExternalStore)は含まない(使う木は呼ぶ側が断る)
+        [[nodiscard]] std::vector<StateSpan> SaveSpans() const;
 
         // --- 反応表の差し替え(T-0194。ADR-0047 の続き)---
         // 次に記録する段から table を使う(既定のヒープの新しい写しを作り、次の結び付けで写して結び先を替える。T-0410)。物質の一覧が変わる表なら、

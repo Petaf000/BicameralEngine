@@ -631,7 +631,8 @@ namespace bicameral::frame {
             uint32_t m_savePointCount = 0;          // 刻み 0 の保存点(TICK_ZERO_SAVE_SLOT)を含めた数
             uint64_t m_rewindRequest = UINT64_MAX;  // 次に投げるフレームで戻す保存点の刻み
             uint32_t m_rewindCount = 0;
-            std::string m_noSavePointReason;  // 世界が保存点を持たない理由(新しい世界 = R-8a 待ち。空なら持てる)
+            std::string
+                m_noSavePointReason;  // 世界が保存点を持たない理由(空なら持てる。今はどの世界も持てる = R-8a・T-1512 の後)
             // --auto-rewind を保存点の無い世界で(T-1501): 筆の元に戻すと巻き戻しを頼み、理由つきで断られたか
             bool m_autoUndoAsked = false;
             bool m_autoUndoRefused = false;
@@ -2369,13 +2370,6 @@ namespace bicameral::frame {
             // 刻み 0 の保存点を 1 つ足す(T-0411)。--editor の生の起動は、プレイを始めた刻みの保存点も 1 つ(最後の番号。T-0497)
             const bool playSlot = m_options.editor && m_options.replayPath.empty();
             const uint32_t total = requested + 1 + (playSlot ? 1 : 0);
-            if (m_probe == nullptr) {
-                // 新しい世界の保存点は R-8a(T-1500 の時点ではまだ)。巻き戻し・元に戻す・プレイの止めは理由つきで使えない
-                m_noSavePointReason = "新しい世界はまだ保存点を持たない(R-8a)";
-                Log(Channel::Sim, Level::Warning, "{}。巻き戻し・元に戻すは使えない", m_noSavePointReason);
-                return true;
-            }
-
             if (!m_world->CreateSavePoints(m_device.Get(), total)) {
                 Log(Channel::Sim, Level::Error, "保存点を作れない({} 個)", total);
                 return false;

@@ -1407,11 +1407,14 @@ add_test(NAME window_newworld_play COMMAND bicameral --new-world --replay ${WIND
 set_tests_properties(window_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_newworld TIMEOUT 600)
 set_tests_properties(window_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "再生: OK")
-# 新しい世界のエディタ(T-1501): 保存点なし(R-8a 待ち)で編集の状態から起動し、置いた筆の運びの元に戻すと刻み 0 への巻き戻しが
-# 理由つきで断られる(--auto-rewind が確かめる。断られなければ 1)
-add_test(NAME window_newworld_editor COMMAND bicameral --new-world --world sample --editor --auto-rewind --frames 90)
-set_tests_properties(window_newworld_editor PROPERTIES LABELS gpu TIMEOUT 600
-  PASS_REGULAR_EXPRESSION "--auto-rewind: 保存点の無い世界で巻き戻しと元に戻すが理由つきで断られた.*OK")
+# 新しい世界のエディタ(T-1501・R-8a = T-1512 で保存点を持った): window_play_record と同じ --auto-play(置く → 元に戻す・やり直す → プレイ →
+# プレイ中に置く → やめるとプレイ前の世界に戻る・2 回のプレイのハッシュ列が同じ)を新しい世界で
+add_test(NAME window_newworld_editor COMMAND bicameral --new-world --world sample --editor --auto-play --frames 2400)
+set_tests_properties(window_newworld_editor PROPERTIES LABELS gpu TIMEOUT 600 PASS_REGULAR_EXPRESSION "--auto-play: .*OK")
+# 新しい世界の巻き戻し(R-8a・T-1512。window_replay_rewind と同じ形): 再生しながら刻み 0 と 40 で写し、刻み 0 へ戻して再生し直しても記録と同じハッシュ列
+add_test(NAME window_newworld_rewind
+         COMMAND bicameral --new-world --replay ${WINDOW_NEWWORLD_FILE} --editor --auto-rewind --save-interval 40)
+set_tests_properties(window_newworld_rewind PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600)
 # 比べ方そのもの(読み書き・許容・差の画像)の試験。GPU 無し(CI でも回る)
 add_test(NAME image_compare_selftest COMMAND ${Python3_EXECUTABLE} ${IMAGE_COMPARE} selftest)
 bicameral_add_gpu_test(gpu_debug_device_test)

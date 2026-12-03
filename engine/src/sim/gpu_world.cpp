@@ -374,15 +374,6 @@ namespace bicameral::sim {
 
     // --- 保存点・表・見る体積 ---
 
-    bool GpuWorld::CreateSavePoints(ID3D12Device5* /*device*/, uint32_t count) {
-        if (count == 0)
-            return true;
-
-        Log(Channel::Sim, Level::Error, "GpuWorld の保存点はまだ作れない(R-8a)");
-
-        return false;
-    }
-
     std::expected<void, std::string> GpuWorld::CheckTableSwap(const BakedReactionTable& table) const {
         if (table.speciesNames != m_table.speciesNames)
             return std::unexpected("GpuWorld は物質の一覧が変わる表へまだ差し替えられない(付け替えは R-8)");
@@ -482,11 +473,13 @@ namespace bicameral::sim {
             return false;
         }
 
-        if (input.saveTo != WORLD_NO_SAVE_POINT || input.restoreFrom != WORLD_NO_SAVE_POINT ||
-            input.adoptFrom != nullptr) {
-            Log(Channel::Sim, Level::Error, "GpuWorld は保存点・戻す・写しの早送りをまだ持たない(R-8a・R-8b)");
+        if (input.adoptFrom != nullptr) {
+            Log(Channel::Sim, Level::Error, "GpuWorld は写しの早送りをまだ持たない(R-8b)");
             return false;
         }
+
+        if (!ValidateSaveInput(input))
+            return false;
 
         // 差し替えはこのフレームの刻みのものだけ(刻みの境の前に当てる)
         for (const WorldTableSwap& swap : input.tableSwaps) {
@@ -627,6 +620,17 @@ namespace bicameral::sim {
 
         FrameSlot& frame = m_slots[slot];
         frame.keepAlive.clear();  // この枠の前のリストは GPU が終えている(呼ぶ側の約束)
+        ReadSaveStatus(frame);    // 呼ぶ側が読まなかった枠でも、写した保存点の失敗を落とさない
+        frame.savedRow = WORLD_NO_SAVE_POINT;
+
+        // 戻すと待っていたコマンドは捨てる(呼ぶ側が戻した刻みからのコマンドを足し直す = 並びの確かめも初めから)
+        if (input.restoreFrom != WORLD_NO_SAVE_POINT) {
+            m_ringTail = 0;
+            m_queuedTicks.clear();
+            m_queuedCommandCount = 0;
+            m_lastEnqueued.reset();
+        }
+
         if (!TakeFrameCommands(frame, input))
             return nullptr;
 
@@ -653,6 +657,10 @@ namespace bicameral::sim {
             m_uploaded = true;
             GlobalUavBarrier(list);
         }
+
+        // --- 保存点: 戻す / 写す(単位とコマンドの前 = S(firstTick))---
+        if (!RecordSavePoints(list, frame, input))
+            return nullptr;
 
         if (!RecordEnqueue(list, frame))
             return nullptr;
@@ -769,6 +777,7 @@ namespace bicameral::sim {
 
                 frame.keepAlive.insert(frame.keepAlive.end(), retired->begin(), retired->end());
                 m_table = *swap.table;
+                m_tableSnapshot.reset();  // 次の保存点は新しい表の写しを持つ
             }
 
             // コマンドは当てる段が当てたので、箱の刻みにはコマンドなしで(細かくする印も無い = 細かくする枠を持たない箱)
@@ -861,6 +870,7 @@ namespace bicameral::sim {
         gpu::RecordCopyToReadback(list, frame.summaries.Get(), frame.summaryReadback.Get());
         gpu::RecordCopyToReadback(list, frame.events.Get(), frame.eventReadback.Get());
         m_ring.RecordReadbackAndReset(list, slot);
+        RecordSaveStatus(list, frame);
     }
 
     // --- 読み戻し ---
@@ -908,6 +918,7 @@ namespace bicameral::sim {
         if (slot >= FRAME_SLOT_COUNT)
             return result;
 
+        ReadSaveStatus(m_slots[slot]);  // 写した保存点が失敗したか(プールが尽きた)
         const FrameSlot& frame = m_slots[slot];
 
         // --- 出来事: CPU が見つけたもの(刻みを過ぎたコマンド)+ 当てる段が書いたもの ---

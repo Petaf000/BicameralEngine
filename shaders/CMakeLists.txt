@@ -279,6 +279,11 @@ bicameral_add_shader(sim/gpu_world.hlsl PROFILE cs_6_8 ENTRY SummarizeWorldRegio
 bicameral_add_shader(sim/gpu_world.hlsl PROFILE cs_6_8 ENTRY ExtractWorldView NAME gpu_world_extract)
 bicameral_add_shader(sim/gpu_world.hlsl PROFILE cs_6_8 ENTRY EnqueueWorldCommands NAME gpu_world_enqueue)
 bicameral_add_shader(sim/gpu_world.hlsl PROFILE cs_6_8 ENTRY ApplyWorldCommands NAME gpu_world_apply)
+bicameral_add_shader(sim/gpu_world_save.hlsl PROFILE cs_6_8 ENTRY InitSaveStore NAME gpu_world_save_init)
+bicameral_add_shader(sim/gpu_world_save.hlsl PROFILE cs_6_8 ENTRY ReleaseSaveRow NAME gpu_world_save_release)
+bicameral_add_shader(sim/gpu_world_save.hlsl PROFILE cs_6_8 ENTRY SaveChunks NAME gpu_world_save_chunks)
+bicameral_add_shader(sim/gpu_world_save.hlsl PROFILE cs_6_8 ENTRY RestoreChunks NAME gpu_world_save_restore)
+bicameral_add_shader(sim/gpu_world_save.hlsl PROFILE cs_6_8 ENTRY FinishSaveStore NAME gpu_world_save_finish)
 bicameral_add_shader(render/probe_view.hlsl PROFILE vs_6_8 ENTRY VSMain NAME probe_view_vs)
 bicameral_add_shader(render/probe_view.hlsl PROFILE ps_6_8 ENTRY PSMain NAME probe_view_ps)
 

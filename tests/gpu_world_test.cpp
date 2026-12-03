@@ -8,11 +8,15 @@
 // 同じ機械で 2 回流すと要約の列と見る体積が同じ(D-709)。
 // 世界の長さのコマンド(T-1500): 箱 16³ を世界のセル (8, 8, 8) に置き、見る体積 32³(世界の原点から)で、世界の mm の置く・つつくが
 // 箱のセルに当たる(箱の外は当たらない)・出来事の場所が世界の mm・見る体積の箱の外は空・描画の抽出の並びの残り(活性の印・覗き・物の数)。
+// 保存点(R-8a・T-1512): 刻み 0・8・16 で写しても要約は同じ・戻して同じコマンドを足し直すと最初から流した要約と同じ・使ったチャンクは丸ごと × 3 以下・
+// プールが尽きた保存点は戻れない印になる。
 // CPU とのビット一致は比べない(D-709。CPU とは許容誤差で比べる試験は gpu_world_reference。T-1436)。引数は gpu_test_options.h。
 #include <algorithm>
 #include <array>
 #include <format>
+#include <iterator>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "core/log.h"
@@ -387,6 +391,158 @@ namespace {
         return {};
     }
 
+    // --- 保存点と戻す(R-8a・T-1512)---
+
+    // 1 フレームずつ投げて待つ(保存点の試験は待ってよい。読む形は窓と同じ ReadFrame)
+    struct SaveDriver {
+        gpu::ImmediateQueue* queue = nullptr;
+        ID3D12Fence* fence = nullptr;
+        sim::GpuWorld* world = nullptr;
+        uint64_t fenceValue = 0;
+        uint32_t frame = 0;
+
+        // 刻み firstTick から TICKS_PER_FRAME 刻み。要約を summaries へ
+        std::expected<void, std::string> Step(uint64_t firstTick, std::span<const sim::Command> commands,
+                                              uint32_t saveTo, uint32_t restoreFrom,
+                                              std::vector<sim::WorldTickSummary>& summaries) {
+            const uint32_t slot = frame++ % world->FrameSlotCount();
+            const sim::WorldFrameInput input{.firstTick = firstTick,
+                                             .unitCount = TICKS_PER_FRAME,
+                                             .commands = commands,
+                                             .saveTo = saveTo,
+                                             .restoreFrom = restoreFrom};
+            ID3D12CommandList* list = world->RecordFrame(slot, input);
+            if (list == nullptr)
+                return std::unexpected(std::format("刻み {} のフレームを記録できない", firstTick));
+
+            queue->Native()->ExecuteCommandLists(1, &list);
+            if (FAILED(queue->Native()->Signal(fence, ++fenceValue)))
+                return std::unexpected("フェンスを打てない");
+
+            WaitFence(fence, fenceValue);
+            const sim::WorldFrameReadback readback = world->ReadFrame(slot);
+            summaries.insert(summaries.end(), readback.summaries.begin(), readback.summaries.end());
+
+            return {};
+        }
+
+        // 刻み from から TICK_COUNT まで(最初のフレームだけ commands・saveTo・restoreFrom。saveAt の刻みで saveRow へ写す)
+        std::expected<std::vector<sim::WorldTickSummary>, std::string> Run(
+            uint64_t from, std::span<const sim::Command> commands, uint32_t restoreFrom,
+            std::span<const std::pair<uint64_t, uint32_t>> saves = {}) {
+            std::vector<sim::WorldTickSummary> summaries;
+            for (uint64_t tick = from; tick < TICK_COUNT; tick += TICKS_PER_FRAME) {
+                uint32_t saveTo = sim::WORLD_NO_SAVE_POINT;
+                for (const auto& [saveTick, row] : saves)
+                    saveTo = saveTick == tick ? row : saveTo;
+
+                const bool first = tick == from;
+                auto stepped = Step(tick, first ? commands : std::span<const sim::Command>{}, saveTo,
+                                    first ? restoreFrom : sim::WORLD_NO_SAVE_POINT, summaries);
+                if (!stepped)
+                    return std::unexpected(stepped.error());
+            }
+
+            return summaries;
+        }
+    };
+
+    // reference(最初から流した要約。刻み 1 から)のうち刻み from より後と同じか
+    std::expected<void, std::string> SameAfter(const std::vector<sim::WorldTickSummary>& reference,
+                                               const std::vector<sim::WorldTickSummary>& summaries, uint64_t from,
+                                               const char* label) {
+        const auto expected = std::span(reference).subspan(from);
+        if (!std::ranges::equal(expected, summaries)) {
+            const auto mismatch = std::ranges::mismatch(expected, summaries);
+            const uint64_t tick = mismatch.in1 != expected.end() ? mismatch.in1->tick : UINT64_MAX;
+            return std::unexpected(std::format("{}: 刻み {} から最初から流した要約と違う({} / {} 刻み)", label, tick,
+                                               summaries.size(), expected.size()));
+        }
+
+        return {};
+    }
+
+    // 保存点を写しても結果が変わらない・戻して同じコマンドを足し直すと最初から流した要約と同じ(D-709 の同じ機械)・
+    // 前の保存点と同じチャンクは共有する・プールが尽きた保存点は戻れない印になる
+    std::expected<void, std::string> CheckSavePoints(ID3D12Device5* device, const test::GpuTestOptions& options,
+                                                     const sim::BakedReactionTable& table, const Scene& scene,
+                                                     const RunResult& reference) {
+        auto queue = gpu::ImmediateQueue::Create(device, options.queueType);
+        ComPtr<ID3D12Fence> fence;
+        if (!queue || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+            return std::unexpected("キューかフェンスを作れない");
+
+        sim::GpuWorldOptions worldOptions = scene.worldOptions;
+        worldOptions.listType = options.queueType;
+        auto created = sim::GpuWorld::Create(device, table, worldOptions);
+        if (!created || !(*created)->CreateSavePoints(device, 3))
+            return std::unexpected("保存点のある世界を作れない");
+
+        // --- 最初から: 刻み 0・8・16 で写す(写しても要約は保存点なしと同じ)---
+        sim::GpuWorld& world = **created;
+        SaveDriver driver{.queue = &*queue, .fence = fence.Get(), .world = &world};
+        const std::array<std::pair<uint64_t, uint32_t>, 3> saves = {{{0, 0}, {8, 1}, {16, 2}}};
+        auto first = driver.Run(0, scene.placeCommands, sim::WORLD_NO_SAVE_POINT, saves);
+        if (!first)
+            return std::unexpected(first.error());
+
+        if (auto same = SameAfter(reference.summaries, *first, 0, "写しながら"); !same)
+            return same;
+
+        const sim::GpuWorld::SavePointUsage usage = world.SavePointUse();
+        Log(Channel::Gpu, Level::Info,
+            "gpu_world_test: 保存点 3 個(刻み 0・8・16)で使ったチャンク {} / 丸ごと写すと {}(状態 {} チャンク × "
+            "3)・置き場 {} KiB",
+            usage.usedChunks, usage.stateChunks * 3, usage.stateChunks, usage.storeBytes >> 10);
+        if (usage.usedChunks < usage.stateChunks || usage.usedChunks > usage.stateChunks * 3)
+            return std::unexpected(std::format("使ったチャンクの数がおかしい({})", usage.usedChunks));
+
+        // --- 戻す: 刻み 16(前の保存点とチャンクを共有)→ 刻み 8 → 捨てて刻み 0(コマンドを足し直す)---
+        const auto commandsFrom = [&](uint64_t tick) {
+            std::vector<sim::Command> kept;
+            std::ranges::copy_if(scene.placeCommands, std::back_inserter(kept),
+                                 [&](const sim::Command& command) { return command.targetTick >= tick; });
+            return kept;
+        };
+        for (const auto& [tick, row] : std::array<std::pair<uint64_t, uint32_t>, 3>{{{16, 2}, {8, 1}, {0, 0}}}) {
+            world.DiscardSavePointsAfter(tick);
+            if (world.SavePointTick(row) != tick)
+                return std::unexpected(std::format("保存点 {} の刻みが {} でない", row, tick));
+
+            const std::vector<sim::Command> commands = commandsFrom(tick);
+            auto rerun = driver.Run(tick, commands, row);
+            if (!rerun)
+                return std::unexpected(rerun.error());
+
+            if (auto same = SameAfter(reference.summaries, *rerun, tick, "戻して流し直す"); !same)
+                return same;
+        }
+
+        if (world.SavePointTick(1) != UINT64_MAX || world.SavePointTick(2) != UINT64_MAX)
+            return std::unexpected("刻み 0 へ戻した後に、後ろの保存点が残っている");
+
+        // --- 小さいプール(1 個を丸ごと写す分だけ): 刻み 0 は写せ、変わった刻み 8 は尽きて戻れない印 → 刻み 0 へは戻れる ---
+        worldOptions.savePointPoolChunks = usage.stateChunks;
+        auto small = sim::GpuWorld::Create(device, table, worldOptions);
+        if (!small || !(*small)->CreateSavePoints(device, 2))
+            return std::unexpected("小さいプールの世界を作れない");
+
+        SaveDriver smallDriver{.queue = &*queue, .fence = fence.Get(), .world = &**small};
+        const std::array<std::pair<uint64_t, uint32_t>, 2> smallSaves = {{{0, 0}, {8, 1}}};
+        auto smallFirst = smallDriver.Run(0, scene.placeCommands, sim::WORLD_NO_SAVE_POINT, smallSaves);
+        if (!smallFirst)
+            return std::unexpected(smallFirst.error());
+
+        if ((*small)->SavePointTick(0) != 0 || (*small)->SavePointTick(1) != UINT64_MAX)
+            return std::unexpected("プールが尽きた保存点が戻れない印にならない");
+
+        auto smallRerun = smallDriver.Run(0, scene.placeCommands, 0);
+        if (!smallRerun)
+            return std::unexpected(smallRerun.error());
+
+        return SameAfter(reference.summaries, *smallRerun, 0, "小さいプールで刻み 0 へ戻す");
+    }
+
     int Run(std::span<char*> arguments) {
         const auto options = test::ParseGpuTestOptions(arguments);
         if (!options) {
@@ -432,6 +588,12 @@ namespace {
 
         if (runs[0].summaries != runs[1].summaries || runs[0].view != runs[1].view) {
             Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(同じ機械の 2 回で要約か見る体積が違う)");
+            return 1;
+        }
+
+        // --- 保存点と戻す(R-8a・T-1512)---
+        if (auto saved = CheckSavePoints(device->Get(), *options, *table, *scene, runs[0]); !saved) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(保存点: {})", saved.error());
             return 1;
         }
 

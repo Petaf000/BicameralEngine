@@ -19,7 +19,9 @@
 //
 // 進め方: 1 刻み = 1 単位(コマンドを当てる単位 = 刻む単位)。
 // 初めの世界(GpuWorldOptions::start): 表の既定の材料で満たした箱(実験室と同じ)か、パッケージの世界の組み立て(world_cells)。
-// まだの所(骨組み): 保存点・戻す・写しの早送り(R-8a・R-8b)・輪(R-11)・根が立方体に並ばない世界・
+// 保存点(R-8a・T-1512・ADR-0583。gpu_world_save_point.cpp): 状態を 1 KiB のチャンクに切り、前の保存点と同じチャンクは共有して変わったチャンクだけ
+//   プールへ写す(VRAM は変わった量だけ使う)。戻すと待っていたコマンドを捨て、保存点の境界の表へ戻す。
+// まだの所(骨組み): 写しの早送り(R-8b)・輪(R-11)・根が立方体に並ばない世界・
 //   細かくする印(LAB_COMMAND_TYPE_REFINE。細かくする枠を持たないので当てない)・組み立ての層(settled_umol。箱の木は層を持たない)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #pragma once
@@ -61,6 +63,11 @@ namespace bicameral::sim {
         std::array<uint32_t, 3> boxOriginCells{};
         // 見る体積の 1 辺のセルの数。0 = 箱と同じ(原点も箱)。1 以上なら世界の原点からの N³(箱はその中。窓の描画は N = 64 を読む)
         uint32_t viewCellsPerSide = 0;
+
+        // --- 保存点(T-1512)---
+        // プールのスロット(1 KiB のチャンク)の数。0 = 自動(どの保存点も全部変わっても入る数。ただし SAVE_POOL_AUTO_LIMIT_BYTES まで)。
+        // 小さくすると VRAM は減るが、変わった量がプールに入らない保存点は失敗する(SavePointTick が UINT64_MAX = 戻れない)
+        uint32_t savePointPoolChunks = 0;
     };
 
     // 初めの世界の木(CPU。GpuWorld が最初のフレームで GPU へ写すもの = CPU の参照の試験の出発点)。根は x → y → z の順に枠 0 から・
@@ -112,11 +119,26 @@ namespace bicameral::sim {
         [[nodiscard]] ID3D12CommandList* RecordFrame(uint32_t slot, const WorldFrameInput& input) override;
         [[nodiscard]] WorldFrameReadback ReadFrame(uint32_t slot) override;
 
-        // --- World: 保存点(まだ。R-8a)---
+        // --- World: 保存点(T-1512。gpu_world_save_point.cpp)---
+        // 保存点が全部変わっても入るプールの自動の上限(これを超える世界では自動の数を縮める = 古い保存点が失敗しうる)
+        static constexpr uint64_t SAVE_POOL_AUTO_LIMIT_BYTES = uint64_t{256} << 20;
+
         [[nodiscard]] bool CreateSavePoints(ID3D12Device5* device, uint32_t count) override;
-        [[nodiscard]] uint32_t SavePointCount() const override { return 0; }
-        [[nodiscard]] uint64_t SavePointTick(uint32_t /*index*/) const override { return UINT64_MAX; }
-        void DiscardSavePointsAfter(uint64_t /*tick*/) override {}
+        [[nodiscard]] uint32_t SavePointCount() const override { return static_cast<uint32_t>(m_saveRows.size()); }
+        // 失敗した保存点(プールが尽きた。ReadFrame で分かる)は UINT64_MAX
+        [[nodiscard]] uint64_t SavePointTick(uint32_t index) const override;
+        void DiscardSavePointsAfter(uint64_t tick) override;
+        // 置き場全体(プール + 表)を保存点の数で割った値(呼ぶ側が × 数で VRAM を数える)
+        [[nodiscard]] uint64_t SavePointBytes() const override;
+
+        // 保存点の置き場の使い方(試験・計測用。usedChunks は最後に ReadFrame した保存点のフレームの時の値)
+        struct SavePointUsage {
+            uint32_t stateChunks = 0;  // 世界の状態のチャンクの数(1 個を丸ごと写すと、この数のスロットを使う)
+            uint32_t poolChunks = 0;   // プールのスロットの数
+            uint32_t usedChunks = 0;   // 使っているスロットの数
+            uint64_t storeBytes = 0;   // 置き場全体(VRAM)
+        };
+        [[nodiscard]] SavePointUsage SavePointUse() const;
 
         // --- World: 反応表(物質の一覧が同じ表だけ。付け替えは R-8 で)---
         [[nodiscard]] const BakedReactionTable& Table() const override { return m_table; }
@@ -161,6 +183,20 @@ namespace bicameral::sim {
 
             // このリストを GPU が終えるまで持つもの(差し替えた前の表・フックが置いたもの)
             std::vector<ComPtr<ID3D12Resource>> keepAlive;
+
+            // --- 保存点(T-1512): このフレームで写した保存点と、置き場の見出しの読み戻し ---
+            uint32_t savedRow = WORLD_NO_SAVE_POINT;
+            uint32_t savedGeneration = 0;
+            bool saveStatusRecorded = false;
+            ComPtr<ID3D12Resource> saveStatusReadback;
+        };
+
+        // 保存点 1 つ(CPU の側。中身は GPU の置き場の表)
+        struct SaveRow {
+            uint64_t tick = UINT64_MAX;                       // 戻れる刻み(失敗・捨てた・まだなら UINT64_MAX)
+            bool releasePending = false;                      // 次のフレームの先頭で GPU の表を捨てる
+            uint32_t generation = 0;                          // 写すたびに + 1(読み戻しが別の回の写しの失敗を当てない)
+            std::shared_ptr<const BakedReactionTable> table;  // 保存点の境界の表(戻すと、この表へ)
         };
 
         GpuWorld(BakedReactionTable table, GpuLabBox box, gpu::DebugRing ring, MultiresNest initial,
@@ -188,6 +224,18 @@ namespace bicameral::sim {
         [[nodiscard]] std::array<uint32_t, 3> BoxOffsetInView() const;
         // 世界の長さのコマンド(つつく・置く)を箱のセルの形へ直す(GW_COMMAND_TYPE_*。箱の外・押すは無し。ほかの型はそのまま)
         [[nodiscard]] std::optional<Command> ToBoxCommand(const Command& command) const;
+
+        // --- 保存点(gpu_world_save_point.cpp)---
+        [[nodiscard]] bool ValidateSaveInput(const WorldFrameInput& input) const;
+        // フレームの先頭(コマンドを足す前): 置き場を空にする(最初だけ)→ 捨てる → 戻す / 写す → 締め
+        [[nodiscard]] bool RecordSavePoints(ID3D12GraphicsCommandList10* list, FrameSlot& frame,
+                                            const WorldFrameInput& input);
+        void RecordSaveRelease(ID3D12GraphicsCommandList10* list, uint32_t row);
+        // 状態の置き場ごとに、チャンクを 1 グループずつ(起動のグループの上限で分ける)
+        void RecordSaveSpans(ID3D12GraphicsCommandList10* list, ID3D12PipelineState* pipeline, uint32_t rowWord);
+        [[nodiscard]] bool RecordRestoreTable(FrameSlot& frame, uint32_t row);
+        void RecordSaveStatus(ID3D12GraphicsCommandList10* list, FrameSlot& frame);
+        void ReadSaveStatus(FrameSlot& frame);
 
         BakedReactionTable m_table;
         GpuLabBox m_box;
@@ -237,6 +285,24 @@ namespace bicameral::sim {
         std::vector<QueuedTick> m_queuedTicks;
         uint32_t m_queuedCommandCount = 0;
         std::optional<Command> m_lastEnqueued;
+
+        // --- 保存点(T-1512)---
+        std::vector<SaveRow> m_saveRows;
+        std::vector<GpuMultires::StateSpan> m_saveSpans;  // 世界の状態の置き場(GpuMultires::SaveSpans)
+        std::vector<uint32_t> m_saveSpanFirstChunk;       // 置き場ごとの最初のチャンクの通し番号
+        uint32_t m_saveChunks = 0;
+        uint32_t m_savePool = 0;
+        uint32_t m_saveUsed = 0;
+        uint64_t m_saveStoreBytes = 0;
+        bool m_saveInitPending = false;
+        uint32_t m_saveReference = WORLD_NO_SAVE_POINT;  // 次に写す時に比べる保存点(最後に写した・戻した保存点)
+        std::shared_ptr<const BakedReactionTable> m_tableSnapshot;  // 今の表の写し(差し替えるまで保存点どうしで共有)
+        ComPtr<ID3D12Resource> m_saveStore;
+        ComPtr<ID3D12PipelineState> m_saveInitPipeline;
+        ComPtr<ID3D12PipelineState> m_saveReleasePipeline;
+        ComPtr<ID3D12PipelineState> m_saveChunksPipeline;
+        ComPtr<ID3D12PipelineState> m_saveRestorePipeline;
+        ComPtr<ID3D12PipelineState> m_saveFinishPipeline;
     };
 
 }  // namespace bicameral::sim

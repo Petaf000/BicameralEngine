@@ -772,6 +772,15 @@ namespace bicameral::sim {
         return {};
     }
 
+    std::vector<GpuMultires::StateSpan> GpuMultires::SaveSpans() const {
+        const std::array<uint64_t, BufferCount> sizes = BufferSizes();
+        std::vector<StateSpan> spans;
+        for (uint32_t i = 0; i <= BufferLedger; ++i)
+            spans.push_back({.address = m_buffers[i]->GetGPUVirtualAddress(), .bytes = sizes[i]});
+
+        return spans;
+    }
+
     uint64_t GpuMultires::BufferBytes() const {
         uint64_t total = 0;
         for (const uint64_t size : BufferSizes())
