@@ -56,3 +56,6 @@
   HcSubU128 を約束の形に直した(原因ではなかった)。image_probe_* から --auto-ignite を外して基準を作り直した(仮)。途中でサーバーが止まり、二分のビルドを 1 つ流し直した。
   試験(release・RTX 3070 Ti): image_probe_volume / slice(capture を含む 4 本。基準を作った後に別の起動で写し直して通った)・image_compare_selftest・
   gpu_probe_sim(56 s)・gpu_probe_gas(368 s)・gpu_object_heat(6 s)・gpu_multires_conduction(189 s)が通った。ビルドの警告 0・archmap --check OK。
+- 2026-12-04(wt2・T-1531): 上の HcSubU128 の直し(構造体 HcWordDifference を返す HcSubWord)が dxil_alloca_check を落としていた
+  (multires_wide_conduct_flows 16 > 上限 15・probe_conduct 4 < 5)。借りを手で回す形は保ち、素の uint の変数と分岐の無い借り(比べを 0 / 1 にして | と &)に直した
+  → alloca が前の値に戻り dxil_alloca_check が通った(limits.txt は変えていない)。値が同じことは伝導の試験(CPU と GPU のビット一致)で確かめた。
