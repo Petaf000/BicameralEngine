@@ -181,7 +181,8 @@ GPU の中だけで走り切る世界を、症状から原因に辿れるよう�
 ### 5.3 テストと基準の画像の置き場所
 - ctest: `image_<名前>_capture`(ランタイムで写す。ラベル gpu。FIXTURES_SETUP)→ `image_<名前>`(比べる。FIXTURES_REQUIRED)。
   `tests/CMakeLists.txt` の `bicameral_add_image_test(<名前> <刻み> <ランタイムの引数…>)` で足す。
-  今あるもの: `probe_volume`(火をつけて 240 刻み後を斜めから・体積)・`probe_slice`(同じ世界の z = 32 の面を正面から・断面)。
+  今あるもの: `probe_volume`(サンプルの世界の 240 刻み後を斜めから・体積)・`probe_slice`(同じ世界の z = 32 の面を正面から・断面)。
+  2026-12-03 から火をつけない(T-1485。T-1066 の後は火をつけると世界じゅうが白く飽和する。火の絵は `image_newworld_*`)。
   debug で 1 つ約 2 分(ほとんどがパイプラインの作成。窓が出ている間は数秒)。
 - **基準の画像**: `tests/images/<名前>.png`(git に入れる。RGB の PNG で 1 枚 10〜20 KB)。開発機(RTX 3070 Ti)の debug で作る。
   GPU ごとの基準は持たない(許容で吸収する。§5.2)。

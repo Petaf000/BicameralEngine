@@ -97,10 +97,32 @@ FX_FN FxU128 HcAddU128(FxU128 a, FxU128 b) {
     return sum;
 }
 
+// 32bit の 1 語の引き算と借り(借りは 0 か 1)
+struct HcWordDifference {
+    uint32_t value;
+    uint32_t borrow;
+};
+
+FX_FN HcWordDifference HcSubWord(uint32_t a, uint32_t b, uint32_t borrowIn) {
+    HcWordDifference result;
+    result.value = a - b - borrowIn;
+    result.borrow = (a < b || (a == b && borrowIn != 0u)) ? 1u : 0u;
+
+    return result;
+}
+
+// a − b(a ≥ b の時だけ使う)。64bit の引き算と同じ 2 つの値の比べ(借りの a.lo < b.lo)を並べる形は、HW の GPU で差の上の 32bit が
+// 壊れた(T-1078・T-1159。WARP と DXIL は正しい。CLAUDE.md §4)。T-1066 はその約束より前に書かれたので、32bit の 4 語に分けて
+// 借りを手で回す形に直した(同じ値。T-1485 で見つけた。ここで壊れた実例はまだ無い)
 FX_FN FxU128 HcSubU128(FxU128 a, FxU128 b) {
+    const HcWordDifference w0 = HcSubWord((uint32_t)(a.lo & 0xFFFFFFFFu), (uint32_t)(b.lo & 0xFFFFFFFFu), 0u);
+    const HcWordDifference w1 = HcSubWord((uint32_t)(a.lo >> 32), (uint32_t)(b.lo >> 32), w0.borrow);
+    const HcWordDifference w2 = HcSubWord((uint32_t)(a.hi & 0xFFFFFFFFu), (uint32_t)(b.hi & 0xFFFFFFFFu), w1.borrow);
+    const HcWordDifference w3 = HcSubWord((uint32_t)(a.hi >> 32), (uint32_t)(b.hi >> 32), w2.borrow);
+
     FxU128 difference;
-    difference.lo = a.lo - b.lo;
-    difference.hi = a.hi - b.hi - (a.lo < b.lo ? (uint64_t)1 : (uint64_t)0);
+    difference.lo = ((uint64_t)w1.value << 32) | (uint64_t)w0.value;
+    difference.hi = ((uint64_t)w3.value << 32) | (uint64_t)w2.value;
 
     return difference;
 }
