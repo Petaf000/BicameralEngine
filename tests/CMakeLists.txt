@@ -1216,6 +1216,14 @@ set_tests_properties(window_lab PROPERTIES LABELS gpu TIMEOUT 900)  # 並走中�
 # ブランクの世界の実験室(T-0371): 材料の無い表なので空のセルの箱を作って 60 刻み、GPU と CPU が一致・空のまま・再生しても同じ
 add_test(NAME window_lab_blank COMMAND bicameral --editor --play --auto-lab --frames 20)
 set_tests_properties(window_lab_blank PROPERTIES LABELS gpu TIMEOUT 900)
+# 新しい世界の実験室(R-12・T-1532): 箱は GpuWorld の箱の形で待たずに進め、CPU とは許容誤差つき。根 1 と根 2×2×2 で木に火を付け、
+# 記録から別の箱で流し直して同じハッシュの列。ブランクの世界は空の箱
+add_test(NAME window_lab_newworld COMMAND bicameral --new-world --world sample --editor --play --auto-lab --frames 20)
+set_tests_properties(window_lab_newworld PROPERTIES LABELS gpu TIMEOUT 900
+  PASS_REGULAR_EXPRESSION "--auto-lab.新しい世界.: 木に火を付けた箱")
+add_test(NAME window_lab_newworld_blank COMMAND bicameral --new-world --editor --play --auto-lab --frames 20)
+set_tests_properties(window_lab_newworld_blank PROPERTIES LABELS gpu TIMEOUT 900
+  PASS_REGULAR_EXPRESSION "--auto-lab.新しい世界.: 材料の無い表で空の箱")
 add_test(NAME window_lab_compare COMMAND bicameral --world sample --editor --play --auto-lab-compare --frames 20)  # 計器と比べる画面(T-0221)
 set_tests_properties(window_lab_compare PROPERTIES LABELS gpu TIMEOUT 900)
 # 世界に物を置く筆(T-0222): パネルの筆で置く・足す・はみ出す・当たらない値を投げて火を付け、当たるはずのものが全部 GPU で

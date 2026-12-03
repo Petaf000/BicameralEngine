@@ -1,0 +1,406 @@
+// lab_world_panel.cpp — 実験室のパネル(editor/lab_panel.h)の新しい世界の側(--new-world。R-12・T-1532・ADR-0589)。
+// 箱は世界と同じ sim::GpuWorld の箱の形(sim::LabWorldSession)。刻むのは待たずに投げ、毎フレーム Poll で読む。
+// CPU とはボタン「CPU と比べる」で許容誤差つき(D-709)。表の差し替え・細かくする・断面・記録のファイル・計器はまだ(T-1533)。
+#include <algorithm>
+#include <array>
+#include <format>
+#include <string_view>
+
+#include <imgui.h>
+
+#include "core/log.h"
+#include "editor/lab_panel.h"
+
+namespace bicameral::editor {
+
+    namespace {
+
+        constexpr int MAX_KELVIN = static_cast<int>(lab::LAB_MAX_TEMPERATURE_MILLIKELVIN / 1000);
+
+        // 新しい世界の箱(立方体に並べた根だけ。GpuWorld の約束)
+        constexpr std::array<lab::LabBoxShape, 3> WORLD_BOX_SHAPES = {
+            lab::LabBoxShape{.rootsX = 1, .rootsY = 1, .rootsZ = 1},
+            lab::LabBoxShape{.rootsX = 2, .rootsY = 2, .rootsZ = 2},
+            lab::LabBoxShape{.rootsX = 4, .rootsY = 4, .rootsZ = 4}};
+        constexpr std::array<const char*, 3> WORLD_BOX_LABELS = {"4 m 角(根 1)", "8 m 角(根 2×2×2)",
+                                                                 "16 m 角(根 4×4×4)"};
+
+        // --auto-lab(新しい世界): 仮の世界の --auto-lab と同じ実験(表の差し替えは T-1533 なので通さない)
+        constexpr size_t AUTO_LARGE_SHAPE = 1;  // WORLD_BOX_SHAPES の 2×2×2
+        constexpr uint32_t AUTO_IGNITE_TICK = 3;
+        constexpr uint32_t AUTO_TICKS = 60;
+        constexpr uint32_t AUTO_LARGE_TICKS = 20;
+        constexpr uint32_t AUTO_IGNITE_MILLIKELVIN = 1500000;
+        constexpr uint64_t AUTO_OXYGEN_PASCAL = 60000;
+        constexpr uint64_t AUTO_NITROGEN_PASCAL = 140000;
+        constexpr uint32_t AUTO_ROOM_MILLIKELVIN = 300000;
+
+        sim::LabCellPosition PositionOf(const std::array<int, 3>& cell) {
+            return {.x = static_cast<uint32_t>(cell[0]),
+                    .y = static_cast<uint32_t>(cell[1]),
+                    .z = static_cast<uint32_t>(cell[2])};
+        }
+
+        [[nodiscard]] uint64_t AmountOf(const reaction::RxCell& cell, uint32_t species) {
+            for (uint32_t i = 0; i < cell.speciesCount; ++i) {
+                if (cell.species[i] == species)
+                    return cell.amounts[i];
+            }
+
+            return 0;
+        }
+
+        std::string DescribeComparison(const sim::LabWorldComparison& comparison) {
+            return std::format(
+                "S({}) のセル {} 個: 許容の外 {} 個(エネルギーの差の最大 {} mJ・量の差の最大 {} µmol){}{}",
+                comparison.tick, comparison.cells, comparison.outside, comparison.maxEnergyDifference,
+                comparison.maxAmountDifference, comparison.first.empty() ? "" : "。最初 ", comparison.first);
+        }
+
+    }  // namespace
+
+    // --- 箱を作る ---
+
+    bool LabPanel::CreateWorldSession() {
+        if (m_table == nullptr || !m_device) {
+            m_error = "反応表か ID3D12Device5 がまだ無い";
+            return false;
+        }
+
+        m_worldSession.reset();  // 前の箱の GPU を待ってから捨てる(新しい箱の VRAM と重ねない)
+        auto session = sim::LabWorldSession::Create(m_device.Get(), *m_table, m_tableVersion,
+                                                    WORLD_BOX_SHAPES.at(m_worldShapeChoice));
+        if (!session) {
+            m_error = session.error();
+            return false;
+        }
+
+        m_worldSession.emplace(std::move(*session));
+        m_comparison.reset();
+        m_error.clear();
+        m_materials = sim::MakeLabMaterials(m_worldSession->Table());
+        LoadPreset(m_preset);
+        Log(Channel::Sim, Level::Info, "実験室の箱を新しい世界(GpuWorld)で作った({})",
+            WORLD_BOX_LABELS.at(m_worldShapeChoice));
+
+        return true;
+    }
+
+    // --- 窓 ---
+
+    void LabPanel::BuildWorld() {
+        if (m_autoPending) {
+            m_autoPending = false;
+            RunAutoWorld();
+        }
+
+        ImGui::SetNextWindowPos({12.0f, 420.0f}, ImGuiCond_FirstUseEver);
+        ImGui::Begin("実験室", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::SetNextItemWidth(180.0f);
+        int shape = static_cast<int>(m_worldShapeChoice);
+        ImGui::Combo("箱の大きさ", &shape, WORLD_BOX_LABELS.data(), static_cast<int>(WORLD_BOX_LABELS.size()));
+        m_worldShapeChoice = static_cast<size_t>(shape);
+        ImGui::SameLine();
+        if (ImGui::Button(m_worldSession ? "この大きさで作り直す" : "箱を作る")) {
+            m_running = false;
+            static_cast<void>(CreateWorldSession());
+        }
+
+        if (!m_worldSession) {
+            ImGui::TextUnformatted(
+                "新しい世界と同じ箱(GpuWorld)に物を置いて反応を試す。CPU とはボタンで許容誤差つきで比べる");
+            if (!m_error.empty())
+                ImGui::TextColored({1.0f, 0.4f, 0.4f, 1.0f}, "%s", m_error.c_str());
+
+            ImGui::End();
+            return;
+        }
+
+        // --- 待たずに進める: 終えた枠を読み、流し続けるなら 1 ティック足す ---
+        Report(m_worldSession->Poll());
+        if (m_running && !m_worldSession->Busy())
+            Report(m_worldSession->Step(1));
+
+        ImGui::Text("次のティック %llu ・ GPU が終えたティック %llu ・ 置いて待っているコマンド %zu",
+                    static_cast<unsigned long long>(m_worldSession->NextTick()),
+                    static_cast<unsigned long long>(m_worldSession->CompletedTicks()),
+                    m_worldSession->PendingCommands());
+        if (const auto divergence = m_worldSession->ReplayDivergence(); divergence)
+            ImGui::TextColored({1.0f, 0.6f, 0.2f, 1.0f}, "再生が記録とティック %llu で違う",
+                               static_cast<unsigned long long>(*divergence));
+
+        if (!m_message.empty())
+            ImGui::TextWrapped("%s", m_message.c_str());
+
+        if (!m_error.empty())
+            ImGui::TextColored({1.0f, 0.4f, 0.4f, 1.0f}, "%s", m_error.c_str());
+
+        BuildWorldControls();
+        BuildWorldStepControls();
+        BuildWorldCell();
+        ImGui::End();
+    }
+
+    sim::LabCellRange LabPanel::WorldPlaceRange() const {
+        switch (m_rangeKind) {
+            case RangeKind::Cell: return {.low = PositionOf(m_cell), .high = PositionOf(m_cell)};
+            case RangeKind::Box: return {.low = PositionOf(m_rangeLow), .high = PositionOf(m_rangeHigh)};
+            case RangeKind::Whole: return sim::LabWholeBox(m_worldSession->Shape());
+        }
+
+        return sim::LabWholeBox(m_worldSession->Shape());
+    }
+
+    void LabPanel::BuildWorldControls() {
+        ImGui::SeparatorText("材料(表の全物質から 3 つまで。kPa は 1 セル 0.125 m³ の理想気体の分圧)");
+        const char* preview = m_preset < m_materials.size() ? m_materials[m_preset].name.data() : "(読み込む)";
+        ImGui::SetNextItemWidth(150.0f);
+        if (ImGui::BeginCombo("ひな形", preview)) {
+            for (size_t i = 0; i < m_materials.size(); ++i) {
+                if (ImGui::Selectable(m_materials[i].name.data(), i == m_preset)) {
+                    m_preset = i;
+                    LoadPreset(i);
+                }
+            }
+
+            ImGui::EndCombo();
+        }
+
+        ImGui::SetNextItemWidth(150.0f);
+        ImGui::InputInt("温度 (K)", &m_temperatureKelvin, 10, 100);
+        m_temperatureKelvin = std::clamp(m_temperatureKelvin, 1, MAX_KELVIN);
+        const auto milliKelvin = static_cast<uint32_t>(m_temperatureKelvin) * 1000u;
+        BuildMaterialRowsUi(m_worldSession->Table(), m_rows, milliKelvin);
+
+        // --- 置く範囲(箱は立方体なので 1 辺の上限で収める)---
+        ImGui::SeparatorText("置く(次のティックのコマンド)");
+        int rangeKind = static_cast<int>(m_rangeKind);
+        ImGui::RadioButton("1 セル", &rangeKind, static_cast<int>(RangeKind::Cell));
+        ImGui::SameLine();
+        ImGui::RadioButton("直方体", &rangeKind, static_cast<int>(RangeKind::Box));
+        ImGui::SameLine();
+        ImGui::RadioButton("箱全体", &rangeKind, static_cast<int>(RangeKind::Whole));
+        m_rangeKind = static_cast<RangeKind>(rangeKind);
+
+        const int maxCell = static_cast<int>(sim::LAB_BOX_EDGE * m_worldSession->Shape().rootsX) - 1;
+        ImGui::SliderInt3("セル (x, y, z)", m_cell.data(), 0, maxCell);
+        if (m_rangeKind == RangeKind::Box) {
+            ImGui::SliderInt3("小さい角", m_rangeLow.data(), 0, maxCell);
+            ImGui::SliderInt3("大きい角", m_rangeHigh.data(), 0, maxCell);
+        }
+
+        for (std::array<int, 3>* cell : {&m_cell, &m_rangeLow, &m_rangeHigh}) {
+            for (int& value : *cell)
+                value = std::clamp(value, 0, maxCell);
+        }
+
+        const std::vector<sim::SpeciesAmount> contents = ComposeMaterial(m_worldSession->Table(), m_rows, milliKelvin);
+        ImGui::BeginDisabled(contents.empty() || m_worldSession->Replaying());
+        if (ImGui::Button("置く"))
+            static_cast<void>(m_worldSession->PlaceRegion(WorldPlaceRange(), contents, milliKelvin));
+
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(m_worldSession->Replaying());
+        if (ImGui::Button("温度だけ"))
+            static_cast<void>(m_worldSession->SetTemperatureRegion(WorldPlaceRange(), milliKelvin));
+
+        ImGui::EndDisabled();
+    }
+
+    void LabPanel::BuildWorldStepControls() {
+        ImGui::SeparatorText("進める(待たない)");
+        for (const uint32_t ticks : {1u, 10u, 60u}) {
+            if (ImGui::Button(std::format("{} ティック", ticks).c_str()))
+                Report(m_worldSession->Step(ticks));
+
+            ImGui::SameLine();
+        }
+
+        ImGui::Checkbox("流し続ける", &m_running);
+        ImGui::SameLine();
+        if (ImGui::Button("最初に戻す")) {
+            m_running = false;
+            m_comparison.reset();
+            Report(m_worldSession->Reset());
+        }
+
+        // --- CPU と比べる(D-709: 許容誤差つき。今のティックまで GPU を待ってから)---
+        if (ImGui::Button("CPU と比べる")) {
+            m_running = false;
+            auto comparison = m_worldSession->CompareWithCpu();
+            if (comparison)
+                m_comparison = *comparison;
+            else
+                Report(std::unexpected(comparison.error()));
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("記録から別の箱で流し直す")) {
+            m_running = false;
+            const auto replayed = ReplayWorldInNewSession(m_worldSession->Recording());
+            m_message = replayed ? "記録から別の箱で流し直して、ティックごとのハッシュが同じ" : replayed.error();
+        }
+
+        if (m_comparison) {
+            const ImVec4 color = m_comparison->Inside() ? ImVec4{0.4f, 1.0f, 0.4f, 1.0f}
+                                                        : ImVec4{1.0f, 0.4f, 0.4f, 1.0f};
+            ImGui::TextColored(color, "%s", DescribeComparison(*m_comparison).c_str());
+        }
+    }
+
+    // 選んだセルの中身(最後に「CPU と比べる」で読み戻した GPU の状態)
+    void LabPanel::BuildWorldCell() const {
+        if (!m_comparison)
+            return;
+
+        const lab::LabBoxShape shape = m_worldSession->Shape();
+        const reaction::RxCell cell = sim::LabBoxCell(m_worldSession->State(), PositionOf(m_cell).Index(), shape);
+        const sim::BakedReactionTable& table = m_worldSession->Table();
+        ImGui::SeparatorText(
+            std::format("セル ({}, {}, {}) の S({})", m_cell[0], m_cell[1], m_cell[2], m_worldSession->StateTick())
+                .c_str());
+        ImGui::Text("エネルギー %lld mJ", static_cast<long long>(cell.energy));
+        for (uint32_t i = 0; i < cell.speciesCount; ++i) {
+            const uint32_t species = cell.species[i];
+            const std::string_view name = species < table.speciesNames.size() ? table.speciesNames[species] : "?";
+            ImGui::Text("  %.*s %llu µmol", static_cast<int>(name.size()), name.data(),
+                        static_cast<unsigned long long>(cell.amounts[i]));
+        }
+    }
+
+    // --- 人がいない確認(--auto-lab --new-world)---
+
+    std::expected<void, std::string> LabPanel::ReplayWorldInNewSession(const sim::LabRecording& recorded) {
+        auto session = sim::LabWorldSession::Create(m_device.Get(), *m_table, m_tableVersion, recorded.shape);
+        if (!session)
+            return std::unexpected(session.error());
+
+        auto replayed = session->Replay(recorded);
+        if (replayed)
+            replayed = session->Finish();
+
+        if (!replayed)
+            return replayed;
+
+        if (const auto divergence = session->ReplayDivergence(); divergence)
+            return std::unexpected(std::format("記録から別の箱で流し直すとティック {} で違う", *divergence));
+
+        if (session->CompletedTicks() != recorded.tickCount)
+            return std::unexpected(
+                std::format("流し直したティック {}(記録 {})", session->CompletedTicks(), recorded.tickCount));
+
+        return {};
+    }
+
+    // 空気 200 kPa の箱に木を 8 セル・火を付けて流し、CPU と許容の内・隅の窒素がそのまま・記録から別の箱で同じハッシュの列
+    std::expected<void, std::string> LabPanel::RunAutoWorldBox(size_t shapeIndex,
+                                                               std::span<const sim::SpeciesAmount> wood) {
+        m_worldShapeChoice = shapeIndex;
+        if (!CreateWorldSession())
+            return std::unexpected(m_error);
+
+        sim::LabWorldSession& session = *m_worldSession;
+        const sim::BakedReactionTable& table = session.Table();
+        const uint32_t center = sim::LAB_BOX_EDGE * session.Shape().rootsX / 2;
+        const uint32_t ticks = shapeIndex == 0 ? AUTO_TICKS : AUTO_LARGE_TICKS;
+        const uint64_t nitrogen = sim::LabGasMicromoles(AUTO_NITROGEN_PASCAL, AUTO_ROOM_MILLIKELVIN);
+        const std::array<sim::SpeciesAmount, 2> atmosphere = {
+            sim::SpeciesAmount{.species = table.SpeciesId("oxygen"),
+                               .amount = sim::LabGasMicromoles(AUTO_OXYGEN_PASCAL, AUTO_ROOM_MILLIKELVIN)},
+            sim::SpeciesAmount{.species = table.SpeciesId("nitrogen"), .amount = nitrogen}};
+        static_cast<void>(session.PlaceRegion(sim::LabWholeBox(session.Shape()), atmosphere, AUTO_ROOM_MILLIKELVIN));
+        for (uint32_t i = 0; i < 8; ++i) {
+            static_cast<void>(session.Place(
+                {.x = center - 1 + (i & 1u), .y = center - 1 + ((i >> 1) & 1u), .z = center - 1 + (i >> 2)}, wood,
+                AUTO_ROOM_MILLIKELVIN));
+        }
+
+        auto result = session.Step(AUTO_IGNITE_TICK);
+        static_cast<void>(
+            session.SetTemperature({.x = center - 1, .y = center - 1, .z = center - 1}, AUTO_IGNITE_MILLIKELVIN));
+        if (result)
+            result = session.Step(ticks - AUTO_IGNITE_TICK);
+
+        if (!result)
+            return result;
+
+        const auto comparison = session.CompareWithCpu();
+        if (!comparison)
+            return std::unexpected(comparison.error());
+
+        Log(Channel::Sim, Level::Info, "--auto-lab(新しい世界・{}): CPU と比べた: {}", WORLD_BOX_LABELS.at(shapeIndex),
+            DescribeComparison(*comparison));
+        if (!comparison->Inside())
+            return std::unexpected("CPU の参照と許容の外");
+
+        if (session.AssertCount() != 0)
+            return std::unexpected(std::format("シェーダーの assert が {} 件", session.AssertCount()));
+
+        // --- 箱の隅(燃えない窒素)は範囲で置いた量のまま(読み戻した GPU の箱)---
+        const reaction::RxCell corner = sim::LabBoxCell(session.State(), 0, session.Shape());
+        if (AmountOf(corner, atmosphere[1].species) != nitrogen)
+            return std::unexpected("箱全体に置いた窒素が隅のセルに無い");
+
+        return ReplayWorldInNewSession(session.Recording());
+    }
+
+    void LabPanel::RunAutoWorld() {
+        m_autoFailed = true;
+        if (m_table == nullptr) {
+            Log(Channel::Sim, Level::Error, "--auto-lab(新しい世界): 反応表がまだ無い");
+            return;
+        }
+
+        const std::vector<sim::LabMaterial> materials = sim::MakeLabMaterials(*m_table);
+        const sim::LabMaterial* material = sim::FindLabMaterial(materials, "wood");
+
+        // --- 材料の無い表(ブランクの世界): 空の箱を流して CPU と許容の内・記録から別の箱で同じ ---
+        if (material == nullptr) {
+            std::expected<void, std::string> result;
+            if (!CreateWorldSession())
+                result = std::unexpected(m_error);
+
+            if (result)
+                result = m_worldSession->Step(AUTO_TICKS);
+
+            std::expected<sim::LabWorldComparison, std::string> comparison = std::unexpected(
+                std::string("流していない"));
+            if (result)
+                comparison = m_worldSession->CompareWithCpu();
+
+            if (result && (!comparison || !comparison->Inside()))
+                result = std::unexpected(comparison ? DescribeComparison(*comparison) : comparison.error());
+
+            if (result)
+                result = ReplayWorldInNewSession(m_worldSession->Recording());
+
+            if (!result) {
+                Log(Channel::Sim, Level::Error, "--auto-lab(新しい世界): 空の箱で失敗({})", result.error());
+                return;
+            }
+
+            Log(Channel::Sim, Level::Info,
+                "--auto-lab(新しい世界): 材料の無い表で空の箱を {} ティック流して CPU と許容の内・記録から別の箱で同じ",
+                AUTO_TICKS);
+            m_autoFailed = false;
+            return;
+        }
+
+        const std::vector<sim::SpeciesAmount> wood = material->contents;
+        for (const size_t shape : {size_t{0}, AUTO_LARGE_SHAPE}) {
+            if (auto box = RunAutoWorldBox(shape, wood); !box) {
+                Log(Channel::Sim, Level::Error, "--auto-lab(新しい世界・{}): 失敗({})", WORLD_BOX_LABELS.at(shape),
+                    box.error());
+                return;
+            }
+        }
+
+        Log(Channel::Sim, Level::Info,
+            "--auto-lab(新しい世界): 木に火を付けた箱(根 1・根 2×2×2)が CPU と許容の内・隅の窒素はそのまま・"
+            "記録から別の箱で流し直して同じハッシュの列");
+        m_worldShapeChoice = 0;
+        m_autoFailed = false;
+    }
+
+}  // namespace bicameral::editor

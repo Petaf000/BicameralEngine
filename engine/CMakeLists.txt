@@ -166,6 +166,7 @@ add_library(bicameral_sim STATIC
   src/sim/gpu_physics.cpp
   src/sim/lab_comparison.cpp
   src/sim/lab_session.cpp
+  src/sim/lab_world_session.cpp  # 新しい世界(GpuWorld)の箱の形の実験室(R-12・T-1532)
   src/sim/probe_peek.cpp
   src/sim/gas_cells.cpp  # 世界のセルと気体の箱の間の写し(仮の世界と多重解像度の世界が共有。T-0720)
   src/sim/probe_gas.cpp  # 仮の世界に気体の流れを載せる CPU リファレンス(T-0590)
@@ -278,6 +279,7 @@ add_executable(bicameral
   src/editor/gauge_panel.cpp
   src/editor/graph_panel.cpp
   src/editor/lab_panel.cpp
+  src/editor/lab_world_panel.cpp  # 実験室の新しい世界の側(GpuWorld の箱の形。R-12・T-1532)
   src/editor/material_rows.cpp
   src/editor/mixer_panel.cpp  # 環境ミキサー(標準パッケージを世界に足す・外す。T-0452・D-457)
   src/editor/reaction_table_panel.cpp
