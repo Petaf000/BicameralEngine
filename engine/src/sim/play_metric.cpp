@@ -8,7 +8,6 @@
 #include <map>
 #include <span>
 
-#include "common/probe_sim.hlsli"
 #include "core/aliases.h"
 #include "sim/reaction_table.h"
 
@@ -17,23 +16,6 @@ namespace bicameral::sim {
     namespace {
 
         constexpr std::string_view FILE_HEADER = "bicameral-play-metrics 1";
-
-        // 範囲が格子に収まらなければ理由(収まれば空)
-        std::string RegionOutsideGrid(const PlayMetricRegion& region) {
-            if (region.wholeWorld)
-                return {};
-
-            for (uint32_t axis = 0; axis < 3; ++axis) {
-                const uint64_t end = uint64_t{region.minCell[axis]} + region.sizeCells[axis];
-                if (region.sizeCells[axis] == 0 || end > PROBE_GRID_SIZE) {
-                    return std::format("min_cell ({}, {}, {})・size_cells ({}, {}, {}) が格子({}³)に収まらない",
-                                       region.minCell[0], region.minCell[1], region.minCell[2], region.sizeCells[0],
-                                       region.sizeCells[1], region.sizeCells[2], PROBE_GRID_SIZE);
-                }
-            }
-
-            return {};
-        }
 
         std::expected<PlayMetric, std::string> BakeOne(const PlayMetricDefinition& definition,
                                                        const BakedReactionTable& table) {
@@ -62,15 +44,13 @@ namespace bicameral::sim {
                                                    metric.pokes.back().tick, metric.maxTicks));
             }
 
-            for (const PlayMetricPoke& poke : metric.pokes) {
-                if (poke.x >= PROBE_GRID_SIZE || poke.y >= PROBE_GRID_SIZE || poke.z >= PROBE_GRID_SIZE) {
-                    return std::unexpected(std::format("{}.pokes: セル ({}, {}, {}) が格子({}³)の外", path, poke.x,
-                                                       poke.y, poke.z, PROBE_GRID_SIZE));
-                }
-            }
-
-            if (const std::string outside = RegionOutsideGrid(metric.region); !outside.empty())
-                return std::unexpected(std::format("{}: 範囲 {}", path, outside));
+            // 範囲の大きさは 1 mm 以上(読む所が確かめる)。世界の外の点・範囲は世界ごとに違うので、当たらない・0 を測るだけ(T-1537)
+            const PlayMetricRegion& region = metric.region;
+            const bool empty = !region.wholeWorld &&
+                               (region.maxMm.x <= region.minMm.x || region.maxMm.y <= region.minMm.y ||
+                                region.maxMm.z <= region.minMm.z);
+            if (empty)
+                return std::unexpected(std::format("{}: 範囲(min_mm・size_mm)が空", path));
 
             if (definition.quantity == PlayMetricQuantity::SpeciesAmount) {
                 metric.species = table.SpeciesId(definition.species);
@@ -231,7 +211,7 @@ namespace bicameral::sim {
     std::string_view PlayMetricQuantityUnit(PlayMetricQuantity quantity) {
         switch (quantity) {
             case PlayMetricQuantity::MaxTemperature: return "mK";
-            case PlayMetricQuantity::CellsAtOrAbove: return "セル";
+            case PlayMetricQuantity::VolumeAtOrAbove: return "mm³";
             case PlayMetricQuantity::SpeciesAmount: return "µmol";
         }
 

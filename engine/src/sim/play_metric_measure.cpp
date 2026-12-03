@@ -14,44 +14,14 @@ namespace bicameral::sim {
 
     namespace {
 
-        std::vector<ProbeCommand> MakePokeCommands(const PlayMetric& metric) {
-            std::vector<ProbeCommand> commands;
+        // つつきは世界の長さのコマンド(世界の作りが自分のセルへ直す。T-1537)
+        std::vector<Command> MakePokeCommands(const PlayMetric& metric) {
+            std::vector<Command> commands;
             uint32_t sequence = 0;
             for (const PlayMetricPoke& poke : metric.pokes)
-                commands.push_back(MakePokeCommand(poke.tick, sequence++, poke.x, poke.y, poke.z));
+                commands.push_back(MakeWorldPokeCommand(poke.tick, sequence++, poke.at));
 
             return commands;
-        }
-
-        // 範囲(セルの箱)の中だけで量を測る(世界全体の道具と同じ量。T-0559)
-        uint64_t MeasureInRegion(const PlayMetric& metric, std::span<const reaction::RxCell> cells,
-                                 std::span<const reaction::HcThermalCache> thermal) {
-            const PlayMetricRegion& region = metric.region;
-            uint64_t quantity = 0;
-            for (uint32_t z = region.minCell[2]; z < region.minCell[2] + region.sizeCells[2]; ++z) {
-                for (uint32_t y = region.minCell[1]; y < region.minCell[1] + region.sizeCells[1]; ++y) {
-                    for (uint32_t x = region.minCell[0]; x < region.minCell[0] + region.sizeCells[0]; ++x) {
-                        const uint32_t index = ProbeCellIndex(x, y, z);
-                        if (index >= cells.size() || index >= thermal.size())
-                            continue;
-
-                        const uint32_t temperature = thermal[index].temperature;
-                        switch (metric.quantity) {
-                            case PlayMetricQuantity::MaxTemperature:
-                                quantity = std::max<uint64_t>(quantity, temperature);
-                                break;
-                            case PlayMetricQuantity::CellsAtOrAbove:
-                                quantity += temperature >= metric.temperatureMillikelvin ? 1 : 0;
-                                break;
-                            case PlayMetricQuantity::SpeciesAmount:
-                                quantity += ProbeSpeciesAmount(cells.subspan(index, 1), metric.species);
-                                break;
-                        }
-                    }
-                }
-            }
-
-            return quantity;
         }
 
         PlayMetricValue FailedValue(const PlayMetric& metric, std::string message) {
@@ -64,16 +34,8 @@ namespace bicameral::sim {
 
     uint64_t MeasurePlayMetricQuantity(const PlayMetric& metric, std::span<const reaction::RxCell> cells,
                                        std::span<const reaction::HcThermalCache> thermal) {
-        if (!metric.region.wholeWorld)
-            return MeasureInRegion(metric, cells, thermal);
-
-        switch (metric.quantity) {
-            case PlayMetricQuantity::MaxTemperature: return ProbeMaxTemperature(thermal);
-            case PlayMetricQuantity::CellsAtOrAbove: return ProbeCellsAtOrAbove(thermal, metric.temperatureMillikelvin);
-            case PlayMetricQuantity::SpeciesAmount: return ProbeSpeciesAmount(cells, metric.species);
-        }
-
-        return 0;
+        const std::array<WorldQuery, 1> query = {MakePlayMetricWorldQuery(metric)};
+        return AnswerProbeQueries(query, cells, thermal)[0];
     }
 
     bool PlayMetricObserver::Observe(uint64_t tick, std::span<const reaction::RxCell> cells,
@@ -105,30 +67,15 @@ namespace bicameral::sim {
     }
 
     WorldQuery MakePlayMetricWorldQuery(const PlayMetric& metric) {
-        WorldQuery query{.species = metric.species, .temperatureMilliKelvin = metric.temperatureMillikelvin};
+        WorldQuery query{
+            .box = metric.region, .species = metric.species, .temperatureMilliKelvin = metric.temperatureMillikelvin};
         switch (metric.quantity) {
             case PlayMetricQuantity::MaxTemperature: query.kind = WorldQueryKind::MaxTemperature; break;
-            case PlayMetricQuantity::CellsAtOrAbove: query.kind = WorldQueryKind::VolumeAtOrAbove; break;
+            case PlayMetricQuantity::VolumeAtOrAbove: query.kind = WorldQueryKind::VolumeAtOrAbove; break;
             case PlayMetricQuantity::SpeciesAmount: query.kind = WorldQueryKind::SpeciesAmount; break;
         }
 
-        if (!metric.region.wholeWorld) {
-            const auto mm = [](uint32_t cell) {
-                return int64_t{cell} * PROBE_CELL_SIZE_MM;
-            };
-            const std::array<uint32_t, 3>& low = metric.region.minCell;
-            const std::array<uint32_t, 3>& size = metric.region.sizeCells;
-            query.box = {.wholeWorld = false,
-                         .minMm = {.x = mm(low[0]), .y = mm(low[1]), .z = mm(low[2])},
-                         .maxMm = {.x = mm(low[0] + size[0]), .y = mm(low[1] + size[1]), .z = mm(low[2] + size[2])}};
-        }
-
         return query;
-    }
-
-    uint64_t PlayMetricQuantityFromAnswer(const PlayMetric& metric, uint64_t answer) {
-        constexpr uint64_t CELL_VOLUME_MM3 = uint64_t{PROBE_CELL_SIZE_MM} * PROBE_CELL_SIZE_MM * PROBE_CELL_SIZE_MM;
-        return metric.quantity == PlayMetricQuantity::CellsAtOrAbove ? answer / CELL_VOLUME_MM3 : answer;
     }
 
     WorldCopyQuery MakePlayMetricQuery(const PlayMetric& metric, std::shared_ptr<PlayMetricObserver> observer) {
@@ -136,42 +83,12 @@ namespace bicameral::sim {
                 .sampleIntervalTicks = metric.sampleIntervalTicks,
                 .commands = MakePokeCommands(metric),
                 .questions = {MakePlayMetricWorldQuery(metric)},
-                .until = [observer = std::move(observer), metric](const WorldCopySample& sample) {
+                .until = [observer = std::move(observer)](const WorldCopySample& sample) {
                     if (sample.answers.empty())
                         return false;
 
-                    return observer->ObserveQuantity(sample.tick,
-                                                     PlayMetricQuantityFromAnswer(metric, sample.answers[0]));
+                    return observer->ObserveQuantity(sample.tick, sample.answers[0]);
                 }};
-    }
-
-    // --- 仮の世界の 64³ のセルの小さな道具 ---
-
-    uint64_t ProbeSpeciesAmount(std::span<const reaction::RxCell> cells, uint32_t species) {
-        uint64_t total = 0;
-        for (const reaction::RxCell& cell : cells) {
-            const uint32_t count = std::min<uint32_t>(cell.speciesCount, reaction::RX_MAX_CELL_SPECIES);
-            for (uint32_t index = 0; index < count; ++index) {
-                if (cell.species[index] == species)
-                    total += cell.amounts[index];
-            }
-        }
-
-        return total;
-    }
-
-    uint32_t ProbeMaxTemperature(std::span<const reaction::HcThermalCache> thermal) {
-        uint32_t highest = 0;
-        for (const reaction::HcThermalCache& cache : thermal)
-            highest = std::max(highest, cache.temperature);
-
-        return highest;
-    }
-
-    uint32_t ProbeCellsAtOrAbove(std::span<const reaction::HcThermalCache> thermal, uint32_t temperatureMillikelvin) {
-        return static_cast<uint32_t>(rng::count_if(thermal, [&](const reaction::HcThermalCache& cache) {
-            return cache.temperature >= temperatureMillikelvin;
-        }));
     }
 
     // --- CPU リファレンス ---
@@ -179,7 +96,9 @@ namespace bicameral::sim {
     PlayMetricValue MeasurePlayMetricReference(const BakedReactionTable& table, const PlayMetric& metric,
                                                std::vector<uint64_t>* cellHashes,
                                                const PlayMetricReferenceWatch& watch) {
-        const std::vector<ProbeCommand> commands = MakePokeCommands(metric);
+        // 仮の世界の古い型へ(窓の世界と同じ直し方。sim/probe_world の ToProbeCommand)
+        std::vector<ProbeCommand> commands;
+        static_cast<void>(ToProbeCommands(MakePokeCommands(metric), commands));
         ProbeReference reference(table);
         PlayMetricObserver observer(metric);
         size_t nextCommand = 0;
@@ -233,11 +152,34 @@ namespace bicameral::sim {
         if (!copy)
             return std::unexpected(std::format("指標の写しの世界を作れない: {}", copy.error()));
 
-        PlayMetricMeasurer measurer;
-        measurer.m_source = std::make_unique<ProbeWorld>(std::move(*source));
+        const uint64_t sourceBytes = source->DefaultHeapBytes();
         const uint64_t copyBytes = copy->DefaultHeapBytes();
-        measurer.m_copy = std::make_unique<WorldCopy>(
-            WorldCopy::Create(std::make_unique<ProbeWorld>(std::move(*copy)), copyBytes));
+        return Make(std::make_unique<ProbeWorld>(std::move(*source)), sourceBytes,
+                    std::make_unique<ProbeWorld>(std::move(*copy)), copyBytes, table);
+    }
+
+    std::expected<PlayMetricMeasurer, std::string> PlayMetricMeasurer::CreateNewWorld(ID3D12Device5* device,
+                                                                                      const BakedReactionTable& table,
+                                                                                      GpuWorldOptions options) {
+        options.start = GpuWorldStart::Layout;  // 場面は表の世界の組み立て(写しも同じ形で作り、写す元で上書きされる)
+        auto source = GpuWorld::Create(device, table, options);
+        if (!source)
+            return std::unexpected(std::format("指標の元の世界を作れない: {}", source.error()));
+
+        auto copy = GpuWorld::Create(device, table, options);
+        if (!copy)
+            return std::unexpected(std::format("指標の写しの世界を作れない: {}", copy.error()));
+
+        return Make(std::move(*source), 0, std::move(*copy), 0, table);  // 新しい世界の VRAM は口が数えない(0)
+    }
+
+    PlayMetricMeasurer PlayMetricMeasurer::Make(std::unique_ptr<World> source, uint64_t sourceBytes,
+                                                std::unique_ptr<World> copy, uint64_t copyBytes,
+                                                const BakedReactionTable& table) {
+        PlayMetricMeasurer measurer;
+        measurer.m_source = std::move(source);
+        measurer.m_sourceBytes = sourceBytes;
+        measurer.m_copy = std::make_unique<WorldCopy>(WorldCopy::Create(std::move(copy), copyBytes));
         measurer.m_metrics = table.playMetrics;
 
         return measurer;

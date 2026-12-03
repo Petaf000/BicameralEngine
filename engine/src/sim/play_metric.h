@@ -8,8 +8,9 @@
 //   → PlayMetricValue → ComparePlayMetrics(前の版との差)→ エディタのパネル・コマンドライン(--measure-metrics)。
 // 指標の形(中身は持たない。D-454):
 //   - 場面 = 表の世界の組み立て(world_cells)の初めの世界 S(0) に、指標のつつき(刻みと場所)を当てたもの
-//   - 測る量 = 最高温度・しきい値以上のセルの数・物質の量(world_copy.h の小さな道具)のどれか 1 つ。
-//     範囲(セルの箱 min_cell・size_cells。T-0559)を書けばその中だけ、書かなければ世界全体
+//   - 測る量 = 最高温度・しきい値以上の体積(mm³)・物質の量のどれか 1 つ(世界の問い合わせ sim::WorldQuery。T-1529)。
+//     範囲(世界の mm の箱 min_mm・size_mm。T-1537)を書けばその中だけ、書かなければ世界全体。つつきの場所も世界の mm(at_mm)。
+//     セルの番号で書かない = 世界の作り(仮の世界 64³ / 新しい世界の箱)やセルの大きさが変わっても書き直さない(design-rehome §2.2)
 //   - 止め方 = 量がしきい値以下(at_most)/以上(at_least)になった最初の読み戻しの刻み。書かなければ上限の刻みの量を測る
 //   - 判定は、つつきを全部当てた後(最後のつつきの刻みより後)の読み戻しの刻みだけ(火をつける前に「火が無い」で止まらないように)
 // 値は「何刻みで止まったか」と「止まった刻みの量」。前の版の値はファイル(SerializePlayMetricValues)かエディタの前の測りから。
@@ -25,15 +26,17 @@
 #include <utility>
 #include <vector>
 
+#include "sim/world_port.h"
+
 namespace bicameral::sim {
 
     struct BakedReactionTable;
 
     // 測る量
     enum class PlayMetricQuantity : uint8_t {
-        MaxTemperature,  // 世界の最高温度(mK)
-        CellsAtOrAbove,  // temperatureMillikelvin 以上のセルの数
-        SpeciesAmount,   // 物質 species の世界全体の量(µmol)
+        MaxTemperature,   // 世界の最高温度(mK)
+        VolumeAtOrAbove,  // temperatureMillikelvin 以上のセルの体積の和(mm³。T-1537 でセルの数から替えた)
+        SpeciesAmount,    // 物質 species の世界全体の量(µmol)
     };
 
     // 止め方
@@ -43,22 +46,16 @@ namespace bicameral::sim {
         AtLeast,  // 量 >= threshold になったら止める
     };
 
-    // 指標の場面に当てるつつき(sim::MakePokeCommand。セル (x, y, z) を温める明示的な湧き出し)
+    // 指標の場面に当てるつつき(sim::MakeWorldPokeCommand。世界の点 at を温める明示的な湧き出し。T-1537)
     struct PlayMetricPoke {
         uint64_t tick = 0;
-        uint32_t x = 0;
-        uint32_t y = 0;
-        uint32_t z = 0;
+        WorldPointMm at;
+
         friend bool operator==(const PlayMetricPoke&, const PlayMetricPoke&) = default;
     };
 
-    // 量を測る範囲(セルの箱。T-0559)。wholeWorld なら格子の全部
-    struct PlayMetricRegion {
-        bool wholeWorld = true;
-        std::array<uint32_t, 3> minCell{};
-        std::array<uint32_t, 3> sizeCells{};
-        friend bool operator==(const PlayMetricRegion&, const PlayMetricRegion&) = default;
-    };
+    // 量を測る範囲(世界の mm の箱。wholeWorld なら世界全体。T-1537)= 世界の問い合わせの範囲
+    using PlayMetricRegion = WorldQueryBox;
 
     // --- 定義(人が書く値。名前のまま)---
 

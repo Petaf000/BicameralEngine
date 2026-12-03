@@ -1,6 +1,6 @@
 // play_metrics_package.cpp — 分類 play_metrics を読む(play_metrics_package.h。T-0432・ADR-0206)。
-// ここで落とすのは「形」の誤り(欄の綴り・型・整数でない数・範囲の外・量と欄の組み合わせ)。物質の名前・上限と間隔の関係・
-// 格子の外のつつきはベイク(sim::BakePlayMetrics)が確かめる。
+// ここで落とすのは「形」の誤り(欄の綴り・型・整数でない数・範囲の外・量と欄の組み合わせ)。物質の名前・上限と間隔の関係は
+// ベイク(sim::BakePlayMetrics)が確かめる。場所と範囲は世界の mm(T-1537。セルの番号では書かない)。
 #include "script/play_metrics_package.h"
 
 #include <algorithm>
@@ -21,7 +21,7 @@ namespace bicameral::script {
 
         constexpr int64_t TICKS_MAX = int64_t{1} << 40;  // 早送りの上限(約 580 年ぶんの刻み。整数の器の目安)
         constexpr int64_t INTERVAL_MAX = std::numeric_limits<int32_t>::max();
-        constexpr int64_t CELL_MAX = 255;  // つつきの場所は 1 軸 8bit(格子の大きさはベイクが確かめる)
+        constexpr int64_t LENGTH_MAX = int64_t{1} << 40;  // 世界の mm の目安(±約 1100 km。height_mm と同じ)
         constexpr int64_t TEMPERATURE_MAX = std::numeric_limits<int32_t>::max();  // mK
         constexpr int64_t THRESHOLD_MAX = PACKAGE_EXACT_INTEGER_LIMIT - 1;
 
@@ -32,7 +32,7 @@ namespace bicameral::script {
 
         constexpr std::array<QuantityName, 3> QUANTITY_NAMES = {{
             {"max_temperature", PlayMetricQuantity::MaxTemperature},
-            {"cells_at_or_above", PlayMetricQuantity::CellsAtOrAbove},
+            {"volume_at_or_above", PlayMetricQuantity::VolumeAtOrAbove},
             {"species_amount", PlayMetricQuantity::SpeciesAmount},
         }};
 
@@ -46,9 +46,9 @@ namespace bicameral::script {
             return value->text;
         }
 
-        // { tick = …, cell = { x, y, z } }
+        // { tick = …, at_mm = { x, y, z } }(世界の点。mm)
         std::expected<PlayMetricPoke, std::string> ReadPoke(const ScriptValue& value, const std::string& path) {
-            static constexpr std::array<std::string_view, 2> FIELDS = {"tick", "cell"};
+            static constexpr std::array<std::string_view, 2> FIELDS = {"tick", "at_mm"};
             if (auto record = CheckRecord(value, FIELDS, path); !record)
                 return std::unexpected(record.error());
 
@@ -56,30 +56,12 @@ namespace bicameral::script {
             if (!tick)
                 return std::unexpected(tick.error());
 
-            const auto cell = RequireField(value, "cell", path);
-            if (!cell)
-                return std::unexpected(cell.error());
+            const auto at = ReadVector3Field(value, "at_mm", path, -LENGTH_MAX, LENGTH_MAX);
+            if (!at)
+                return std::unexpected(at.error());
 
-            const std::string cellPath = path + ".cell";
-            const ScriptValue& vector = **cell;
-            if (!vector.IsTable() || vector.fields.size() != 3)
-                return std::unexpected(std::format("{}: {{ x, y, z }} の 3 つの数で書く", cellPath));
-
-            std::array<uint32_t, 3> coordinates{};
-            for (uint32_t axis = 0; axis < 3; ++axis) {
-                const ScriptField& field = vector.fields[axis];
-                if (!field.key.IsNumber() || field.key.number != static_cast<double>(axis + 1))
-                    return std::unexpected(std::format("{}: {{ x, y, z }} の 3 つの数で書く", cellPath));
-
-                const auto component = ReadInteger(field.value, std::format("{}[{}]", cellPath, axis + 1), 0, CELL_MAX);
-                if (!component)
-                    return std::unexpected(component.error());
-
-                coordinates[axis] = static_cast<uint32_t>(*component);
-            }
-
-            return PlayMetricPoke{
-                .tick = static_cast<uint64_t>(*tick), .x = coordinates[0], .y = coordinates[1], .z = coordinates[2]};
+            return PlayMetricPoke{.tick = static_cast<uint64_t>(*tick),
+                                  .at = {.x = (*at)[0], .y = (*at)[1], .z = (*at)[2]}};
         }
 
         // pokes = { {…}, {…} }(書いた順。鍵は 1, 2, 3…)。無ければ空
@@ -118,14 +100,14 @@ namespace bicameral::script {
             const auto found = std::ranges::find(QUANTITY_NAMES, *name, &QuantityName::name);
             if (found == QUANTITY_NAMES.end()) {
                 return std::unexpected(std::format(
-                    "{}.quantity: 知らない量 {}(max_temperature・cells_at_or_above・species_amount)", path, *name));
+                    "{}.quantity: 知らない量 {}(max_temperature・volume_at_or_above・species_amount)", path, *name));
             }
 
             metric.quantity = found->quantity;
-            const bool usesTemperature = metric.quantity == PlayMetricQuantity::CellsAtOrAbove;
+            const bool usesTemperature = metric.quantity == PlayMetricQuantity::VolumeAtOrAbove;
             const bool usesSpecies = metric.quantity == PlayMetricQuantity::SpeciesAmount;
             if (!usesTemperature && value.Find("temperature_mk") != nullptr)
-                return std::unexpected(std::format("{}.temperature_mk: cells_at_or_above のときだけ書く", path));
+                return std::unexpected(std::format("{}.temperature_mk: volume_at_or_above のときだけ書く", path));
 
             if (!usesSpecies && value.Find("species") != nullptr)
                 return std::unexpected(std::format("{}.species: species_amount のときだけ書く", path));
@@ -170,29 +152,28 @@ namespace bicameral::script {
             return {};
         }
 
-        // 量を測る範囲(min_cell と size_cells は両方書くか両方省く。省けば世界全体。T-0559。格子に収まるかはベイク)
+        // 量を測る範囲(世界の mm の箱。min_mm と size_mm は両方書くか両方省く。省けば世界全体。T-1537)
         std::expected<void, std::string> ReadRegion(const ScriptValue& value, const std::string& path,
                                                     PlayMetricDefinition& metric) {
-            const bool hasMin = value.Find("min_cell") != nullptr;
-            const bool hasSize = value.Find("size_cells") != nullptr;
+            const bool hasMin = value.Find("min_mm") != nullptr;
+            const bool hasSize = value.Find("size_mm") != nullptr;
             if (hasMin != hasSize)
-                return std::unexpected(std::format("{}: min_cell と size_cells は両方書くか両方省く", path));
+                return std::unexpected(std::format("{}: min_mm と size_mm は両方書くか両方省く", path));
             if (!hasMin)
                 return {};
 
-            const auto minCell = ReadVector3Field(value, "min_cell", path, 0, CELL_MAX);
-            if (!minCell)
-                return std::unexpected(minCell.error());
+            const auto low = ReadVector3Field(value, "min_mm", path, -LENGTH_MAX, LENGTH_MAX);
+            if (!low)
+                return std::unexpected(low.error());
 
-            const auto sizeCells = ReadVector3Field(value, "size_cells", path, 1, CELL_MAX + 1);
-            if (!sizeCells)
-                return std::unexpected(sizeCells.error());
+            const auto size = ReadVector3Field(value, "size_mm", path, 1, LENGTH_MAX);
+            if (!size)
+                return std::unexpected(size.error());
 
-            metric.region.wholeWorld = false;
-            for (uint32_t axis = 0; axis < 3; ++axis) {
-                metric.region.minCell[axis] = static_cast<uint32_t>((*minCell)[axis]);
-                metric.region.sizeCells[axis] = static_cast<uint32_t>((*sizeCells)[axis]);
-            }
+            metric.region = {
+                .wholeWorld = false,
+                .minMm = {.x = (*low)[0], .y = (*low)[1], .z = (*low)[2]},
+                .maxMm = {.x = (*low)[0] + (*size)[0], .y = (*low)[1] + (*size)[1], .z = (*low)[2] + (*size)[2]}};
 
             return {};
         }
@@ -200,8 +181,8 @@ namespace bicameral::script {
         std::expected<PlayMetricDefinition, std::string> ReadMetric(const std::string& key, const ScriptValue& value,
                                                                     const std::string& path) {
             static constexpr std::array<std::string_view, 11> FIELDS = {
-                "label",      "max_ticks", "sample_interval_ticks", "pokes",   "quantity", "min_cell",
-                "size_cells", "species",   "temperature_mk",        "at_most", "at_least"};
+                "label",   "max_ticks", "sample_interval_ticks", "pokes",   "quantity", "min_mm",
+                "size_mm", "species",   "temperature_mk",        "at_most", "at_least"};
             if (auto record = CheckRecord(value, FIELDS, path); !record)
                 return std::unexpected(record.error());
 

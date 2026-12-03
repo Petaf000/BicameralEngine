@@ -1,6 +1,7 @@
 // play_metric_measure.h — 遊びの指標を測る(T-0432・ADR-0206。指標の形は sim/play_metric.h)。
 //
-// 指標の場面 = 表の世界の組み立ての初めの世界 S(0)。それを持つ「元の世界」(ProbeWorld。刻み 0 のまま進めない)を 1 つ作り、
+// 指標の場面 = 表の世界の組み立ての初めの世界 S(0)。それを持つ「元の世界」(窓と同じ作りの世界 = 仮の世界か新しい世界。T-1537。
+// 刻み 0 のまま進めない)を 1 つ作り、
 // 写しの早送り(sim::WorldCopy・ADR-0198)で指標ごとに S(0) を写して、つつきを当てて止め方の条件まで早送りする。
 // 同じ写しを指標の数だけ使い直す(VRAM は世界 2 つ分)。本物の世界には触らない(D-403。元の世界は本物と別)。
 // CPU リファレンス(MeasurePlayMetricReference)は ProbeReference で同じ場面を全部のセルで刻み、同じ判定(PlayMetricObserver)をする。
@@ -21,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "sim/gpu_world.h"
 #include "sim/play_metric.h"
 #include "sim/probe_sim.h"
 #include "sim/probe_world.h"
@@ -28,20 +30,8 @@
 
 namespace bicameral::sim {
 
-    // --- 仮の世界の 64³ のセルで量を測る小さな道具(CPU リファレンス。T-1529 で world_copy.h から移した。R-9 で問い合わせへ)---
-
-    // 物質 species の世界全体の量(µmol の和)
-    [[nodiscard]] uint64_t ProbeSpeciesAmount(std::span<const reaction::RxCell> cells, uint32_t species);
-
-    // 最高温度(mK)と、temperatureMillikelvin 以上のセルの数
-    [[nodiscard]] uint32_t ProbeMaxTemperature(std::span<const reaction::HcThermalCache> thermal);
-    [[nodiscard]] uint32_t ProbeCellsAtOrAbove(std::span<const reaction::HcThermalCache> thermal,
-                                               uint32_t temperatureMillikelvin);
-
-    // 指標の量を問う世界の問い合わせ(T-1529。範囲は仮の世界のセル 0.5 m・原点 0 で mm に直す。セルの数は体積で問う)
+    // 指標の量を問う世界の問い合わせ(T-1529・T-1537。範囲は指標の mm の箱のまま)
     [[nodiscard]] WorldQuery MakePlayMetricWorldQuery(const PlayMetric& metric);
-    // 問い合わせの答えを指標の量へ(セルの数 = 体積 ÷ 仮の世界のセル 1 個の体積)
-    [[nodiscard]] uint64_t PlayMetricQuantityFromAnswer(const PlayMetric& metric, uint64_t answer);
 
     // 指標の量を 1 つの読み戻しから測る
     [[nodiscard]] uint64_t MeasurePlayMetricQuantity(const PlayMetric& metric, std::span<const reaction::RxCell> cells,
@@ -90,6 +80,9 @@ namespace bicameral::sim {
                                                                                    D3D12_COMMAND_LIST_TYPE listType,
                                                                                    const BakedReactionTable& table,
                                                                                    const ProbeSimOptions& options);
+        // 新しい世界で測る(T-1537)。options: 窓と同じ形(start は表の世界の組み立て = Layout にする)。元の世界と写しは同じ形の GpuWorld
+        [[nodiscard]] static std::expected<PlayMetricMeasurer, std::string> CreateNewWorld(
+            ID3D12Device5* device, const BakedReactionTable& table, GpuWorldOptions options);
 
         // 次のリスト(maxTicks: この回に早送りする刻みの上限。1 以上)。走らせる物が無ければ空
         [[nodiscard]] std::vector<ID3D12CommandList*> RecordNext(uint64_t maxTicks);
@@ -107,7 +100,7 @@ namespace bicameral::sim {
         [[nodiscard]] uint64_t CurrentTick() const { return m_copy->Tick(); }
         // 測っている指標の写しの結果(早送りした刻みと GPU の時間。予算の余りに入る刻みの数を見積もる)
         [[nodiscard]] const WorldCopyResult& CurrentResult() const { return m_copy->Result(); }
-        [[nodiscard]] uint64_t VramBytes() const { return m_source->Probe().DefaultHeapBytes() + m_copy->VramBytes(); }
+        [[nodiscard]] uint64_t VramBytes() const { return m_sourceBytes + m_copy->VramBytes(); }
 
     private:
         PlayMetricMeasurer() = default;
@@ -116,7 +109,13 @@ namespace bicameral::sim {
 
         void FinishMetric();
 
-        std::unique_ptr<ProbeWorld> m_source;  // 初めの世界 S(0)(進めない)
+        // 元の世界と写し(同じ作りの世界。T-1537)から作る
+        [[nodiscard]] static PlayMetricMeasurer Make(std::unique_ptr<World> source, uint64_t sourceBytes,
+                                                     std::unique_ptr<World> copy, uint64_t copyBytes,
+                                                     const BakedReactionTable& table);
+
+        std::unique_ptr<World> m_source;  // 初めの世界 S(0)(進めない)
+        uint64_t m_sourceBytes = 0;
         std::unique_ptr<WorldCopy> m_copy;
         std::vector<PlayMetric> m_metrics;
         std::vector<PlayMetricValue> m_values;

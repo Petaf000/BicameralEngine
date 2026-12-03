@@ -8,9 +8,10 @@
 //           label = "密室の火が消えるまで",       -- 省けば鍵
 //           max_ticks = 36000,                   -- 早送りの上限(刻み。sample_interval_ticks の倍数)
 //           sample_interval_ticks = 60,          -- 量を測る間隔(刻み。答えの細かさ)
-//           pokes = { { tick = 0, cell = { 28, 32, 32 } } },  -- 場面に当てるつつき(セルを温める。省ける)
-//           quantity = "cells_at_or_above",      -- 測る量: max_temperature(mK)・cells_at_or_above(セル)・species_amount(µmol)
-//           temperature_mk = 1000000,            -- cells_at_or_above のしきい値の温度(この量だけ・必須)
+//           pokes = { { tick = 0, at_mm = { 14250, 16250, 16250 } } },  -- 場面に当てるつつき(世界の mm の点を温める。省ける)
+//           quantity = "volume_at_or_above",     -- 測る量: max_temperature(mK)・volume_at_or_above(mm³)・species_amount(µmol)
+//           temperature_mk = 1000000,            -- volume_at_or_above のしきい値の温度(この量だけ・必須)
+//           -- min_mm = { 0, 0, 0 }, size_mm = { 4000, 4000, 4000 },  -- 量を測る範囲(世界の mm の箱。省けば世界全体。T-1537)
 //           -- species = "oxygen",               -- species_amount の物質(この量だけ・必須)
 //           at_most = 0,                         -- 量がこれ以下になったら止める(at_least = 以上。どちらも省けば上限の刻みの量を測る)
 //       },

@@ -2,7 +2,7 @@
 // 見るもの: サンプルの世界のパッケージ(data/packages/combustion_test)の指標「密室の火が消えるまで」が読めてベイクされる /
 //           分類が無い世界は空 / 形の誤り(知らない欄・量と欄の組み合わせ・at_most と at_least の両方・列でないつつき)を
 //           鍵と書いたパッケージの名前付きで落とす / ベイクの誤り(知らない物質・上限が間隔の倍数でない・格子の外・上限より後のつつき)/
-//           判定はつつきを全部当てた後の刻みだけ / 範囲(min_cell・size_cells。T-0559)の読み・ベイク・その中だけの量 / 前の版との差(同じ・変わった・初めて・消えた)/ 値のファイルの往復と壊れたファイル。
+//           判定はつつきを全部当てた後の刻みだけ / 範囲(min_mm・size_mm。T-0559・T-1537)の読み・ベイク・その中だけの量 / 前の版との差(同じ・変わった・初めて・消えた)/ 値のファイルの往復と壊れたファイル。
 // GPU と CPU リファレンスで測った値が同じことは tests/gpu_play_metric_test。失敗すると条件と行を表示して 1 を返す。
 #include <cstdio>
 #include <expected>
@@ -96,11 +96,11 @@ namespace {
         const PlayMetric& fire = table->playMetrics.front();
         EXPECT(fire.key == "sealed_fire_out");
         EXPECT(fire.label == "密室の火が消えるまで");
-        EXPECT(fire.quantity == PlayMetricQuantity::CellsAtOrAbove);
+        EXPECT(fire.quantity == PlayMetricQuantity::VolumeAtOrAbove);
         EXPECT(fire.temperatureMillikelvin == 1000000);
         EXPECT(fire.stop == PlayMetricStop::AtMost && fire.threshold == 0);
         EXPECT(fire.maxTicks % fire.sampleIntervalTicks == 0);
-        const std::vector<PlayMetricPoke> pokes = {{.tick = 0, .x = 28, .y = 32, .z = 32}};
+        const std::vector<PlayMetricPoke> pokes = {{.tick = 0, .at = {.x = 14250, .y = 16250, .z = 16250}}};
         EXPECT(fire.pokes == pokes);
     }
 
@@ -112,26 +112,26 @@ namespace {
 
         const auto read = ReadInit(
             MetricInit("label = 'O2', max_ticks = 120, sample_interval_ticks = 10, quantity = 'species_amount', "
-                       "species = 'oxygen', at_least = 5, pokes = { { tick = 3, cell = { 1, 2, 3 } }, { tick = 0, cell "
-                       "= { 4, 5, 6 } } }"));
+                       "species = 'oxygen', at_least = 5, pokes = { { tick = 3, at_mm = { 1, 2, 3 } }, { tick = 0, "
+                       "at_mm = { 4, 5, -6 } } }"));
         EXPECT(read && read->size() == 1);
         if (read && read->size() == 1) {
             const PlayMetricDefinition& metric = read->front();
             EXPECT(metric.key == "m" && metric.label == "O2" && metric.species == "oxygen");
             EXPECT(metric.stop == PlayMetricStop::AtLeast && metric.threshold == 5);
-            EXPECT(metric.pokes.size() == 2 && metric.pokes[0].tick == 3 && metric.pokes[1].z == 6);
+            EXPECT(metric.pokes.size() == 2 && metric.pokes[0].tick == 3 && metric.pokes[1].at.z == -6);
         }
 
         const std::string base = "max_ticks = 120, sample_interval_ticks = 10, ";
         ExpectReadError(base + "quantity = 'max_temperature', colour = 1", "colour");
         ExpectReadError(base + "quantity = 'heat'", "知らない量 heat");
-        ExpectReadError(base + "quantity = 'max_temperature', temperature_mk = 1", "cells_at_or_above のときだけ");
-        ExpectReadError(base + "quantity = 'cells_at_or_above'", "temperature_mk");
+        ExpectReadError(base + "quantity = 'max_temperature', temperature_mk = 1", "volume_at_or_above のときだけ");
+        ExpectReadError(base + "quantity = 'volume_at_or_above'", "temperature_mk");
         ExpectReadError(base + "quantity = 'species_amount'", "species");
         ExpectReadError(base + "quantity = 'max_temperature', at_most = 1, at_least = 2", "どちらか 1 つ");
         ExpectReadError(base + "quantity = 'max_temperature', at_most = 1.5", "at_most");
-        ExpectReadError(base + "quantity = 'max_temperature', pokes = { a = { tick = 0, cell = { 1, 2, 3 } } }", "列");
-        ExpectReadError(base + "quantity = 'max_temperature', pokes = { { tick = 0, cell = { 1, 2 } } }", "x, y, z");
+        ExpectReadError(base + "quantity = 'max_temperature', pokes = { a = { tick = 0, at_mm = { 1, 2, 3 } } }", "列");
+        ExpectReadError(base + "quantity = 'max_temperature', pokes = { { tick = 0, at_mm = { 1, 2 } } }", "at_mm");
         ExpectReadError("sample_interval_ticks = 10, quantity = 'max_temperature'", "max_ticks");
 
         const auto named = ReadInit(
@@ -167,47 +167,44 @@ namespace {
         uneven.maxTicks = 125;
         ExpectBakeError(*table, uneven, "倍数");
 
-        PlayMetricDefinition outside = base;
-        outside.pokes = {{.tick = 0, .x = 64, .y = 0, .z = 0}};
-        ExpectBakeError(*table, outside, "格子");
-
         PlayMetricDefinition late = base;
-        late.pokes = {{.tick = 120, .x = 1, .y = 1, .z = 1}};
+        late.pokes = {{.tick = 120, .at = {.x = 1, .y = 1, .z = 1}}};
         ExpectBakeError(*table, late, "上限");
 
         // 鍵の順に並ぶ・つつきは刻みの順
         PlayMetricDefinition second = base;
         second.key = "a";
-        second.pokes = {{.tick = 7, .x = 1, .y = 1, .z = 1}, {.tick = 2, .x = 2, .y = 2, .z = 2}};
+        second.pokes = {{.tick = 7, .at = {.x = 1, .y = 1, .z = 1}}, {.tick = 2, .at = {.x = 2, .y = 2, .z = 2}}};
         const auto ordered = BakePlayMetrics({base, second}, *table);
         EXPECT(ordered && ordered->size() == 2 && ordered->front().key == "a" && ordered->front().pokes[0].tick == 2 &&
                ordered->front().JudgeAfterTick() == 7);
     }
 
-    // --- 範囲(セルの箱の中だけの量。T-0559)---
+    // --- 範囲(世界の mm の箱の中だけの量。T-0559・T-1537)---
 
     void TestRegion() {
         const std::string base = "max_ticks = 120, sample_interval_ticks = 10, quantity = 'max_temperature', ";
-        const auto read = ReadInit(MetricInit(base + "min_cell = { 1, 2, 3 }, size_cells = { 4, 5, 6 }"));
+        const auto read = ReadInit(MetricInit(base + "min_mm = { 1, 2, -3 }, size_mm = { 4, 5, 6 }"));
         EXPECT(read && read->size() == 1);
         if (read && read->size() == 1) {
-            const PlayMetricRegion expected{.wholeWorld = false, .minCell = {1, 2, 3}, .sizeCells = {4, 5, 6}};
+            const PlayMetricRegion expected{
+                .wholeWorld = false, .minMm = {.x = 1, .y = 2, .z = -3}, .maxMm = {.x = 5, .y = 7, .z = 3}};
             EXPECT(read->front().region == expected);
         }
 
         const auto whole = ReadInit(MetricInit(base + "at_most = 1"));
         EXPECT(whole && whole->size() == 1 && whole->front().region.wholeWorld);
-        ExpectReadError(base + "min_cell = { 1, 2, 3 }", "両方");
-        ExpectReadError(base + "min_cell = { 1, 2, 3 }, size_cells = { 0, 1, 1 }", "size_cells");
+        ExpectReadError(base + "min_mm = { 1, 2, 3 }", "両方");
+        ExpectReadError(base + "min_mm = { 1, 2, 3 }, size_mm = { 0, 1, 1 }", "size_mm");
 
-        // ベイク: 格子に収まらない範囲は誤り
+        // ベイク: 空の範囲は誤り
         const auto table = BakeReactionTable(MakeCombustionTestTable());
         if (!table)
             return;
 
-        PlayMetricDefinition outside{.key = "m", .maxTicks = 120, .sampleIntervalTicks = 10};
-        outside.region = {.wholeWorld = false, .minCell = {60, 0, 0}, .sizeCells = {5, 1, 1}};
-        ExpectBakeError(*table, outside, "収まらない");
+        PlayMetricDefinition empty{.key = "m", .maxTicks = 120, .sampleIntervalTicks = 10};
+        empty.region = {.wholeWorld = false, .minMm = {.x = 10}, .maxMm = {.x = 10, .y = 1, .z = 1}};
+        ExpectBakeError(*table, empty, "空");
 
         // 量: 箱の中のセルだけを数える(箱の外の熱い・物質のあるセルは入らない)
         std::vector<reaction::RxCell> cells(PROBE_CELL_COUNT);
@@ -223,12 +220,12 @@ namespace {
         }
 
         PlayMetric metric{.key = "m", .label = "m", .maxTicks = 10, .sampleIntervalTicks = 10};
-        metric.region = {.wholeWorld = false, .minCell = {0, 0, 0}, .sizeCells = {8, 8, 8}};
+        metric.region = {.wholeWorld = false, .minMm = {}, .maxMm = {.x = 4000, .y = 4000, .z = 4000}};  // セル 0〜7
         metric.quantity = PlayMetricQuantity::MaxTemperature;
         EXPECT(MeasurePlayMetricQuantity(metric, cells, thermal) == 900000);
-        metric.quantity = PlayMetricQuantity::CellsAtOrAbove;
+        metric.quantity = PlayMetricQuantity::VolumeAtOrAbove;
         metric.temperatureMillikelvin = 800000;
-        EXPECT(MeasurePlayMetricQuantity(metric, cells, thermal) == 1);
+        EXPECT(MeasurePlayMetricQuantity(metric, cells, thermal) == uint64_t{125000000});  // セル 1 個 = 0.5 m 角
         metric.quantity = PlayMetricQuantity::SpeciesAmount;
         metric.species = 7;
         EXPECT(MeasurePlayMetricQuantity(metric, cells, thermal) == 11);
@@ -245,24 +242,22 @@ namespace {
                                 .label = "fire",
                                 .maxTicks = 40,
                                 .sampleIntervalTicks = 10,
-                                .pokes = {{.tick = 10, .x = 0, .y = 0, .z = 0}},
-                                .quantity = PlayMetricQuantity::CellsAtOrAbove,
+                                .pokes = {{.tick = 10, .at = {}}},
+                                .quantity = PlayMetricQuantity::VolumeAtOrAbove,
                                 .temperatureMillikelvin = 600000,
                                 .stop = PlayMetricStop::AtMost,
                                 .threshold = 0};
-        std::vector<reaction::HcThermalCache> thermal(4);
+        constexpr uint64_t CELL_MM3 = 125000000;
         PlayMetricObserver observer(metric);
-        EXPECT(!observer.Observe(0, {}, thermal));   // 火をつける前(0 セル)は判定しない
-        EXPECT(!observer.Observe(10, {}, thermal));  // つつきの刻みもまだ
-        thermal[1].temperature = 900000;
-        EXPECT(!observer.Observe(20, {}, thermal));
-        thermal[1].temperature = 500000;
-        EXPECT(observer.Observe(30, {}, thermal));
+        EXPECT(!observer.ObserveQuantity(0, 0));   // 火をつける前(0)は判定しない
+        EXPECT(!observer.ObserveQuantity(10, 0));  // つつきの刻みもまだ
+        EXPECT(!observer.ObserveQuantity(20, CELL_MM3));
+        EXPECT(observer.ObserveQuantity(30, 0));
 
         const PlayMetricValue value = observer.Value(true, 30);
         EXPECT(value.measured && value.reached && value.ticks == 30 && value.quantity == 0 &&
                value.samples.size() == 4);
-        const std::pair<uint64_t, uint64_t> third = {20, 1};
+        const std::pair<uint64_t, uint64_t> third = {20, CELL_MM3};
         EXPECT(value.samples[2] == third);
         EXPECT(!observer.Value(false, 35).measured);  // 読み戻していない刻み
     }
