@@ -58,4 +58,5 @@ sim::WorldCopy を ProbeSim から世界の口 sim::World へ載せ替え、条�
   2. PlayMetricMeasurer の元の世界・写しを、窓と同じ作りの世界を作る関数から(新しい世界なら GpuWorld)。つつきは世界の長さのコマンド(MakeWorldPokeCommand)。
   3. CPU の参照は許容誤差で(D-709): 新しい世界は箱の CPU の刻み(StepLabBox)で同じ場面を流し、量を許容誤差で比べる(今の gpu_play_metric はビット一致)。
   4. window_metrics_record / play の DISABLED を新しい世界で外す。frame_loop の UpdatePlayMetrics の「仮の世界だけ」を外す。
+- rebase main(f7b95dd3)の後: release 警告 0・CPU 4 本(dxil_alloca_check も合格)+ GPU 32 本(上の組 + window_place*・window_replay*・window_play*)全部合格。gpu_world_copy は 3 秒(キャッシュ)。
 - 試験の名前: gpu_world_copy の使い直しの条件(最高温度 600 K 未満)は 400 ティックで着かない(火が残る)。2 回の一致は確かめているので、条件に着く形にするかは任意。
