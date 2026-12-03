@@ -8,7 +8,8 @@
 //   - blast: 全部スリープした地面の世界で爆風。ページごとに「スリープなしで最初に変わったティック」と「起きたティック」の差
 //   - cost:  大きい格子で 1 ティックのコスト(スリープなし / 静か / 強制で起こす箱の大きさを変えて / 全部が一度に起きる)
 // ctest には登録しない(合否の確かめを含む計測)。走らせ方: `job.py run -Preset release -Exe gpu_cell_sleep_bench`
-// `[-- --only rooms,wind,sun,blast,cost] [--pages x y z] [--k 空気 地面] [--out <フォルダ>]`(--out で断面の PPM)。
+// `[-- --only rooms,wind,sun,blast,cost] [--pages x y z] [--k 空気 地面] [--out <フォルダ>]`(--out で断面の PNG。
+// 絵の読み方は WriteSection の上のコメント。T-1488)。
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "bench_image.h"
 #include "core/aliases.h"
 #include "core/log.h"
 #include "core/singleton.h"
@@ -737,98 +739,206 @@ namespace {
     }
 
     // --- 並べて回す: スリープなし(reference)とあり(sleeping)を同じ出来事で ---
-    // --- 断面の画像(PPM。--out のフォルダへ。T-1471)---
-    // 2 列 × 3 段: 煙(なし / あり)・温度(なし / あり)・差(|ΔT| ÷ 1 K と |Δ煙| ÷ 0.02 の大きい方)/ 起きているページ(あり)。
-    // z = 真ん中の断面。壁・地面は茶色(温度の段だけは中の温度を描く。色の幅は「なし」の断面の最低〜最高)
+    // --- 断面の画像(PNG。--out のフォルダへ。T-1471・T-1488 で読める形に直した)---
+    // 一番上に場面の名前。2 列 × 3 段: 煙(なし / あり)・温度(なし / あり)・差 / 起きているページ(あり)。
+    // 各パネルの上に名前と凡例(色の帯と端の数字)。z = 真ん中の断面。上が +y。
+    //   煙: 白 → 濃い紺。色の幅はこの断面の空気の最小〜最大(両方。0.01 より狭ければ 0.01 に広げる)。最小が 0 なら平方根で伸ばす(薄い煙も見える)・そうでなければ線形。
+    //   温度: 暗い紫 → 赤 → 黄。色の幅はこの断面の空気の最低〜最高(両方。1 K より狭ければ 1 K に広げる)。
+    //         壁・地面は中の温度を茶色に寄せて描く(日の熱の地面)。
+    //   差: 白 → 赤。|ΔT| ÷ 1 K と |Δ煙| ÷ 0.02 の大きい方(Compare の「見て分かる」の閾値で赤が飽和)。
+    //   ページ: 白 = 起きている・青 = スリープ。8 セルごとにページの枠の線。
     fs::path imageFolder;
 
-    struct Rgb {
-        uint8_t r = 0;
-        uint8_t g = 0;
-        uint8_t b = 0;
+    using bench::Rgb;
+
+    struct SectionRange {
+        uint32_t coolest = 65535;  // 1/16 K
+        uint32_t warmest = 0;
+        uint32_t clearest = 0xFFFFFFFFu;  // 煙の量(60000 = 1.0)
+        uint32_t smokiest = 0;
     };
 
-    Rgb Mix(Rgb a, Rgb b, double t) {
-        t = std::clamp(t, 0.0, 1.0);
-        const auto channel = [t](uint8_t x, uint8_t y) {
-            return static_cast<uint8_t>(std::lround(x + (y - x) * t));
-        };
-        return Rgb{channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b)};
+    SectionRange RangeOf(const Snapshot& reference, const Snapshot& sleeping, uint32_t z) {
+        SectionRange range;
+        for (const Snapshot* snapshot : {&reference, &sleeping}) {
+            for (uint32_t y = 0; y < snapshot->Cells(1); ++y) {
+                for (uint32_t x = 0; x < snapshot->Cells(0); ++x) {
+                    const uint32_t id = FirstId(*snapshot, x, y, z);
+                    if (id == WALL_ID || id == GROUND_ID)
+                        continue;
+
+                    const uint32_t temperature = TemperatureAt(*snapshot, x, y, z);
+                    range.coolest = std::min(range.coolest, temperature);
+                    range.warmest = std::max(range.warmest, temperature);
+                    const uint32_t smoke = AmountOf(*snapshot, x, y, z, SMOKE_ID);
+                    range.clearest = std::min(range.clearest, smoke);
+                    range.smokiest = std::max(range.smokiest, smoke);
+                }
+            }
+        }
+        if (range.coolest > range.warmest)
+            range.coolest = range.warmest;
+        if (range.warmest - range.coolest < 16)
+            range.warmest = range.coolest + 16;
+        if (range.clearest > range.smokiest)
+            range.clearest = range.smokiest;
+        if (range.smokiest - range.clearest < 600)  // 0.01 より狭い幅は 0.01 に広げる(一様な煙を真っ黒にしない)
+            range.smokiest = range.clearest + 600;
+        return range;
+    }
+
+    // パネルの名前(1 行目)と凡例(2 行目)
+    struct PanelLegend {
+        std::string title;
+        std::string low;   // 帯の左の数字(空なら帯なし。2 行目は note だけ)
+        std::string high;  // 帯の右の数字
+        std::string note;  // 帯の右に続ける説明
+    };
+
+    std::string TitleOf(std::string_view name) {
+        std::string title(name);
+        std::ranges::replace(title, '_', ' ');
+        return title;
     }
 
     void WriteSection(std::string_view name, const Snapshot& reference, const Snapshot& sleeping) {
         if (imageFolder.empty())
             return;
 
-        constexpr uint32_t PIXELS = 3;
-        constexpr uint32_t GAP = 4;
         constexpr Rgb SOLID{120, 90, 60};
+        constexpr Rgb BACKGROUND{235, 235, 235};
+        constexpr Rgb INK{20, 20, 20};
+        constexpr Rgb AWAKE{250, 250, 250};
+        constexpr Rgb ASLEEP_COLOR{90, 100, 160};
+        constexpr uint32_t GAP = 6;
+        constexpr uint32_t TEXT = 2;  // 文字の倍率(5×7 → 10×14)
+        constexpr uint32_t LINE = 7 * TEXT + 6;
         const uint32_t cellsX = reference.Cells(0);
         const uint32_t cellsY = reference.Cells(1);
         const uint32_t z = reference.Cells(2) / 2;
-        uint32_t coolest = 65535;
-        uint32_t warmest = 0;
-        for (uint32_t y = 0; y < cellsY; ++y) {
-            for (uint32_t x = 0; x < cellsX; ++x) {
-                coolest = std::min(coolest, TemperatureAt(reference, x, y, z));
-                warmest = std::max(warmest, TemperatureAt(reference, x, y, z));
-            }
-        }
+        const uint32_t pixels = std::clamp((480 + cellsX - 1) / cellsX, 3u, 12u);
+        const SectionRange range = RangeOf(reference, sleeping, z);
 
+        // --- 1 セルの色 ---
+        const bool stretch = range.clearest == 0;  // 澄んだ空気の中の煙は平方根で伸ばす。どこにも煙がある場面は線形
+        const auto smokeColor = [stretch](double t) {
+            return bench::Mix(Rgb{250, 250, 250}, Rgb{20, 30, 90}, stretch ? std::sqrt(std::max(t, 0.0)) : t);
+        };
+        const auto differenceColor = [](double t) {
+            return bench::Mix(Rgb{250, 250, 250}, Rgb{200, 0, 0}, t);
+        };
+        const auto temperatureT = [&](uint32_t temperature) {
+            return (static_cast<double>(temperature) - range.coolest) /
+                   static_cast<double>(range.warmest - range.coolest);
+        };
         const auto color = [&](uint32_t panel, uint32_t x, uint32_t y) {
             const Snapshot& snapshot = panel % 2 == 0 ? reference : sleeping;
             const uint32_t id = FirstId(snapshot, x, y, z);
             const bool solid = id == WALL_ID || id == GROUND_ID;
             if (panel == 5) {
                 const uint32_t page = ((z >> 3) * sleeping.size[1] + (y >> 3)) * sleeping.size[0] + (x >> 3);
-                return (sleeping.headers[page * 8] & ASLEEP) != 0 ? Rgb{90, 90, 140} : Rgb{250, 250, 250};
+                const Rgb state = (sleeping.headers[page * 8] & ASLEEP) != 0 ? ASLEEP_COLOR : AWAKE;
+                return solid ? bench::Mix(state, SOLID, 0.5) : state;
             }
-            if (solid && (panel < 2 || panel > 3))  // 温度は壁・地面の中も描く(日の熱の地面)
+            if (panel == 2 || panel == 3) {
+                const Rgb heat = bench::Sequential(temperatureT(TemperatureAt(snapshot, x, y, z)));
+                return solid ? bench::Mix(heat, SOLID, 0.45) : heat;
+            }
+            if (solid)
                 return SOLID;
             if (panel < 2)
-                return Mix(Rgb{250, 250, 250}, Rgb{30, 30, 30}, AmountOf(snapshot, x, y, z, SMOKE_ID) / 60000.0);
-            if (panel < 4) {
-                const double t = warmest > coolest ? (static_cast<double>(TemperatureAt(snapshot, x, y, z)) - coolest) /
-                                                         static_cast<double>(warmest - coolest)
-                                                   : 0.0;
-                return t < 0.5 ? Mix(Rgb{40, 80, 220}, Rgb{250, 250, 250}, t * 2)
-                               : Mix(Rgb{250, 250, 250}, Rgb{220, 40, 30}, t * 2 - 1);
-            }
+                return smokeColor((static_cast<double>(AmountOf(snapshot, x, y, z, SMOKE_ID)) - range.clearest) /
+                                  static_cast<double>(range.smokiest - range.clearest));
+
             const auto gap = [](uint32_t a, uint32_t b) {
                 return static_cast<double>(a > b ? a - b : b - a);
             };
             const double temperature = gap(TemperatureAt(reference, x, y, z), TemperatureAt(sleeping, x, y, z)) / 16.0;
             const double smoke = gap(AmountOf(reference, x, y, z, SMOKE_ID), AmountOf(sleeping, x, y, z, SMOKE_ID)) /
                                  60000.0;
-            return Mix(Rgb{250, 250, 250}, Rgb{200, 0, 0}, std::max(temperature / 1.0, smoke / 0.02));
+            return differenceColor(std::max(temperature / 1.0, smoke / 0.02));
         };
 
-        const uint32_t panelWidth = cellsX * PIXELS;
-        const uint32_t panelHeight = cellsY * PIXELS;
-        const uint32_t width = panelWidth * 2 + GAP;
-        const uint32_t height = panelHeight * 3 + GAP * 2;
-        std::vector<Rgb> image(size_t{width} * height, Rgb{235, 235, 235});
-        for (uint32_t panel = 0; panel < 6; ++panel) {
-            const uint32_t left = (panel % 2) * (panelWidth + GAP);
-            const uint32_t top = (panel / 2) * (panelHeight + GAP);
-            for (uint32_t y = 0; y < cellsY; ++y) {
-                for (uint32_t x = 0; x < cellsX; ++x) {
-                    const Rgb value = color(panel, x, y);
-                    const uint32_t row = top + (cellsY - 1 - y) * PIXELS;  // 上が +y
-                    for (uint32_t py = 0; py < PIXELS; ++py) {
-                        for (uint32_t px = 0; px < PIXELS; ++px)
-                            image[size_t{row + py} * width + left + x * PIXELS + px] = value;
-                    }
-                }
+        // --- 凡例の文字 ---
+        const Difference difference = Compare(reference, sleeping);
+        uint32_t slicePages = 0;
+        uint32_t awakePages = 0;
+        for (uint32_t py = 0; py < sleeping.size[1]; ++py) {
+            for (uint32_t px = 0; px < sleeping.size[0]; ++px) {
+                const uint32_t page = ((z >> 3) * sleeping.size[1] + py) * sleeping.size[0] + px;
+                ++slicePages;
+                awakePages += (sleeping.headers[page * 8] & ASLEEP) == 0 ? 1 : 0;
             }
         }
+        const std::string smokeLow = std::format("{:.3f}", range.clearest / 60000.0);
+        const std::string smokeHigh = std::format("{:.3f} ({})", range.smokiest / 60000.0, stretch ? "SQRT" : "LINEAR");
+        const std::string coolest = std::format("{:.1f}", range.coolest / 16.0);
+        const std::string warmest = std::format("{:.1f} K", range.warmest / 16.0);
+        const std::array<PanelLegend, 6> legends = {{
+            {"SMOKE - SLEEP OFF", smokeLow, smokeHigh, ""},
+            {"SMOKE - SLEEP ON", smokeLow, smokeHigh, ""},
+            {"TEMPERATURE - SLEEP OFF", coolest, warmest, ""},
+            {"TEMPERATURE - SLEEP ON", coolest, warmest, ""},
+            {std::format("DIFFERENCE  MAX {:.2f} K / {:.4f}", difference.maxTemperature, difference.maxSmoke), "0",
+             "1 K OR 0.02 SMOKE", ""},
+            {"PAGES - SLEEP ON", "", "", std::format("WHITE AWAKE  BLUE ASLEEP  {} / {}", awakePages, slicePages)},
+        }};
 
-        const fs::path path = imageFolder / std::format("{}.ppm", name);
-        std::ofstream file(path, std::ios::binary);
-        file << std::format("P6\n{} {}\n255\n", width, height);
-        file.write(reinterpret_cast<const char*>(image.data()),
-                   static_cast<std::streamsize>(image.size() * sizeof(Rgb)));
-        if (!file.good())
+        // --- 並べる ---
+        const uint32_t panelWidth = cellsX * pixels;
+        const uint32_t panelHeight = cellsY * pixels;
+        const uint32_t header = LINE * 2 + 4;
+        const uint32_t titleHeight = LINE + 6;
+        const uint32_t width = panelWidth * 2 + GAP * 3;
+        const uint32_t height = titleHeight + (header + panelHeight) * 3 + GAP * 3;
+        bench::Image image(width, height, BACKGROUND);
+        bench::DrawText(
+            image, GAP, 6,
+            std::format("{}   Z SLICE {} / {}   LEFT SLEEP OFF / RIGHT SLEEP ON", TitleOf(name), z, reference.Cells(2)),
+            INK, TEXT);
+
+        for (uint32_t panel = 0; panel < 6; ++panel) {
+            const uint32_t left = GAP + (panel % 2) * (panelWidth + GAP);
+            const uint32_t top = titleHeight + (panel / 2) * (header + panelHeight + GAP);
+            const PanelLegend& legend = legends[panel];
+            bench::DrawText(image, left, top + 2, legend.title, INK, TEXT);
+
+            uint32_t cursor = left;
+            const uint32_t line2 = top + LINE + 2;
+            if (!legend.low.empty()) {
+                bench::DrawText(image, cursor, line2, legend.low, INK, TEXT);
+                cursor += bench::TextWidth(legend.low, TEXT) + 4;
+                constexpr uint32_t BAR = 120;
+                if (panel < 2)
+                    bench::DrawColorBar(image, cursor, line2, BAR, 7 * TEXT, smokeColor);
+                else if (panel < 4)
+                    bench::DrawColorBar(image, cursor, line2, BAR, 7 * TEXT, bench::Sequential);
+                else
+                    bench::DrawColorBar(image, cursor, line2, BAR, 7 * TEXT, differenceColor);
+                cursor += BAR + 4;
+                bench::DrawText(image, cursor, line2, legend.high, INK, TEXT);
+                cursor += bench::TextWidth(legend.high, TEXT);
+            }
+            bench::DrawText(image, cursor, line2, legend.note, INK, TEXT);
+
+            const uint32_t cellsTop = top + header;
+            for (uint32_t y = 0; y < cellsY; ++y) {
+                for (uint32_t x = 0; x < cellsX; ++x) {
+                    const uint32_t row = cellsTop + (cellsY - 1 - y) * pixels;  // 上が +y
+                    image.Fill(left + x * pixels, row, pixels, pixels, color(panel, x, y));
+                }
+            }
+            if (panel != 5)
+                continue;
+
+            for (uint32_t x = 8; x < cellsX; x += 8)
+                image.Fill(left + x * pixels, cellsTop, 1, panelHeight, Rgb{160, 160, 160});
+            for (uint32_t y = 8; y < cellsY; y += 8)
+                image.Fill(left, cellsTop + (cellsY - y) * pixels, panelWidth, 1, Rgb{160, 160, 160});
+        }
+
+        const fs::path path = imageFolder / std::format("{}.png", name);
+        if (!bench::WritePng(image, path))
             Log(Channel::Gpu, Level::Warning, "画像を書けない: {}", path.string());
     }
 
