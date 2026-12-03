@@ -1385,11 +1385,14 @@ function(bicameral_add_image_test name tick)
   set_tests_properties(image_${name}_capture PROPERTIES LABELS gpu FIXTURES_SETUP image_${name} TIMEOUT 300)
   set_tests_properties(image_${name} PROPERTIES LABELS gpu FIXTURES_REQUIRED image_${name} TIMEOUT 120)
 endfunction()
-# 木箱の壁に火をつけた(--auto-ignite。最初の刻みに載るので毎回同じ世界)4 秒後を、斜めから(体積)と、z = 32 の面を正面から(断面)。
+# サンプルの世界の 4 秒後を、斜めから(体積)と、z = 32 の面を正面から(断面)。
+# 火はつけない(仮・T-1485): T-1066(現実の伝導率・D-637)から、つついたセルの熱が周りへ逃げず、火をつけると数刻みで世界じゅうが
+# 2000 K を超えて白く飽和する(描画ではなくシミュ。見立ては仮の世界の気体の段の強い爆発 T-0691・T-0813〔D-726 で閉じた〕)。
+# 仮の世界は R-13b で消すので直さない。火の絵は新しい世界の image_newworld_* で見る。
 # debug では 1 つ約 2 分(ほとんどがパイプラインの作成。--no-physics は GPU-based validation が入って逆に約 3 分になる)
-bicameral_add_image_test(probe_volume 240 --auto-ignite --view volume)
-bicameral_add_image_test(probe_slice 240 --auto-ignite --view slice --camera 0,0,80)
-# 新しい世界(GpuWorld)を窓で(R-7・T-1500): 同じ火つけの 4 秒後を写す(基準の画像はまだ無い = 写すだけ。R-7 で初めて取る絵 = ユーザーに見せる候補)。
+bicameral_add_image_test(probe_volume 240 --view volume)
+bicameral_add_image_test(probe_slice 240 --view slice --camera 0,0,80)
+# 新しい世界(GpuWorld)を窓で(R-7・T-1500): 木箱の壁に火をつけた(--auto-ignite)4 秒後を写す(基準の画像はまだ無い = 写すだけ。R-7 で初めて取る絵 = ユーザーに見せる候補)。
 # 新しい世界の見る体積は箱そのもの 32³(世界のセル 16〜47。木箱はその中。T-1501)なので、カメラの距離は仮の世界の半分。--new-world は仮の名前
 add_test(NAME image_newworld_fire_capture
          COMMAND bicameral --new-world --world sample --frames 3000 --auto-ignite --screenshot-tick 240
