@@ -1,6 +1,14 @@
 # HANDOFF.md — 前のチャットからの引き継ぎ
 
-最終更新: 2026-12-03(本体 36 回目・司令塔。前は 35 回目)
+最終更新: 2026-12-04(本体 37 回目・司令塔。前は 36 回目)
+
+## 2026-12-04 本体 37 回目(司令塔・並走。claude/57 の再開)
+- 未反映の決定は無し。ランナーは本体 + wt2〜wt6 とも稼働。H: の空きは 34 GB(作業役は release だけ・20 GB を切ったら止める)。配りは runner/brief-2026-12-04.md・番号は COMMANDER。
+- **入れた**: t-1485-image-probe(基準 2 枚を火の無い世界で作り直す = 描画の試験としては妥当と司令塔が絵を見て判断。仮の世界の爆発のエネルギーの増えは R-13b で消えるので測らない)/ t-1516-r10-replay-v3(R-10 再生ファイル版 3・機械の指紋・指紋が違えばずれは知らせるだけ・--replay-strict・ADR-0584 Proposed・exe のハッシュを指紋に入れる仮)/ t-1519-c3-same-pass(C-3 = 温度・気体・液体を同じパスに・ビット一致・99 万セル 2.658 → 2.513 ms・液体の解きが 37 パスなので「5 パス」は成り立たない・bench だけ・ADR-0585。面 C の余り 0 B の件は面の登録で決める = 司令塔が預かり)/ t-1505-avbd-diverge(T-1505 Done = 物の連立の分解をサブステップに 1 回 × AVBD の硬さの増えの食い違い・impact_lab は毎反復の分解〔仮〕・ADR-0586 Proposed・GPU の形は T-1492 で測って決める)/ t-1528-r8b-adopt(T-1513 = GpuWorld を 1 ティック 2 単位〔仮 案 a〕・frame_loop の使われない巻き戻しを片付け・R-8b の adoptFrom。残りは T-1529)/ t-1531-hc-sub-alloca(t-1485 の HcSubU128 が alloca を 1 増やした = 素の uint で借りを回す形に)。
+- **main の不具合(直した)**: t-1485 を dxil_alloca_check を流さずに入れ、multires_wide_conduct_flows 16 > 15 で落ちた(12-03 と同じ見落とし)。マージの試験には dxil_alloca_check を必ず入れる。
+- release ビルド OK・dxil_alloca_check・float_check 5・world_port・replay_file・gpu_world・gpu_world_reference・gpu_liquid_pages・image_probe 4・window_newworld 9・physics_lab_impact 2 合格(20261203-221732-test)→ push。
+- 司令塔の一旦の決定: T-1492(割れを GPU で)は先に tools 側でつないで (A) 毎反復の分解 / (B2) 増えをサブステップの終わりに を測り、形が決まってからエンジンの physics_step にジョイントと物の連立を入れる工学の票を切る。
+- 配り(2 巡目): wt2 R-12 実験室(t-1532-r12-lab)/ wt3 T-1478(t-1478-liquid-ring-sleep)/ wt4 T-1492(t-1492-o5b-gpu-measure)/ wt5 T-1506(作業中)/ wt6 T-1529 → R-9(t-1529-copy-rehome)。
 
 ## 2026-12-03 本体 36 回目(司令塔・並走)
 - claude/56 の再開。未反映の決定は無し。ランナーは本体 + wt2〜wt6 とも稼働。
