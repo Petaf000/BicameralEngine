@@ -7,6 +7,8 @@
 //   再生: 毎フレーム TakeCommands(まだ記録していない最初の適用の刻み, 足せる数)で、刻みに間に合う分だけ(先読みは数刻み)GPU のキューへ足す。
 //         読み戻したハッシュを CheckHash に渡す。ファイルの最後のハッシュまで確かめたら Finished()。
 //         間に合わなかったコマンド(キューの空きが足りずに刻みを過ぎた)とハッシュの不一致は失敗として数える。
+//         ただし記録した機械の指紋が今の機械と違えば(D-709。SetCurrentMachine)、ハッシュの不一致は失敗にせず「ずれ」として数え、
+//         最初にずれたティックを 1 回知らせる(T-1516・ADR-0584。strict なら今まで通り失敗)。
 #pragma once
 
 #include <cstdint>
@@ -14,6 +16,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/aliases.h"
@@ -34,12 +37,18 @@ namespace bicameral::save {
         // どの世界の記録か(既定はサンプルの世界。ブランクの世界で走らせたら Blank。T-0371)
         void SetWorld(ReplayWorld world) { m_world = world; }
 
+        // どの世界の作りの記録か(仮の世界 / 新しい世界)と、記録する機械の指紋(版 3。T-1516)
+        void SetSimulation(ReplaySimulation simulation) { m_simulation = simulation; }
+        void SetMachine(ReplayMachine machine) { m_machine = std::move(machine); }
+
         // 記録を再生ファイルの形にする(仮の世界。刻み 0 の全部 0 の状態から)
         [[nodiscard]] ReplayFile Build() const;
         [[nodiscard]] std::expected<void, std::string> Write(const fs::path& path) const;
 
     private:
         ReplayWorld m_world = ReplayWorld::Sample;
+        ReplaySimulation m_simulation = ReplaySimulation::Unknown;
+        ReplayMachine m_machine;
         std::vector<sim::Command> m_commands;
         std::vector<ReplayTickHash> m_hashes;
     };
@@ -60,6 +69,10 @@ namespace bicameral::save {
         // 読み戻した S(tick) のハッシュを、ファイルにあれば突き合わせる(ファイルは間引いてあってよい)
         void CheckHash(uint64_t tick, uint64_t hash);
 
+        // 今の機械の指紋を渡す(D-709・T-1516)。記録の指紋が分かっていて今と違えば、ハッシュの不一致を失敗にせず「ずれ」として数え、
+        // 最初にずれたティックを 1 回知らせる。strict(--replay-strict)なら今まで通り失敗。指紋の無い記録(版 1・2)は今まで通り失敗
+        void SetCurrentMachine(const ReplayMachine& current, bool strict);
+
         // 巻き戻し(保存点 + 再生。T-0143): 世界が刻み tick の境界へ戻った。tick 以降のコマンドをもう一度足し、
         // S(tick + 1) からのハッシュをもう一度突き合わせる(同じコマンドなら同じハッシュになるはず。ADR-0008)
         void Rewind(uint64_t tick);
@@ -71,6 +84,12 @@ namespace bicameral::save {
         [[nodiscard]] uint64_t Matches() const { return m_matches; }
         [[nodiscard]] uint64_t Mismatches() const { return m_mismatches; }
         [[nodiscard]] uint64_t LateCommands() const { return m_lateCommands; }
+
+        // --- 機械の指紋が違う時のずれ(失敗にしない)---
+        [[nodiscard]] bool ToleratesDrift() const { return m_toleratesDrift; }
+        [[nodiscard]] bool Drifted() const { return m_driftedHashes > 0; }
+        [[nodiscard]] uint64_t DriftTick() const { return m_driftTick; }  // 最初にずれた S(tick)。Drifted() の時だけ
+        [[nodiscard]] uint64_t DriftedHashes() const { return m_driftedHashes; }
 
         // --- ファイルの中身 ---
         [[nodiscard]] size_t HashCount() const { return m_replay.tickHashes.size(); }
@@ -91,6 +110,11 @@ namespace bicameral::save {
         uint64_t m_matches = 0;
         uint64_t m_mismatches = 0;
         uint64_t m_lateCommands = 0;
+
+        // --- 機械の指紋が違う時(SetCurrentMachine)---
+        bool m_toleratesDrift = false;
+        uint64_t m_driftTick = 0;
+        uint64_t m_driftedHashes = 0;
     };
 
 }  // namespace bicameral::save

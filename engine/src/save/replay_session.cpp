@@ -33,7 +33,8 @@ namespace bicameral::save {
 
     // S(lastTick) まで確かめられるので、その状態に入るコマンド(targetTick < lastTick)だけを残す
     ReplayFile ReplayRecorder::Build() const {
-        ReplayFile replay{.world = m_world, .startTick = 0, .tickHashes = m_hashes};
+        ReplayFile replay{
+            .world = m_world, .simulation = m_simulation, .startTick = 0, .tickHashes = m_hashes, .machine = m_machine};
         const uint64_t lastTick = m_hashes.empty() ? 0 : m_hashes.back().tick;
         rng::copy_if(m_commands, std::back_inserter(replay.commands),
                      [&](const sim::Command& command) { return command.targetTick < lastTick; });
@@ -94,6 +95,26 @@ namespace bicameral::save {
             rng::find_if(hashes, [&](const ReplayTickHash& entry) { return entry.tick > tick; }) - hashes.begin());
     }
 
+    void ReplayPlayer::SetCurrentMachine(const ReplayMachine& current, bool strict) {
+        const ReplayMachine& recorded = m_replay.machine;
+        m_toleratesDrift = !strict && recorded.known && recorded != current;
+        if (!recorded.known) {
+            Log(Channel::Sim, Level::Info, "再生: 記録に機械の指紋が無い(版 1・2)。ハッシュのずれは失敗にする");
+            return;
+        }
+
+        if (recorded == current) {
+            Log(Channel::Sim, Level::Info, "再生: 記録と同じ機械(指紋が一致)。ハッシュのずれは失敗にする");
+            return;
+        }
+
+        Log(Channel::Sim, Level::Warning, "再生: 記録した機械と指紋が違う。記録: {} / 今: {}",
+            DescribeMachine(recorded), DescribeMachine(current));
+        Log(Channel::Sim, m_toleratesDrift ? Level::Warning : Level::Info, "再生: ハッシュのずれは{}",
+            m_toleratesDrift ? "失敗にせず、最初にずれたティックを知らせる(--replay-strict で失敗に)"
+                             : "失敗にする(--replay-strict)");
+    }
+
     void ReplayPlayer::CheckHash(uint64_t tick, uint64_t hash) {
         const auto& expected = m_replay.tickHashes;
         while (m_nextHash < expected.size() && expected[m_nextHash].tick < tick) {
@@ -109,7 +130,18 @@ namespace bicameral::save {
 
         if (expected[m_nextHash].hash == hash)
             ++m_matches;
-        else {
+        else if (m_toleratesDrift) {
+            // 指紋が違う機械: 決定性は同じ機械まで(D-709)なので、ずれを 1 回だけ知らせて数える
+            if (m_driftedHashes == 0) {
+                m_driftTick = tick;
+
+                Log(Channel::Sim, Level::Warning,
+                    "再生: ティック {} からずれた(S({}) = {:016x}、記録は {:016x})。機械の指紋が違うので失敗にしない",
+                    tick, tick, hash, expected[m_nextHash].hash);
+            }
+
+            ++m_driftedHashes;
+        } else {
             if (m_mismatches < MAX_LOGGED_MISMATCHES) {
                 Log(Channel::Sim, Level::Error, "再生: S({}) = {:016x}(記録は {:016x})", tick, hash,
                     expected[m_nextHash].hash);

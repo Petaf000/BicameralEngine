@@ -1,13 +1,18 @@
 // replay_file_test.cpp — save/replay_file(再生ファイルの形。T-0086、15 §2)を CPU だけで確かめる。
 // 書いて読むと同じものに戻ること、壊れたファイル(先頭・版・大きさ・並び)を理由つきで拒否することを見る。
 // 版 2(T-0170・T-0193): 反応表の中身と読んだパッケージの一覧が往復すること・表の壊れ方を拒否すること・版 1 のファイルを表の無い形で読むこと。
+// 版 3(T-1516・ADR-0584): 世界の作りと機械の指紋が往復すること・版 1・2 の形(機械のブロックが無い)を読むこと・
+// 機械のブロックの壊れ方を拒否すること・再生で指紋が違えばハッシュのずれを失敗にせず知らせること(strict なら失敗)。
 // 失敗すると失敗した条件と行を表示して 1 を返す(ctest が落ちる)。
+// --forge-other-machine <入力> <出力>: 記録の指紋を別の機械にし、真ん中のハッシュを 1 つ変えて書く
+// (窓の試験 window_newworld_play_other_machine が「止まらずにずれを知らせる」を確かめる材料。T-1516)。
 #include "save/replay_file.h"
 #include "save/replay_session.h"
 
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <string_view>
 #include <vector>
 
 #include "core/aliases.h"
@@ -60,6 +65,31 @@ namespace {
         return replay;
     }
 
+    constexpr size_t MACHINE_SECTION = 64;  // 版 3 の機械のブロック(アダプタ名が空の時)
+
+    // 版 3 のバイト列を版 1・2 の形にする(見出しの後ろの機械のブロックとアダプタ名を外し、版を書き換える)
+    std::vector<std::byte> ToOldVersion(std::vector<std::byte> bytes, uint32_t version) {
+        uint64_t nameBytes = 0;
+        std::memcpy(&nameBytes, bytes.data() + 64 + 48, 8);
+        const size_t section = MACHINE_SECTION + static_cast<size_t>((nameBytes + 7) / 8 * 8);
+        bytes.erase(bytes.begin() + 64, bytes.begin() + 64 + static_cast<ptrdiff_t>(section));
+        std::memcpy(bytes.data() + 4, &version, 4);
+
+        return bytes;
+    }
+
+    save::ReplayMachine MakeMachine(uint32_t deviceId) {
+        return save::ReplayMachine{.known = true,
+                                   .vendorId = 0x10DE,
+                                   .deviceId = deviceId,
+                                   .subSysId = 0x12345678,
+                                   .revision = 0xA1,
+                                   .driverVersion = 0x0020'0000'3B06'17D6ull,
+                                   .adapterName = "Test GPU 名前",  // 8 の倍数でない(埋めの確認)
+                                   .engineBuild = 0x1111222233334444ull,
+                                   .shaderVersion = 0x5555666677778888ull};
+    }
+
     // --- 往復 ---
 
     void TestRoundTrip() {
@@ -69,14 +99,14 @@ namespace {
         if (!bytes)
             return;
 
-        EXPECT(bytes->size() == 64 + 8 + 3 * 64 + 3 * 16);
+        EXPECT(bytes->size() == 64 + MACHINE_SECTION + 8 + 3 * 64 + 3 * 16);
         const auto parsed = save::ParseReplay(*bytes);
         EXPECT(parsed.has_value() && *parsed == replay);
 
         // 空(コマンドもハッシュも無い)も往復する
         const ReplayFile empty;
         const auto emptyBytes = save::SerializeReplay(empty);
-        EXPECT(emptyBytes.has_value() && emptyBytes->size() == 64);
+        EXPECT(emptyBytes.has_value() && emptyBytes->size() == 64 + MACHINE_SECTION);
         if (emptyBytes)
             EXPECT(save::ParseReplay(*emptyBytes) == empty);
     }
@@ -89,7 +119,7 @@ namespace {
             return;
 
         // 表 1: 見出し 32 + 名前 (4 + 15) + (4 + 5) = 28 → 32 + 中身 13 → 16。表 2: 見出し 32 + 名前 0 + 中身 1 → 8
-        EXPECT(bytes->size() == 64 + 8 + 3 * 64 + 3 * 16 + (32 + 32 + 16) + (32 + 8));
+        EXPECT(bytes->size() == 64 + MACHINE_SECTION + 8 + 3 * 64 + 3 * 16 + (32 + 32 + 16) + (32 + 8));
         const auto parsed = save::ParseReplay(*bytes);
         EXPECT(parsed.has_value() && *parsed == replay);
         if (!parsed)
@@ -159,7 +189,8 @@ namespace {
 
         std::vector<std::byte> hugeContent = *bytes;
         const uint64_t hugeBytes = ~0ull;
-        std::memcpy(hugeContent.data() + 64 + 8 + 3 * 64 + 3 * 16 + 16, &hugeBytes, 8);  // 表 1 の中身のバイト数
+        std::memcpy(hugeContent.data() + 64 + MACHINE_SECTION + 8 + 3 * 64 + 3 * 16 + 16, &hugeBytes,
+                    8);  // 表 1 の中身のバイト数
         EXPECT(!save::ParseReplay(hugeContent).has_value());
 
         ReplayFile outOfOrder = MakeReplayWithTables();
@@ -182,8 +213,7 @@ namespace {
         if (!bytes)
             return;
 
-        const uint32_t version1 = 1;
-        std::memcpy(bytes->data() + 4, &version1, 4);
+        bytes = ToOldVersion(std::move(*bytes), 1);
         const auto parsed = save::ParseReplay(*bytes);
         EXPECT(parsed.has_value() && *parsed == replay && parsed->tables.empty());
 
@@ -197,6 +227,72 @@ namespace {
         const uint32_t zero = 0;
         std::memcpy(version0.data() + 4, &zero, 4);
         EXPECT(!save::ParseReplay(version0).has_value());
+    }
+
+    // 版 2(T-0170〜T-1515): 機械のブロックが無い。世界の作りは Unknown・指紋なしとして読む
+    void TestReadsVersion2() {
+        const ReplayFile replay = MakeReplayWithTables();
+        const auto bytes = save::SerializeReplay(replay);
+        if (!bytes)
+            return;
+
+        const auto parsed = save::ParseReplay(ToOldVersion(*bytes, 2));
+        EXPECT(parsed.has_value() && *parsed == replay);
+        EXPECT(parsed.has_value() && parsed->simulation == save::ReplaySimulation::Unknown && !parsed->machine.known);
+    }
+
+    // 版 3: 世界の作りと機械の指紋が往復する(アダプタ名は 8 バイトの境界まで埋める)
+    void TestMachineRoundTrip() {
+        ReplayFile replay = MakeReplayWithTables();
+        replay.simulation = save::ReplaySimulation::GpuWorld;
+        replay.machine = MakeMachine(0x2684);
+        replay.machine.software = true;
+        const auto bytes = save::SerializeReplay(replay);
+        EXPECT(bytes.has_value());
+        if (!bytes)
+            return;
+
+        const size_t nameBytes = replay.machine.adapterName.size();
+        EXPECT(bytes->size() ==
+               64 + MACHINE_SECTION + (nameBytes + 7) / 8 * 8 + 8 + 3 * 64 + 3 * 16 + (32 + 32 + 16) + (32 + 8));
+        const auto parsed = save::ParseReplay(*bytes);
+        EXPECT(parsed.has_value() && *parsed == replay);
+
+        // 版 3 を版 2 の形にすると、世界の作りと指紋だけが落ちる
+        const auto old = save::ParseReplay(ToOldVersion(*bytes, 2));
+        EXPECT(old.has_value() && old->simulation == save::ReplaySimulation::Unknown && !old->machine.known &&
+               old->tables == replay.tables && old->tickHashes == replay.tickHashes);
+    }
+
+    // 機械のブロックの壊れ方: 知らない世界の作り・知らないフラグ・予約が 0 でない・アダプタ名が長すぎる・途中で切れる
+    void TestRejectsBrokenMachine() {
+        ReplayFile replay = MakeReplay();
+        replay.machine = MakeMachine(1);
+        const auto bytes = save::SerializeReplay(replay);
+        if (!bytes)
+            return;
+
+        auto patched = [&](size_t offset, uint64_t value, size_t size) {
+            std::vector<std::byte> copy = *bytes;
+            std::memcpy(copy.data() + offset, &value, size);
+
+            return copy;
+        };
+
+        EXPECT(!save::ParseReplay(patched(64, 3, 4)).has_value());         // 世界の作り
+        EXPECT(!save::ParseReplay(patched(68, 4, 4)).has_value());         // フラグ
+        EXPECT(!save::ParseReplay(patched(64 + 56, 1, 8)).has_value());    // 予約
+        EXPECT(!save::ParseReplay(patched(64 + 48, 257, 8)).has_value());  // アダプタ名の長さ
+        EXPECT(!save::ParseReplay(patched(64 + 48, ~0ull, 8)).has_value());
+        EXPECT(!save::ParseReplay(std::span(*bytes).first(64 + 40)).has_value());
+
+        ReplayFile longName = MakeReplay();
+        longName.machine.adapterName.assign(save::REPLAY_MAX_ADAPTER_NAME_BYTES + 1, 'x');
+        EXPECT(!save::SerializeReplay(longName).has_value());
+
+        ReplayFile badSimulation = MakeReplay();
+        badSimulation.simulation = static_cast<save::ReplaySimulation>(7);
+        EXPECT(!save::SerializeReplay(badSimulation).has_value());
     }
 
     void TestRejectsBadOrder() {
@@ -248,9 +344,90 @@ namespace {
         EXPECT(replay.tickHashes[8].tick == 9 && replay.tickHashes[8].hash == 9000);
     }
 
+    // 再生のずれの扱い(D-709・T-1516): 記録 S(1)〜S(4)。S(2)・S(3) がずれた再生を、今の機械の指紋を変えて流す
+    struct DriftRun {
+        bool passed = false;
+        bool drifted = false;
+        uint64_t driftTick = 0;
+        uint64_t driftedHashes = 0;
+        uint64_t mismatches = 0;
+    };
+
+    DriftRun RunDrift(const save::ReplayMachine& recorded, const save::ReplayMachine& current, bool strict) {
+        ReplayFile replay{.tickHashes = {{.tick = 1, .hash = 10},
+                                         {.tick = 2, .hash = 20},
+                                         {.tick = 3, .hash = 30},
+                                         {.tick = 4, .hash = 40}},
+                          .machine = recorded};
+        save::ReplayPlayer player(std::move(replay));
+        player.SetCurrentMachine(current, strict);
+        player.CheckHash(1, 10);
+        player.CheckHash(2, 21);
+        player.CheckHash(3, 31);
+        player.CheckHash(4, 40);
+
+        return {.passed = player.Passed(),
+                .drifted = player.Drifted(),
+                .driftTick = player.DriftTick(),
+                .driftedHashes = player.DriftedHashes(),
+                .mismatches = player.Mismatches()};
+    }
+
+    void TestPlayerDrift() {
+        const save::ReplayMachine recorded = MakeMachine(1);
+        const save::ReplayMachine other = MakeMachine(2);
+
+        // 同じ機械: ずれは今まで通り失敗(不具合)
+        const DriftRun same = RunDrift(recorded, recorded, false);
+        EXPECT(!same.passed && !same.drifted && same.mismatches == 2);
+
+        // 指紋が違う: 止めずに、最初にずれたティック(2)を知らせて数える。失敗にしない
+        const DriftRun differ = RunDrift(recorded, other, false);
+        EXPECT(differ.passed && differ.drifted && differ.driftTick == 2 && differ.driftedHashes == 2 &&
+               differ.mismatches == 0);
+
+        // --replay-strict: 指紋が違っても失敗
+        const DriftRun strict = RunDrift(recorded, other, true);
+        EXPECT(!strict.passed && !strict.drifted && strict.mismatches == 2);
+
+        // 指紋の無い記録(版 1・2): 今まで通り失敗
+        const DriftRun unknown = RunDrift(save::ReplayMachine{}, other, false);
+        EXPECT(!unknown.passed && !unknown.drifted && unknown.mismatches == 2);
+
+        // 今の機械の指紋が取れない(known = false)のも「違う機械」
+        const DriftRun noCurrent = RunDrift(recorded, save::ReplayMachine{}, false);
+        EXPECT(noCurrent.passed && noCurrent.drifted);
+    }
+
+    // --forge-other-machine: 記録の指紋を別の機械にし、真ん中のハッシュを 1 つ変える(窓の試験の材料)
+    int ForgeOtherMachine(const fs::path& input, const fs::path& output) {
+        auto replay = save::ReadReplayFile(input);
+        if (!replay || replay->tickHashes.empty()) {
+            std::printf("FAILED: 記録を読めない・ハッシュが無い: %s\n", replay ? "" : replay.error().c_str());
+            return 1;
+        }
+
+        replay->machine.known = true;
+        replay->machine.deviceId ^= 0xFFFFu;
+        replay->machine.adapterName = "forged other machine";
+        replay->tickHashes[replay->tickHashes.size() / 2].hash ^= 1;
+        if (const auto written = save::WriteReplayFile(output, *replay); !written) {
+            std::printf("FAILED: %s\n", written.error().c_str());
+            return 1;
+        }
+
+        std::printf("replay_file_test: 別の機械の記録を書いた(ずれる S(%llu))\n",
+                    static_cast<unsigned long long>(replay->tickHashes[replay->tickHashes.size() / 2].tick));
+
+        return 0;
+    }
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 4 && std::string_view(argv[1]) == "--forge-other-machine")
+        return ForgeOtherMachine(argv[2], argv[3]);
+
     TestRecorderRewind();
     TestRoundTrip();
     TestTablesRoundTrip();
@@ -258,7 +435,11 @@ int main() {
     TestRejectsBrokenBytes();
     TestRejectsBrokenTables();
     TestReadsVersion1();
+    TestReadsVersion2();
+    TestMachineRoundTrip();
+    TestRejectsBrokenMachine();
     TestRejectsBadOrder();
+    TestPlayerDrift();
     std::printf("replay_file_test: %s\n", failureCount == 0 ? "OK" : "FAILED");
 
     return failureCount == 0 ? 0 : 1;

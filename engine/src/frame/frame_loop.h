@@ -58,8 +58,10 @@ namespace bicameral::frame {
         bool autoPush = false;   // 決まったフレームで積み木を押す(人がいない確認で押すコマンドの流れを通す。T-0098)
         // 最初のフレームに 1 回だけ木箱の壁に火をつける。最初に投げる刻み(0)に載るので、どの実行でも世界が同じ(T-0025)
         bool autoIgnite = false;
-        fs::path recordPath;      // 空でなければ、終わるときに再生ファイルを書く
-        fs::path replayPath;      // 空でなければ、この再生ファイルのコマンドで進めてハッシュを突き合わせる
+        fs::path recordPath;  // 空でなければ、終わるときに再生ファイルを書く
+        fs::path replayPath;  // 空でなければ、この再生ファイルのコマンドで進めてハッシュを突き合わせる
+        // 機械の指紋が違う記録でもハッシュのずれを失敗にする(--replay-strict。既定は知らせるだけ。T-1516・D-709)
+        bool replayStrict = false;
         fs::path screenshotPath;  // 空でなければ、最後のフレーム(frameLimit)か screenshotTick の画面を BMP に書く
         // あれば、その刻みの始めで世界を止め、S(その刻み) を描いたフレームを写して終える(決まった画面。画像の比較。T-0025)。
         // frameLimit はそこまでの上限になる(届かなければ失敗)
@@ -141,7 +143,7 @@ namespace bicameral::frame {
         // サンプルの世界(D-456)は空気の中の木箱と積み木と試験の表(combustion_test)。--replay のときは再生ファイルの世界にする
         save::ReplayWorld world = save::ReplayWorld::Blank;
         // 新しい世界(sim/gpu_world。--new-world・仮。R-7・T-1500)で動かす。中身(world)とは別の軸。
-        // 再生ファイルにはまだ残らない(R-10 の版 3)ので、新しい世界の記録を再生する時も付ける
+        // --replay のときは版 3 の再生ファイルの世界の作りにする(T-1516。版 1・2 の記録はこの値のまま)
         bool newWorld = false;
         // 反応表のパッケージのフォルダ(直下のフォルダが 1 つずつパッケージ。--packages)。サンプルの世界は空なら exe の横の data/packages
         // (ゲーム本体が要る)。ブランクの世界は空なら何も読まない(空の表)、渡せば全部を読む。どちらもゲーム本体は
