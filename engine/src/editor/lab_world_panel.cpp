@@ -1,7 +1,7 @@
 // lab_world_panel.cpp — 実験室のパネル(editor/lab_panel.h)の新しい世界の側(--new-world。R-12・T-1532・ADR-0589)。
 // 箱は世界と同じ sim::GpuWorld の箱の形(sim::LabWorldSession)。刻むのは待たずに投げ、毎フレーム Poll で読む。
 // CPU とはボタン「CPU と比べる」で許容誤差つき(D-709)。表の差し替え(物質の一覧が同じ表)と記録のファイル(BLAB 版 7 =
-// GpuWorld のハッシュ + 機械の指紋)は T-1533。物質の付け替え・細かくする・断面・計器はまだ(T-1542・T-1543)。
+// GpuWorld のハッシュ + 機械の指紋)と断面(待たずに頼む読み戻し)は T-1533。物質の付け替え・細かくする・計器はまだ(T-1542・T-1543)。
 #include <algorithm>
 #include <array>
 #include <format>
@@ -15,12 +15,16 @@
 #include "editor/lab_panel.h"
 #include "frame/replay_machine.h"
 #include "save/replay_file.h"
+#include "sim/lab_gauge.h"
 
 namespace bicameral::editor {
 
     namespace {
 
         constexpr int MAX_KELVIN = static_cast<int>(lab::LAB_MAX_TEMPERATURE_MILLIKELVIN / 1000);
+        constexpr float SLICE_CELL_PIXELS = 22.0f;  // 根 1 つの箱の断面の 1 セル(lab_panel.cpp と同じ見た目)
+        constexpr float SLICE_MAX_PIXELS = 190.0f;
+        constexpr float HOT_KELVIN = 2000.0f;
 
         // 新しい世界の箱(立方体に並べた根だけ。GpuWorld の約束)
         constexpr std::array<lab::LabBoxShape, 3> WORLD_BOX_SHAPES = {
@@ -39,6 +43,20 @@ namespace bicameral::editor {
         constexpr uint64_t AUTO_OXYGEN_PASCAL = 60000;
         constexpr uint64_t AUTO_NITROGEN_PASCAL = 140000;
         constexpr uint32_t AUTO_ROOM_MILLIKELVIN = 300000;
+
+        ImVec4 SliceColor(int32_t milliKelvin) {
+            const float t = std::clamp((static_cast<float>(milliKelvin) / 1000.0f - 300.0f) / (HOT_KELVIN - 300.0f),
+                                       0.0f, 1.0f);
+            return {0.15f + (0.85f * std::min(1.0f, t * 2.0f)), std::max(0.0f, (t * 2.0f) - 1.0f) * 0.9f, 0.1f, 1.0f};
+        }
+
+        // 断面 z の箱のセルの温度(細かくしない箱なので、細かい断面の各セルの左下の 1 つ)
+        int32_t SliceTemperature(std::span<const sim::LabSliceCell> slice, lab::LabBoxShape shape, uint32_t x,
+                                 uint32_t y) {
+            const size_t width = size_t{sim::LAB_BOX_EDGE} * shape.rootsX * sim::LAB_FINE_SLICE_SCALE;
+            return slice[(size_t{y} * sim::LAB_FINE_SLICE_SCALE * width) + (size_t{x} * sim::LAB_FINE_SLICE_SCALE)]
+                .temperatureMilliKelvin;
+        }
 
         sim::LabCellPosition PositionOf(const std::array<int, 3>& cell) {
             return {.x = static_cast<uint32_t>(cell[0]),
@@ -122,10 +140,13 @@ namespace bicameral::editor {
             return;
         }
 
-        // --- 待たずに進める: 終えた枠を読み、流し続けるなら 1 ティック足す ---
+        // --- 待たずに進める: 終えた枠を読み、流し続けるなら 1 ティック足す。断面の状態が古ければ読み戻しを頼む ---
         Report(m_worldSession->Poll());
         if (m_running && !m_worldSession->Busy())
             Report(m_worldSession->Step(1));
+
+        if (!m_worldSession->HasState() || m_worldSession->StateTick() < m_worldSession->CompletedTicks())
+            m_worldSession->RequestState();
 
         ImGui::Text("次のティック %llu ・ GPU が終えたティック %llu ・ 置いて待っているコマンド %zu",
                     static_cast<unsigned long long>(m_worldSession->NextTick()),
@@ -143,6 +164,7 @@ namespace bicameral::editor {
 
         BuildWorldControls();
         BuildWorldStepControls();
+        BuildWorldSlice();
         BuildWorldCell();
         BuildWorldRecording();
         ImGui::End();
@@ -335,9 +357,43 @@ namespace bicameral::editor {
         }
     }
 
-    // 選んだセルの中身(最後に「CPU と比べる」で読み戻した GPU の状態)
+    // 断面 z の温度(最後に読み戻した GPU の状態。押すとセルを選ぶ)
+    void LabPanel::BuildWorldSlice() {
+        if (!m_worldSession->HasState())
+            return;
+
+        const lab::LabBoxShape shape = m_worldSession->Shape();
+        ImGui::SeparatorText(
+            std::format("断面 z = {}(色 = GPU の温度・S({}))", m_cell[2], m_worldSession->StateTick()).c_str());
+        const std::vector<sim::LabSliceCell> slice = sim::LabFineSlice(m_worldSession->State(), m_worldSession->Table(),
+                                                                       shape, static_cast<uint32_t>(m_cell[2]), 0);
+        const int edge = static_cast<int>(sim::LAB_BOX_EDGE * shape.rootsX);
+        const float pixels = std::max(6.0f, std::min(SLICE_CELL_PIXELS, SLICE_MAX_PIXELS / static_cast<float>(edge)));
+        for (int y = edge - 1; y >= 0; --y) {
+            for (int x = 0; x < edge; ++x) {
+                const int32_t milliKelvin = SliceTemperature(slice, shape, static_cast<uint32_t>(x),
+                                                             static_cast<uint32_t>(y));
+                const std::string id = std::format("##world{}_{}", x, y);
+                if (ImGui::ColorButton(id.c_str(), SliceColor(milliKelvin), ImGuiColorEditFlags_NoTooltip,
+                                       {pixels, pixels})) {
+                    m_cell[0] = x;
+                    m_cell[1] = y;
+                }
+
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("(%d, %d, %d)  %.1f K", x, y, m_cell[2],
+                                      static_cast<double>(milliKelvin) / 1000.0);
+
+                const bool rootEdge = (x + 1) % static_cast<int>(sim::LAB_BOX_EDGE) == 0;
+                if (x + 1 < edge)
+                    ImGui::SameLine(0.0f, rootEdge ? 6.0f : 2.0f);
+            }
+        }
+    }
+
+    // 選んだセルの中身(最後に読み戻した GPU の状態)
     void LabPanel::BuildWorldCell() const {
-        if (!m_comparison)
+        if (!m_worldSession->HasState())
             return;
 
         const lab::LabBoxShape shape = m_worldSession->Shape();
@@ -440,6 +496,25 @@ namespace bicameral::editor {
         const reaction::RxCell corner = sim::LabBoxCell(session.State(), 0, session.Shape());
         if (AmountOf(corner, atmosphere[1].species) != nitrogen)
             return std::unexpected("箱全体に置いた窒素が隅のセルに無い");
+
+        // --- 待たずに頼む読み戻し(断面): 1 ティック進めて頼み、終えると今のティックの状態。火を付けたセルは隅より熱い ---
+        if (auto stepped = session.Step(1); !stepped)
+            return stepped;
+
+        session.RequestState();
+        if (auto finished = session.Finish(); !finished)
+            return finished;
+
+        if (!session.HasState() || session.StateTick() != session.CompletedTicks())
+            return std::unexpected(std::format("断面の読み戻しが今のティックでない(S({})・終えたティック {})",
+                                               session.StateTick(), session.CompletedTicks()));
+
+        const std::vector<sim::LabSliceCell> slice = sim::LabFineSlice(session.State(), table, session.Shape(),
+                                                                       center - 1, 0);
+        const int32_t hot = SliceTemperature(slice, session.Shape(), center - 1, center - 1);
+        const int32_t cold = SliceTemperature(slice, session.Shape(), 0, 0);
+        if (hot <= cold)
+            return std::unexpected(std::format("断面で火を付けたセル {} mK が隅 {} mK より熱くない", hot, cold));
 
         // --- 記録をファイルの形(BLAB 版 7)にして読み直し、別の箱で流し直す ---
         sim::LabRecording recording = session.Recording();

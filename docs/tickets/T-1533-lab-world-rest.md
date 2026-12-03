@@ -15,6 +15,8 @@ T-1532 で足した新しい世界の実験室(sim::LabWorldSession)に、仮の
       記録では仮の世界と同じ印のコマンド。パネルの UseTable が次のティックから替える。--auto-lab(根 1)が火を付けたティックに表を替えて CPU と許容の内
 - [ ] 済: 記録のファイル BLAB 版 7(ハッシュの種類 LabHashKind・機械の指紋のバイト列 = save::SerializeReplayMachine)。版 1〜6 も読む。
       新しい世界のパネルで保存・読んで再生(指紋が違えば「ずれは不具合とは限らない」を出す)。仮の世界の LabSession は GpuWorld のハッシュの記録を断る
+- [ ] 済: 断面(待たずに頼む読み戻し LabWorldSession::RequestState。パネルは状態が古ければ毎フレーム頼み、GPU の温度で断面を描く・押すとセルを選ぶ)。
+      --auto-lab が 1 ティック進めて頼み、今のティックの状態で火のセルが隅より熱い
 - [ ] lab_box(版 7 の往復・版 6 の形・壊れ方)・window_lab* 全部・gpu_world・dxil_alloca_check・archmap --check
 - [ ] 残り(下の「分けたもの」)
 
@@ -27,7 +29,7 @@ T-1532 で足した新しい世界の実験室(sim::LabWorldSession)に、仮の
 ## 分けたもの
 - T-1542 GpuWorld の側が要るもの: 物質の付け替え(物質の一覧が変わる表)・細かくする(LAB_COMMAND_TYPE_REFINE を当てる)・根が立方体に並ばない箱。
   どれも GpuWorld の共通部分(枠・見る体積・コマンドの当て方)に触るので、wt3(T-1539)・wt6(T-1529 → R-9)が入った後に。
-- T-1543 パネルの側: 断面の絵(読み戻しの頻度 = 数フレームに 1 回の readBodies か、見る体積を使うか)・計器(lab_gauge)と比べる画面(window_lab_compare の新しい世界版)。
+- T-1543 パネルの側: 計器(lab_gauge)と比べる画面(window_lab_compare の新しい世界版)。
 
 ## メモ
 - 触った所: sim/lab_world_session(表の印・Recording・Replay)・sim/lab_box(BLAB 版 7)・sim/lab_session(Replay が GpuWorld のハッシュの記録を断る 1 か所)・

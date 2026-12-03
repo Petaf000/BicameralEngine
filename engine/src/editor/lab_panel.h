@@ -102,6 +102,7 @@ namespace bicameral::editor {
         void BuildWorld();
         void BuildWorldControls();
         void BuildWorldStepControls();
+        void BuildWorldSlice();
         void BuildWorldCell() const;
         [[nodiscard]] sim::LabCellRange WorldPlaceRange() const;
         void RunAutoWorld();

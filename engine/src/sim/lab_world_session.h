@@ -74,7 +74,10 @@ namespace bicameral::sim {
         [[nodiscard]] std::expected<void, std::string> Step(uint32_t tickCount);
         // GPU が終えた枠を読み、予定の残りを空いた枠へ投げる(毎フレーム。待たない)
         [[nodiscard]] std::expected<void, std::string> Poll();
-        // 予定を全部投げて終えるまで待つ(試験・人がいない確認・並べ比べの前)
+        // 今のティックの状態の読み戻しを頼む(待たない。読めたら State()・StateTick() が新しくなる。断面の絵。T-1533)。
+        // 読み戻しの枠がまだ GPU にある・空いた枠が無いなら何もしない(次のフレームでまた頼む)
+        void RequestState();
+        // 予定を全部投げ、投げた枠を全部読むまで待つ(試験・人がいない確認・並べ比べの前)
         [[nodiscard]] std::expected<void, std::string> Finish();
 
         // 反応表を替える(T-1533): 次のティック NextTick() から table で続ける(印を置く。同じティックにもう一度替えたら最後の表だけ)。
@@ -109,7 +112,9 @@ namespace bicameral::sim {
         [[nodiscard]] bool Replaying() const { return m_replayEnd > CompletedTicks(); }
         [[nodiscard]] std::optional<uint64_t> ReplayDivergence() const { return m_replayDivergence; }
         [[nodiscard]] uint32_t AssertCount() const { return m_assertCount; }
-        [[nodiscard]] const MultiresNest& State() const { return m_state; }  // 最後に読み戻した状態(CompareWithCpu)
+        // 最後に読み戻した状態(CompareWithCpu・RequestState)と、その状態のティック S(t)
+        [[nodiscard]] bool HasState() const { return m_hasState; }
+        [[nodiscard]] const MultiresNest& State() const { return m_state; }
         [[nodiscard]] uint64_t StateTick() const { return m_stateTick; }
         [[nodiscard]] LabRecording Recording() const;
 
@@ -117,6 +122,8 @@ namespace bicameral::sim {
         struct Slot {
             uint64_t fence = 0;
             bool busy = false;
+            bool readsState = false;  // 単位の後ろで世界の木を読み戻した枠
+            uint64_t stateTick = 0;   // その状態のティック
         };
 
         // 表を替えた印(ティック tick の当てる前から表 version)
@@ -174,6 +181,7 @@ namespace bicameral::sim {
         // --- 読み戻した状態(CompareWithCpu)---
         MultiresNest m_state;
         uint64_t m_stateTick = 0;
+        bool m_hasState = false;
     };
 
 }  // namespace bicameral::sim

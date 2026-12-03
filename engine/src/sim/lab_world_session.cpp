@@ -156,8 +156,25 @@ namespace bicameral::sim {
         return SubmitFrames();
     }
 
+    void LabWorldSession::RequestState() {
+        const bool inFlight = std::ranges::any_of(m_slots,
+                                                  [](const Slot& slot) { return slot.busy && slot.readsState; });
+        if (inFlight || m_slots[m_nextSlot].busy)
+            return;
+
+        // 置いて未だの操作は次の Step まで残す(単位の無い枠にコマンドを載せない)
+        std::vector<Command> held = std::exchange(m_pending, {});
+        auto submitted = SubmitFrame(0, true);
+        m_pending = std::move(held);
+        if (!submitted)
+            Log(Channel::Sim, Level::Warning, "実験室: 状態の読み戻しを頼めない: {}", submitted.error());
+    }
+
     std::expected<void, std::string> LabWorldSession::Finish() {
-        while (Busy()) {
+        const auto anyBusy = [&] {
+            return std::ranges::any_of(m_slots, [](const Slot& slot) { return slot.busy; });
+        };
+        while (Busy() || anyBusy()) {
             if (auto submitted = SubmitFrames(); !submitted)
                 return submitted;
 
@@ -214,7 +231,8 @@ namespace bicameral::sim {
         if (list == nullptr)
             return std::unexpected(std::format("実験室: ティック {} からの枠を記録できない", m_recordedTicks));
 
-        m_slots[m_nextSlot] = {.fence = m_queue->Submit(list), .busy = true};
+        m_slots[m_nextSlot] = {
+            .fence = m_queue->Submit(list), .busy = true, .readsState = readState, .stateTick = endTick};
         m_nextSlot = (m_nextSlot + 1) % GpuWorld::FRAME_SLOT_COUNT;
         m_history.insert(m_history.end(), commands.begin(), commands.end());
         m_recordedTicks = endTick;
@@ -237,6 +255,15 @@ namespace bicameral::sim {
 
         const WorldFrameReadback readback = m_world->ReadFrame(m_oldestSlot);
         slot.busy = false;
+        if (slot.readsState) {
+            m_state = MakeGpuWorldNest(m_tables.at(m_initialVersion), WorldOptions(m_shape));
+            if (!m_world->ReadState(m_state))
+                return std::unexpected("実験室: 世界の木を読み戻せない");
+
+            m_stateTick = slot.stateTick;
+            m_hasState = true;
+        }
+
         m_oldestSlot = (m_oldestSlot + 1) % GpuWorld::FRAME_SLOT_COUNT;
         m_assertCount += readback.debugAssertCount;
 
@@ -262,26 +289,13 @@ namespace bicameral::sim {
         if (auto finished = Finish(); !finished)
             return std::unexpected(finished.error());
 
-        // --- 今のティックの状態を読み戻す(単位の無い枠。置いて未だの操作は次の Step まで残す)---
-        std::vector<Command> held = std::exchange(m_pending, {});
-        if (!m_slots[m_nextSlot].busy) {
-            auto submitted = SubmitFrame(0, true);
-            m_pending = std::move(held);
-            if (!submitted)
-                return std::unexpected(submitted.error());
-        }
+        // --- 今のティックの状態を読み戻す(単位の無い枠。Finish で枠は全部空いている)---
+        RequestState();
+        if (auto finished = Finish(); !finished)
+            return std::unexpected(finished.error());
 
-        while (m_slots[m_oldestSlot].busy) {
-            auto read = ReadOldest(true);
-            if (!read)
-                return std::unexpected(read.error());
-        }
-
-        m_state = MakeGpuWorldNest(m_tables.at(m_initialVersion), WorldOptions(m_shape));
-        if (!m_world->ReadState(m_state))
-            return std::unexpected("実験室: 世界の木を読み戻せない");
-
-        m_stateTick = m_recordedTicks;
+        if (!m_hasState || m_stateTick != m_recordedTicks)
+            return std::unexpected("実験室: 今のティックの状態を読み戻せない");
 
         // --- CPU の参照: 初めの箱から、ティックごとに同じコマンドを当てて刻む ---
         // (印のティックは当てる前に表を替える = GpuWorld の差し替えと同じ順)
@@ -335,6 +349,7 @@ namespace bicameral::sim {
         m_replayHashes.clear();
         m_replayEnd = 0;
         m_replayDivergence.reset();
+        m_hasState = false;
 
         return {};
     }
