@@ -514,6 +514,9 @@ add_test(NAME placement_refine COMMAND placement_refine_test)
 add_executable(cell_plane_layout_test cell_plane_layout_test.cpp)  # 新しいセルの欄の型と頁の面の並び(T-1407 = C-0)
 target_link_libraries(cell_plane_layout_test PRIVATE bicameral_multires bicameral_core)
 add_test(NAME cell_plane_layout COMMAND cell_plane_layout_test)
+add_executable(cell_page_store_test cell_page_store_test.cpp)  # 新しいセルのページの見出し・密な並び・疎なフィールドの器(T-1539)
+target_link_libraries(cell_page_store_test PRIVATE bicameral_multires bicameral_core)
+add_test(NAME cell_page_store COMMAND cell_page_store_test)
 add_executable(tree_refine_placement_test tree_refine_placement_test.cpp)  # 木を細かくする時のセルの中身を置かれ方で(T-1176)
 target_link_libraries(tree_refine_placement_test PRIVATE bicameral_multires bicameral_core)
 add_test(NAME tree_refine_placement COMMAND tree_refine_placement_test)
@@ -884,6 +887,11 @@ add_executable(cell_coarsen_bench cell_coarsen_bench.cpp)
 # 器が尽きたら粗く の GPU 版(T-1489。shaders/bench/cell_coarsen.hlsl・CPU のモデル cell_coarsen_order.h と毎ティック突き合わせ・1 ティックの時間)。
 # 確かめを含む計測なので ctest には登録しない。走らせ方: job.py run -Preset release -Exe gpu_cell_coarsen_bench [-- --only steady,burst,flicker]
 bicameral_add_gpu_test(gpu_cell_coarsen_bench)
+
+# 新しいセルのページの器を GPU で回して CPU の参照とビット単位で比べる(T-1539・ADR-0593。取る・返す・スリープしたページ・セーブポイント)
+bicameral_add_gpu_test(gpu_cell_page_store_test)
+target_link_libraries(gpu_cell_page_store_test PRIVATE bicameral_multires)
+bicameral_add_gpu_test_case(gpu_cell_page_store gpu_cell_page_store_test gpu --queue compute --no-gbv)
 
 # 温度・気体・液体を GPU の同じパスに(T-1519 = C-3。shaders/bench/cell_same_pass.hlsl と液体の本物のパス。別々とまとめたがビット単位で同じ・
 # 1 ティックの時間・パスの数・固定費)。確かめを含む計測なので ctest には登録しない。
