@@ -232,6 +232,14 @@ namespace bicameral::sim {
     // 版 3(T-0218)から、刻みの途中で表を替えた所はコマンドの列の印(MakeLabTableCommand)で持つ。
     // 版 4(T-0217)から、刻み 0 の表と印の表の中身(tables)を持つ。別の起動でも、途中で表を替えた記録を再生できる。
     // 版 5(T-0173)から、箱の形(shape)を持つ。版 4 までは根 1 つ
+    // 版 7(T-1533・ADR-0595)から、ハッシュの種類と記録した機械の指紋を持つ。版 6 までは CPU の HashWholeNest・指紋なし
+    enum class LabHashKind : uint32_t {
+        CpuNest = 0,          // 仮の世界の実験室(sim::LabSession): CPU の HashWholeNest(どの機械でも同じ)
+        GpuWorldSummary = 1,  // 新しい世界の実験室(sim::LabWorldSession): GpuWorld の要約(同じ機械で同じ。D-709)
+    };
+
+    inline constexpr size_t LAB_MAX_MACHINE_BYTES = 4096;  // 機械の指紋のバイト列の上限
+
     struct LabRecording {
         lab::LabBoxShape shape = LAB_SINGLE_ROOT_SHAPE;
         uint64_t tableVersion = 0;      // 刻み 0 の表の版
@@ -240,6 +248,11 @@ namespace bicameral::sim {
         std::vector<uint64_t> hashes;   // 刻み t を終えた状態の HashWholeNest(CPU)。tickCount 個
         std::vector<LabTableContent>
             tables;  // 使った表の中身(版の昇順・重ならない。中身の分からない表〔試験の表など〕は入らない)
+
+        // --- 版 7 ---
+        LabHashKind hashKind = LabHashKind::CpuNest;
+        // 記録した機械の指紋(save::SerializeReplayMachine のバイト列のまま。sim は読まない。空 = 分からない)
+        std::string machine;
     };
 
     [[nodiscard]] std::vector<std::byte> SerializeLabRecording(const LabRecording& recording);

@@ -7,13 +7,15 @@
 //     (StepLabBox)で同じコマンドを流し直して、セルごとのエネルギーと物質の量の差が許容の内かを見る
 //   - 記録と再生: コマンドの列 + ティックごとの GpuWorld の要約のハッシュ(同じ機械で同じ列。LabRecording の hashes に入れる)
 // データの流れ: パネルの置く・温度 → Place 等(次のティックのコマンド。CPU は箱に触れない = D-107)→ Step(n) → Poll → ハッシュの列。
-// まだの所(T-1533): 表の差し替えと物質の付け替え・細かくする・根が立方体に並ばない箱・計器(lab_gauge)・
-//   記録のファイル(BLAB に「ハッシュの種類」と機械の指紋を足す)。浮動小数点は使わない(engine/src/sim は検査の対象)。
+// 表の差し替え(T-1533・ADR-0595): 物質の一覧が同じ表だけ(GpuWorld::CheckTableSwap)。差し替えの印(ティック・表の版)はコマンドとは別に持ち、
+//   GPU には WorldFrameInput::tableSwaps で、CPU の参照はそのティックで表を替えて流す。記録では仮の世界と同じ印のコマンド(MakeLabTableCommand)にする。
+// まだの所(T-1542・T-1543): 物質の付け替え・細かくする・根が立方体に並ばない箱・断面・計器(lab_gauge)。浮動小数点は使わない。
 #pragma once
 
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -75,16 +77,24 @@ namespace bicameral::sim {
         // 予定を全部投げて終えるまで待つ(試験・人がいない確認・並べ比べの前)
         [[nodiscard]] std::expected<void, std::string> Finish();
 
+        // 反応表を替える(T-1533): 次のティック NextTick() から table で続ける(印を置く。同じティックにもう一度替えたら最後の表だけ)。
+        // 物質の一覧・相が変わる表は断る(GpuWorld が付け替えを持つまで。T-1542)。tableBytes は記録に残す中身(空 = 分からない)
+        [[nodiscard]] std::expected<void, std::string> ChangeTable(const BakedReactionTable& table,
+                                                                   uint64_t tableVersion, std::string tableBytes = {});
+        // 記録を再生するための表を足す(記録の中身から作り直した表。最新の表は変えない)
+        void AddTable(const BakedReactionTable& table, uint64_t tableVersion, std::string tableBytes);
+        [[nodiscard]] bool HasTable(uint64_t tableVersion) const { return m_tables.contains(tableVersion); }
+
         // CPU と並べて比べる(ボタン。D-709): Finish → 今のティックの状態を読み戻し → 初めの箱から CPU で流し直して比べる。
         // 読み戻した状態は State() で見られる
         [[nodiscard]] std::expected<LabWorldComparison, std::string> CompareWithCpu(
             const LabWorldTolerance& tolerance = {});
 
-        // 初めの箱に戻し、記録を空にする(世界を作り直す)
+        // 初めの箱に戻し、記録を空にする(世界を作り直す。表は最新の表)
         [[nodiscard]] std::expected<void, std::string> Reset();
 
         // 初めの箱から記録のコマンドを流し直す(待たない)。ハッシュが記録と違った最初のティックは ReplayDivergence()。
-        // 記録の箱の形がこの実験室と違えば流さずにエラー
+        // 記録の箱の形がこの実験室と違う・記録の表(ティック 0 と印)をこの実験室が持たない・印の表が差し替えられないなら流さずにエラー
         [[nodiscard]] std::expected<void, std::string> Replay(const LabRecording& recording);
 
         // --- 見る ---
@@ -92,7 +102,9 @@ namespace bicameral::sim {
         [[nodiscard]] uint64_t CompletedTicks() const { return m_hashes.size(); }  // GPU が終えて読んだティックの数
         [[nodiscard]] bool Busy() const { return CompletedTicks() < m_scheduledTicks; }
         [[nodiscard]] lab::LabBoxShape Shape() const { return m_shape; }
-        [[nodiscard]] const BakedReactionTable& Table() const { return m_table; }
+        [[nodiscard]] const BakedReactionTable& Table() const { return m_tables.at(m_latestVersion); }  // 最新の表
+        [[nodiscard]] uint64_t TableVersion() const { return m_latestVersion; }
+        [[nodiscard]] uint32_t TableChanges() const { return static_cast<uint32_t>(m_marks.size()); }
         [[nodiscard]] size_t PendingCommands() const { return m_pending.size(); }
         [[nodiscard]] bool Replaying() const { return m_replayEnd > CompletedTicks(); }
         [[nodiscard]] std::optional<uint64_t> ReplayDivergence() const { return m_replayDivergence; }
@@ -107,10 +119,19 @@ namespace bicameral::sim {
             bool busy = false;
         };
 
+        // 表を替えた印(ティック tick の当てる前から表 version)
+        struct TableMark {
+            uint64_t tick = 0;
+            uint32_t sequence = 0;
+            uint64_t version = 0;
+        };
+
         LabWorldSession(ID3D12Device5* device, BakedReactionTable table, uint64_t tableVersion, lab::LabBoxShape shape,
                         std::unique_ptr<GpuWorld> world, gpu::Queue queue);
 
         [[nodiscard]] static GpuWorldOptions WorldOptions(lab::LabBoxShape shape);
+        // 世界を表 version の初めの箱で作り直し、記録を空にする
+        [[nodiscard]] std::expected<void, std::string> ResetTo(uint64_t version);
         bool Queue(const Command& command);
         // 予定のティックのうち、まだ記録していない分を空いた枠へ(枠が無ければ止まる)
         [[nodiscard]] std::expected<void, std::string> SubmitFrames();
@@ -121,8 +142,10 @@ namespace bicameral::sim {
 
         // --- 世界と GPU ---
         ID3D12Device5* m_device = nullptr;
-        BakedReactionTable m_table;
-        uint64_t m_tableVersion = 0;
+        std::map<uint64_t, BakedReactionTable> m_tables;  // 今まで見た表(版ごと。再生と CPU の参照で使う)
+        std::map<uint64_t, std::string> m_tableBytes;     // その中身(分かるものだけ。記録に残す)
+        uint64_t m_initialVersion = 0;                    // ティック 0 の表
+        uint64_t m_latestVersion = 0;                     // 最新の表(ChangeTable で最後に渡したもの)
         lab::LabBoxShape m_shape = LAB_SINGLE_ROOT_SHAPE;
         std::unique_ptr<GpuWorld> m_world;
         std::optional<gpu::Queue> m_queue;
@@ -140,6 +163,7 @@ namespace bicameral::sim {
         std::vector<Command> m_pending;    // 置いたが、まだ枠に記録していない
         std::vector<Command> m_scheduled;  // 再生中の記録のうち、まだ枠に記録していない
         std::vector<Command> m_history;    // 枠に記録した(記録に入る)
+        std::vector<TableMark> m_marks;    // 表を替えた印(ティックの順。まだ枠に記録していないものも)
 
         // --- ハッシュと再生 ---
         std::vector<uint64_t> m_hashes;  // ティックごとの GpuWorld の要約のハッシュ(S(t + 1))

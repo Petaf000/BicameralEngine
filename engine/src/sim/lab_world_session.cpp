@@ -91,11 +91,13 @@ namespace bicameral::sim {
     LabWorldSession::LabWorldSession(ID3D12Device5* device, BakedReactionTable table, uint64_t tableVersion,
                                      lab::LabBoxShape shape, std::unique_ptr<GpuWorld> world, gpu::Queue queue)
         : m_device(device),
-          m_table(std::move(table)),
-          m_tableVersion(tableVersion),
+          m_initialVersion(tableVersion),
+          m_latestVersion(tableVersion),
           m_shape(shape),
           m_world(std::move(world)),
-          m_queue(std::move(queue)) {}
+          m_queue(std::move(queue)) {
+        m_tables.emplace(tableVersion, std::move(table));
+    }
 
     LabWorldSession::~LabWorldSession() {
         // 動かした後(世界が無い)は何もしない。GPU が使っている間に世界を捨てない
@@ -196,10 +198,18 @@ namespace bicameral::sim {
         if (commands.size() > m_world->FreeCommandSlots())
             return std::unexpected(std::format("実験室: コマンド {} 個がリングに入らない", commands.size()));
 
+        // --- この枠のティックの表の差し替え(印。GpuWorld は記録の時に表を写す)---
+        std::vector<WorldTableSwap> swaps;
+        for (const TableMark& mark : m_marks) {
+            if (mark.tick >= m_recordedTicks && mark.tick < endTick)
+                swaps.push_back({.tick = mark.tick, .table = &m_tables.at(mark.version)});
+        }
+
         const WorldFrameInput input{.firstTick = m_recordedTicks,
                                     .unitCount = tickCount * m_world->UnitsPerTick(),
                                     .commands = commands,
-                                    .readBodies = readState};
+                                    .readBodies = readState,
+                                    .tableSwaps = swaps};
         ID3D12CommandList* list = m_world->RecordFrame(m_nextSlot, input);
         if (list == nullptr)
             return std::unexpected(std::format("実験室: ティック {} からの枠を記録できない", m_recordedTicks));
@@ -267,24 +277,31 @@ namespace bicameral::sim {
                 return std::unexpected(read.error());
         }
 
-        m_state = MakeGpuWorldNest(m_table, WorldOptions(m_shape));
+        m_state = MakeGpuWorldNest(m_tables.at(m_initialVersion), WorldOptions(m_shape));
         if (!m_world->ReadState(m_state))
             return std::unexpected("実験室: 世界の木を読み戻せない");
 
         m_stateTick = m_recordedTicks;
 
         // --- CPU の参照: 初めの箱から、ティックごとに同じコマンドを当てて刻む ---
-        MultiresNest cpu = MakeGpuWorldNest(m_table, WorldOptions(m_shape));
+        // (印のティックは当てる前に表を替える = GpuWorld の差し替えと同じ順)
+        const BakedReactionTable* table = &m_tables.at(m_initialVersion);
+        MultiresNest cpu = MakeGpuWorldNest(*table, WorldOptions(m_shape));
         size_t next = 0;
         for (uint64_t tick = 0; tick < m_recordedTicks; ++tick) {
+            for (const TableMark& mark : m_marks) {
+                if (mark.tick == tick)
+                    table = &m_tables.at(mark.version);
+            }
+
             std::vector<Command> now;
             while (next < m_history.size() && m_history[next].targetTick == tick)
                 now.push_back(m_history[next++]);
 
-            StepLabBox(cpu, m_table, tick, now, m_shape);
+            StepLabBox(cpu, *table, tick, now, m_shape);
         }
 
-        LabWorldComparison comparison = CompareNests(m_state, cpu, m_table, m_shape, tolerance);
+        LabWorldComparison comparison = CompareNests(m_state, cpu, *table, m_shape, tolerance);
         comparison.tick = m_recordedTicks;
 
         return comparison;
@@ -293,8 +310,12 @@ namespace bicameral::sim {
     // --- 初めから・記録・再生 ---
 
     std::expected<void, std::string> LabWorldSession::Reset() {
+        return ResetTo(m_latestVersion);
+    }
+
+    std::expected<void, std::string> LabWorldSession::ResetTo(uint64_t version) {
         m_queue->WaitIdle();
-        auto world = GpuWorld::Create(m_device, m_table, WorldOptions(m_shape));
+        auto world = GpuWorld::Create(m_device, m_tables.at(version), WorldOptions(m_shape));
         if (!world)
             return std::unexpected(world.error());
 
@@ -308,6 +329,8 @@ namespace bicameral::sim {
         m_pending.clear();
         m_scheduled.clear();
         m_history.clear();
+        m_marks.clear();
+        m_initialVersion = version;
         m_hashes.clear();
         m_replayHashes.clear();
         m_replayEnd = 0;
@@ -317,31 +340,123 @@ namespace bicameral::sim {
     }
 
     LabRecording LabWorldSession::Recording() const {
-        // 確かめられたティック(ハッシュを読んだ所)までに当たるコマンドだけ
-        LabRecording recording{
-            .shape = m_shape, .tableVersion = m_tableVersion, .tickCount = m_hashes.size(), .hashes = m_hashes};
+        // 確かめられたティック(ハッシュを読んだ所)までに当たるコマンドと印だけ。印は仮の世界の記録と同じ形のコマンドにする
+        LabRecording recording{.shape = m_shape,
+                               .tableVersion = m_initialVersion,
+                               .tickCount = m_hashes.size(),
+                               .hashes = m_hashes,
+                               .hashKind = LabHashKind::GpuWorldSummary};
         std::ranges::copy_if(m_history, std::back_inserter(recording.commands),
                              [&](const Command& command) { return command.targetTick < recording.tickCount; });
 
+        std::vector<uint64_t> versions = {m_initialVersion};
+        for (const TableMark& mark : m_marks) {
+            if (mark.tick >= recording.tickCount)
+                continue;
+
+            recording.commands.push_back(MakeLabTableCommand(mark.tick, mark.sequence, mark.version));
+            versions.push_back(mark.version);
+        }
+
+        std::ranges::sort(recording.commands, [](const Command& a, const Command& b) { return CommandPrecedes(a, b); });
+
+        // --- 使った表の中身(版の昇順・重ならない。中身の分からない表は入らない)---
+        std::ranges::sort(versions);
+        const auto [first, last] = std::ranges::unique(versions);
+        versions.erase(first, last);
+        for (const uint64_t version : versions) {
+            const auto found = m_tableBytes.find(version);
+            if (found != m_tableBytes.end() && !found->second.empty())
+                recording.tables.push_back({.version = version, .bytes = found->second});
+        }
+
         return recording;
     }
+
+    // --- 表 ---
+
+    void LabWorldSession::AddTable(const BakedReactionTable& table, uint64_t tableVersion, std::string tableBytes) {
+        m_tables.insert_or_assign(tableVersion, table);
+        if (!tableBytes.empty())
+            m_tableBytes.insert_or_assign(tableVersion, std::move(tableBytes));
+    }
+
+    std::expected<void, std::string> LabWorldSession::ChangeTable(const BakedReactionTable& table,
+                                                                  uint64_t tableVersion, std::string tableBytes) {
+        if (tableVersion == 0)
+            return std::unexpected("表の版が 0(印が表を指せない)");
+
+        if (auto swappable = m_world->CheckTableSwap(table); !swappable)
+            return std::unexpected(swappable.error() + "(物質の付け替えは T-1542)");
+
+        AddTable(table, tableVersion, std::move(tableBytes));
+
+        // --- 同じティックの印は最後の表だけ(今の表に戻したなら印を消す)---
+        const uint64_t tick = m_scheduledTicks;
+        std::erase_if(m_marks,
+                      [&](const TableMark& mark) { return mark.tick == tick && mark.tick >= m_recordedTicks; });
+        const uint64_t before = m_marks.empty() ? m_initialVersion : m_marks.back().version;
+        if (tableVersion != before) {
+            m_marks.push_back({.tick = tick, .sequence = m_sequence, .version = tableVersion});
+            m_sequence += 1;
+        }
+
+        m_latestVersion = tableVersion;
+
+        return {};
+    }
+
+    // --- 再生 ---
 
     std::expected<void, std::string> LabWorldSession::Replay(const LabRecording& recording) {
         if (!SameLabShape(recording.shape, m_shape))
             return std::unexpected("記録の箱の形がこの実験室と違う");
 
-        if (std::ranges::any_of(recording.commands, [](const Command& c) { return LabTableVersionOf(c).has_value(); }))
-            return std::unexpected("表を替えた記録は新しい世界の実験室ではまだ流せない(T-1533)");
+        // --- 記録の表(ティック 0 と印)を全部持っているか、流す前に確かめる ---
+        const uint64_t initial = recording.tableVersion != 0 ? recording.tableVersion : m_latestVersion;
+        std::vector<TableMark> marks;
+        std::vector<Command> commands;
+        for (const Command& command : recording.commands) {
+            if (const auto version = LabTableVersionOf(command); version)
+                marks.push_back({.tick = command.targetTick, .sequence = command.sequence, .version = *version});
+            else
+                commands.push_back(command);
+        }
 
-        if (auto reset = Reset(); !reset)
+        if (!HasTable(initial))
+            return std::unexpected(std::format("記録のティック 0 の表(版 {:016x})をこの実験室が持っていない", initial));
+
+        for (const TableMark& mark : marks) {
+            if (!HasTable(mark.version))
+                return std::unexpected(std::format("記録の印の表(版 {:016x})をこの実験室が持っていない", mark.version));
+        }
+
+        const uint64_t latest = m_latestVersion;
+        if (auto reset = ResetTo(initial); !reset)
             return reset;
 
-        m_scheduled = recording.commands;
+        for (const TableMark& mark : marks) {
+            if (auto swappable = m_world->CheckTableSwap(m_tables.at(mark.version)); !swappable)
+                return std::unexpected(swappable.error());
+        }
+
+        m_latestVersion = marks.empty() ? initial : marks.back().version;
+        m_marks = std::move(marks);
+        m_scheduled = std::move(commands);
         m_replayHashes = recording.hashes;
         m_replayEnd = recording.tickCount;
-        m_sequence = recording.commands.empty() ? 0 : recording.commands.back().sequence + 1;
+        m_sequence = 0;
+        for (const Command& command : recording.commands)
+            m_sequence = std::max(m_sequence, command.sequence + 1);
 
-        return Step(static_cast<uint32_t>(recording.tickCount));
+        if (auto stepped = Step(static_cast<uint32_t>(recording.tickCount)); !stepped)
+            return stepped;
+
+        // 流し終えて最新の表と違えば、次のティックから最新の表に替える(実験室の表は世界と同じ。ADR-0054 の 3)
+        if (latest != m_latestVersion)
+            return ChangeTable(m_tables.at(latest), latest);
+
+        return {};
     }
 
 }  // namespace bicameral::sim

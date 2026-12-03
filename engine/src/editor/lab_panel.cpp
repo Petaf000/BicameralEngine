@@ -175,6 +175,11 @@ namespace bicameral::editor {
 
     }  // namespace
 
+    std::expected<script::LoadedReactionTable, std::string> MakeLabAutoSwappedTable(
+        const script::LoadedReactionTable& world) {
+        return MakeAutoSwappedTable(world);
+    }
+
     LabPanel::LabPanel(ID3D12Device* device) {
         if (device != nullptr)
             static_cast<void>(device->QueryInterface(IID_PPV_ARGS(&m_device)));
@@ -194,9 +199,15 @@ namespace bicameral::editor {
         m_table = std::shared_ptr<const sim::BakedReactionTable>(m_loaded, &m_loaded->table);
         m_tableVersion = m_loaded->tableVersion;
         if (m_worldSession) {
-            // 新しい世界の実験室は表の差し替えがまだ(T-1533): 箱は前の表のまま。作り直すと新しい表で始まる
-            m_message = std::format("反応表が版 {:016x} に替わった。新しい世界の箱は作り直すと新しい表で始まる(T-1533)",
-                                    m_tableVersion);
+            // 新しい世界の実験室(T-1533): 次のティックから新しい表で続ける。物質の一覧が変わる表は断る(箱は前の表のまま。T-1542)
+            const auto changed = m_worldSession->ChangeTable(*m_table, m_tableVersion, m_loaded->tableBytes);
+            m_tableChanges += changed ? 1 : 0;
+            m_message = changed ? std::format("反応表が版 {:016x} に替わった。次のティック {} から新しい表で続ける",
+                                              m_tableVersion, m_worldSession->NextTick())
+                                : std::format("反応表が替わったが箱には当てられない: {}", changed.error());
+            if (changed)
+                m_materials = sim::MakeLabMaterials(m_worldSession->Table());
+
             Log(Channel::Sim, Level::Info, "実験室: {}", m_message);
             return;
         }

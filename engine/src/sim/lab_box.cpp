@@ -32,7 +32,10 @@ namespace bicameral::sim {
         constexpr std::array<char, 4> RECORDING_MAGIC = {'B', 'L', 'A', 'B'};
         // 6: 箱の形の 4 語目が細かくする枠の数(T-0314。lab::LabBoxShape::refineBlocks)。コマンドに細かくする印
         //    (LAB_COMMAND_TYPE_REFINE)と細かいセルの語が入りうる。ほかは 5 と同じ
-        constexpr uint32_t RECORDING_VERSION = 6;
+        constexpr uint32_t RECORDING_VERSION_REFINE = 6;
+        // 7: ハッシュの列の後ろ(表の中身の前)に、ハッシュの種類 u32(LabHashKind)・機械の指紋のバイト数 u32・
+        //    バイト(8 バイトの境界まで 0 で埋める)(T-1533・ADR-0595)。ほかは 6 と同じ
+        constexpr uint32_t RECORDING_VERSION = 7;
         // 読める古い版: 種の後ろに箱の形(T-0173): 根の数 x・y・z(u32 × 3)+ 0(u32)。ほかは 4 と同じ
         constexpr uint32_t RECORDING_VERSION_SHAPE = 5;
         // 読める古い版(根 1 つの箱)。4: ハッシュの列の後ろに表の中身(T-0217): 数 u64 → 表ごとに 版 u64・バイト数 u64・
@@ -694,6 +697,13 @@ namespace bicameral::sim {
         for (const uint64_t hash : recording.hashes)
             Append(bytes, hash);
 
+        // --- ハッシュの種類と機械の指紋(版 7)---
+        Append(bytes, static_cast<uint32_t>(recording.hashKind));
+        Append(bytes, static_cast<uint32_t>(std::min(recording.machine.size(), LAB_MAX_MACHINE_BYTES)));
+        const auto* machine = reinterpret_cast<const std::byte*>(recording.machine.data());
+        bytes.insert(bytes.end(), machine, machine + std::min(recording.machine.size(), LAB_MAX_MACHINE_BYTES));
+        bytes.resize(AlignedSize(bytes.size()), std::byte{0});
+
         // --- 表の中身(T-0217)---
         Append(bytes, static_cast<uint64_t>(recording.tables.size()));
         for (const LabTableContent& table : recording.tables) {
@@ -718,9 +728,10 @@ namespace bicameral::sim {
             return std::unexpected("実験の記録ではない");
 
         const auto knownVersion = [](uint32_t value) {
-            return value == RECORDING_VERSION || value == RECORDING_VERSION_SHAPE ||
-                   value == RECORDING_VERSION_TABLE_BYTES || value == RECORDING_VERSION_TABLE_MARKS ||
-                   value == RECORDING_VERSION_ONE_TABLE || value == RECORDING_VERSION_NO_TABLE;
+            return value == RECORDING_VERSION || value == RECORDING_VERSION_REFINE ||
+                   value == RECORDING_VERSION_SHAPE || value == RECORDING_VERSION_TABLE_BYTES ||
+                   value == RECORDING_VERSION_TABLE_MARKS || value == RECORDING_VERSION_ONE_TABLE ||
+                   value == RECORDING_VERSION_NO_TABLE;
         };
         if (!Take(bytes, version) || !knownVersion(version))
             return std::unexpected(std::format("記録の版 {} は読めない", version));
@@ -729,7 +740,7 @@ namespace bicameral::sim {
             return std::unexpected("記録の見出しが壊れている");
 
         // --- 箱の形(版 5。T-0173)・細かくする枠の数(版 6。版 5 は 0。T-0314)---
-        if (version == RECORDING_VERSION || version == RECORDING_VERSION_SHAPE) {
+        if (version == RECORDING_VERSION || version == RECORDING_VERSION_REFINE || version == RECORDING_VERSION_SHAPE) {
             if (!Take(bytes, recording.shape.rootsX) || !Take(bytes, recording.shape.rootsY) ||
                 !Take(bytes, recording.shape.rootsZ) || !Take(bytes, recording.shape.refineBlocks) ||
                 (version == RECORDING_VERSION_SHAPE && recording.shape.refineBlocks != 0) ||
@@ -744,8 +755,8 @@ namespace bicameral::sim {
             return std::unexpected("記録の見出しが壊れている");
 
         const uint64_t listBytes = (commandCount * COMMAND_BYTES) + (hashCount * sizeof(uint64_t));
-        const bool withTables = version == RECORDING_VERSION || version == RECORDING_VERSION_SHAPE ||
-                                version == RECORDING_VERSION_TABLE_BYTES;
+        const bool withTables = version == RECORDING_VERSION || version == RECORDING_VERSION_REFINE ||
+                                version == RECORDING_VERSION_SHAPE || version == RECORDING_VERSION_TABLE_BYTES;
         const bool sized = withTables ? bytes.size() >= listBytes : bytes.size() == listBytes;
         if (commandCount > bytes.size() || hashCount > bytes.size() || !sized || hashCount != recording.tickCount)
             return std::unexpected("記録の大きさが合わない");
@@ -757,6 +768,20 @@ namespace bicameral::sim {
         recording.hashes.resize(hashCount);
         for (uint64_t& hash : recording.hashes)
             (void)Take(bytes, hash);
+
+        // --- ハッシュの種類と機械の指紋(版 7。版 6 までは CPU の HashWholeNest・指紋なし)---
+        if (version == RECORDING_VERSION) {
+            uint32_t kind = 0;
+            uint32_t machineBytes = 0;
+            if (!Take(bytes, kind) || !Take(bytes, machineBytes) ||
+                kind > static_cast<uint32_t>(LabHashKind::GpuWorldSummary) || machineBytes > LAB_MAX_MACHINE_BYTES ||
+                AlignedSize(machineBytes + (2 * sizeof(uint32_t))) - (2 * sizeof(uint32_t)) > bytes.size())
+                return std::unexpected("記録のハッシュの種類か機械の指紋が壊れている");
+
+            recording.hashKind = static_cast<LabHashKind>(kind);
+            recording.machine.assign(reinterpret_cast<const char*>(bytes.data()), machineBytes);
+            bytes = bytes.subspan(AlignedSize(machineBytes + (2 * sizeof(uint32_t))) - (2 * sizeof(uint32_t)));
+        }
 
         if (withTables) {
             auto tables = TakeTables(bytes);

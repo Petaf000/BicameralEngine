@@ -1,15 +1,20 @@
 // lab_world_panel.cpp — 実験室のパネル(editor/lab_panel.h)の新しい世界の側(--new-world。R-12・T-1532・ADR-0589)。
 // 箱は世界と同じ sim::GpuWorld の箱の形(sim::LabWorldSession)。刻むのは待たずに投げ、毎フレーム Poll で読む。
-// CPU とはボタン「CPU と比べる」で許容誤差つき(D-709)。表の差し替え・細かくする・断面・記録のファイル・計器はまだ(T-1533)。
+// CPU とはボタン「CPU と比べる」で許容誤差つき(D-709)。表の差し替え(物質の一覧が同じ表)と記録のファイル(BLAB 版 7 =
+// GpuWorld のハッシュ + 機械の指紋)は T-1533。物質の付け替え・細かくする・断面・計器はまだ(T-1542・T-1543)。
 #include <algorithm>
 #include <array>
 #include <format>
+#include <fstream>
+#include <iterator>
 #include <string_view>
 
 #include <imgui.h>
 
 #include "core/log.h"
 #include "editor/lab_panel.h"
+#include "frame/replay_machine.h"
+#include "save/replay_file.h"
 
 namespace bicameral::editor {
 
@@ -76,6 +81,7 @@ namespace bicameral::editor {
         }
 
         m_worldSession.emplace(std::move(*session));
+        m_worldSession->AddTable(*m_table, m_tableVersion, m_loaded->tableBytes);  // 記録に残す中身
         m_comparison.reset();
         m_error.clear();
         m_materials = sim::MakeLabMaterials(m_worldSession->Table());
@@ -138,7 +144,87 @@ namespace bicameral::editor {
         BuildWorldControls();
         BuildWorldStepControls();
         BuildWorldCell();
+        BuildWorldRecording();
         ImGui::End();
+    }
+
+    // --- 記録のファイル(BLAB 版 7。T-1533)---
+
+    std::expected<void, std::string> LabPanel::AddWorldRecordedTables(sim::LabWorldSession& session,
+                                                                      const sim::LabRecording& recording) const {
+        for (const sim::LabTableContent& content : recording.tables) {
+            if (session.HasTable(content.version))
+                continue;
+
+            const auto rebuilt = script::RebuildReactionTable(content.bytes, content.version);
+            if (!rebuilt)
+                return std::unexpected(
+                    std::format("記録の表(版 {:016x})を作り直せない: {}", content.version, rebuilt.error()));
+
+            session.AddTable(rebuilt->table, content.version, content.bytes);
+        }
+
+        return {};
+    }
+
+    std::string LabPanel::DescribeRecordedMachine(const sim::LabRecording& recording) const {
+        if (recording.machine.empty())
+            return "記録に機械の指紋が無い";
+
+        const auto recorded = save::ParseReplayMachine(recording.machine);
+        if (!recorded)
+            return std::format("記録の機械の指紋が読めない({})", recorded.error());
+
+        const save::ReplayMachine current = frame::MeasureReplayMachine(m_device.Get());
+        if (*recorded == current)
+            return "記録と同じ機械(ハッシュのずれは不具合)";
+
+        return std::format("記録した機械と指紋が違う(ハッシュのずれは不具合とは限らない。D-709)。記録: {}",
+                           save::DescribeMachine(*recorded));
+    }
+
+    void LabPanel::BuildWorldRecording() {
+        ImGui::SeparatorText("記録(コマンドの列 + GpuWorld のハッシュの列 + 機械の指紋)");
+        std::array<char, 260> path{};
+        std::copy_n(m_recordingPath.begin(), std::min(m_recordingPath.size(), path.size() - 1), path.begin());
+        if (ImGui::InputText("ファイル", path.data(), path.size()))
+            m_recordingPath = path.data();
+
+        if (ImGui::Button("記録を保存")) {
+            sim::LabRecording recording = m_worldSession->Recording();
+            recording.machine = save::SerializeReplayMachine(frame::MeasureReplayMachine(m_device.Get()));
+            const std::vector<std::byte> bytes = sim::SerializeLabRecording(recording);
+            std::ofstream file(m_recordingPath, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            m_message = file ? std::format("{} ティック・コマンド {} 個を保存した", recording.tickCount,
+                                           recording.commands.size())
+                             : "保存できない";
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("読んで再生")) {
+            m_running = false;
+            std::ifstream file(m_recordingPath, std::ios::binary);
+            const std::vector<char> chars{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+            const auto recording = sim::ParseLabRecording(std::as_bytes(std::span(chars)));
+            std::expected<void, std::string> result;
+            if (!recording)
+                result = std::unexpected(recording.error());
+            else if (recording->hashKind != sim::LabHashKind::GpuWorldSummary)
+                result = std::unexpected("仮の世界の実験室の記録(CPU のハッシュ)は --new-world なしの実験室で開く");
+            else if (!sim::SameLabShape(recording->shape, m_worldSession->Shape()))
+                result = std::unexpected("記録の箱の形が今の箱と違う(その大きさで箱を作り直してから読む)");
+            else
+                result = AddWorldRecordedTables(*m_worldSession, *recording);
+
+            if (result)
+                result = m_worldSession->Replay(*recording);
+
+            m_comparison.reset();
+            m_message = result ? std::format("{} ティックを再生する。{}", recording->tickCount,
+                                             DescribeRecordedMachine(*recording))
+                               : result.error();
+        }
     }
 
     sim::LabCellRange LabPanel::WorldPlaceRange() const {
@@ -276,7 +362,10 @@ namespace bicameral::editor {
         if (!session)
             return std::unexpected(session.error());
 
-        auto replayed = session->Replay(recorded);
+        auto replayed = AddWorldRecordedTables(*session, recorded);
+        if (replayed)
+            replayed = session->Replay(recorded);
+
         if (replayed)
             replayed = session->Finish();
 
@@ -319,6 +408,16 @@ namespace bicameral::editor {
         auto result = session.Step(AUTO_IGNITE_TICK);
         static_cast<void>(
             session.SetTemperature({.x = center - 1, .y = center - 1, .z = center - 1}, AUTO_IGNITE_MILLIKELVIN));
+
+        // --- 根 1 の箱は火を付けたティックに表も替える(物質の一覧が同じ・木が速く燃える本物の表。T-1533)---
+        if (result && shapeIndex == 0) {
+            const auto swapped = MakeLabAutoSwappedTable(*m_loaded);
+            if (!swapped)
+                return std::unexpected(std::format("途中で替える表を作れない({})", swapped.error()));
+
+            result = session.ChangeTable(swapped->table, swapped->tableVersion, swapped->tableBytes);
+        }
+
         if (result)
             result = session.Step(ticks - AUTO_IGNITE_TICK);
 
@@ -342,7 +441,24 @@ namespace bicameral::editor {
         if (AmountOf(corner, atmosphere[1].species) != nitrogen)
             return std::unexpected("箱全体に置いた窒素が隅のセルに無い");
 
-        return ReplayWorldInNewSession(session.Recording());
+        // --- 記録をファイルの形(BLAB 版 7)にして読み直し、別の箱で流し直す ---
+        sim::LabRecording recording = session.Recording();
+        recording.machine = save::SerializeReplayMachine(frame::MeasureReplayMachine(m_device.Get()));
+        const auto parsed = sim::ParseLabRecording(sim::SerializeLabRecording(recording));
+        if (!parsed || parsed->hashKind != sim::LabHashKind::GpuWorldSummary || parsed->machine != recording.machine ||
+            parsed->hashes != recording.hashes)
+            return std::unexpected("記録をファイルの形にして読み直すと違う");
+
+        const size_t marks = static_cast<size_t>(std::ranges::count_if(
+            parsed->commands, [](const sim::Command& c) { return sim::LabTableVersionOf(c).has_value(); }));
+        if (shapeIndex == 0 && (marks != 1 || parsed->tables.size() != 2))
+            return std::unexpected(
+                std::format("表を替えた印 {} 個・表の中身 {} 個(期待 1・2)", marks, parsed->tables.size()));
+
+        Log(Channel::Sim, Level::Info, "--auto-lab(新しい世界・{}): 記録の機械: {}", WORLD_BOX_LABELS.at(shapeIndex),
+            DescribeRecordedMachine(*parsed));
+
+        return ReplayWorldInNewSession(*parsed);
     }
 
     void LabPanel::RunAutoWorld() {

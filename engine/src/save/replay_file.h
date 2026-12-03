@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/aliases.h"
@@ -83,6 +84,10 @@ namespace bicameral::save {
 
     // ログ用の 1 行(「NVIDIA ...(10de:2684 rev a1)ドライバ 32.0.15.6094 / ビルド xxxx / シェーダー yyyy」)
     [[nodiscard]] std::string DescribeMachine(const ReplayMachine& machine);
+
+    // 指紋だけのバイト列(版 3 の機械のブロック + アダプタ名と同じ形。世界の作りの欄は 0)。実験室の記録(BLAB 版 7)が持つ(T-1533)
+    [[nodiscard]] std::string SerializeReplayMachine(const ReplayMachine& machine);
+    [[nodiscard]] std::expected<ReplayMachine, std::string> ParseReplayMachine(std::string_view bytes);
 
     struct ReplayTickHash {
         uint64_t tick = 0;  // 状態 S(tick)(刻み tick の始め)
