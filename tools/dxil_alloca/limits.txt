@@ -63,7 +63,7 @@ physics_solve_color 27
 physics_update_duals 12
 probe_conduct 5
 probe_surface_mask 1
-probe_tick_apply 9
+probe_tick_apply 1
 probe_tick_extract 1
 probe_tick_hash_cells 2
 probe_tick_remap_species 5

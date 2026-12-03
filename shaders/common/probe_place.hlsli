@@ -97,8 +97,9 @@ FX_FN bool ProbePlaceEntryValid(ProbePlace place, uint32_t i, uint32_t speciesCo
     if (place.amounts[i] == 0 || place.amounts[i] > PROBE_PLACE_MAX_AMOUNT)
         return false;
 
-    for (uint32_t j = 0; j < i; ++j) {
-        if (place.species[j] == place.species[i])
+    FX_UNROLL
+    for (uint32_t j = 0; j < PROBE_PLACE_MAX_SPECIES; ++j) {
+        if (j < i && place.species[j] == place.species[i])
             return false;
     }
 
@@ -145,6 +146,8 @@ FX_FN ProbePlace ProbeDecodePlace(ProbePlacePayload payload, uint32_t speciesCou
     const bool countValid = place.count != 0 && place.count <= PROBE_PLACE_MAX_SPECIES;
     bool entriesValid = countValid;
     uint64_t total = 0;  // 材料の合計(物質ごとに上限以下なので、合計の比べ方は溢れない)
+    // 決まった数の回しを開く(動的な添字で語・物質を読み書きすると GPU でローカルの配列 = alloca になる。CLAUDE.md §4・T-1515)
+    FX_UNROLL
     for (uint32_t i = 0; i < PROBE_PLACE_MAX_SPECIES; ++i) {
         const uint32_t word = PROBE_PLACE_WORD_ENTRIES + (PROBE_PLACE_WORDS_PER_ENTRY * i);
         const bool used = countValid && i < place.count;
@@ -227,6 +230,7 @@ FX_FN int64_t ProbeMaterialEnergy(Table table, RxCell material, uint32_t tempera
 // セルの量の合計(上限で止める。決まった数の回しで読む。T-0397)
 FX_FN uint64_t ProbeCellTotalAmount(RxCell cell) {
     uint64_t total = 0;
+    FX_UNROLL
     for (uint32_t i = 0; i < RX_MAX_CELL_SPECIES; ++i) {
         const uint64_t amount = i < cell.speciesCount ? cell.amounts[i] : (uint64_t)0;
         total = amount > PROBE_PLACE_MAX_AMOUNT - total ? PROBE_PLACE_MAX_AMOUNT + 1 : total + amount;
@@ -239,6 +243,7 @@ FX_FN uint64_t ProbeCellTotalAmount(RxCell cell) {
 template <typename Table>
 FX_FN uint64_t ProbeCellGasAmount(Table table, RxCell cell) {
     uint64_t gas = 0;
+    FX_UNROLL
     for (uint32_t i = 0; i < RX_MAX_CELL_SPECIES; ++i) {
         const bool counted = i < cell.speciesCount && (table.Species(cell.species[i]).flags & RX_SPECIES_GAS) != 0;
         const uint64_t amount = counted ? cell.amounts[i] : (uint64_t)0;
@@ -251,8 +256,11 @@ FX_FN uint64_t ProbeCellGasAmount(Table table, RxCell cell) {
 // コマンドの材料だけのセル(成分は 3 つまでなので必ず入る)
 FX_FN RxCell ProbePlaceMaterial(ProbePlace place) {
     RxCell material = RxMakeEmptyCell(0);
-    for (uint32_t i = 0; i < place.count; ++i)
-        material = RxAddSpecies(material, place.species[i], place.amounts[i]);
+    FX_UNROLL
+    for (uint32_t i = 0; i < PROBE_PLACE_MAX_SPECIES; ++i) {
+        if (i < place.count)
+            material = RxAddSpecies(material, place.species[i], place.amounts[i]);
+    }
 
     return material;
 }
@@ -290,7 +298,11 @@ FX_FN ProbePlaced ProbePlaceCell(Table table, RxCell cell, ProbePlace place) {
     RxAdded added;
     added.cell = cell;
     added.overflowed = 0;
-    for (uint32_t i = 0; i < place.count; ++i) {
+    FX_UNROLL
+    for (uint32_t i = 0; i < PROBE_PLACE_MAX_SPECIES; ++i) {
+        if (i >= place.count)
+            continue;
+
         const RxAdded next = RxTryAddSpecies(added.cell, place.species[i], place.amounts[i]);
         added.cell = next.cell;
         added.overflowed |= next.overflowed;
