@@ -143,6 +143,7 @@ namespace bicameral::lab {
         const int total = iterations + (m_parameters.postStabilize ? 1 : 0);
         IterationTrace trace;
         const bool tracing = Tracing();
+        bool objectsFactored = false;
         if (tracing)
             BeginTrace(trace);
 
@@ -154,9 +155,15 @@ namespace bicameral::lab {
             if (m_parameters.postStabilize)
                 alpha = iteration < iterations ? 1.0 : 0.0;
 
-            const bool refactor = iteration == 0 || !m_parameters.objectFactorOnce;
-            for (ObjectSystem& object : m_objects)
-                SolveObject(object, alpha, refactor || ObjectStiffnessGrew(object));
+            const int every = std::max(1, m_parameters.objectSolveEvery);
+            const bool solveObjects = iteration >= iterations - 1 || iteration % every == every - 1;
+            const bool refactor = !objectsFactored || !m_parameters.objectFactorOnce;  // 小刻みの最初の物の解きで分解
+            for (ObjectSystem& object : m_objects) {
+                if (solveObjects)
+                    SolveObject(object, alpha, refactor || ObjectStiffnessGrew(object));
+            }
+
+            objectsFactored = objectsFactored || solveObjects;
 
             for (int color = 0; color < m_colorCount; ++color) {
                 for (size_t i = 0; i < m_bodies.size(); ++i) {

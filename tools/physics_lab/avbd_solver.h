@@ -72,6 +72,8 @@ namespace bicameral::lab {
         // objectFreezePenalty の時、反復の間に止めた硬さの増え(β|C| の和)を小刻みの終わりにまとめて入れる(T-1505 の案 B2。
         // 小刻みの中では固めた左辺と合い、ティックをまたいで AVBD と同じように硬くなる)
         bool objectDeferPenalty = false;
+        // 物の連立を k 反復に 1 回だけ解く(最後の反復と仕上げは必ず解く。T-1492: GPU では反復ごとの代入の待ち時間が費用を決める)
+        int objectSolveEvery = 1;
         // 反復ごとの硬さ・λ・動きを記録する(T-1505 の調べ。m_tick がこの間のティックだけ。-1 = しない)
         int traceFromTick = -1;
         int traceToTick = -1;
