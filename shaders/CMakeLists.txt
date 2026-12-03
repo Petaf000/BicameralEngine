@@ -368,6 +368,16 @@ foreach(_entry IN ITEMS Init:init ListBuild:list_build Wake:wake Events:events F
   bicameral_add_shader(bench/cell_sleep.hlsl PROFILE cs_6_8 ENTRY Sl${_function} NAME cell_sleep_${_name})
 endforeach()
 
+# 温度・気体・液体を同じパスに の捨てる試作(T-1519 = C-3。design-cells §2.2・§2.3。呼ぶ順は tests/gpu_cell_same_pass_bench.cpp)。
+# 液体の式は sim/liquid_pressure.hlsl を include して呼ぶだけ(bench は浮動小数点の検査の外なので float_check の例外は広げない)
+foreach(_entry IN ITEMS GasFace:gas_face GasLimit:gas_limit GasApply:gas_apply Face:face Limit:limit Apply:apply
+                        Settle:settle)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  bicameral_add_shader(bench/cell_same_pass.hlsl PROFILE cs_6_8 ENTRY Cs${_function} NAME cell_same_pass_${_name})
+endforeach()
+
 # 器が尽きたら粗く の GPU の捨てる試作(T-1489 = C-6。design-cells §5.4。呼ぶ順は tests/gpu_cell_coarsen_bench.cpp)
 foreach(_entry IN ITEMS Init:init ScanLocal:scan_local Grant:grant Args:args EventMark:event_mark
                         EventMeasure:event_measure EventApply:event_apply Page:page Control:control
