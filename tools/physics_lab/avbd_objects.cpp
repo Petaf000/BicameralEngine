@@ -123,6 +123,48 @@ namespace bicameral::lab {
         g_capture = capture;
     }
 
+    // 物の左辺に入る行の硬さを決まった順に集める: 塊の順に接触(組・点・行)、物の中と外のジョイントの硬い行(T-1505)
+    void AvbdSolver::CollectObjectPenalties(const ObjectSystem& object, std::vector<double>& penalties) const {
+        penalties.clear();
+        for (const int body : object.bodies) {
+            for (const auto& [manifold, isA] : m_bodyManifolds[body]) {
+                for (int k = 0; k < manifold->count; ++k) {
+                    for (int row = 0; row < 3; ++row)
+                        penalties.push_back(manifold->points[k].penalty[row]);
+                }
+            }
+        }
+
+        for (const std::vector<int>* list : {&object.joints, &object.outerJoints}) {
+            for (const int index : *list) {
+                const Joint& joint = m_joints[index];
+                for (int row = 0; row < 6; ++row) {
+                    if (Joint::IsHard(joint.stiffness[row]))
+                        penalties.push_back(joint.penalty[row]);
+                }
+            }
+        }
+    }
+
+    // 分解した時より、どれかの行の硬さが objectRefactorPenaltyRatio 倍を超えたか、行が増えた(探し直しで足した点)か
+    bool AvbdSolver::ObjectStiffnessGrew(const ObjectSystem& object) const {
+        const double ratio = m_parameters.objectRefactorPenaltyRatio;
+        if (ratio <= 0)
+            return false;
+
+        std::vector<double> current;
+        CollectObjectPenalties(object, current);
+        if (current.size() != object.factoredPenalty.size())
+            return true;
+
+        for (size_t i = 0; i < current.size(); ++i) {
+            if (current[i] > ratio * object.factoredPenalty[i])
+                return true;
+        }
+
+        return false;
+    }
+
     // 物を作り直す(つなぎ目の切れ・塊の動きが変わった時だけ)。消す順は最小の次数の順
     void AvbdSolver::BuildObjects() {
         const int count = (int)m_bodies.size();
@@ -361,6 +403,9 @@ namespace bicameral::lab {
         ++GetObjectFactorCounter().solves;
         if (refactor)
             ++GetObjectFactorCounter().factors;
+
+        if (refactor && m_parameters.objectRefactorPenaltyRatio > 0)
+            CollectObjectPenalties(object, object.factoredPenalty);
 
         // 写し取り(T-1425)と整数の解き(T-1425)
         const bool capturing = g_capture != nullptr && g_capture->wanted && !g_capture->captured && refactor;

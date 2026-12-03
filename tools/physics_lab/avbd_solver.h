@@ -51,7 +51,10 @@ namespace bicameral::lab {
         double jointSoftPenaltyFraction = 1;
         bool jointGeometricStiffness = true;  // つなぎ目の 2 階の項を対角で近づけて足す(AVBD の論文の安定化。T-1411)
         bool objectDirectSolve = false;       // 物の中のつなぎ目を物ごとの連立で直接解く(T-1412)
-        // 物の連立は小刻みの初めの反復で 1 回だけ分解し、後の反復は右辺だけ作り直す(T-1412)
+        // 物の連立は小刻みの初めの反復で 1 回だけ分解し、後の反復は右辺だけ作り直す(T-1412)。
+        // 注意(T-1505・ADR-0586): 反復の間に物の左辺に入る行の硬さが増える(β)と、固めた左辺の歩みが行き過ぎる。
+        // 硬さが分解した時の 2 倍を超えると反復ごとに増えて発散する(割れた欠片の場面で反復 20)。接触のある場面では
+        // false にするか、objectFreezePenalty を付ける
         bool objectFactorOnce = true;
         // 物の連立を整数(int64 の固定小数点の LDLᵀ。object_fixed.h)で解く(T-1425)。Levels なら段の消す順(GPU の log の形)
         bool objectIntegerSolve = false;
@@ -59,6 +62,19 @@ namespace bicameral::lab {
         // 0 より大きければ、小刻みの初めに左辺を組み立てて前に分解した左辺と比べ、変わり(成分の差 ÷ √(対角 × 対角)の最大)が
         // これより小さければ前の分解をそのまま使う(代入だけ毎回。T-1437)
         double objectRefactorThreshold = 0;
+        // 0 より大きければ、物の左辺に入る行(物の塊の接触・物のジョイントの硬い行)の硬さが、分解した時の これ 倍を超えたか、
+        // 探し直しで接触の点が増えた反復で分解し直す(T-1505。固めた左辺より硬さが 2 倍を超えて増えると、固めた左辺の
+        // Newton の歩みが行き過ぎて反復ごとに増え、発散する。objectFactorOnce の時だけ効く)
+        double objectRefactorPenaltyRatio = 0;
+        // 物の左辺に入る行(物の塊の接触・物のジョイントの硬い行)は反復の間に硬さを増やさない(λ だけ進める。T-1505 の案 B。
+        // 固めた左辺がいつも今の硬さと合う。硬さは小刻みをまたいだ引き継ぎ〔下限〕のまま)
+        bool objectFreezePenalty = false;
+        // objectFreezePenalty の時、反復の間に止めた硬さの増え(β|C| の和)を小刻みの終わりにまとめて入れる(T-1505 の案 B2。
+        // 小刻みの中では固めた左辺と合い、ティックをまたいで AVBD と同じように硬くなる)
+        bool objectDeferPenalty = false;
+        // 反復ごとの硬さ・λ・動きを記録する(T-1505 の調べ。m_tick がこの間のティックだけ。-1 = しない)
+        int traceFromTick = -1;
+        int traceToTick = -1;
 
         // --- 接触 ---
         double collisionMargin = 0.03;  // この距離まで離れていても接触を作る(m。これに相対速度 × h を足す)
@@ -129,6 +145,7 @@ namespace bicameral::lab {
         Vec3 localB;
         std::array<double, 3> lambda{};
         std::array<double, 3> penalty{};
+        std::array<double, 3> deferredPenalty{};  // 小刻みの終わりに足す硬さの増え(objectDeferPenalty。T-1505)
         bool stick = false;
 
         // --- 刻みの初めの線形化 ---
@@ -182,9 +199,10 @@ namespace bicameral::lab {
         // --- 刻みの中 ---
         std::array<double, 6> lambda{};
         std::array<double, 6> penalty{};
-        std::array<double, 6> c0{};     // 刻みの初めの値(硬い行の誤差を α で弱める元)
-        std::array<double, 6> force{};  // 最後の力(N・N·m)
-        double minPenalty = 0;          // 硬い行の硬さの下限と上限(接触と同じ決め方)
+        std::array<double, 6> deferredPenalty{};  // 小刻みの終わりに足す硬さの増え(objectDeferPenalty。T-1505)
+        std::array<double, 6> c0{};               // 刻みの初めの値(硬い行の誤差を α で弱める元)
+        std::array<double, 6> force{};            // 最後の力(N・N·m)
+        double minPenalty = 0;                    // 硬い行の硬さの下限と上限(接触と同じ決め方)
         double maxPenalty = 0;
         double beta = 0;
 
@@ -258,6 +276,7 @@ namespace bicameral::lab {
         std::shared_ptr<FixedObject> fixed;
         std::vector<Mat6> matrixDiagonal;  // 前に分解した時の左辺(T-1437 の比べ)
         std::vector<std::vector<std::pair<int, Mat6>>> matrixLower;
+        std::vector<double> factoredPenalty;  // 分解した時の、左辺に入る行の硬さ(T-1505。CollectObjectPenalties の順)
     };
 
     // 物の連立の分解と解きの回数(T-1437。分解を変わった時だけにした時の割合を見る)
@@ -340,6 +359,18 @@ namespace bicameral::lab {
         void UpdateDuals(double alpha);
         void Finish();
 
+        // --- 反復ごとの記録(T-1505)---
+        struct IterationTrace {
+            std::vector<double> contactPenalty;  // 小刻みの初め(分解した時)の接触の行の硬さ(組の順・点の順・行の順)
+            std::vector<int> contactCount;       // 組ごとの点の数(探し直しで増えた点を見分ける)
+            std::vector<double> jointPenalty;    // 小刻みの初めのジョイントの行の硬さ
+            std::vector<Vec3> delta;             // 前の反復の終わりの Δ(位置)
+        };
+        [[nodiscard]] bool Tracing() const;
+        void BeginTrace(IterationTrace& trace) const;
+        void TraceIteration(int iteration, IterationTrace& trace) const;
+        void ApplyDeferredPenalty();  // objectDeferPenalty: 小刻みの終わりに止めた硬さの増えを入れる
+
         // --- つなぎ目(T-1411)---
         void WarmStartJoints();
         void LinearizeJoints();
@@ -355,6 +386,11 @@ namespace bicameral::lab {
         // --- 物ごとの直接の解き(T-1412・avbd_objects.cpp)---
         void BuildObjects();
         void SolveObject(ObjectSystem& object, double alpha, bool refactor);
+        void CollectObjectPenalties(const ObjectSystem& object, std::vector<double>& penalties) const;
+        [[nodiscard]] bool ObjectStiffnessGrew(const ObjectSystem& object) const;  // T-1505
+        [[nodiscard]] bool InObject(int body) const {
+            return (size_t)body < m_bodyObject.size() && m_bodyObject[body] >= 0;
+        }
         [[nodiscard]] static double RowValue(const Joint& joint, const JointRows& rows, int row, double alpha);
         [[nodiscard]] bool IsJoined(int a, int b) const;
         [[nodiscard]] bool SoftRowsKeepForce() const { return m_parameters.jointSoftPenaltyFraction < 1; }

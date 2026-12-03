@@ -220,6 +220,7 @@ namespace bicameral::lab {
                 continue;
 
             const JointRows rows = EvaluateJoint(joint, false);
+            const bool frozen = m_parameters.objectFreezePenalty && (InObject(joint.bodyA) || InObject(joint.bodyB));
             for (int row = 0; row < 6; ++row) {
                 if (joint.stiffness[row] == 0)
                     continue;
@@ -234,6 +235,13 @@ namespace bicameral::lab {
                 }
 
                 joint.lambda[row] = joint.penalty[row] * c + joint.lambda[row];
+                if (frozen) {
+                    if (m_parameters.objectDeferPenalty)
+                        joint.deferredPenalty[row] += joint.beta * std::abs(c);
+
+                    continue;
+                }
+
                 joint.penalty[row] = std::min(joint.penalty[row] + joint.beta * std::abs(c), joint.maxPenalty);
             }
         }

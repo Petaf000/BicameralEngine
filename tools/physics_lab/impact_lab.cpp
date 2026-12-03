@@ -67,6 +67,21 @@ namespace bicameral::lab {
             int substeps = 0;
             double marginM = -1;  // 先読みの余裕(collisionMargin)
 
+            // --- 反復を増やすと発散する調べ(T-1505)---
+            // 物の連立を毎反復で組み立て直して分解する(objectFactorOnce = false)。仮の既定(T-1505・ADR-0586 Proposed):
+            // 固めた左辺は反復の間に増える接触・ジョイントの硬さと合わず、反復 20 で発散した。`--refactor-every 0` で前の形
+            bool refactorEvery = true;
+            double refactorThreshold = 0;  // 毎反復で組み立て、変わりがこれより小さければ前の分解を使う(T-1437)
+            double betaPerKilogram = -1;   // 硬さの増え方 β(負なら既定)
+            double refactorRatio = -1;     // objectRefactorPenaltyRatio(負なら既定)
+            bool freezePenalty = false;    // objectFreezePenalty(T-1505 の案 B)
+            bool deferPenalty = false;     // objectDeferPenalty(T-1505 の案 B2。freezePenalty を付ける)
+            int traceFromTick = -1;        // 欠片の場面のこのティックから反復ごとに記録する
+            int traceToTick = -1;
+            int onlyScene = -1;  // 7 場面のうちこの番号(0〜6)だけ流す(-1 = 全部)
+            int speedEvery =
+                0;  // 0 より大きければ、このティックごとに最大の速さ・力学的エネルギー・ウェイク中の塊を記録する
+
             // --- 割れた直後の重なりの直し(T-1491b)---
             bool allowOverlap = false;  // (1) 置いた時の重なりを初めの誤差 C0 として持つ(押し出さずにゆっくり直す)
             bool fitBoxes = false;  // (2) 塊の箱をボクセルに合わせて縮める(中心をずらす・AABB の方が小さければそちら)
@@ -190,6 +205,22 @@ namespace bicameral::lab {
             if (options.marginM >= 0)
                 parameters.collisionMargin = options.marginM;
 
+            if (options.refactorEvery || options.refactorThreshold > 0)
+                parameters.objectFactorOnce = false;
+
+            parameters.objectRefactorThreshold = options.refactorThreshold;
+            if (options.refactorRatio >= 0)
+                parameters.objectRefactorPenaltyRatio = options.refactorRatio;
+
+            parameters.objectFreezePenalty = parameters.objectFreezePenalty || options.freezePenalty ||
+                                             options.deferPenalty;
+            parameters.objectDeferPenalty = parameters.objectDeferPenalty || options.deferPenalty;
+
+            if (options.betaPerKilogram >= 0)
+                parameters.betaPerKilogram = options.betaPerKilogram;
+
+            parameters.traceFromTick = options.traceFromTick;
+            parameters.traceToTick = options.traceToTick;
             return parameters;
         }
 
@@ -639,6 +670,11 @@ namespace bicameral::lab {
                     result.lastMover = DescribeFastest(solver.Bodies(), pieceOfBody);
                 }
 
+                if (options.speedEvery > 0 && tick % options.speedEvery == 0)
+                    Log(Channel::Physics, Level::Info,
+                        "  ティック {}: 最大の速さ {:.4f} m/s・エネルギー {:.2f} J・ウェイク {}・{}", tick,
+                        stats.maxSpeed, stats.energy, stats.awakeBodies, DescribeFastest(solver.Bodies(), pieceOfBody));
+
                 if (result.allAsleepTick >= 0)
                     result.rewoken += stats.wokenBodies;
                 else if (stats.sleepingBodies == dynamicCount)
@@ -757,7 +793,12 @@ namespace bicameral::lab {
         // 7 場面(D-732 の上限 4 つ・D-727 の遅れ 2 つ・η × 4)を 1 組の直しで流す。不合格の数を返す
         int RunScenes(const ImpactOptions& base, const std::string& fix, double plateKineticJ) {
             int failures = 0;
+            int scene = -1;
             const auto run = [&](const std::string& name, const ImpactOptions& options) {
+                ++scene;
+                if (base.onlyScene >= 0 && scene != base.onlyScene)
+                    return;
+
                 failures += Report(std::format("[{}] {}", fix, name), RunCase(options), plateKineticJ) ? 0 : 1;
             };
 
@@ -811,6 +852,26 @@ namespace bicameral::lab {
                 base.sleepSpeed = std::stod(arguments[++i]);
             else if (name == "--sleep-ticks")
                 base.sleepTicks = std::stoi(arguments[++i]);
+            else if (name == "--refactor-every")
+                base.refactorEvery = std::stoi(arguments[++i]) != 0;
+            else if (name == "--refactor-threshold")
+                base.refactorThreshold = std::stod(arguments[++i]);
+            else if (name == "--defer-penalty")
+                base.deferPenalty = std::stoi(arguments[++i]) != 0;
+            else if (name == "--freeze-penalty")
+                base.freezePenalty = std::stoi(arguments[++i]) != 0;
+            else if (name == "--refactor-ratio")
+                base.refactorRatio = std::stod(arguments[++i]);
+            else if (name == "--beta")
+                base.betaPerKilogram = std::stod(arguments[++i]);
+            else if (name == "--trace-from")
+                base.traceFromTick = std::stoi(arguments[++i]);
+            else if (name == "--trace-to")
+                base.traceToTick = std::stoi(arguments[++i]);
+            else if (name == "--speed-every")
+                base.speedEvery = std::stoi(arguments[++i]);
+            else if (name == "--scene")
+                base.onlyScene = std::stoi(arguments[++i]);
         }
 
         const double plateMass = 2.0 * 1.0 * 0.1 * DENSITY;
@@ -827,6 +888,7 @@ namespace bicameral::lab {
         };
 
         int failures = 0;
+        GetObjectFactorCounter() = {};
         for (const std::string name :
              {"none", "c0", "fit", "both", "fitobj", "bothobj", "convex", "convexpc", "rounded", "roundedpc"}) {
             if (fix != "all" && fix != name)
@@ -837,7 +899,15 @@ namespace bicameral::lab {
                 failures += sceneFailures;
         }
 
-        // --- D-709: 2 回流して同じ ---
+        Log(Channel::Physics, Level::Info, "物の連立: 分解 {} 回 / 解き {} 回", GetObjectFactorCounter().factors,
+            GetObjectFactorCounter().solves);
+
+        // --- D-709: 2 回流して同じ(1 場面だけ・記録つきの調べでは飛ばす)---
+        if (base.onlyScene >= 0 || base.traceFromTick >= 0) {
+            Log(Channel::Physics, Level::Info, "割れた欠片の測り: 不合格 {}", failures);
+            return failures == 0 ? 0 : 1;
+        }
+
         const ImpactOptions chosen = withFix(fix == "all" ? CHOSEN : fix);
         const ImpactResult first = RunCase(chosen);
         const ImpactResult second = RunCase(chosen);
