@@ -1166,20 +1166,19 @@ set_tests_properties(window_rebuild_record PROPERTIES LABELS gpu FIXTURES_SETUP 
   PASS_REGULAR_EXPRESSION "--auto-rebuild: 作り直した世界.*OK")
 set_tests_properties(window_rebuild_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_rebuild TIMEOUT 240
   PASS_REGULAR_EXPRESSION "再生: OK.*一致 [1-9]")
-# 世界の写しの早送り(T-0412・ADR-0198): 火を付けたサンプルの世界で刻み 60 に写しを取り 600 刻み早送りし、写しの刻みごとのハッシュが
-# 本物の同じ刻みと全部同じ(--auto-copy)。記録を写し無しの別の起動で再生して同じハッシュ列 = 写しを取っても本物は変わらない(D-403)
+# 世界の写しの早送り(T-0412・ADR-0198・T-1529): 火を付けたサンプルの世界(新しい世界)で刻み 60 に写しを取り 600 刻み早送りし、
+# 写しの刻みごとのハッシュが本物の同じ刻みと全部同じ(--auto-copy)。記録を写し無しの別の起動で再生して同じハッシュ列 = 写しを取っても
+# 本物は変わらない(D-403)。再生ファイル(版 3)が世界の作りを持つので、再生には --new-world を付けない
 set(WINDOW_COPY_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_copy.bcreplay)
 add_test(NAME window_copy_record
-         COMMAND bicameral --world sample --editor --play --auto-ignite --auto-copy --frames 20000 --record ${WINDOW_COPY_FILE})
+         COMMAND bicameral --new-world --world sample --editor --play --auto-ignite --auto-copy --frames 20000
+                 --record ${WINDOW_COPY_FILE})
 add_test(NAME window_copy_play COMMAND bicameral --replay ${WINDOW_COPY_FILE} --target-fps 30)
 set_tests_properties(window_copy_record PROPERTIES LABELS gpu FIXTURES_SETUP window_copy TIMEOUT 600
   PASS_REGULAR_EXPRESSION "--auto-copy: OK")
 set_tests_properties(window_copy_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_copy TIMEOUT 240
   PASS_REGULAR_EXPRESSION "再生: OK.*一致 [1-9]")
-# 止めてある(D-521・ADR-0342): 仮の世界は気体・液体が世界いっぱいで流れ、地球の環境に依る世界の 1 刻み(約 85 ms)がフレームの予算全体を超える。
-# 写しは本物の余った予算でだけ進む(D-468)ので 1 刻みも進まず、刻みを減らしても通らない。サンプルの世界の 1 刻みが予算に入ったら戻す
-#(仮の世界を退かせる時〔D-513〕)
-set_tests_properties(window_copy_record window_copy_play PROPERTIES DISABLED TRUE)
+# 仮の世界では止めていた(D-521・ADR-0342: 1 刻み約 85 ms が予算全体を超え、写しが 1 刻みも進まない)。新しい世界(箱 32³)で戻した(T-1529)
 # 重さの見張り(安全網の警告。T-0413・ADR-0204・D-468): 結果に入らない重さ(約 22 ms/刻み)を足すと、本物の刻みが等速の予算を超えた警告が出る
 add_test(NAME window_weight_warn COMMAND bicameral --frames 240 --sim-load 5200000 --sim-split 16)
 set_tests_properties(window_weight_warn PROPERTIES LABELS gpu TIMEOUT 300

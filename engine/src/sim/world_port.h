@@ -26,6 +26,33 @@ namespace bicameral::sim {
         friend bool operator==(const WorldPointMm&, const WorldPointMm&) = default;
     };
 
+    // --- 問い合わせ(design-rehome §2.1 の読む口 4。T-1529。エディタの写しの条件・計器・遊びの指標が使う。頼んだフレームだけ)---
+    // 答えは整数(保存量の台帳の量・温度・体積)。セルの大きさが違っても同じ意味になる量だけ(体積で重みを付けた和・最高値)
+
+    enum class WorldQueryKind : uint8_t {
+        MaxTemperature,   // 箱の中の最高温度(mK。箱にセルが無ければ 0)
+        VolumeAtOrAbove,  // 箱の中で temperatureMilliKelvin 以上のセルの体積の和(mm³)
+        SpeciesAmount,    // 箱の中の物質 species の量の和(µmol)
+    };
+
+    // 問う範囲: 世界全体か、世界の mm の箱 [minMm, maxMm)(セルの中心が入るセルを数える)
+    struct WorldQueryBox {
+        bool wholeWorld = true;
+        WorldPointMm minMm;
+        WorldPointMm maxMm;
+
+        friend bool operator==(const WorldQueryBox&, const WorldQueryBox&) = default;
+    };
+
+    struct WorldQuery {
+        WorldQueryKind kind = WorldQueryKind::MaxTemperature;
+        WorldQueryBox box;
+        uint32_t species = 0;                 // SpeciesAmount の物質 ID(世界が今使っている表)
+        uint32_t temperatureMilliKelvin = 0;  // VolumeAtOrAbove のしきい値
+
+        friend bool operator==(const WorldQuery&, const WorldQuery&) = default;
+    };
+
     // --- 刻みの要約(刻みごと。今の ProbeTickHash の一般の形)---
 
     // 刻み tick の始めの状態 S(tick) の要約。「S(tick) を作った刻み」= tick − 1
@@ -83,6 +110,9 @@ namespace bicameral::sim {
         std::vector<WorldEvent> events;           // (刻み, 種類, 場所) の順
         uint32_t droppedEventCount = 0;           // 容量を超えて書けなかった数
         std::vector<WorldTickSummary> summaries;  // このフレームで終えた刻みの要約(刻みの順)
+
+        // --- 問い合わせの答え(WorldFrameInput::queries の順。単位の後ろの刻みの境界の状態に問うた値)---
+        std::vector<uint64_t> queryAnswers;
 
         // --- GPU の時間 ---
         std::vector<uint64_t> unitGpuTicks;  // 投げた i 番目の単位の GPU 時間(タイムスタンプの刻み)

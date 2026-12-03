@@ -45,6 +45,7 @@
 #include "reaction_test_table.h"
 #include "sim/probe_gas.h"
 #include "sim/probe_sim.h"
+#include "sim/probe_world.h"
 #include "sim/world_copy.h"
 #include "sim/world_physics.h"
 #include "standard_world_physics.h"
@@ -522,15 +523,22 @@ namespace {
                      Failures& failures) {
         constexpr uint64_t COPY_TICK = 60;
         std::optional<Created> real = Create(device, scenario, 0);
-        auto copy = real ? WorldCopy::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, real->simulation->Table(),
-                                             {.physicsScene = &scenario.scene,
-                                              .physicsParameters = PhysicsParametersFor(StandardWorldPhysics()),
-                                              .gas = scenario.gas,
-                                              .liquid = scenario.liquid})
-                         : std::unexpected(std::string("本物を作れない"));
-        failures.Check(real && copy, "写し: 作れた");
-        if (!real || !copy)
+        // 写しは世界の口で(T-1529): 本物と写しを ProbeWorld に包む(写しの初めの世界は写す元で上書きするので空)
+        const std::vector<reaction::RxCell> blank = MakeBlankProbeWorld();
+        auto copySim = real ? ProbeSim::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, real->simulation->Table(),
+                                               {.physicsScene = &scenario.scene,
+                                                .physicsParameters = PhysicsParametersFor(StandardWorldPhysics()),
+                                                .initialWorld = blank,
+                                                .gas = scenario.gas,
+                                                .liquid = scenario.liquid})
+                            : std::unexpected(std::string("本物を作れない"));
+        failures.Check(real && copySim, "写し: 作れた");
+        if (!real || !copySim)
             return;
+
+        ProbeWorld realWorld(std::move(*real->simulation));
+        const uint64_t copyBytes = copySim->DefaultHeapBytes();
+        std::optional<WorldCopy> copy = WorldCopy::Create(std::make_unique<ProbeWorld>(std::move(*copySim)), copyBytes);
 
         gpu::Queue& queue = *real->queue;
         const auto run = [&](const std::vector<ID3D12CommandList*>& lists) {
@@ -540,18 +548,18 @@ namespace {
             return ran;
         };
 
-        Driver driver(queue, *real->simulation);
+        Driver driver(queue, realWorld.Probe());
         failures.Check(run(copy->RecordInitialization()), "写し: 写しの世界を初期化した");
         failures.Check(driver.Advance(COPY_TICK, MakeCommands(), NO_SAVE_POINT, false), "写し: 本物を流した");
-        failures.Check(run(copy->RecordStart(*real->simulation, COPY_TICK,
+        failures.Check(run(copy->RecordStart(realWorld, COPY_TICK,
                                              {.maxTicks = TICKS - COPY_TICK, .commands = CommandsFrom(COPY_TICK)})),
                        "写し: 写しを取った");
         for (uint32_t frame = 0; frame < 100 && !copy->Finished(); ++frame)
             failures.Check(run(copy->RecordNext(TICKS)), "写し: 早送りした");
 
         std::map<uint64_t, uint64_t> hashes;
-        for (const ProbeTickHash& hash : copy->Result().hashes)
-            hashes[hash.tick] = hash.WorldHash();
+        for (const WorldTickSummary& summary : copy->Result().summaries)
+            hashes[summary.tick] = summary.WorldHash();
 
         failures.Check(copy->Finished() && !copy->Result().failed &&
                            MatchesBaseline(hashes, baseline, COPY_TICK, TICKS, "写し: 早送り"),

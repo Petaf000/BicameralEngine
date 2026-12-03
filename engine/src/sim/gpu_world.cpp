@@ -17,6 +17,7 @@
 #include "sim/probe_world.h"
 #include "sim/world_command.h"
 #include "sim/world_layout.h"
+#include "sim/world_query.h"
 
 namespace bicameral::sim {
 
@@ -510,6 +511,16 @@ namespace bicameral::sim {
         if (!ValidateSaveInput(input))
             return false;
 
+        // 問い合わせはティックの境界で終わるフレームだけ・読み戻しの置き場は 1 つ(T-1529)
+        const UnitPosition queryEnd = AdvanceUnits(input.firstTick, input.firstUnit, input.unitCount);
+        const bool queryFree = m_querySlot == WORLD_NO_SAVE_POINT || m_querySlot == slot;
+        if (!input.queries.empty() && (queryEnd.unit != 0 || !queryFree)) {
+            Log(Channel::Sim, Level::Error,
+                "GpuWorld の問い合わせ: ティックの途中(単位 {})か、前の問い合わせ(枠 {})をまだ読んでいない",
+                queryEnd.unit, m_querySlot);
+            return false;
+        }
+
         // 差し替えはこのフレームに当てる単位がある刻みのものだけ(その刻みの当てる単位の前に当てる)
         const uint64_t firstApplyTick = NextApplyTick(input.firstTick, input.firstUnit);
         const UnitPosition end = AdvanceUnits(input.firstTick, input.firstUnit, input.unitCount);
@@ -712,10 +723,14 @@ namespace bicameral::sim {
             RecordExtract(list, slot, input);
 
         // --- 試験用: 世界の木を読み戻す(ReadState)---
-        if (input.readBodies) {
+        // 試験の ReadState と問い合わせ(T-1529)は同じ読み戻しの置き場(木を丸ごと)
+        frame.queries.assign(input.queries.begin(), input.queries.end());
+        if (input.readBodies || !frame.queries.empty()) {
             GlobalUavBarrier(list);
             m_box.RecordReadback(list);
         }
+
+        m_querySlot = frame.queries.empty() ? m_querySlot : slot;
 
         m_box.Nest().SetExternalViews(0, 0);  // 枠のバッファを次のフレームの段に結んだままにしない
         RecordReadbacks(list, slot);
@@ -1033,9 +1048,44 @@ namespace bicameral::sim {
             result.gpuEndTimestamp = stamps[frame.unitCount + 1];
         }
 
+        // --- 問い合わせの答え(T-1529)---
+        if (!frame.queries.empty()) {
+            result.queryAnswers = AnswerQueries(frame.queries);
+            m_slots[slot].queries.clear();
+            m_querySlot = WORLD_NO_SAVE_POINT;
+        }
+
         result.debugAssertCount = m_ring.Drain(MAX_LOGGED_DEBUG_MESSAGES, slot).assertCount;
 
         return result;
+    }
+
+    // 読み戻した木の箱のセル(レベル 0。細かくする枠を持たない箱)を世界の mm で足す。温度はセルから(RxComputeThermal)
+    std::vector<uint64_t> GpuWorld::AnswerQueries(std::span<const WorldQuery> queries) {
+        if (!m_box.Read(m_queryNest)) {
+            Log(Channel::Sim, Level::Error, "GpuWorld の問い合わせ: 木を読み戻せない");
+            return std::vector<uint64_t>(queries.size(), 0);
+        }
+
+        WorldQueryAccumulator answers(queries);
+        const auto view = m_table.View();
+        const uint32_t side = BoxCellsPerSide();
+        const std::array<uint32_t, 3>& box = m_options.boxOriginCells;
+        const auto center = [](uint32_t originCell, uint32_t cell) {
+            return (int64_t{originCell + cell} * CELL_SIZE_MM) + (CELL_SIZE_MM / 2);
+        };
+        for (uint32_t z = 0; z < side; ++z) {
+            for (uint32_t y = 0; y < side; ++y) {
+                for (uint32_t x = 0; x < side; ++x) {
+                    const reaction::RxCell cell = LabBoxCell(m_queryNest, lab::LabCellIndex(x, y, z), m_options.shape);
+                    const int32_t temperature = reaction::RxComputeThermal(view, cell).temperature;
+                    answers.Add({.x = center(box[0], x), .y = center(box[1], y), .z = center(box[2], z)}, CELL_SIZE_MM,
+                                static_cast<uint32_t>(std::max(temperature, 0)), cell);
+                }
+            }
+        }
+
+        return answers.Answers();
     }
 
 }  // namespace bicameral::sim

@@ -192,6 +192,7 @@ namespace bicameral::sim {
             uint32_t unitCount = 0;             // 投げた単位の数
             uint32_t summaryCount = 0;          // 終えた刻みの数(単位 1 の数。要約 i は S(firstTick + i + 1))
             std::vector<WorldEvent> cpuEvents;  // CPU が見つけた出来事(刻みを過ぎたコマンド)
+            std::vector<WorldQuery> queries;    // このフレームの問い合わせ(T-1529。答えは ReadFrame で木を読んで作る)
 
             // このリストを GPU が終えるまで持つもの(差し替えた前の表・フックが置いたもの)
             std::vector<ComPtr<ID3D12Resource>> keepAlive;
@@ -230,6 +231,8 @@ namespace bicameral::sim {
         void RecordSummarize(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex);
         void RecordExtract(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input);
         void RecordReadbacks(ID3D12GraphicsCommandList10* list, uint32_t slot);
+        // 問い合わせの答え(T-1529。読み戻した木から CPU で。sim/world_query)
+        [[nodiscard]] std::vector<uint64_t> AnswerQueries(std::span<const WorldQuery> queries);
         [[nodiscard]] uint32_t ViewCellsPerSide() const;
         [[nodiscard]] uint32_t BoxCellsPerSide() const;
         // 箱の最小の角の、見る体積のセル(見る体積が箱と同じなら 0)
@@ -293,6 +296,10 @@ namespace bicameral::sim {
         std::vector<StateRegion> m_regions;  // ハッシュに入る区画(VisitNestState の順)
         std::vector<uint64_t> m_lastRegionHashes;
         std::vector<uint64_t> m_lastSummaryTicks;
+
+        // --- 問い合わせ(T-1529): 答えを待っている枠(無ければ WORLD_NO_SAVE_POINT)・読み戻した木の置き場 ---
+        uint32_t m_querySlot = WORLD_NO_SAVE_POINT;
+        MultiresNest m_queryNest;
 
         // リングの CPU の側(中身は持たない): 末尾の通し番号・まだ当てていない刻みごとの数(空きを数える)・最後に足したコマンド(並びを守る)
         struct QueuedTick {

@@ -7,6 +7,8 @@
 #include <optional>
 
 #include "core/log.h"
+#include "gpu/resources.h"
+#include "sim/world_query.h"
 
 namespace bicameral::sim {
     // 口の値と仮の世界の値をそのまま渡す所(保存点の「使わない」・押した物の「無し」)
@@ -144,6 +146,12 @@ namespace bicameral::sim {
     }
 
     ID3D12CommandList* ProbeWorld::RecordFrame(uint32_t slot, const WorldFrameInput& input) {
+        if (!input.queries.empty() && m_querySlot != WORLD_NO_SAVE_POINT && m_querySlot != slot) {
+            Log(Channel::Sim, Level::Error, "仮の世界の問い合わせ: 前の問い合わせ(枠 {})をまだ読んでいない",
+                m_querySlot);
+            return nullptr;
+        }
+
         const ProbeSim* adoptFrom = nullptr;
         if (input.adoptFrom != nullptr) {
             const auto* source = dynamic_cast<const ProbeWorld*>(input.adoptFrom);
@@ -168,10 +176,17 @@ namespace bicameral::sim {
             .tableSwaps = ToProbeTableSwaps(input.tableSwaps, m_swapStorage),
         };
 
-        // 抽出の後: 仮の世界のフック(世界のセルを読む)→ 口のフック(見る体積だけ)の順
-        if (m_probeExtractHook || input.afterExtract) {
-            probeInput.afterExtract = [this, &input](ID3D12GraphicsCommandList10* list,
-                                                     const ProbeExtractContext& context) {
+        // 問い合わせ(T-1529): 単位の後ろの境界のセルは抽出のフックの中で写す(問い合わせのフレームは見る体積も書く)
+        const bool querying = !input.queries.empty();
+        probeInput.extract = probeInput.extract || querying;
+
+        // 抽出の後: 問い合わせの写し → 仮の世界のフック(世界のセルを読む)→ 口のフック(見る体積だけ)の順
+        if (m_probeExtractHook || input.afterExtract || querying) {
+            probeInput.afterExtract = [this, &input, querying](ID3D12GraphicsCommandList10* list,
+                                                               const ProbeExtractContext& context) {
+                if (querying)
+                    RecordQueryCopy(list, context.tick);
+
                 if (m_probeExtractHook)
                     m_probeExtractHook(list, context);
 
@@ -185,12 +200,84 @@ namespace bicameral::sim {
             };
         }
 
-        return m_sim.RecordFrame(slot, probeInput);
+        ID3D12CommandList* list = m_sim.RecordFrame(slot, probeInput);
+        if (list != nullptr && querying) {
+            m_queries.assign(input.queries.begin(), input.queries.end());
+            m_querySlot = slot;
+        }
+
+        return list;
     }
 
     WorldFrameReadback ProbeWorld::ReadFrame(uint32_t slot) {
         m_lastReadback = m_sim.ReadFrame(slot);
-        return ToWorldReadback(m_lastReadback);
+        WorldFrameReadback result = ToWorldReadback(m_lastReadback);
+        if (slot == m_querySlot) {
+            result.queryAnswers = AnswerQueries();
+            m_querySlot = WORLD_NO_SAVE_POINT;
+        }
+
+        return result;
+    }
+
+    // --- 問い合わせ(T-1529)---
+
+    // フックの時、セルと熱のキャッシュは UAV(覗き窓もルートの UAV で読む)。S(tick) の世代を写して UAV に戻す
+    void ProbeWorld::RecordQueryCopy(ID3D12GraphicsCommandList10* list, uint64_t tick) {
+        constexpr uint64_t CELL_BYTES = uint64_t{PROBE_CELL_COUNT} * sizeof(reaction::RxCell);
+        constexpr uint64_t THERMAL_BYTES = uint64_t{PROBE_CELL_COUNT} * sizeof(reaction::HcThermalCache);
+        if (!m_queryCells || !m_queryThermal) {
+            ComPtr<ID3D12Device5> device;
+            if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
+                return;
+
+            m_queryCells = gpu::CreateBuffer(device.Get(), CELL_BYTES, gpu::BufferKind::Readback);
+            m_queryThermal = gpu::CreateBuffer(device.Get(), THERMAL_BYTES, gpu::BufferKind::Readback);
+            if (!m_queryCells || !m_queryThermal)
+                return;
+        }
+
+        ID3D12Resource* cells = m_sim.Cells();
+        ID3D12Resource* thermal = m_sim.Thermal();
+        const uint64_t generation = tick & 1;
+        const auto transition = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+            const std::array<D3D12_RESOURCE_BARRIER, 2> barriers = {gpu::Transition(cells, before, after),
+                                                                    gpu::Transition(thermal, before, after)};
+            list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        };
+        transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyBufferRegion(m_queryCells.Get(), 0, cells, generation * CELL_BYTES, CELL_BYTES);
+        list->CopyBufferRegion(m_queryThermal.Get(), 0, thermal, generation * THERMAL_BYTES, THERMAL_BYTES);
+        transition(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    // 64³ のセル(0.5 m・原点 0)を世界の mm で足す。温度は熱のキャッシュ(セルの温度の正本)
+    std::vector<uint64_t> ProbeWorld::AnswerQueries() {
+        std::vector<reaction::RxCell> cells(PROBE_CELL_COUNT);
+        std::vector<reaction::HcThermalCache> thermal(PROBE_CELL_COUNT);
+        const bool read = m_queryCells && m_queryThermal &&
+                          gpu::ReadBuffer(m_queryCells.Get(), std::as_writable_bytes(std::span(cells))) &&
+                          gpu::ReadBuffer(m_queryThermal.Get(), std::as_writable_bytes(std::span(thermal)));
+        if (!read) {
+            Log(Channel::Sim, Level::Error, "仮の世界の問い合わせ: セルを読み戻せない");
+            return std::vector<uint64_t>(m_queries.size(), 0);
+        }
+
+        WorldQueryAccumulator answers(m_queries);
+        const auto center = [](uint32_t cell) {
+            return (int64_t{cell} * PROBE_CELL_SIZE_MM) + (PROBE_CELL_SIZE_MM / 2);
+        };
+        for (uint32_t z = 0; z < PROBE_GRID_SIZE; ++z) {
+            for (uint32_t y = 0; y < PROBE_GRID_SIZE; ++y) {
+                for (uint32_t x = 0; x < PROBE_GRID_SIZE; ++x) {
+                    const uint32_t index = ProbeCellIndex(x, y, z);
+                    answers.Add({.x = center(x), .y = center(y), .z = center(z)}, PROBE_CELL_SIZE_MM,
+                                thermal[index].temperature, cells[index]);
+                }
+            }
+        }
+
+        return answers.Answers();
     }
 
 }  // namespace bicameral::sim

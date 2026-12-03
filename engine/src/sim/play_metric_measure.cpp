@@ -2,6 +2,7 @@
 #include "sim/play_metric_measure.h"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <utility>
 
@@ -77,7 +78,10 @@ namespace bicameral::sim {
 
     bool PlayMetricObserver::Observe(uint64_t tick, std::span<const reaction::RxCell> cells,
                                      std::span<const reaction::HcThermalCache> thermal) {
-        const uint64_t quantity = MeasurePlayMetricQuantity(m_metric, cells, thermal);
+        return ObserveQuantity(tick, MeasurePlayMetricQuantity(m_metric, cells, thermal));
+    }
+
+    bool PlayMetricObserver::ObserveQuantity(uint64_t tick, uint64_t quantity) {
         m_samples.emplace_back(tick, quantity);
 
         // つつきを全部当てた後だけ判定する(火をつける前の「火が無い」で止まらない。play_metric.h)
@@ -100,16 +104,74 @@ namespace bicameral::sim {
         return value;
     }
 
+    WorldQuery MakePlayMetricWorldQuery(const PlayMetric& metric) {
+        WorldQuery query{.species = metric.species, .temperatureMilliKelvin = metric.temperatureMillikelvin};
+        switch (metric.quantity) {
+            case PlayMetricQuantity::MaxTemperature: query.kind = WorldQueryKind::MaxTemperature; break;
+            case PlayMetricQuantity::CellsAtOrAbove: query.kind = WorldQueryKind::VolumeAtOrAbove; break;
+            case PlayMetricQuantity::SpeciesAmount: query.kind = WorldQueryKind::SpeciesAmount; break;
+        }
+
+        if (!metric.region.wholeWorld) {
+            const auto mm = [](uint32_t cell) {
+                return int64_t{cell} * PROBE_CELL_SIZE_MM;
+            };
+            const std::array<uint32_t, 3>& low = metric.region.minCell;
+            const std::array<uint32_t, 3>& size = metric.region.sizeCells;
+            query.box = {.wholeWorld = false,
+                         .minMm = {.x = mm(low[0]), .y = mm(low[1]), .z = mm(low[2])},
+                         .maxMm = {.x = mm(low[0] + size[0]), .y = mm(low[1] + size[1]), .z = mm(low[2] + size[2])}};
+        }
+
+        return query;
+    }
+
+    uint64_t PlayMetricQuantityFromAnswer(const PlayMetric& metric, uint64_t answer) {
+        constexpr uint64_t CELL_VOLUME_MM3 = uint64_t{PROBE_CELL_SIZE_MM} * PROBE_CELL_SIZE_MM * PROBE_CELL_SIZE_MM;
+        return metric.quantity == PlayMetricQuantity::CellsAtOrAbove ? answer / CELL_VOLUME_MM3 : answer;
+    }
+
     WorldCopyQuery MakePlayMetricQuery(const PlayMetric& metric, std::shared_ptr<PlayMetricObserver> observer) {
         return {.maxTicks = metric.maxTicks,
                 .sampleIntervalTicks = metric.sampleIntervalTicks,
                 .commands = MakePokeCommands(metric),
-                .until = [observer = std::move(observer)](const WorldCopySample& sample) {
-                    if (sample.cells.empty())
+                .questions = {MakePlayMetricWorldQuery(metric)},
+                .until = [observer = std::move(observer), metric](const WorldCopySample& sample) {
+                    if (sample.answers.empty())
                         return false;
 
-                    return observer->Observe(sample.tick, sample.cells, sample.thermal);
+                    return observer->ObserveQuantity(sample.tick,
+                                                     PlayMetricQuantityFromAnswer(metric, sample.answers[0]));
                 }};
+    }
+
+    // --- 仮の世界の 64³ のセルの小さな道具 ---
+
+    uint64_t ProbeSpeciesAmount(std::span<const reaction::RxCell> cells, uint32_t species) {
+        uint64_t total = 0;
+        for (const reaction::RxCell& cell : cells) {
+            const uint32_t count = std::min<uint32_t>(cell.speciesCount, reaction::RX_MAX_CELL_SPECIES);
+            for (uint32_t index = 0; index < count; ++index) {
+                if (cell.species[index] == species)
+                    total += cell.amounts[index];
+            }
+        }
+
+        return total;
+    }
+
+    uint32_t ProbeMaxTemperature(std::span<const reaction::HcThermalCache> thermal) {
+        uint32_t highest = 0;
+        for (const reaction::HcThermalCache& cache : thermal)
+            highest = std::max(highest, cache.temperature);
+
+        return highest;
+    }
+
+    uint32_t ProbeCellsAtOrAbove(std::span<const reaction::HcThermalCache> thermal, uint32_t temperatureMillikelvin) {
+        return static_cast<uint32_t>(rng::count_if(thermal, [&](const reaction::HcThermalCache& cache) {
+            return cache.temperature >= temperatureMillikelvin;
+        }));
     }
 
     // --- CPU リファレンス ---
@@ -163,13 +225,19 @@ namespace bicameral::sim {
         if (!source)
             return std::unexpected(std::format("指標の元の世界を作れない: {}", source.error()));
 
-        auto copy = WorldCopy::Create(device, listType, source->Table(), shape);
+        // 写しの初めの世界は写す元の状態で上書きするので空でよい(表の世界の組み立てを作り直さない)
+        const std::vector<reaction::RxCell> blank = MakeBlankProbeWorld();
+        ProbeSimOptions copyShape = shape;
+        copyShape.initialWorld = blank;
+        auto copy = ProbeSim::Create(device, listType, source->Table(), copyShape);
         if (!copy)
-            return std::unexpected(copy.error());
+            return std::unexpected(std::format("指標の写しの世界を作れない: {}", copy.error()));
 
         PlayMetricMeasurer measurer;
-        measurer.m_source = std::make_unique<ProbeSim>(std::move(*source));
-        measurer.m_copy = std::make_unique<WorldCopy>(std::move(*copy));
+        measurer.m_source = std::make_unique<ProbeWorld>(std::move(*source));
+        const uint64_t copyBytes = copy->DefaultHeapBytes();
+        measurer.m_copy = std::make_unique<WorldCopy>(
+            WorldCopy::Create(std::make_unique<ProbeWorld>(std::move(*copy)), copyBytes));
         measurer.m_metrics = table.playMetrics;
 
         return measurer;

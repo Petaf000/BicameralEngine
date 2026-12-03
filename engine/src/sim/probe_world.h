@@ -85,8 +85,19 @@ namespace bicameral::sim {
         [[nodiscard]] ID3D12Resource* ViewTarget(uint32_t target) const override { return m_sim.Extraction(target); }
 
     private:
+        // 問い合わせ(T-1529): 抽出のフックの中で S(tick) のセルと熱を読み戻しへ写す(抽出の書き先は input.extractionTarget)
+        void RecordQueryCopy(ID3D12GraphicsCommandList10* list, uint64_t tick);
+        [[nodiscard]] std::vector<uint64_t> AnswerQueries();
+
         ProbeSim m_sim;
         ProbeFrameReadback m_lastReadback;
+
+        // --- 問い合わせ(T-1529。同時に 1 つ)---
+        std::vector<WorldQuery> m_queries;
+        uint32_t m_querySlot = WORLD_NO_SAVE_POINT;  // 答えを待っている枠
+        ComPtr<ID3D12Resource> m_queryCells;         // 1 世代のセル(読み戻し。最初の問い合わせで作る)
+        ComPtr<ID3D12Resource> m_queryThermal;       // 1 世代の熱のキャッシュ
+
         std::function<void(ID3D12GraphicsCommandList10*, const ProbeExtractContext&)> m_probeExtractHook;
         std::vector<ProbeTableSwap> m_swapStorage;   // RecordFrame の中だけ使う(割り当てを使い回す)
         std::vector<ProbeCommand> m_commandStorage;  // 同じ(世界の長さのコマンドを直した列)
