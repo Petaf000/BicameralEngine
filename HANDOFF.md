@@ -18,6 +18,10 @@
 - vcpkg の「Detecting compiler hash」で wt4(00:53)と本体(01:04)のビルドが 20 分ほど止まった(wt4 の vcpkg の子の pwsh が待っていた見込み)。何もせずに 01:2x に解けた。
 - T-1503(wt4・凸の当たり roundedpc = 7 場面合格・重なり 100 → 20〜32 mm・CPU 1.5〜4 倍)は rebase と ctest の後に入れる。design-objects §1.3 を直した(中心の凸包)。
 - **入れた**: t-1501-newworld-view(wt6 477dea3b。T-1501 Done = 新しい世界の見る体積を箱そのもの〔ADR-0579 **Proposed**・案 c〕・自動の操作を世界の mm に・`--editor --new-world` の起動直後の落ち〔T-1479 の VRAM の確かめが m_probe を無条件に読んだ〕を直す・新しい世界では遊びの指標を止める・window_newworld_editor)。release ビルド OK・gpu_world・window_newworld_* 3・image_newworld_* 2・window_place/replay/play 8・brush_preview・surface_pick・world_port 合格。wt6 は R-8a 保存点(T-1512・変わった所だけ持つ形を目指す)。
+- **入れた**: t-1504-impact-settle(wt4 83e9d3b9 = T-1503 凸の当たり roundedpc〔→ Q221〕+ T-1504 止まるまでの測り〔打ち切り・既定は変えない・転がりの抵抗が無い → Q222・反復 20 で発散 → T-1505〕)。ctest physics_lab_impact・physics_lab_impact_convex 合格。design-objects §7 に注意。
+- **入れた**: t-1477-liquid-local-height(wt5 be9b1e10。T-1477 の工学 = 局所の水面 η_run・縦の面の水面・保存形の移流・満ち = 空き 1 mm 未満〔ADR-0581 Proposed〕・40.3 万セル 1.30 ms。滝・張り出しは T-1506〔研究〕へ。(b) 64bit では堤を流していない)/ t-1489-c6-gpu(wt3 95c2a5e0。C-6 を GPU で・CPU のモデルとビット単位で一致・粗くするティックの山 0.17〜0.43 ms・予算 6 ms に余裕・前置和と配る部品を土台の共通部品にするかは印だけ)。
+- t-1477・t-1489 の後の release ビルド OK・float_check 系・world_port・gpu_world 合格。gpu_liquid_pages は 1 回目に 305 s で時間切れ・流し直しで 13.9 s 合格(1 回目はパイプラインの作成か GPU の重なりの見込み・未確認)。
+- **main の不具合**: dxil_alloca_check が落ちる = gpu_world_apply の alloca 10(t-1501 から。司令塔が t-1501 の試験に dxil_alloca_check を入れ忘れた)。wt6 が t-1515-world-apply-alloca で直し中。
 - 司令塔の一旦の決定(T-1454 §10): ページの面 C の余り 2 B は液体の P の暖めた始まりに仮に使う(面の登録の 1 か所で・押す物質の流れの余りとぶつかったら見直す)。ADR-0567 の範囲は C-3 で決める(Q215 に追記)。
 
 ## 2026-12-02 本体 35 回目(司令塔・並走)
