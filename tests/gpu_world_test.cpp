@@ -523,24 +523,24 @@ namespace {
 
         // --- 小さいプール(1 個を丸ごと写す分だけ): 刻み 0 は写せ、変わった刻み 8 は尽きて戻れない印 → 刻み 0 へは戻れる ---
         worldOptions.savePointPoolChunks = usage.stateChunks;
-        auto small = sim::GpuWorld::Create(device, table, worldOptions);
-        if (!small || !(*small)->CreateSavePoints(device, 2))
+        auto tight = sim::GpuWorld::Create(device, table, worldOptions);
+        if (!tight || !(*tight)->CreateSavePoints(device, 2))
             return std::unexpected("小さいプールの世界を作れない");
 
-        SaveDriver smallDriver{.queue = &*queue, .fence = fence.Get(), .world = &**small};
-        const std::array<std::pair<uint64_t, uint32_t>, 2> smallSaves = {{{0, 0}, {8, 1}}};
-        auto smallFirst = smallDriver.Run(0, scene.placeCommands, sim::WORLD_NO_SAVE_POINT, smallSaves);
-        if (!smallFirst)
-            return std::unexpected(smallFirst.error());
+        SaveDriver tightDriver{.queue = &*queue, .fence = fence.Get(), .world = &**tight};
+        const std::array<std::pair<uint64_t, uint32_t>, 2> tightSaves = {{{0, 0}, {8, 1}}};
+        auto tightFirst = tightDriver.Run(0, scene.placeCommands, sim::WORLD_NO_SAVE_POINT, tightSaves);
+        if (!tightFirst)
+            return std::unexpected(tightFirst.error());
 
-        if ((*small)->SavePointTick(0) != 0 || (*small)->SavePointTick(1) != UINT64_MAX)
+        if ((*tight)->SavePointTick(0) != 0 || (*tight)->SavePointTick(1) != UINT64_MAX)
             return std::unexpected("プールが尽きた保存点が戻れない印にならない");
 
-        auto smallRerun = smallDriver.Run(0, scene.placeCommands, 0);
-        if (!smallRerun)
-            return std::unexpected(smallRerun.error());
+        auto tightRerun = tightDriver.Run(0, scene.placeCommands, 0);
+        if (!tightRerun)
+            return std::unexpected(tightRerun.error());
 
-        return SameAfter(reference.summaries, *smallRerun, 0, "小さいプールで刻み 0 へ戻す");
+        return SameAfter(reference.summaries, *tightRerun, 0, "小さいプールで刻み 0 へ戻す");
     }
 
     int Run(std::span<char*> arguments) {
