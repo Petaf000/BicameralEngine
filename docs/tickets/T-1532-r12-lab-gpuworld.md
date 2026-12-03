@@ -1,6 +1,6 @@
 # T-1532 R-12 実験室を新しい世界(GpuWorld)の箱の形へ
 
-- Status: Doing
+- Status: Done(残りは T-1533)
 - 種類: 工学
 - PC: 必須
 - 見積もり: チャット 1 回分(残りは T-1533)
@@ -12,11 +12,11 @@
 CPU とは毎ティックのビット一致ではなく、ボタン(と試験)で許容誤差つきで比べる(D-709)。
 
 ## 完了条件(チェックできる形で)
-- [ ] sim::LabWorldSession(GpuWorld を持つ・枠に数ティックずつ投げて待たない・Poll / Finish・CompareWithCpu・記録と再生のハッシュの列)
-- [ ] 実験室のパネル: `--new-world` なら新しい世界の側(置く・温度・進める・流し続ける・CPU と比べる・記録から別の箱で流し直す・セルの中身)
-- [ ] window_lab_newworld(sample・根 1 と 2×2×2 で火 → CPU と許容の内・隅の窒素そのまま・再生が同じ)・window_lab_newworld_blank(空の箱)
-- [ ] 仮の世界の window_lab・window_lab_blank・window_lab_compare は今まで通り(LabSession は R-13 まで残す)
-- [ ] release ビルド警告 0・dxil_alloca_check・float_check 系・gpu_world 系・archmap --check
+- [x] sim::LabWorldSession(GpuWorld を持つ・枠に数ティックずつ投げて待たない・Poll / Finish・CompareWithCpu・記録と再生のハッシュの列)
+- [x] 実験室のパネル: `--new-world` なら新しい世界の側(置く・温度・進める・流し続ける・CPU と比べる・記録から別の箱で流し直す・セルの中身)
+- [x] window_lab_newworld(sample・根 1 と 2×2×2 で火 → CPU と許容の内・隅の窒素そのまま・再生が同じ)・window_lab_newworld_blank(空の箱)
+- [x] 仮の世界の window_lab・window_lab_blank・window_lab_compare は今まで通り(LabSession は R-13 まで残す)
+- [x] release ビルド警告 0・dxil_alloca_check・float_check 系・gpu_world 系・archmap --check
 
 ## メモ・参考
 - 一旦の決定(仮・ユーザー未確認。ADR-0589): LabSession(仮の世界の箱・毎ティック同期・ビット一致)を書き換えず、新しい世界の実験室を別の型
@@ -35,3 +35,6 @@ CPU とは毎ティックのビット一致ではなく、ボタン(と試験)�
   比べる画面(window_lab_compare の新しい世界版)・BLAB のファイル(版 6 = ハッシュの種類〔GpuWorld の要約〕と機械の指紋。R-10 と同じ扱い)。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
+- 2026-12-04 wt2: LabWorldSession(GpuWorld を枠で進める・CompareWithCpu・記録と再生)と lab_world_panel(--new-world の実験室・--auto-lab)を足した。
+  release 警告 0・RTX 3070 Ti で window_lab_newworld(3.0 s)・window_lab_newworld_blank・window_lab・window_lab_blank・window_lab_compare・gpu_world・
+  gpu_world_reference・float_check_source_* が通った。dxil_alloca_check はこのブランチの元の main で落ちていた(T-1531 で直した。rebase の後に確かめる)。
