@@ -97,32 +97,32 @@ FX_FN FxU128 HcAddU128(FxU128 a, FxU128 b) {
     return sum;
 }
 
-// 32bit の 1 語の引き算と借り(借りは 0 か 1)
-struct HcWordDifference {
-    uint32_t value;
-    uint32_t borrow;
-};
-
-FX_FN HcWordDifference HcSubWord(uint32_t a, uint32_t b, uint32_t borrowIn) {
-    HcWordDifference result;
-    result.value = a - b - borrowIn;
-    result.borrow = (a < b || (a == b && borrowIn != 0u)) ? 1u : 0u;
-
-    return result;
-}
-
 // a − b(a ≥ b の時だけ使う)。64bit の引き算と同じ 2 つの値の比べ(借りの a.lo < b.lo)を並べる形は、HW の GPU で差の上の 32bit が
 // 壊れた(T-1078・T-1159。WARP と DXIL は正しい。CLAUDE.md §4)。T-1066 はその約束より前に書かれたので、32bit の 4 語に分けて
-// 借りを手で回す形に直した(同じ値。T-1485 で見つけた。ここで壊れた実例はまだ無い)
+// 借りを手で回す形に直した(同じ値。T-1485 で見つけた。ここで壊れた実例はまだ無い)。
+// 語ごとの差と借りは素の uint の変数で回す(構造体を返す小さな関数にすると DXIL の alloca が 1 つ増えた。T-1531)。
+// 借りは分岐の無い形(比べの結果を 0 / 1 にして | と &)
 FX_FN FxU128 HcSubU128(FxU128 a, FxU128 b) {
-    const HcWordDifference w0 = HcSubWord((uint32_t)(a.lo & 0xFFFFFFFFu), (uint32_t)(b.lo & 0xFFFFFFFFu), 0u);
-    const HcWordDifference w1 = HcSubWord((uint32_t)(a.lo >> 32), (uint32_t)(b.lo >> 32), w0.borrow);
-    const HcWordDifference w2 = HcSubWord((uint32_t)(a.hi & 0xFFFFFFFFu), (uint32_t)(b.hi & 0xFFFFFFFFu), w1.borrow);
-    const HcWordDifference w3 = HcSubWord((uint32_t)(a.hi >> 32), (uint32_t)(b.hi >> 32), w2.borrow);
+    const uint32_t a0 = (uint32_t)(a.lo & 0xFFFFFFFFu);
+    const uint32_t a1 = (uint32_t)(a.lo >> 32);
+    const uint32_t a2 = (uint32_t)(a.hi & 0xFFFFFFFFu);
+    const uint32_t a3 = (uint32_t)(a.hi >> 32);
+    const uint32_t b0 = (uint32_t)(b.lo & 0xFFFFFFFFu);
+    const uint32_t b1 = (uint32_t)(b.lo >> 32);
+    const uint32_t b2 = (uint32_t)(b.hi & 0xFFFFFFFFu);
+    const uint32_t b3 = (uint32_t)(b.hi >> 32);
+
+    const uint32_t d0 = a0 - b0;
+    const uint32_t borrow0 = (uint32_t)(a0 < b0);
+    const uint32_t d1 = a1 - b1 - borrow0;
+    const uint32_t borrow1 = (uint32_t)(a1 < b1) | ((uint32_t)(a1 == b1) & borrow0);
+    const uint32_t d2 = a2 - b2 - borrow1;
+    const uint32_t borrow2 = (uint32_t)(a2 < b2) | ((uint32_t)(a2 == b2) & borrow1);
+    const uint32_t d3 = a3 - b3 - borrow2;
 
     FxU128 difference;
-    difference.lo = ((uint64_t)w1.value << 32) | (uint64_t)w0.value;
-    difference.hi = ((uint64_t)w3.value << 32) | (uint64_t)w2.value;
+    difference.lo = ((uint64_t)d1 << 32) | (uint64_t)d0;
+    difference.hi = ((uint64_t)d3 << 32) | (uint64_t)d2;
 
     return difference;
 }
