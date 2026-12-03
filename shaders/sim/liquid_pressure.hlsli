@@ -8,8 +8,10 @@
 // 面の両側が同じ引数で呼ぶ・和は決まった順(グループの木 → ページの番号の順の 1 グループ)・浮動小数点の原子的な足し算なし(D-709)。
 // シミュの共通のヘッダ(shaders/common)からこのファイルを読まない(例外が広がらないように)。
 //
-// 今の範囲(T-1476): 一様な輪 1 つ・スリープなし・液体は 1 種(liquidId)・壁は枠 0 が wallId のセル。未知数は柱の和の η
-// (局所の高さの関数は T-1477)。運動量の移流なし(T-1477 で保存形)。柱の η とオーバーフローは 1 スレッド 1 柱の段(LqSettle)。
+// 今の範囲(T-1476・T-1477): 一様な輪 1 つ・スリープなし・液体は 1 種(liquidId)・壁は枠 0 が wallId のセル。
+// 未知数と θ は局所の高さの関数 η_run(セルから上へ満ちたセルを辿った連なりの上端の水面。T-1454 §3)で決める = 宙の塊・
+// 滝の幕・張り出しの天井が柱の和に混ざらない(LqHeight → LqResolve)。運動量は横の面だけ移した量と一緒に運ぶ(保存形・LqApply)。
+// オーバーフローは 1 スレッド 1 柱の段(LqSettle)。
 #ifndef LIQUID_PRESSURE_HLSLI
 #define LIQUID_PRESSURE_HLSLI
 
@@ -24,6 +26,10 @@
 #define LQ_REDUCE_GROUP 1024
 #define LQ_NONE 0xFFFFFFFFu
 #define LQ_FLAG_VELOCITY_F32 1u  // 面の速さを f32 のスクラッチで持ち越す(f16 の丸めの比べだけ。既定は面 E の f16)
+// η_run がページの上端を越える所を上のページの前のティックの値で(比べ。既定は同じティックで辿る)
+#define LQ_FLAG_HEIGHT_LAGGED 2u
+#define LQ_FLAG_NO_CARRY 4u     // 運動量の移流を切る(比べだけ。T-1476 の形)
+#define LQ_RUN_CONTINUES -1.0f  // η_run がページの上端まで満ちたまま(LqResolve が上のページを辿る)
 
 static const uint LQ_FULL = 60000u;  // 量の 1.0(design-cells §1 の注)
 static const uint LQ_PAGE_BYTES = 24576u;
@@ -65,10 +71,10 @@ cbuffer LqConstants : register(b0) {
 
 RWByteAddressBuffer pagesRead : register(u0);
 RWByteAddressBuffer pagesWrite : register(u1);
-RWStructuredBuffer<uint> pageOf : register(u2);      // ページの位置(x + X (z + Z y))→ プールの番号(無ければ LQ_NONE)
-RWStructuredBuffer<uint> awakeList : register(u3);   // ウェイクしている液体のページの位置
-RWStructuredBuffer<float> columnEta : register(u4);  // 柱の水面の高さ(m)
-RWByteAddressBuffer velocity : register(u5);         // セルの +x・+y・+z の面の速さ(f32 × 3)
+RWStructuredBuffer<uint> pageOf : register(u2);     // ページの位置(x + X (z + Z y))→ プールの番号(無ければ LQ_NONE)
+RWStructuredBuffer<uint> awakeList : register(u3);  // ウェイクしている液体のページの位置
+RWStructuredBuffer<float> etaRun : register(u4);    // セルの局所の水面の高さ η_run(m。セルの番号で引く)
+RWByteAddressBuffer velocity : register(u5);        // セルの +x・+y・+z の面の速さ(f32 × 3)
 RWStructuredBuffer<uint4> coefficients : register(u6);
 RWStructuredBuffer<LqVec> pressure : register(u7);
 RWStructuredBuffer<LqVec> residual : register(u8);
@@ -80,7 +86,11 @@ RWStructuredBuffer<LqVec> partials : register(u13);  // ページの番号の位
 RWByteAddressBuffer scalars : register(u14);
 RWStructuredBuffer<uint> outflowTotal : register(u15);
 RWStructuredBuffer<uint> amountNext : register(u16);  // 移した後・オーバーフローの前(u32)
-RWStructuredBuffer<uint> stats : register(u17);       // [0] 柱の上から失った量・[1] 枠が無く入れられなかった回数
+RWStructuredBuffer<uint> stats
+    : register(u17);  // [0] 柱の上から失った量・[1] 枠が無く入れられなかった回数・[2] |v| dt / dx > 1 の面
+// ページの柱ごとの η_run の要約(ページのプールの番号 × 64 + 柱)。前半 = ページの中だけで辿った下端のセルの値(続くなら LQ_RUN_CONTINUES)・
+// 後半 = 辿り終えた下端のセルの値(LQ_FLAG_HEIGHT_LAGGED の時に次のティックの下のページが読む)
+RWStructuredBuffer<float> runTops : register(u18);
 
 // --- 番地 ---
 uint3 WorldCells() {
@@ -197,11 +207,13 @@ void SetLiquid(inout uint2 ids, inout uint4 amounts, uint value) {
 
     LQ_SWAP(0, 1)
     LQ_SWAP(2, 3)
-    LQ_SWAP(4, 5) LQ_SWAP(6, 7) LQ_SWAP(0, 2) LQ_SWAP(1, 3) LQ_SWAP(4, 6) LQ_SWAP(5, 7) LQ_SWAP(1, 2) LQ_SWAP(5, 6)
-        LQ_SWAP(0, 4) LQ_SWAP(3, 7) LQ_SWAP(1, 5) LQ_SWAP(2, 6) LQ_SWAP(1, 4) LQ_SWAP(3, 6) LQ_SWAP(2, 4) LQ_SWAP(3, 5)
-            LQ_SWAP(3, 4)
+    LQ_SWAP(4, 5)
+    LQ_SWAP(6, 7)
+    LQ_SWAP(0, 2)
+    LQ_SWAP(1, 3) LQ_SWAP(4, 6) LQ_SWAP(5, 7) LQ_SWAP(1, 2) LQ_SWAP(5, 6) LQ_SWAP(0, 4) LQ_SWAP(3, 7) LQ_SWAP(1, 5)
+        LQ_SWAP(2, 6) LQ_SWAP(1, 4) LQ_SWAP(3, 6) LQ_SWAP(2, 4) LQ_SWAP(3, 5) LQ_SWAP(3, 4)
 
-                ids = uint2(0, 0);
+            ids = uint2(0, 0);
     amounts = uint4(0, 0, 0, 0);
 
     [unroll] for (uint slot = 0; slot < 8u; ++slot) {
@@ -226,23 +238,34 @@ bool IsWet(uint liquid) {
     return liquid >= WetUnits();
 }
 
-// --- 柱の水面 ---
-uint ColumnOf(int3 p) {
-    return (uint)p.x + WorldCells().x * (uint)p.z;
+// 満ち = 空き(LQ_FULL − 量)が濡れの線より薄い(濡れの裏返し・T-1477)。局所の水面の連なり(LqHeight)が呼ぶ。
+// 上への移しと縦の止まりは量の一致のまま(線で許すと、ほぼ満ちたセルが上の乾いたセルへ水を押し出し、深い水の水面が振れた = T-1477)
+bool IsFull(uint liquid) {
+    return liquid + WetUnits() > LQ_FULL;
 }
 
+// --- 局所の水面(η_run。LqHeight・LqResolve が毎ティックの初めに作る)---
 float CenterHeight(int3 p) {
     return ((float)p.y + 0.5f) * cellEdge;
 }
 
-float Depth(int3 p) {
-    return columnEta[ColumnOf(p)] - CenterHeight(p);
+float Depth(uint cell, int3 p) {
+    return etaRun[cell] - CenterHeight(p);
 }
 
-// 未知数 = 固くなく・濡れていて・中心が柱の水面より下
+// 未知数 = 固くなく・濡れていて・中心が局所の水面より下
 bool IsUnknown(uint cell, int3 p) {
     const LqCell data = LoadCell(cell);
-    return !data.solid && IsWet(data.liquid) && Depth(p) > 0;
+    return !data.solid && IsWet(data.liquid) && Depth(cell, p) > 0;
+}
+
+// 要約の番地(ページのプールの番号・ページの中の柱)
+uint RunLocalIndex(uint slot, uint column) {
+    return slot * 64u + column;
+}
+
+uint RunFinalIndex(uint slot, uint column) {
+    return (poolPages + slot) * 64u + column;
 }
 
 // --- 面の速さ(スクラッチの f32)と状態(面 E の f16)---
@@ -288,7 +311,16 @@ struct LqFace {
     float surface;  // 水面の P = g × 水面の高さ
 };
 
-LqFace MakeFace(bool unknownA, bool unknownB, float depthA, float depthB, float heightA, float heightB) {
+// 縦の面(a = 下)の水面: 上向き(下が液体)= θ は下のセルの η_run から・P = g η_run /
+// 下向き(上が液体・下は未知数でない = 塊の底・滝の幕の下・張り出しの天井に掛かった水の下)= θ 0.5・P = g × 面の高さ(T-1454 §3)
+LqFace VerticalSurface(LqFace face, bool unknownA, float depthA, float heightA) {
+    const float theta = unknownA ? depthA / cellEdge : 0.5f;
+    face.coef = 1.0f / clamp(theta, LQ_THETA_MIN, 1.0f);
+    face.surface = LQ_G * (unknownA ? heightA + depthA : heightA + 0.5f * cellEdge);
+    return face;
+}
+
+LqFace MakeFace(bool unknownA, bool unknownB, float depthA, float depthB, float heightA, float heightB, bool vertical) {
     LqFace face;
     face.pressure = unknownA || unknownB;
     face.ghost = unknownA != unknownB;
@@ -296,6 +328,8 @@ LqFace MakeFace(bool unknownA, bool unknownB, float depthA, float depthB, float 
     face.surface = 0;
     if (!face.ghost)
         return face;
+    if (vertical)
+        return VerticalSurface(face, unknownA, depthA, heightA);
 
     const float liquidDepth = unknownA ? depthA : depthB;
     const float otherDepth = unknownA ? depthB : depthA;
@@ -339,9 +373,10 @@ LqPair PairMinus(uint cell, int3 p, uint axis) {
     return pair;
 }
 
-LqFace FaceOf(LqPair pair) {
-    return MakeFace(IsUnknown(pair.cellA, pair.pointA), IsUnknown(pair.cellB, pair.pointB), Depth(pair.pointA),
-                    Depth(pair.pointB), CenterHeight(pair.pointA), CenterHeight(pair.pointB));
+LqFace FaceOf(LqPair pair, uint axis) {
+    return MakeFace(IsUnknown(pair.cellA, pair.pointA), IsUnknown(pair.cellB, pair.pointB),
+                    Depth(pair.cellA, pair.pointA), Depth(pair.cellB, pair.pointB), CenterHeight(pair.pointA),
+                    CenterHeight(pair.pointB), axis == 1u);
 }
 
 // --- 数の形(LIQUID_SOLVE_INT64 で切り替わるのはここだけ)---
@@ -541,6 +576,48 @@ uint Scaled(LqTransfer transfer, LqPair pair) {
     const uint have = LiquidOf(donor);
     const uint outgoing = outflowTotal[donor];
     return outgoing > have ? (uint)(((uint64_t)transfer.amount * have) / outgoing) : transfer.amount;
+}
+
+// 面で実際に移る量(a → b を正)。閉じた面は 0
+float MovedOf(LqPair pair, uint axis) {
+    if (!pair.open)
+        return 0.0f;
+
+    const LqTransfer transfer = TransferOf(pair, axis);
+    const float moved = (float)Scaled(transfer, pair);
+    return transfer.upward ? moved : -moved;
+}
+
+// --- 運動量の移流(保存形・横の面だけ。T-1464 の lip.py の carry_momentum と同じ式)---
+// 面 f(セル a の + 側)の質量 = 両側のセルの移す前の量の平均。a の中を通る量 = a の − 側の面と f の量の平均で、流れてくる側の面の速さを運ぶ
+// (b の中も同じ)。新しい速さ = (質量 × 速さ + 入る運動量 − 出る運動量)÷ 移した後の質量。量の単位は 1/LQ_FULL のまま(比なので消える)
+float CarriedVelocity(uint cell, int3 p, uint axis) {
+    const LqPair face = PairPlus(cell, p, axis);
+    const float speed = LoadVelocity(cell, axis);
+    if (!face.open)
+        return speed;
+
+    const LqPair before = PairMinus(cell, p, axis);
+    const LqPair after = PairPlus(face.cellB, face.pointB, axis);
+    const float movedBefore = MovedOf(before, axis);
+    const float moved = MovedOf(face, axis);
+    const float movedAfter = MovedOf(after, axis);
+    const float speedBefore = before.open ? LoadVelocity(before.cellA, axis) : 0.0f;
+    const float speedAfter = after.open ? LoadVelocity(face.cellB, axis) : 0.0f;
+
+    const float fluxIn = 0.5f * (movedBefore + moved);
+    const float fluxOut = 0.5f * (moved + movedAfter);
+    const float momentumIn = fluxIn * (fluxIn > 0 ? speedBefore : speed);
+    const float momentumOut = fluxOut * (fluxOut > 0 ? speed : speedAfter);
+    const float massOld = 0.5f * ((float)LiquidOf(cell) + (float)LiquidOf(face.cellB));
+    const float massNew = massOld + fluxIn - fluxOut;
+    const float carried = massNew > 0.5f ? (massOld * speed + momentumIn - momentumOut) / massNew : speed;
+
+    // 新しい極値を作らない(運ぶ 3 つの面の速さの範囲に収める)。面の質量は両側のセルの平均で、移しはセルごとに縮めるので、
+    // 薄い水では出る量が面の質量を超えて重みが負になり得る(T-1477: 深い水の水面の層で振れが増えた)
+    const float low = min(speed, min(speedBefore, speedAfter));
+    const float high = max(speed, max(speedBefore, speedAfter));
+    return clamp(carried, low, high);
 }
 
 #endif  // LIQUID_PRESSURE_HLSLI

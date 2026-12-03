@@ -1,8 +1,9 @@
 // liquid_pressure.hlsl — 液体の陰解法の圧力(C3)の入口(T-1476・T-1454 §1。式は liquid_pressure.hlsli)。
 // 1 グループ = 1 ページ = 512 スレッド(LqSettle だけ 1 スレッド = 1 柱)。ウェイクしている液体のページの一覧(awakeList)で回す。
-// 1 ティック: Predict(②)→ Assemble → Residual(+ ページの縦 8 の前処理)→ Reduce →(Direction → Reduce → Update → Reduce)× 回数
-//             → Velocity(L4: 面 E の f16・面 C の P の暖めた始まり・面 D の写し)→ Outflow(③)→ Apply(④)→ Settle(A・B・柱の η)。
-// 初め: Capture → Settle(柱の η)→ 読みと書きを入れ替える。float_check の例外のファイル(ADR-0567・liquid_pressure.hlsli の頭)。
+// 1 ティック: Height → Resolve(局所の水面 η_run)→ Predict(②)→ Assemble → Residual(+ ページの縦 8 の前処理)→ Reduce →(Direction → Reduce → Update → Reduce)× 回数
+//             → Velocity(L4: 面 E の f16・面 C の P の暖めた始まり・面 D の写し)→ Outflow(③)→ Apply(④ + 運動量の移流)
+//             → Settle(オーバーフロー・A・B)。
+// 初め: Capture → Settle → 読みと書きを入れ替える。float_check の例外のファイル(ADR-0567・liquid_pressure.hlsli の頭)。
 #include "sim/liquid_pressure.hlsli"
 
 // --- 初め: 移す前の量に今の量を置く・スクラッチを 0 に・部分和を 0 に ---
@@ -16,12 +17,131 @@
     directionNew[self.cell] = 0;
     if (thread.x == 0u)
         partials[self.slot] = 0;
-    if (group.x == 0u && thread.x < 2u)
+    if (group.x == 0u && thread.x < 3u)
         stats[thread.x] = 0;
 }
 
-    // --- ② 予測: 摩擦・圧の外の縦の面は重さで落ちる・閉じた面は 0 ---
-    [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqPredict(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
+// --- 局所の水面 η_run(T-1454 §3)---
+// η_run(c) = c から上へ満ちたセル(IsFull = 空きが濡れの線より薄い)を辿り、最初の満ちていないセル t の 下端 + 満ち具合 × h(壁は 0)。
+// 「満ち」を量の一致(60000)で決めると、丸めで 1 単位欠けたセルの上の水が連なりから外れ、η が 1 セル近く跳ぶ(T-1477 で定在波が壊れた)。
+// 空のセルは下のセルが部分的に満ちていればその水面(柱の和の時と同じ θ)、そうでなければ自分の下端。
+#define LQ_WALL_AMOUNT 0xFFFFFFFFu
+groupshared uint s_runAmount[LQ_PAGE_CELLS];
+groupshared uint s_aboveAmount[64];  // 上のページの下端のセル(柱ごと)
+
+// 連なりが通るセル = 満ちている、または濡れていて上が満ちている(満ちた水の中の空き = 丸めで欠けた内側のセル。空きは水面から引く)
+bool RunPasses(uint amount, uint upper) {
+    const bool upperFull = upper != LQ_WALL_AMOUNT && IsFull(upper);
+    return amount != LQ_WALL_AMOUNT && (IsFull(amount) || (IsWet(amount) && upperFull));
+}
+
+uint RunColumn(uint thread) {
+    return (thread & 7u) | ((thread >> 6u) << 3u);
+}
+
+float SurfaceOf(int y, uint amount) {
+    const float fill = amount == LQ_WALL_AMOUNT ? 0.0f : (float)amount / (float)LQ_FULL;
+    return ((float)y + fill) * cellEdge;
+}
+
+// 下のセルが部分的に満ちていれば、その水面(空のセル用)。下が無い・壁・空・満ち = 負
+float SurfaceBelow(LqThread self, uint localY) {
+    uint below = 0;
+    if (localY > 0u) {
+        below = s_runAmount[((self.cell & 511u) & ~(7u << 3u)) | ((localY - 1u) << 3u)];
+    } else {
+        const uint cell = CellAt(self.p - int3(0, 1, 0));
+        if (cell != LQ_NONE)
+            below = IsSolid(cell) ? LQ_WALL_AMOUNT : LiquidOf(cell);
+    }
+
+    const bool partial = below != 0u && below != LQ_WALL_AMOUNT && !IsFull(below);
+    return partial ? SurfaceOf(self.p.y - 1, below) : -1.0f;
+}
+
+// 1 段目: ページの中だけで上へ辿る。上端まで満ちていれば、上のページの前のティックの値(LQ_FLAG_HEIGHT_LAGGED)か
+// LQ_RUN_CONTINUES(LqResolve が同じティックの上のページを辿る)
+[numthreads(LQ_PAGE_CELLS, 1, 1)] void LqHeight(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
+    const LqThread self = ThreadOf(group.x, thread.x);
+    const LqCell data = LoadCell(self.cell);
+    const uint own = data.solid ? LQ_WALL_AMOUNT : data.liquid;
+    s_runAmount[thread.x] = own;
+    if (((thread.x >> 3u) & 7u) == 7u) {
+        const uint upperCell = CellAt(self.p + int3(0, 1, 0));
+        s_aboveAmount[RunColumn(thread.x)] = upperCell == LQ_NONE
+                                                 ? 0u
+                                                 : (IsSolid(upperCell) ? LQ_WALL_AMOUNT : LiquidOf(upperCell));
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    const uint localY = (thread.x >> 3u) & 7u;
+    const uint column = RunColumn(thread.x);
+    const int pageBottom = self.p.y - (int)localY;
+    float eta = LQ_RUN_CONTINUES;
+    bool found = false;
+    uint deficit = 0;  // 辿った満ちたセルの空き(線より薄い)の和 = 連なりの体積で水面を下げる
+
+    [unroll] for (uint k = 0; k < 8u; ++k) {
+        const uint amount = s_runAmount[(thread.x & ~(7u << 3u)) | (k << 3u)];
+        const uint upper = k < 7u ? s_runAmount[(thread.x & ~(7u << 3u)) | ((k + 1u) << 3u)] : s_aboveAmount[column];
+        const bool stops = !RunPasses(amount, upper);
+        if (k >= localY && !found && stops) {
+            eta = SurfaceOf(pageBottom + (int)k, amount);
+            found = true;
+        } else if (k >= localY && !found) {
+            deficit += LQ_FULL - min(amount, LQ_FULL);
+        }
+    }
+
+    const float deficitMeters = (float)deficit * (cellEdge / (float)LQ_FULL);
+    eta -= deficitMeters;
+
+    if (own == 0u) {
+        const float below = SurfaceBelow(self, localY);
+        eta = below >= 0 ? below : eta;
+    }
+
+    if (!found && (flags & LQ_FLAG_HEIGHT_LAGGED) != 0u) {
+        const uint3 page = (uint3)self.p >> 3u;
+        const uint above = page.y + 1u < pagesY ? pageOf[PageCoordIndex(page + uint3(0, 1, 0))] : LQ_NONE;
+        eta = (above == LQ_NONE ? (float)(pageBottom + 8) * cellEdge : runTops[RunFinalIndex(above, column)]) -
+              deficitMeters;
+    }
+
+    etaRun[self.cell] = eta;
+    if (localY == 0u)
+        runTops[RunLocalIndex(self.slot, column)] = eta;
+}
+
+    // 2 段目: 上端まで満ちていたセルは上のページの 1 段目の下端の値を辿る(ページが無い・輪の上端はそこを水面に)。下端の値を後半へ
+    [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqResolve(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
+    const LqThread self = ThreadOf(group.x, thread.x);
+    const uint column = RunColumn(thread.x);
+    const uint3 page = (uint3)self.p >> 3u;
+    float eta = etaRun[self.cell];
+    if (eta < 0) {
+        // 続く値 = LQ_RUN_CONTINUES − 辿ったページの空きの和(m)。上のページを辿りながら空きを足す
+        float deficit = LQ_RUN_CONTINUES - eta;
+        bool done = false;
+        for (uint y = page.y + 1u; y < pagesY && !done; ++y) {
+            const uint slot = pageOf[PageCoordIndex(uint3(page.x, y, page.z))];
+            const float above = slot == LQ_NONE ? (float)(y * 8u) * cellEdge : runTops[RunLocalIndex(slot, column)];
+            done = above >= 0;
+            eta = above - deficit;
+            deficit += done ? 0.0f : LQ_RUN_CONTINUES - above;
+        }
+
+        eta = done ? eta : (float)(pagesY * 8u) * cellEdge - deficit;
+        etaRun[self.cell] = eta;
+    }
+
+    if (((thread.x >> 3u) & 7u) == 0u)
+        runTops[RunFinalIndex(self.slot, column)] = eta;
+}
+
+// --- ② 予測: 摩擦・圧の外の縦の面は重さで落ちる・閉じた面は 0 ---
+[numthreads(LQ_PAGE_CELLS, 1, 1)] void LqPredict(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     const LqThread self = ThreadOf(group.x, thread.x);
     const bool unknownSelf = IsUnknown(self.cell, self.p);
     float speeds[3];
@@ -40,8 +160,8 @@
     velocity.Store3(self.cell * 12u, asuint(float3(speeds[0], speeds[1], speeds[2])));
 }
 
-// --- L1a 組み立て: 係数・対角・右辺(r に)・暖めた始まりの P = g η + 面 C のずれ ---
-[numthreads(LQ_PAGE_CELLS, 1, 1)] void LqAssemble(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
+    // --- L1a 組み立て: 係数・対角・右辺(r に)・暖めた始まりの P = g η + 面 C のずれ ---
+    [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqAssemble(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     const LqThread self = ThreadOf(group.x, thread.x);
     const bool unknownSelf = IsUnknown(self.cell, self.p);
     uint plusBits[3] = {0, 0, 0};
@@ -53,7 +173,7 @@
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
         const LqPair plus = PairPlus(self.cell, self.p, axis);
         if (plus.open) {
-            const LqFace face = FaceOf(plus);
+            const LqFace face = FaceOf(plus, axis);
             plusBits[axis] = face.pressure ? CoefBits(face.coef) : 0u;
             if (unknownSelf) {
                 divergence += LoadVelocity(self.cell, axis);
@@ -65,7 +185,7 @@
 
         const LqPair minus = PairMinus(self.cell, self.p, axis);
         if (minus.open && unknownSelf) {
-            const LqFace face = FaceOf(minus);
+            const LqFace face = FaceOf(minus, axis);
             divergence -= LoadVelocity(minus.cellA, axis);
             diag += face.coef;
             diagSum += CoefBits(face.coef);
@@ -75,7 +195,7 @@
 
     coefficients[self.cell] = uint4(plusBits[0], plusBits[1], plusBits[2], unknownSelf ? DiagBits(diag, diagSum) : 0u);
     residual[self.cell] = unknownSelf ? ToVec(rhs - divergence * cellEdge / LQ_DT) : 0;
-    const float warm = LQ_G * columnEta[ColumnOf(self.p)] + WarmOf(self.cell);
+    const float warm = LQ_G * etaRun[self.cell] + WarmOf(self.cell);
     pressure[self.cell] = unknownSelf ? ToVec(warm) : 0;
 }
 
@@ -231,14 +351,14 @@ uint2 PackFaces(float3 v, uint marks) {
         if (pair.open) {
             const bool unknownA = IsUnknown(pair.cellA, pair.pointA);
             const bool unknownB = IsUnknown(pair.cellB, pair.pointB);
-            const LqFace face = FaceOf(pair);
+            const LqFace face = FaceOf(pair, axis);
             if (face.pressure) {
                 const float difference = PressureAt(pair.cellB, unknownB, face) -
                                          PressureAt(pair.cellA, unknownA, face);
                 speed -= LQ_DT * difference * face.coef / cellEdge;
             } else if (axis != 1u) {
                 const bool wet = IsWet(LiquidOf(pair.cellA)) || IsWet(LiquidOf(pair.cellB));
-                const float slope = columnEta[ColumnOf(pair.pointB)] - columnEta[ColumnOf(pair.pointA)];
+                const float slope = etaRun[pair.cellB] - etaRun[pair.cellA];
                 speed = wet ? speed - LQ_DT * LQ_G * slope / cellEdge : 0;
             } else if (!IsWet(LiquidOf(pair.cellB)) && LiquidOf(pair.cellA) < LQ_FULL) {
                 speed = 0;
@@ -263,7 +383,7 @@ uint2 PackFaces(float3 v, uint marks) {
     // 面 C: 液体の P の暖めた始まり(静水からのずれ)を f16 で。ほかの欄と面 D はそのまま写す
     const uint2 c = pagesRead.Load2(PlaneAddress(self.cell, LQ_PLANE_C, 8u));
     const bool unknownSelf = IsUnknown(self.cell, self.p);
-    const float warm = unknownSelf ? FromVec(pressure[self.cell]) - LQ_G * columnEta[ColumnOf(self.p)] : 0.0f;
+    const float warm = unknownSelf ? FromVec(pressure[self.cell]) - LQ_G * etaRun[self.cell] : 0.0f;
     pagesWrite.Store2(PlaneAddress(self.cell, LQ_PLANE_C, 8u),
                       uint2((c.x & 0xFFFFu) | (ToHalfNearest(warm) << 16u), c.y));
     pagesWrite.Store2(PlaneAddress(self.cell, LQ_PLANE_D, 8u),
@@ -290,6 +410,28 @@ uint2 PackFaces(float3 v, uint marks) {
     }
 
     outflowTotal[self.cell] = total;
+}
+
+// 運動量の移流(横の面・保存形)を書きのページの面 E へ(面 E はこのセルだけが書く。速さのスクラッチは隣が TransferOf で読むので触らない)。
+// f32 で持ち越す比べの時は coefficients を置き場にして LqSettle がスクラッチへ写す(coefficients は次の Assemble まで使わない)
+void CarryMomentum(LqThread self) {
+    if ((flags & LQ_FLAG_NO_CARRY) != 0u)
+        return;
+
+    const float speedX = CarriedVelocity(self.cell, self.p, 0);
+    const float speedZ = CarriedVelocity(self.cell, self.p, 2);
+    const uint address = PlaneAddress(self.cell, LQ_PLANE_E, 8u);
+    const uint2 e = pagesWrite.Load2(address);
+    pagesWrite.Store2(address,
+                      uint2(ToHalfNearest(speedX) | (e.x & 0xFFFF0000u), ToHalfNearest(speedZ) | (e.y & 0xFFFF0000u)));
+    coefficients[self.cell] = uint4(asuint(speedX), 0u, asuint(speedZ), 0u);
+
+    // 速い面(|v| dt / dx > 1)は D-712 の速い所の刻みへ回す候補。今は数えて計器に出すだけ
+    const float limit = cellEdge / LQ_DT;
+    const uint fast = (abs(speedX) > limit ? 1u : 0u) + (abs(LoadVelocity(self.cell, 1)) > limit ? 1u : 0u) +
+                      (abs(speedZ) > limit ? 1u : 0u);
+    if (fast != 0u)
+        InterlockedAdd(stats[2], fast);
 }
 
 // --- ④ 当てる(移す前の量 u32 へ)---
@@ -320,9 +462,10 @@ uint2 PackFaces(float3 v, uint marks) {
     }
 
     amountNext[self.cell] = next;
+    CarryMomentum(self);
 }
 
-    // --- オーバーフローを上へ・面 A・B を書く・柱の水面(1 スレッド = 1 柱を下から。ページが無い所で柱は切れる)---
+    // --- オーバーフローを上へ・面 A・B を書く(1 スレッド = 1 柱を下から。ページが無い所で柱は切れる。壁は飛び越える = T-1477 の残り)---
     [numthreads(LQ_COLUMN_GROUP, 1, 1)] void LqSettle(uint3 id : SV_DispatchThreadID) {
     const uint3 world = WorldCells();
     const uint column = id.x;
@@ -331,8 +474,8 @@ uint2 PackFaces(float3 v, uint marks) {
 
     const uint x = column % world.x;
     const uint z = column / world.x;
+    const bool keepF32 = (flags & LQ_FLAG_VELOCITY_F32) != 0u && (flags & LQ_FLAG_NO_CARRY) == 0u;
     uint carry = 0;
-    uint sum = 0;
     for (uint pageY = 0; pageY < pagesY; ++pageY) {
         const uint slot = pageOf[PageCoordIndex(uint3(x >> 3u, pageY, z >> 3u))];
         if (slot == LQ_NONE) {
@@ -348,7 +491,6 @@ uint2 PackFaces(float3 v, uint marks) {
             if (wallId != 0 && IdAt(ids, 0) == wallId) {
                 pagesWrite.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);
                 pagesWrite.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);
-                sum += LQ_FULL;
                 continue;
             }
 
@@ -358,12 +500,13 @@ uint2 PackFaces(float3 v, uint marks) {
             SetLiquid(ids, amounts, kept);
             pagesWrite.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);
             pagesWrite.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);
-            sum += kept;
+            if (keepF32) {
+                velocity.Store(cell * 12u, coefficients[cell].x);
+                velocity.Store(cell * 12u + 8u, coefficients[cell].z);
+            }
         }
     }
 
     if (carry != 0u)
         InterlockedAdd(stats[0], carry);
-
-    columnEta[column] = (float)sum * (cellEdge / (float)LQ_FULL);
 }

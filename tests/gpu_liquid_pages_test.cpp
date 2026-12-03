@@ -9,6 +9,8 @@
 //   - 池(16 m・左 2 m / 右 1 m)が 30 秒で柱の差 2 % 以内に静まる・総量
 //   - 深い水(縦 64 セル・λ 16 m)の射影の外 ≤ 0.02(T-1454 表 1 の物差し)
 //   - 3 次元の波を 2 回流して量・面の速さ・P がビット単位で同じ・一覧の順を変えても同じ(D-709)
+//   - T-1477: 堤を抜く解析解(Ritter・Stoker。前の位置 ÷ 解析解 2・3 秒で ±10 %・形の誤差 3 秒 ≤ 0.15)・局所の水面 η_run の場面
+//     (滝・張り出しの下の水路・宙の塊が池に落ちる。総量・幕が宙で止まらない・水面の差)。移流なし・1 ティック遅れの η と並べて記録
 // 測り(--measure): 液体 約 39 万セル(22×2×22 ページ)の ms/ティック(中央値 30 ティック)。--int で解きの数の形 (b) も。
 // 走らせ方: `job.py test -Filter gpu_liquid_pages` / `job.py run -Preset release -Exe gpu_liquid_pages_test -- --measure [--int]`
 #include <algorithm>
@@ -47,11 +49,14 @@ namespace {
     constexpr uint32_t LIQUID_ID = 3;
     constexpr uint32_t WALL_ID = 1;
     constexpr uint32_t COLUMN_GROUP = 64;
-    constexpr uint32_t UAV_COUNT = 18;
+    constexpr uint32_t UAV_COUNT = 19;
     constexpr uint32_t ROOT_CONSTANTS = 12;
     constexpr uint32_t REDUCE_MODE_CONSTANT = 7;
     constexpr uint32_t FLAGS_CONSTANT = 11;
     constexpr uint32_t FLAG_VELOCITY_F32 = 1;
+    constexpr uint32_t FLAG_HEIGHT_LAGGED = 2;  // η_run のページの上端を前のティックの値で(比べ)
+    constexpr uint32_t FLAG_NO_CARRY = 4;       // 運動量の移流なし(比べ = T-1476 の形)
+    constexpr uint32_t RUN_COLUMNS = 64;        // ページの柱の数(runTops の 1 ページ分)
     constexpr uint32_t ITERATIONS = 8;
     constexpr uint32_t MAX_QUERIES = 1024;
     constexpr float WET_DEPTH_METERS = 0.001f;  // 濡れの線(T-1464 の仮。液体の表の値)
@@ -62,6 +67,8 @@ namespace {
 
     enum class Entry : uint8_t {
         Capture,
+        Height,
+        Resolve,
         Predict,
         Assemble,
         Residual,
@@ -75,8 +82,9 @@ namespace {
         Count
     };
 
-    constexpr const char* ENTRY_NAMES[] = {"capture", "predict",  "assemble", "residual", "direction", "update",
-                                           "reduce",  "velocity", "outflow",  "apply",    "settle"};
+    constexpr const char* ENTRY_NAMES[] = {"capture",  "height",    "resolve", "predict", "assemble",
+                                           "residual", "direction", "update",  "reduce",  "velocity",
+                                           "outflow",  "apply",     "settle"};
 
     enum class Solve : uint8_t { Float32, Int64 };
 
@@ -129,6 +137,7 @@ namespace {
         uint32_t frictionShift = 14;
         uint32_t listStride = 1;        // ウェイクしている一覧の並べ方(位置の順を何個飛びで回るか。互いに素な数)
         std::vector<uint32_t> amounts;  // 量(x + X (z + Z y))
+        std::vector<uint8_t> walls;     // 壁(空 = 壁なし。同じ並び)
 
         [[nodiscard]] uint32_t X() const { return pagesX * 8; }
         [[nodiscard]] uint32_t Y() const { return pagesY * 8; }
@@ -168,6 +177,11 @@ namespace {
             for (uint32_t z = 0; z < scene.Z(); ++z) {
                 for (uint32_t x = 0; x < scene.X(); ++x) {
                     const uint32_t amount = scene.amounts[scene.Index(x, y, z)];
+                    if (!scene.walls.empty() && scene.walls[scene.Index(x, y, z)] != 0) {
+                        std::memcpy(&pages[scene.Address(x, y, z, PLANE_A, 8)], &WALL_ID, 4);
+                        continue;
+                    }
+
                     if (amount == 0)
                         continue;
 
@@ -199,7 +213,7 @@ namespace {
         ComPtr<ID3D12Resource> pages[2];
         ComPtr<ID3D12Resource> pageOf;
         ComPtr<ID3D12Resource> awakeList;
-        ComPtr<ID3D12Resource> columnEta;
+        ComPtr<ID3D12Resource> etaRun;
         ComPtr<ID3D12Resource> velocity;
         ComPtr<ID3D12Resource> coefficients;
         ComPtr<ID3D12Resource> pressure;
@@ -212,6 +226,7 @@ namespace {
         ComPtr<ID3D12Resource> outflowTotal;
         ComPtr<ID3D12Resource> amountNext;
         ComPtr<ID3D12Resource> stats;
+        ComPtr<ID3D12Resource> runTops;
     };
 
     std::expected<Context, std::string> CreateContext(ID3D12Device5* device, gpu::ImmediateQueue& queue) {
@@ -287,7 +302,7 @@ namespace {
         world.pages[1] = make(uint64_t{world.scene.PageCount()} * PAGE_BYTES);
         world.pageOf = make(uint64_t{world.scene.PageCount()} * 4);
         world.awakeList = make(uint64_t{world.scene.PageCount()} * 4);
-        world.columnEta = make(uint64_t{world.scene.ColumnCount()} * 4);
+        world.etaRun = make(cells * 4);
         world.velocity = make(cells * 12);
         world.coefficients = make(cells * 16);
         world.pressure = make(cells * 8);
@@ -301,12 +316,13 @@ namespace {
         world.outflowTotal = make(cells * 4);
         world.amountNext = make(cells * 4);
         world.stats = make(256);
+        world.runTops = make(uint64_t{world.scene.PageCount()} * RUN_COLUMNS * 2 * 4);
         const ID3D12Resource* const buffers[] = {
             world.pages[0].Get(),   world.pages[1].Get(),      world.pageOf.Get(),        world.awakeList.Get(),
-            world.columnEta.Get(),  world.velocity.Get(),      world.coefficients.Get(),  world.pressure.Get(),
+            world.etaRun.Get(),     world.velocity.Get(),      world.coefficients.Get(),  world.pressure.Get(),
             world.residual.Get(),   world.directions[0].Get(), world.directions[1].Get(), world.preconditioned.Get(),
             world.product.Get(),    world.partials.Get(),      world.scalars.Get(),       world.outflowTotal.Get(),
-            world.amountNext.Get(), world.stats.Get()};
+            world.amountNext.Get(), world.stats.Get(),         world.runTops.Get()};
         if (rng::any_of(buffers, [](const ID3D12Resource* buffer) { return buffer == nullptr; }))
             return std::unexpected("世界のバッファを作れない");
 
@@ -361,7 +377,7 @@ namespace {
                                                     world.pages[1 - world.readIndex].Get(),
                                                     world.pageOf.Get(),
                                                     world.awakeList.Get(),
-                                                    world.columnEta.Get(),
+                                                    world.etaRun.Get(),
                                                     world.velocity.Get(),
                                                     world.coefficients.Get(),
                                                     world.pressure.Get(),
@@ -374,7 +390,8 @@ namespace {
                                                     world.scalars.Get(),
                                                     world.outflowTotal.Get(),
                                                     world.amountNext.Get(),
-                                                    world.stats.Get()};
+                                                    world.stats.Get(),
+                                                    world.runTops.Get()};
         for (uint32_t slot = 0; slot < UAV_COUNT; ++slot)
             list->SetComputeRootUnorderedAccessView(slot, buffers[slot]->GetGPUVirtualAddress());
 
@@ -413,6 +430,8 @@ namespace {
         Bind(recorder, world);
         recorder.Stamp();
 
+        recorder.Dispatch(Entry::Height, groups);
+        recorder.Dispatch(Entry::Resolve, groups);
         recorder.Dispatch(Entry::Predict, groups);
         recorder.Dispatch(Entry::Assemble, groups);
         BindDirections(recorder, world, 0);
@@ -452,6 +471,14 @@ namespace {
         recorder.Dispatch(Entry::Capture, world.scene.PageCount());
         recorder.Dispatch(Entry::Settle, ColumnGroups(world));
         world.readIndex = 1 - world.readIndex;
+
+        // 1 ティック遅れの η の比べの時も、初めの下端の値は同じティックで辿って置く(前のティックが無いので)
+        const uint32_t flags = context.flags;
+        context.flags &= ~FLAG_HEIGHT_LAGGED;
+        Bind(recorder, world);
+        recorder.Dispatch(Entry::Height, world.scene.PageCount());
+        recorder.Dispatch(Entry::Resolve, world.scene.PageCount());
+        context.flags = flags;
         return context.queue->ExecuteAndWait();
     }
 
@@ -483,8 +510,10 @@ namespace {
         std::vector<uint32_t> amounts;   // 世界のセルの順(Scene::Index)
         std::vector<std::byte> pages;    // 読みのページ(全部)
         std::vector<uint64_t> pressure;  // スクラッチ(everything の時)
+        std::vector<float> etaRun;       // 局所の水面(everything の時・セルの番号の順。最後の段の初めの値)
         uint32_t lost = 0;
         uint32_t noSlot = 0;
+        uint32_t fastFaces = 0;  // |v| dt / dx > 1 の面(初めからの累計)
         float dotStart = 0;
         float dotEnd = 0;
     };
@@ -517,15 +546,20 @@ namespace {
                                                         ? gpu::CreateBuffer(context.device, scene.CellCount() * 8,
                                                                             gpu::BufferKind::Readback)
                                                         : ComPtr<ID3D12Resource>{};
+        const ComPtr<ID3D12Resource> etaBack = everything ? gpu::CreateBuffer(context.device, scene.CellCount() * 4,
+                                                                              gpu::BufferKind::Readback)
+                                                          : ComPtr<ID3D12Resource>{};
         ID3D12GraphicsCommandList10* list = context.queue->Begin();
-        if (!pagesBack || !statsBack || !scalarsBack || list == nullptr || (everything && !pressureBack))
+        if (!pagesBack || !statsBack || !scalarsBack || list == nullptr || (everything && (!pressureBack || !etaBack)))
             return std::unexpected("読み戻しを作れない");
 
         list->CopyBufferRegion(pagesBack.Get(), 0, world.pages[world.readIndex].Get(), 0, pageBytes);
         list->CopyBufferRegion(statsBack.Get(), 0, world.stats.Get(), 0, 256);
         list->CopyBufferRegion(scalarsBack.Get(), 0, world.scalars.Get(), 0, 256);
-        if (everything)
+        if (everything) {
             list->CopyBufferRegion(pressureBack.Get(), 0, world.pressure.Get(), 0, scene.CellCount() * 8);
+            list->CopyBufferRegion(etaBack.Get(), 0, world.etaRun.Get(), 0, scene.CellCount() * 4);
+        }
         if (!context.queue->ExecuteAndWait())
             return std::unexpected("読み戻しに失敗");
 
@@ -538,7 +572,9 @@ namespace {
                     gpu::ReadBuffer(scalarsBack.Get(), std::as_writable_bytes(std::span(scalars)));
         if (everything) {
             snapshot.pressure.resize(scene.CellCount());
-            read = read && gpu::ReadBuffer(pressureBack.Get(), std::as_writable_bytes(std::span(snapshot.pressure)));
+            snapshot.etaRun.resize(scene.CellCount());
+            read = read && gpu::ReadBuffer(pressureBack.Get(), std::as_writable_bytes(std::span(snapshot.pressure))) &&
+                   gpu::ReadBuffer(etaBack.Get(), std::as_writable_bytes(std::span(snapshot.etaRun)));
         }
 
         if (!read)
@@ -554,6 +590,7 @@ namespace {
 
         snapshot.lost = stats[0];
         snapshot.noSlot = stats[1];
+        snapshot.fastFaces = stats[2];
         snapshot.dotStart = std::bit_cast<float>(scalars[4]);
         snapshot.dotEnd = std::bit_cast<float>(scalars[5]);
         return snapshot;
@@ -701,6 +738,16 @@ namespace {
                std::format("{}: 定在波(0.5 m・深さ 2.25 m・λ 8 m)の周期 ÷ 理論 {:.4f}(±10 %)・1 周期で残る {:.4f}",
                            name, wave->ratio, wave->decay));
 
+        for (const uint32_t probe : {FLAG_NO_CARRY}) {
+            context.flags = probe;
+            auto other = RunWave(context, solve, 2, 1, 8.0, 2.25, 0.05);
+            if (!other)
+                return std::unexpected(other.error());
+
+            Log(Channel::Gpu, Level::Info, "記録 {}: 定在波 flags {} 周期 ÷ 理論 {:.4f}・1 周期で残る {:.4f}", name,
+                probe, other->ratio, other->decay);
+        }
+
         context.flags = FLAG_VELOCITY_F32;
         auto wide = RunWave(context, solve, 2, 1, 8.0, 2.25, 0.05);
         context.flags = 0;
@@ -714,6 +761,15 @@ namespace {
         auto deep = RunWave(context, solve, 4, 9, 16.0, (64 - 0.5) * 0.5, 0.05);
         if (!deep)
             return std::unexpected(deep.error());
+
+        context.flags = FLAG_NO_CARRY;
+        auto deepPlain = RunWave(context, solve, 4, 9, 16.0, (64 - 0.5) * 0.5, 0.05);
+        context.flags = 0;
+        if (!deepPlain)
+            return std::unexpected(deepPlain.error());
+
+        Log(Channel::Gpu, Level::Info, "記録 {}: 深い水・移流なし 射影の外 {:.4f}・周期 ÷ 理論 {:.4f}", name,
+            deepPlain->others, deepPlain->ratio);
 
         Expect(deep->conserved, std::format("{}: 深い水の液体の総量が毎ティックビット単位で同じ", name));
         Expect(deep->others <= 0.02,
@@ -808,6 +864,560 @@ namespace {
         return {};
     }
 
+    // ===== T-1477: 堤を抜く解析解と局所の水面の場面 =====
+
+    // 局所の水面 η_run の CPU の参照(T-1454 §3 の定義を素直に。輪の上端・ページが無い所は無い = 全部のページがある場面だけ)
+    double EtaRunReference(const Scene& scene, const Snapshot& snapshot, uint32_t x, uint32_t y, uint32_t z) {
+        const auto wall = [&](uint32_t row) {
+            return !scene.walls.empty() && scene.walls[scene.Index(x, row, z)] != 0;
+        };
+        const auto amountAt = [&](uint32_t row) {
+            return snapshot.amounts[scene.Index(x, row, z)];
+        };
+        // 満ち = 空きが濡れの線より薄い(シェーダーの IsFull と同じ)
+        const auto wet = static_cast<uint32_t>(std::ceil(WET_DEPTH_METERS * FULL / scene.dx));
+        const auto full = [&](uint32_t row) {
+            return amountAt(row) + wet > FULL;
+        };
+        // 連なりが通る = 満ち、または濡れていて上が満ち(シェーダーの RunPasses)
+        const auto passes = [&](uint32_t row) {
+            const bool upperFull = row + 1 < scene.Y() && !wall(row + 1) && full(row + 1);
+            return !wall(row) && (full(row) || (amountAt(row) >= wet && upperFull));
+        };
+        if (!wall(y) && amountAt(y) == 0 && y > 0 && !wall(y - 1) && amountAt(y - 1) != 0 && !full(y - 1))
+            return (y - 1 + static_cast<double>(amountAt(y - 1)) / FULL) * scene.dx;
+
+        double deficit = 0;  // 辿った満ちたセルの空き(m)
+        for (uint32_t row = y; row < scene.Y(); ++row) {
+            if (!passes(row))
+                return (row + (wall(row) ? 0.0 : static_cast<double>(amountAt(row)) / FULL)) * scene.dx - deficit;
+
+            deficit += static_cast<double>(FULL - std::min(amountAt(row), FULL)) / FULL * scene.dx;
+        }
+
+        return scene.Y() * scene.dx - deficit;
+    }
+
+    // GPU の η_run(最後の段の初め = 1 つ前の状態)を、その状態の量から CPU の参照で作った値と比べる。最大の差(m)
+    double EtaRunDifference(const Scene& scene, const Snapshot& before, const Snapshot& after) {
+        double worst = 0;
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = 0; x < scene.X(); ++x) {
+                    const uint32_t coord = (x / 8) + scene.pagesX * ((z / 8) + scene.pagesZ * (y / 8));
+                    const uint32_t local = ((z % 8) * 8 + (y % 8)) * 8 + (x % 8);
+                    const double gpu = after.etaRun[uint64_t{scene.SlotOf(coord)} * PAGE_CELLS + local];
+                    worst = std::max(worst, std::abs(gpu - EtaRunReference(scene, before, x, y, z)));
+                }
+            }
+        }
+
+        return worst;
+    }
+
+    // 堤を抜く 1 次元の解析解(T-1464 の dam.py と同じ。h1 = 0 は Ritter = 乾いた床・それ以外は Stoker = 濡れた床)
+    constexpr double DAM_X = 20.0;
+
+    struct Stoker {
+        double h2 = 0;
+        double shock = 0;
+    };
+
+    Stoker StokerMiddle(double h0, double h1) {
+        const double c0 = std::sqrt(GRAVITY * h0);
+        const auto residualOf = [&](double h2) {
+            const double shock = std::sqrt(GRAVITY * h2 * (h2 + h1) / (2 * h1));
+            return 2 * (c0 - std::sqrt(GRAVITY * h2)) - shock * (1 - h1 / h2);
+        };
+        double low = h1 * (1 + 1e-9);
+        double high = h0;
+        for (uint32_t step = 0; step < 200; ++step) {
+            const double middle = 0.5 * (low + high);
+            if ((residualOf(low) > 0) == (residualOf(middle) > 0))
+                low = middle;
+            else
+                high = middle;
+        }
+
+        const double h2 = 0.5 * (low + high);
+        return {.h2 = h2, .shock = std::sqrt(GRAVITY * h2 * (h2 + h1) / (2 * h1))};
+    }
+
+    double DamHeight(double x, double t, double h0, double h1) {
+        const double c0 = std::sqrt(GRAVITY * h0);
+        const double xi = (x - DAM_X) / t;
+        const double rarefaction = std::pow(2 * c0 - xi, 2) / (9 * GRAVITY);
+        if (xi < -c0)
+            return h0;
+        if (h1 <= 0)
+            return xi < 2 * c0 ? rarefaction : 0.0;
+
+        const Stoker middle = StokerMiddle(h0, h1);
+        const double u2 = 2 * (c0 - std::sqrt(GRAVITY * middle.h2));
+        if (xi < u2 - std::sqrt(GRAVITY * middle.h2))
+            return rarefaction;
+
+        return xi < middle.shock ? middle.h2 : h1;
+    }
+
+    // 右へ進む前: 水面が level を最後に越える所(線で補う)
+    double FrontOf(const std::vector<double>& eta, double dx, double level) {
+        for (size_t index = eta.size(); index-- > 0;) {
+            if (eta[index] < level)
+                continue;
+            if (index + 1 >= eta.size())
+                return (index + 0.5) * dx;
+
+            return (index + 0.5 + (eta[index] - level) / (eta[index] - eta[index + 1])) * dx;
+        }
+
+        return 0;
+    }
+
+    struct DamResult {
+        double front[3] = {};
+        double shape[3] = {};
+        bool conserved = true;
+    };
+
+    std::expected<DamResult, std::string> RunDam(Context& context, Solve solve, double h0, double h1) {
+        Scene scene{.pagesX = 13, .pagesY = 1, .pagesZ = 1, .dx = 0.5, .frictionShift = 14, .listStride = 5};
+        FillScene(scene, [&](double x, double) { return x < DAM_X ? h0 : h1; });
+
+        auto world = CreateWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+        if (!InitWorld(context, *world, solve))
+            return std::unexpected("初めの段に失敗");
+
+        auto first = ReadWorld(context, *world, false);
+        if (!first)
+            return std::unexpected(first.error());
+
+        const uint64_t startTotal = TotalAmount(*first);
+        const double c0 = std::sqrt(GRAVITY * h0);
+        const double level = h1 <= 0 ? 0.1 * h0 : 0.5 * (h1 + StokerMiddle(h0, h1).h2);
+        const double speed = h1 <= 0 ? 2 * c0 - 3 * std::sqrt(0.1 * GRAVITY * h0) : StokerMiddle(h0, h1).shock;
+        DamResult result;
+        for (uint32_t second = 0; second < 3; ++second) {
+            if (auto run = RunTicks(context, *world, solve, 60, false); !run)
+                return std::unexpected(run.error());
+
+            auto snapshot = ReadWorld(context, *world, false);
+            if (!snapshot)
+                return std::unexpected(snapshot.error());
+
+            result.conserved = result.conserved && TotalAmount(*snapshot) == startTotal;
+            const double t = second + 1.0;
+            const std::vector<double> eta = RowEta(scene, *snapshot);
+            double error = 0;
+            double change = 0;
+            for (uint32_t x = 0; x < scene.X(); ++x) {
+                const double position = (x + 0.5) * scene.dx;
+                const double analytic = DamHeight(position, t, h0, h1);
+                error += std::abs(eta[x] - analytic);
+                change += std::abs(analytic - (position < DAM_X ? h0 : h1));
+            }
+
+            result.front[second] = (FrontOf(eta, scene.dx, level) - DAM_X) / (speed * t);
+            result.shape[second] = error / change;
+        }
+
+        return result;
+    }
+
+    std::expected<void, std::string> CheckDam(Context& context, Solve solve) {
+        const std::string name = SolveName(solve);
+        const double lows[] = {0.0, 0.1, 0.5};
+        for (const double h1 : lows) {
+            auto dam = RunDam(context, solve, 1.0, h1);
+            if (!dam)
+                return std::unexpected(dam.error());
+
+            const std::string kind = h1 <= 0 ? std::string("Ritter(乾いた床)") : std::format("Stoker h1 {}", h1);
+            Expect(dam->conserved, std::format("{}: 堤 {} の液体の総量が毎秒ビット単位で同じ", name, kind));
+            Expect(std::abs(dam->front[1] - 1) <= 0.1 && std::abs(dam->front[2] - 1) <= 0.1 && dam->shape[2] <= 0.15,
+                   std::format("{}: 堤 {}(h0 1 m・0.5 m)前 ÷ 解析解 1/2/3 秒 {:.3f}/{:.3f}/{:.3f}(2・3 秒 ±10 %)・"
+                               "形の誤差 {:.3f}/{:.3f}/{:.3f}(3 秒 ≤ 0.15)",
+                               name, kind, dam->front[0], dam->front[1], dam->front[2], dam->shape[0], dam->shape[1],
+                               dam->shape[2]));
+        }
+
+        // 比べ: 移流なし(T-1476 の形。T-1464 の CPU では前 0.77 倍)
+        const uint32_t flags = context.flags;
+        context.flags = flags | FLAG_NO_CARRY;
+        auto plain = RunDam(context, solve, 1.0, 0.0);
+        context.flags = flags;
+        if (!plain)
+            return std::unexpected(plain.error());
+
+        Log(Channel::Gpu, Level::Info,
+            "記録 {}: 堤 Ritter・移流なし 前 ÷ 解析解 1/2/3 秒 {:.3f}/{:.3f}/{:.3f}・形 {:.3f}/{:.3f}/{:.3f}", name,
+            plain->front[0], plain->front[1], plain->front[2], plain->shape[0], plain->shape[1], plain->shape[2]);
+        return {};
+    }
+
+    // --- 局所の水面の場面 ---
+    float HalfToFloat(uint16_t bits) {
+        const uint32_t sign = (bits >> 15) & 1u;
+        const uint32_t exponent = (bits >> 10) & 0x1Fu;
+        const uint32_t mantissa = bits & 0x3FFu;
+        float magnitude = 0;
+        if (exponent == 0)
+            magnitude = std::ldexp(static_cast<float>(mantissa), -24);
+        else if (exponent < 31)
+            magnitude = std::ldexp(static_cast<float>(mantissa | 0x400u), static_cast<int>(exponent) - 25);
+        else
+            magnitude = INFINITY;
+
+        return sign != 0 ? -magnitude : magnitude;
+    }
+
+    // セル (x, y, z) の +y の面の速さ(面 E の f16)
+    float UpwardVelocity(const Scene& scene, const Snapshot& snapshot, uint32_t x, uint32_t y, uint32_t z) {
+        return HalfToFloat(LoadAt<uint16_t>(snapshot.pages, scene.Address(x, y, z, PLANE_E, 8) + 2));
+    }
+
+    uint32_t WetUnits(const Scene& scene) {
+        return static_cast<uint32_t>(std::ceil(WET_DEPTH_METERS * FULL / scene.dx));
+    }
+
+    // 柱の [yBegin, yEnd) で一番上の液体のあるセルの水面(m。無ければ yBegin の下端)
+    double TopSurface(const Scene& scene, const Snapshot& snapshot, uint32_t x, uint32_t z, uint32_t yBegin,
+                      uint32_t yEnd) {
+        for (uint32_t y = yEnd; y-- > yBegin;) {
+            const uint32_t amount = snapshot.amounts[scene.Index(x, y, z)];
+            if (amount >= WetUnits(scene))  // 線より薄い膜は水面に数えない
+                return (y + static_cast<double>(amount) / FULL) * scene.dx;
+        }
+
+        return yBegin * scene.dx;
+    }
+
+    void MarkWalls(Scene& scene, const auto& isWall) {
+        scene.walls.assign(scene.amounts.size(), 0);
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = 0; x < scene.X(); ++x) {
+                    if (!isWall(x, y, z))
+                        continue;
+
+                    scene.walls[scene.Index(x, y, z)] = 1;
+                    scene.amounts[scene.Index(x, y, z)] = 0;
+                }
+            }
+        }
+    }
+
+    // ① 滝: 32 m × 16 m × 4 m。台地(高さ 13 m)の溜め(深さ 2.5 m)が堰の切り欠き(幅 1 m・水深 1.5 m)から崖を落ち、
+    // 下の滝つぼ(初め 1 m)へ 60 秒。落差 約 14 → 10 m
+    constexpr uint32_t FALL_LIP_X = 39;
+    constexpr uint32_t FALL_PLATEAU_Y = 26;
+    constexpr uint32_t FALL_NOTCH_Y = 28;
+
+    Scene WaterfallScene() {
+        Scene scene{.pagesX = 8, .pagesY = 4, .pagesZ = 1, .dx = 0.5, .frictionShift = 14, .listStride = 3};
+        scene.amounts.assign(uint64_t{scene.X()} * scene.Y() * scene.Z(), 0);
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = 0; x < scene.X(); ++x) {
+                    const bool reservoir = x < FALL_LIP_X && y >= FALL_PLATEAU_Y && y < 31;
+                    const bool pool = x > FALL_LIP_X && y < 2;
+                    scene.amounts[scene.Index(x, y, z)] = reservoir || pool ? FULL : 0;
+                }
+            }
+        }
+
+        MarkWalls(scene, [](uint32_t x, uint32_t y, uint32_t z) {
+            const bool notch = (z == 3 || z == 4) && y >= FALL_NOTCH_Y;
+            return (x < FALL_LIP_X && y < FALL_PLATEAU_Y) || (x == FALL_LIP_X && (y < FALL_PLATEAU_Y || !notch));
+        });
+        return scene;
+    }
+
+    struct SceneRecord {
+        bool conserved = true;
+        uint32_t lost = 0;
+        uint32_t noSlot = 0;
+        uint32_t fastFaces = 0;
+        std::vector<double> series[3];  // 場面ごとの毎秒の記録
+    };
+
+    // 毎秒の記録を取りながら流す
+    template <typename Sample>
+    std::expected<SceneRecord, std::string> RunScene(Context& context, Solve solve, const Scene& scene,
+                                                     uint32_t seconds, uint32_t ticksPerSample, Sample sample) {
+        auto world = CreateWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+        if (!InitWorld(context, *world, solve))
+            return std::unexpected("初めの段に失敗");
+
+        auto first = ReadWorld(context, *world, false);
+        if (!first)
+            return std::unexpected(first.error());
+
+        SceneRecord record;
+        const uint64_t startTotal = TotalAmount(*first);
+        sample(*first, record);
+        for (uint32_t step = 0; step < seconds; ++step) {
+            if (auto run = RunTicks(context, *world, solve, ticksPerSample, false); !run)
+                return std::unexpected(run.error());
+
+            auto snapshot = ReadWorld(context, *world, false);
+            if (!snapshot)
+                return std::unexpected(snapshot.error());
+
+            record.conserved = record.conserved && TotalAmount(*snapshot) == startTotal;
+            record.lost = snapshot->lost;
+            record.noSlot = snapshot->noSlot;
+            record.fastFaces = snapshot->fastFaces;
+            sample(*snapshot, record);
+        }
+
+        return record;
+    }
+
+    // 滝の毎秒: [0] 宙(崖の外・高さ 6〜13 m)の液体の量(セル)・[1] 宙で止まったセル(濡れていて下の面の速さ > −0.5 m/s・下が満ちていない)・
+    // [2] 滝つぼの水面の差(落ち口から 2 m より先の柱・m)
+    std::expected<SceneRecord, std::string> RunWaterfall(Context& context, Solve solve) {
+        const Scene scene = WaterfallScene();
+        const uint32_t wet = WetUnits(scene);
+        return RunScene(context, solve, scene, 60, 60, [&](const Snapshot& snapshot, SceneRecord& record) {
+            double air = 0;
+            double stuck = 0;
+            double low = 1e9;
+            double high = -1e9;
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = FALL_LIP_X + 1; x < scene.X(); ++x) {
+                    for (uint32_t y = 12; y < FALL_PLATEAU_Y; ++y) {
+                        const uint32_t amount = snapshot.amounts[scene.Index(x, y, z)];
+                        air += static_cast<double>(amount) / FULL;
+                        const bool belowFull = snapshot.amounts[scene.Index(x, y - 1, z)] >= FULL;
+                        if (amount >= wet && !belowFull && UpwardVelocity(scene, snapshot, x, y - 1, z) > -0.5f)
+                            stuck += 1;
+                    }
+
+                    if (x >= FALL_LIP_X + 5) {
+                        const double surface = TopSurface(scene, snapshot, x, z, 0, 12);
+                        low = std::min(low, surface);
+                        high = std::max(high, surface);
+                    }
+                }
+            }
+
+            record.series[0].push_back(air);
+            record.series[1].push_back(stuck);
+            record.series[2].push_back(high - low);
+        });
+    }
+
+    // ③ 宙の塊: 16 m × 8 m × 4 m の池(1 m)の上 5〜7 m に 4 m × 2 m の塊。1/10 秒ごと 60 回:
+    // [0] 宙(高さ 2 m 以上)の量・[1] 宙の液体の重心の高さ(m)・[2] 池の水面の差(m)
+    std::expected<SceneRecord, std::string> RunBlob(Context& context, Solve solve, uint32_t samples,
+                                                    uint32_t ticksPerSample) {
+        Scene scene{.pagesX = 4, .pagesY = 2, .pagesZ = 1, .dx = 0.5, .frictionShift = 7, .listStride = 3};
+        scene.amounts.assign(uint64_t{scene.X()} * scene.Y() * scene.Z(), 0);
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = 0; x < scene.X(); ++x) {
+                    const bool blob = x >= 12 && x < 20 && y >= 10 && y < 14;
+                    scene.amounts[scene.Index(x, y, z)] = y < 2 || blob ? FULL : 0;
+                }
+            }
+        }
+
+        return RunScene(
+            context, solve, scene, samples, ticksPerSample, [&](const Snapshot& snapshot, SceneRecord& record) {
+                double air = 0;
+                double moment = 0;
+                double low = 1e9;
+                double high = -1e9;
+                for (uint32_t z = 0; z < scene.Z(); ++z) {
+                    for (uint32_t x = 0; x < scene.X(); ++x) {
+                        for (uint32_t y = 4; y < scene.Y(); ++y) {
+                            const double amount = static_cast<double>(snapshot.amounts[scene.Index(x, y, z)]) / FULL;
+                            air += amount;
+                            moment += amount * (y + 0.5) * scene.dx;
+                        }
+
+                        const double surface = TopSurface(scene, snapshot, x, z, 0, scene.Y());
+                        low = std::min(low, surface);
+                        high = std::max(high, surface);
+                    }
+                }
+
+                record.series[0].push_back(air);
+                record.series[1].push_back(air > 0 ? moment / air : 0.0);
+                record.series[2].push_back(high - low);
+            });
+    }
+
+    // ② 張り出しの下の水路: 16 m × 8 m × 4 m。x 6〜10 m の高さ 2〜2.5 m に天井(壁)。左 x < 6 m の水 left m・右 right m から 30 秒。
+    // 毎秒 [0] 水面の差(張り出しの下は天井の下・天井より上に水があれば天井の上の水面。m)・[1] 平均の水面(m)・[2] 天井の下の空気(セル)
+    std::expected<SceneRecord, std::string> RunOverhang(Context& context, Solve solve, double left, double right) {
+        Scene scene{.pagesX = 4, .pagesY = 2, .pagesZ = 1, .dx = 0.5, .frictionShift = 7, .listStride = 3};
+        FillScene(scene, [&](double x, double) { return x < 6.0 ? left : right; });
+        const auto under = [](uint32_t x) {
+            return x >= 12 && x < 20;
+        };
+        MarkWalls(scene, [&](uint32_t x, uint32_t y, uint32_t) { return y == 4 && under(x); });
+        return RunScene(context, solve, scene, 30, 60, [&](const Snapshot& snapshot, SceneRecord& record) {
+            double low = 1e9;
+            double high = -1e9;
+            double sum = 0;
+            double air = 0;
+            uint32_t count = 0;
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = 0; x < scene.X(); ++x) {
+                    double surface = TopSurface(scene, snapshot, x, z, 0, scene.Y());
+                    if (under(x)) {
+                        const double above = TopSurface(scene, snapshot, x, z, 5, scene.Y());
+                        surface = above > 5 * scene.dx ? above : TopSurface(scene, snapshot, x, z, 0, 4);
+                        for (uint32_t y = 0; y < 4; ++y)
+                            air += 1.0 - static_cast<double>(snapshot.amounts[scene.Index(x, y, z)]) / FULL;
+                    }
+
+                    low = std::min(low, surface);
+                    high = std::max(high, surface);
+                    sum += surface;
+                    ++count;
+                }
+            }
+
+            record.series[0].push_back(high - low);
+            record.series[1].push_back(sum / count);
+            record.series[2].push_back(air);
+        });
+    }
+
+    double MaxFrom(const std::vector<double>& values, size_t begin) {
+        double best = 0;
+        for (size_t index = begin; index < values.size(); ++index)
+            best = std::max(best, values[index]);
+
+        return best;
+    }
+
+    // η_run を CPU の参照と比べる(定在波・滝・張り出し。初めと 30 ティック後)
+    std::expected<double, std::string> HeightReferenceGap(Context& context, Solve solve, const Scene& scene) {
+        auto world = CreateWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+        if (!InitWorld(context, *world, solve))
+            return std::unexpected("初めの段に失敗");
+
+        double worst = 0;
+        for (const uint32_t ticks : {0u, 30u}) {
+            if (auto run = RunTicks(context, *world, solve, ticks, false); !run)
+                return std::unexpected(run.error());
+
+            auto before = ReadWorld(context, *world, false);
+            if (auto run = RunTicks(context, *world, solve, 1, false); !run)
+                return std::unexpected(run.error());
+
+            auto after = ReadWorld(context, *world, true);
+            if (!before || !after)
+                return std::unexpected("読み戻せない");
+
+            worst = std::max(worst, EtaRunDifference(scene, *before, *after));
+        }
+
+        return worst;
+    }
+
+    std::expected<void, std::string> CheckHeightReference(Context& context, Solve solve) {
+        Scene wave{.pagesX = 2, .pagesY = 1, .pagesZ = 1, .dx = 0.5, .frictionShift = 14, .listStride = 1};
+        FillScene(wave, [](double x, double) { return 2.25 + 0.05 * std::cos(2.0 * PI / 8.0 * x); });
+        Scene channel{.pagesX = 4, .pagesY = 1, .pagesZ = 1, .dx = 0.5, .frictionShift = 7, .listStride = 3};
+        FillScene(channel, [](double x, double) { return x < 6.0 ? 4.0 : 2.0; });
+        MarkWalls(channel, [](uint32_t x, uint32_t y, uint32_t) { return y == 4 && x >= 12 && x < 20; });
+        Scene deep{.pagesX = 4, .pagesY = 9, .pagesZ = 1, .dx = 0.5, .frictionShift = 14, .listStride = 5};
+        FillScene(deep, [](double x, double) { return 31.75 + 0.05 * std::cos(2.0 * PI / 16.0 * x); });
+        const Scene scenes[] = {wave, WaterfallScene(), channel, deep};
+        const char* names[] = {"定在波", "滝", "張り出し", "深い水"};
+        for (uint32_t index = 0; index < 4; ++index) {
+            for (const uint32_t flags : {0u, FLAG_HEIGHT_LAGGED}) {
+                context.flags = flags;
+                auto gap = HeightReferenceGap(context, solve, scenes[index]);
+                context.flags = 0;
+                if (!gap)
+                    return std::unexpected(gap.error());
+
+                const bool exact = flags == 0;
+                if (exact)
+                    Expect(*gap < 1e-4, std::format("{}: 局所の水面 η_run が CPU の参照と合う({} 最大の差 {:.2e} m)",
+                                                    SolveName(solve), names[index], *gap));
+                else
+                    Log(Channel::Gpu, Level::Info, "記録 {}: η_run 1 ティック遅れ {} CPU の参照との最大の差 {:.3f} m",
+                        SolveName(solve), names[index], *gap);
+            }
+        }
+
+        return {};
+    }
+
+    std::expected<void, std::string> CheckLocalHeight(Context& context, Solve solve) {
+        const std::string name = SolveName(solve);
+        const uint32_t flags = context.flags;
+
+        // ① 滝(同じティックで辿る η / 1 ティック遅れの η)
+        auto fall = RunWaterfall(context, solve);
+        context.flags = flags | FLAG_HEIGHT_LAGGED;
+        auto lagged = RunWaterfall(context, solve);
+        context.flags = flags;
+        if (!fall || !lagged)
+            return std::unexpected(!fall ? fall.error() : lagged.error());
+
+        double lagDifference = 0;
+        for (size_t index = 0; index < fall->series[2].size() && index < lagged->series[2].size(); ++index)
+            lagDifference = std::max(lagDifference, std::abs(fall->series[0][index] - lagged->series[0][index]));
+
+        Expect(fall->conserved && lagged->conserved && fall->lost == 0,
+               std::format("{}: 滝 60 秒の液体の総量が毎秒ビット単位で同じ(柱の上から失った量 {})", name, fall->lost));
+        Log(Channel::Gpu, Level::Info,
+            "記録 {}: 滝 宙の量(セル)10/30/60 秒 {:.1f}/{:.1f}/{:.1f}・宙で止まったセル 最大 {:.0f}(3 秒から)・"
+            "滝つぼの水面の差 最大 {:.3f} m(5 秒から)・60 秒 {:.3f} m・速い面の累計 {}",
+            name, fall->series[0][10], fall->series[0][30], fall->series[0][60], MaxFrom(fall->series[1], 3),
+            MaxFrom(fall->series[2], 5), fall->series[2][60], fall->fastFaces);
+        Log(Channel::Gpu, Level::Info,
+            "記録 {}: 滝 1 ティック遅れの η: 宙の量 10/30/60 秒 {:.1f}/{:.1f}/{:.1f}・宙で止まったセル 最大 {:.0f}・"
+            "滝つぼの水面の差 最大 {:.3f} m・宙の量の差 最大 {:.2f} セル",
+            name, lagged->series[0][10], lagged->series[0][30], lagged->series[0][60], MaxFrom(lagged->series[1], 3),
+            MaxFrom(lagged->series[2], 5), lagDifference);
+
+        // ② 張り出しの下の水路(空気が残る 1.75 m / 天井に掛かる 2.75 m)
+        for (const auto [left, right] : {std::pair{3.0, 1.0}, std::pair{4.0, 2.0}}) {
+            auto channel = RunOverhang(context, solve, left, right);
+            if (!channel)
+                return std::unexpected(channel.error());
+
+            const double spread = channel->series[0].back() / channel->series[1].back() * 100.0;
+            Expect(channel->conserved,
+                   std::format("{}: 張り出し(左 {} m・右 {} m)の液体の総量が毎秒ビット単位で同じ", name, left, right));
+            Log(Channel::Gpu, Level::Info,
+                "記録 {}: 張り出し(左 {} m・右 {} m)30 秒後 水面の差 {:.3f} %・平均の水面 {:.3f} m・天井の下の空気 "
+                "{:.1f} セル・"
+                "柱の上から失った量 {}",
+                name, left, right, spread, channel->series[1].back(), channel->series[2].back(), channel->lost);
+        }
+
+        // ③ 宙の塊(0.1 秒ごと 6 秒)
+        auto blob = RunBlob(context, solve, 60, 6);
+        if (!blob)
+            return std::unexpected(blob.error());
+
+        const double drop = blob->series[1][0] - blob->series[1][5];
+        const double freeFall = 0.5 * GRAVITY * 0.5 * 0.5;
+        const double airShare = blob->series[0][50] / blob->series[0][0] * 100.0;
+        Expect(blob->conserved, std::format("{}: 宙の塊の液体の総量が毎回ビット単位で同じ", name));
+        Log(Channel::Gpu, Level::Info,
+            "記録 {}: 宙の塊 0.5 秒の重心の落ち {:.3f} m ÷ 自由落下 {:.3f}・宙の量 1/2/5 秒 {:.1f}/{:.1f}/{:.1f} セル"
+            "(5 秒 {:.2f} %)",
+            name, drop, drop / freeFall, blob->series[0][10], blob->series[0][20], blob->series[0][50], airShare);
+        return {};
+    }
+
     // --- 測り(--measure)---
     std::expected<void, std::string> Measure(Context& context, uint32_t pagesSide, Solve solve) {
         auto world = CreateWorld(context, CostScene(pagesSide, 1));
@@ -879,6 +1489,9 @@ namespace {
 
     std::expected<void, std::string> RunAll(Context& context, const Arguments& arguments) {
         Expect(LayoutMatches(), "面 C の液体の P の暖めた始まり(f16)= 登録の計算で C の 2 B 目・ページ 24 KB");
+        if (auto height = CheckHeightReference(context, Solve::Float32); !height)
+            return height;
+
         std::vector<Solve> solves = {Solve::Float32};
         if (arguments.withInt)
             solves.push_back(Solve::Int64);
@@ -890,7 +1503,12 @@ namespace {
                 return pond;
             if (auto repeat = CheckRepeat(context, solve); !repeat)
                 return repeat;
+            if (auto dam = CheckDam(context, solve); !dam)
+                return dam;
         }
+
+        if (auto local = CheckLocalHeight(context, Solve::Float32); !local)
+            return local;
 
         if (!arguments.measure)
             return {};

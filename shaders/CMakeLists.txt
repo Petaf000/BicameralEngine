@@ -422,10 +422,11 @@ bicameral_add_shader(sim/surface_detail.hlsl PROFILE cs_6_8 ENTRY Openness NAME 
 # 細かくする時の「置かれ方で配る」(T-1159。D-664・20 §10.5)。state_field.hlsli と placement_refine.hlsli を DXC で通す入口を兼ねる
 bicameral_add_shader(sim/placement_refine_check.hlsl PROFILE cs_6_8 ENTRY Main)
 
-# 液体の陰解法の圧力(C3)をページの上で(T-1476・float_check の例外 = BICAMERAL_FLOAT_ALLOWED)。呼ぶ順は tests/gpu_liquid_pages_test.cpp。
+# 液体の陰解法の圧力(C3)をページの上で(T-1476・T-1477 局所の水面と運動量の移流・float_check の例外 = BICAMERAL_FLOAT_ALLOWED)。呼ぶ順は tests/gpu_liquid_pages_test.cpp。
 # liquid_pages_* = liquid_pressure.hlsli の LIQUID_SOLVE_INT64 の既定(Q215 仮 = (c) 32bit)・liquid_pages_int_* = 比べのための (b) 64bit の整数
-foreach(_entry IN ITEMS Capture:capture Predict:predict Assemble:assemble Residual:residual Direction:direction
-                       Update:update Reduce:reduce Velocity:velocity Outflow:outflow Apply:apply Settle:settle)
+foreach(_entry IN ITEMS Capture:capture Height:height Resolve:resolve Predict:predict Assemble:assemble Residual:residual
+                       Direction:direction Update:update Reduce:reduce Velocity:velocity Outflow:outflow Apply:apply
+                       Settle:settle)
   string(REPLACE ":" ";" _pair "${_entry}")
   list(GET _pair 0 _function)
   list(GET _pair 1 _name)
