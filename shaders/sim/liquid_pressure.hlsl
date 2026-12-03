@@ -194,7 +194,9 @@ float SurfaceBelow(LqThread self, uint localY) {
     }
 
     coefficients[self.cell] = uint4(plusBits[0], plusBits[1], plusBits[2], unknownSelf ? DiagBits(diag, diagSum) : 0u);
-    residual[self.cell] = unknownSelf ? ToVec(rhs - divergence * cellEdge / LQ_DT) : 0;
+    // 天井の下に持った溢れは発散の目標(出す速さの和)にして押し出す(T-1526)
+    const float target = OverfillSpeed(LiquidOf(self.cell));
+    residual[self.cell] = unknownSelf ? ToVec(rhs - (divergence - target) * cellEdge / LQ_DT) : 0;
     const float warm = LQ_G * etaRun[self.cell] + WarmOf(self.cell);
     pressure[self.cell] = unknownSelf ? ToVec(warm) : 0;
 }
@@ -467,7 +469,7 @@ void CarryMomentum(LqThread self) {
     CarryMomentum(self);
 }
 
-    // --- オーバーフローを上へ・面 A・B を書く(1 スレッド = 1 柱を下から。ページが無い所で柱は切れる。壁は飛び越える = T-1526。量は stats[3])---
+    // --- オーバーフローを上へ・面 A・B を書く(1 スレッド = 1 柱を下から。ページが無い所で柱は切れる。上が壁のセルで止めて持つ = T-1526。持ちきれない分だけ飛び越える = stats[3])---
     [numthreads(LQ_COLUMN_GROUP, 1, 1)] void LqSettle(uint3 id : SV_DispatchThreadID) {
     const uint3 world = WorldCells();
     const uint column = id.x;
@@ -500,8 +502,8 @@ void CarryMomentum(LqThread self) {
             }
 
             const uint total = amountNext[cell] + carry;
-            carry = total > LQ_FULL ? total - LQ_FULL : 0u;
-            const uint kept = total - carry;
+            const uint kept = KeptAmount(total, (int3)uint3(x, pageY * 8u + y, z));
+            carry = total - kept;
             SetLiquid(ids, amounts, kept);
             pagesWrite.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);
             pagesWrite.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);

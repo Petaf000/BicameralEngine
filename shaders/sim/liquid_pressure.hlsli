@@ -29,11 +29,13 @@
 // η_run がページの上端を越える所を上のページの前のティックの値で(比べ。既定は同じティックで辿る)
 #define LQ_FLAG_HEIGHT_LAGGED 2u
 #define LQ_FLAG_NO_CARRY 4u           // 運動量の移流を切る(比べだけ。T-1476 の形)
+#define LQ_FLAG_OVERFLOW_JUMP 32u     // オーバーフローが壁を飛び越える(比べだけ。T-1506 までの形)
 #define LQ_FLAG_FALL_WHOLE_FACE 16u   // 支えの無い水の下向きの移しを面いっぱいで(比べだけ。T-1477 の形)
 #define LQ_FLAG_NO_VERTICAL_CARRY 8u  // 縦の面の運動量の移流を切る(比べだけ。T-1477 の形 = 横の面だけ運ぶ)
 #define LQ_RUN_CONTINUES -1.0f        // η_run がページの上端まで満ちたまま(LqResolve が上のページを辿る)
 
-static const uint LQ_FULL = 60000u;  // 量の 1.0(design-cells §1 の注)
+static const uint LQ_FULL = 60000u;      // 量の 1.0(design-cells §1 の注)
+static const uint LQ_HOLD_MAX = 65535u;  // 天井(壁)の下のセルが持てる量(u16 の上限 = 9 % まで溢れて持つ。T-1526)
 static const uint LQ_PAGE_BYTES = 24576u;
 static const uint LQ_PLANE_A = 0u;      // 物質 ID u8 × 8
 static const uint LQ_PLANE_B = 4096u;   // 量 u16 × 8
@@ -181,12 +183,12 @@ uint LiquidOf(uint cell) {
 }
 
 // 枠の液体の量を置き換える(無ければ空きの枠へ・0 なら枠を空ける)。枠は ID の昇順・空きは後ろ(8 つの比べの網で並べ直す)
-#define LQ_SWAP(a, b)                 \
-    if (keys[a] > keys[b]) {          \
-        const uint swapped = keys[a]; \
-        keys[a] = keys[b];            \
-        keys[b] = swapped;            \
-    }
+// 比べの網の 1 つの比べ(小さい方を前へ)。マクロの並びは clang-format が実行ごとに違う折り返しにしたので関数に(値は同じ)
+void SortPair(inout uint first, inout uint second) {
+    const uint low = min(first, second);
+    second = max(first, second);
+    first = low;
+}
 
 void SetLiquid(inout uint2 ids, inout uint4 amounts, uint value) {
     uint keys[8];
@@ -208,15 +210,27 @@ void SetLiquid(inout uint2 ids, inout uint4 amounts, uint value) {
             InterlockedAdd(stats[1], 1u);
     }
 
-    LQ_SWAP(0, 1)
-    LQ_SWAP(2, 3)
-    LQ_SWAP(4, 5)
-    LQ_SWAP(6, 7)
-    LQ_SWAP(0, 2)
-    LQ_SWAP(1, 3) LQ_SWAP(4, 6) LQ_SWAP(5, 7) LQ_SWAP(1, 2) LQ_SWAP(5, 6) LQ_SWAP(0, 4) LQ_SWAP(3, 7) LQ_SWAP(1, 5)
-        LQ_SWAP(2, 6) LQ_SWAP(1, 4) LQ_SWAP(3, 6) LQ_SWAP(2, 4) LQ_SWAP(3, 5) LQ_SWAP(3, 4)
+    SortPair(keys[0], keys[1]);
+    SortPair(keys[2], keys[3]);
+    SortPair(keys[4], keys[5]);
+    SortPair(keys[6], keys[7]);
+    SortPair(keys[0], keys[2]);
+    SortPair(keys[1], keys[3]);
+    SortPair(keys[4], keys[6]);
+    SortPair(keys[5], keys[7]);
+    SortPair(keys[1], keys[2]);
+    SortPair(keys[5], keys[6]);
+    SortPair(keys[0], keys[4]);
+    SortPair(keys[3], keys[7]);
+    SortPair(keys[1], keys[5]);
+    SortPair(keys[2], keys[6]);
+    SortPair(keys[1], keys[4]);
+    SortPair(keys[3], keys[6]);
+    SortPair(keys[2], keys[4]);
+    SortPair(keys[3], keys[5]);
+    SortPair(keys[3], keys[4]);
 
-            ids = uint2(0, 0);
+    ids = uint2(0, 0);
     amounts = uint4(0, 0, 0, 0);
 
     [unroll] for (uint slot = 0; slot < 8u; ++slot) {
@@ -230,6 +244,22 @@ void SetLiquid(inout uint2 ids, inout uint4 amounts, uint value) {
         amounts.z |= (slot >= 4u && slot < 6u) ? amountBits : 0u;
         amounts.w |= slot >= 6u ? amountBits : 0u;
     }
+}
+
+// --- オーバーフロー(T-1526): 柱を下から運ぶ溢れは、上が壁のセルで止めてそのセルに持つ(u16 の上限まで)。持った溢れは次のティックの
+// 圧の解きが体積の補正として開いた面から押し出す(LqAssemble の OverfillSpeed)。上限を超えた分だけ今まで通り壁を飛び越える(stats[3])
+bool CeilingAbove(int3 p) {
+    const uint above = CellAt(p + int3(0, 1, 0));
+    return (flags & LQ_FLAG_OVERFLOW_JUMP) == 0u && above != LQ_NONE && IsSolid(above);
+}
+
+uint KeptAmount(uint total, int3 p) {
+    return min(total, CeilingAbove(p) ? LQ_HOLD_MAX : LQ_FULL);
+}
+
+// 溢れを 1 ティックで出す面の速さの和(m/s。発散の目標)
+float OverfillSpeed(uint liquid) {
+    return liquid > LQ_FULL ? (float)(liquid - LQ_FULL) / (float)LQ_FULL * cellEdge / LQ_DT : 0.0f;
 }
 
 // --- 濡れ(T-1464・T-1454 §0): セルの中の水の深さ ≥ 線(m)。未知数・圧の外の横の面・縦の止まりの 3 か所がこれを呼ぶ ---

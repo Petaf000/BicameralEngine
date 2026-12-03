@@ -493,8 +493,8 @@ void GasApplyCell(LqThread self, bool merged) {
                 continue;
 
             const uint total = amountNext[cell] + carry;
-            carry = total > LQ_FULL ? total - LQ_FULL : 0u;
-            const uint kept = total - carry;
+            const uint kept = KeptAmount(total, (int3)uint3(x, pageY * 8u + y, z));
+            carry = total - kept;
             SetLiquid(ids, amounts, kept);
             pagesWrite.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);
             pagesWrite.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);
