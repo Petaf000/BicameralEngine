@@ -438,7 +438,10 @@ namespace bicameral::sim {
     void GpuPhysics::RecordSolveColors(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                        Constants constants) {
         const bool colorPredicates = SkipsEmptyColors();
-        for (int32_t color = 0; color < PX_GPU_MAX_COLORS; ++color) {
+        const int32_t colorCount = m_options.dispatchedColors == 0
+                                       ? (int32_t)PX_GPU_MAX_COLORS
+                                       : std::min((int32_t)PX_GPU_MAX_COLORS, (int32_t)m_options.dispatchedColors);
+        for (int32_t color = 0; color < colorCount; ++color) {
             constants.color = color;
             if (colorPredicates) {
                 list->SetPredication(m_uavs[COLOR_PREDICATE_UAV].Get(), (uint64_t)color * sizeof(uint64_t),

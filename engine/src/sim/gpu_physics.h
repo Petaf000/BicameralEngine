@@ -45,6 +45,10 @@ namespace bicameral::sim {
 
         // どの物も使わない色の解の Dispatch を述語(SetPredication)で飛ばす(T-0094。solver = Compute のとき)
         bool skipEmptyColors = true;
+
+        // 測りの口(T-1523): 色の解を投げる色の数の上限。使う色より少ないと結果が変わる(CPU とのビット一致で落ちる)。
+        // 空の色の発行(述語で飛ばす Dispatch と UAV の壁)の費用を測るためだけに使う
+        uint32_t dispatchedColors = 0;  // 0 = 全部(PX_GPU_MAX_COLORS)
     };
 
     // shaders/sim/physics_step.hlsl の統計の並び(g_stats)

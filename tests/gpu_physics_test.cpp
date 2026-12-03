@@ -55,6 +55,7 @@ namespace {
         sim::GpuPhysicsSolver solver = sim::GpuPhysicsSolver::Compute;
         bool skipEmptyColors = true;
         uint32_t iterations = 0;                                    // 0 = 既定(PxDefaultParameters)。T-1410
+        uint32_t dispatchedColors = 0;                              // 0 = 全部(T-1523 の測り)
         uint32_t colorRounds = 0;                                   // 0 = 既定(GpuPhysicsOptions)。T-1410
         sim::WorldPhysics world = sim::StandardWorldPhysics();      // 世界の重力(--gravity µm/s²。T-0423)
         std::vector<std::pair<uint64_t, uint32_t>> gravityChanges;  // (刻み, その刻みからの重力 µm/s²)。T-0444
@@ -278,6 +279,9 @@ namespace {
         if (testOptions.colorRounds != 0)
             physicsOptions.colorRounds = testOptions.colorRounds;
 
+        if (testOptions.dispatchedColors != 0)
+            physicsOptions.dispatchedColors = testOptions.dispatchedColors;
+
         auto physics = sim::GpuPhysics::Create(device, scene, TestParameters(testOptions), physicsOptions);
         if (!physics)
             return std::unexpected(physics.error());
@@ -410,6 +414,8 @@ namespace {
                 options.iterations = (uint32_t)std::stoul(std::string(value));
             else if (name == "--color-rounds")
                 options.colorRounds = (uint32_t)std::stoul(std::string(value));
+            else if (name == "--dispatch-colors")
+                options.dispatchedColors = (uint32_t)std::stoul(std::string(value));
             else if (name == "--segment")
                 options.segmentTicks = std::max<uint64_t>(1, std::stoull(std::string(value)));
             else if (name == "--gravity")
