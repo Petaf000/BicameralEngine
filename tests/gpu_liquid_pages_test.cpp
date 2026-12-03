@@ -60,6 +60,7 @@ namespace {
     constexpr uint32_t FLAG_NO_CARRY = 4;           // 運動量の移流なし(比べ = T-1476 の形)
     constexpr uint32_t FLAG_NO_VERTICAL_CARRY = 8;  // 縦の面の運動量の移流なし(比べ = T-1477 の形)
     constexpr uint32_t FLAG_FALL_WHOLE_FACE = 16;   // 支えの無い水の下向きの移しを面いっぱいで(比べ = T-1477 の形)
+    constexpr uint32_t FLAG_OVERFLOW_JUMP = 32;     // オーバーフローが壁を飛び越える(比べ = T-1506 までの形)
     constexpr uint32_t RUN_COLUMNS = 64;            // ページの柱の数(runTops の 1 ページ分)
     constexpr uint32_t ITERATIONS = 8;
     constexpr uint32_t MAX_QUERIES = 1024;
@@ -1436,6 +1437,10 @@ namespace {
             record.series[3].push_back(plate);
             record.series[4].push_back(belowHigh - belowLow);
             record.series[5].push_back(belowSum / count);
+            double excess = 0;
+            for (const uint32_t amount : snapshot.amounts)
+                excess += amount > FULL ? static_cast<double>(amount - FULL) / FULL : 0.0;
+            record.series[6].push_back(excess);
         });
     }
 
@@ -1529,6 +1534,36 @@ namespace {
         Log(Channel::Gpu, Level::Info, "記録 {}: 滝 {} 毎秒:{}", name, label, seconds);
     }
 
+    // T-1527 の切り分け: 宙の濡れたセル(量 amount)の下に濡れていない水(below)。1 ティックごとに量と下の面の速さを記録する
+    std::expected<void, std::string> TraceFilm(Context& context, Solve solve, uint32_t amount, uint32_t below) {
+        Scene scene{.pagesX = 2, .pagesY = 2, .pagesZ = 1, .dx = 0.5, .frictionShift = 14, .listStride = 1};
+        scene.amounts.assign(uint64_t{scene.X()} * scene.Y() * scene.Z(), 0);
+        scene.amounts[scene.Index(4, 10, 4)] = amount;
+        scene.amounts[scene.Index(4, 9, 4)] = below;
+        auto world = CreateWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+        if (!InitWorld(context, *world, solve))
+            return std::unexpected("初めの段に失敗");
+
+        std::string trace;
+        for (uint32_t tick = 0; tick < 12; ++tick) {
+            auto snapshot = ReadWorld(context, *world, false);
+            if (!snapshot)
+                return std::unexpected(snapshot.error());
+
+            trace += std::format(" {}: 量 {}/{}/{}・面 {:.3f}/{:.3f};", tick, snapshot->amounts[scene.Index(4, 10, 4)],
+                                 snapshot->amounts[scene.Index(4, 9, 4)], snapshot->amounts[scene.Index(4, 8, 4)],
+                                 UpwardVelocity(scene, *snapshot, 4, 9, 4), UpwardVelocity(scene, *snapshot, 4, 8, 4));
+            if (auto run = RunTicks(context, *world, solve, 1, false); !run)
+                return std::unexpected(run.error());
+        }
+
+        Log(Channel::Gpu, Level::Info, "記録 膜(量 {}・下 {})(上/下/その下・下の面/その下の面):{}", amount, below,
+            trace);
+        return {};
+    }
+
     std::expected<void, std::string> CheckLocalHeight(Context& context, Solve solve) {
         const std::string name = SolveName(solve);
         const uint32_t flags = context.flags;
@@ -1558,7 +1593,8 @@ namespace {
 
         // ② 張り出しの下の水路(空気が残る 1.75 m / 天井に掛かる 2.75 m)
         for (const auto [left, right, probe] : {std::tuple{3.0, 1.0, 0u}, std::tuple{4.0, 2.0, 0u},
-                                                std::tuple{3.0, 1.0, FLAG_NO_VERTICAL_CARRY | FLAG_FALL_WHOLE_FACE}}) {
+                                                std::tuple{3.0, 1.0, FLAG_NO_VERTICAL_CARRY | FLAG_FALL_WHOLE_FACE},
+                                                std::tuple{4.0, 2.0, FLAG_OVERFLOW_JUMP}}) {
             context.flags = flags | probe;
             auto channel = RunOverhang(context, solve, left, right);
             context.flags = flags;
@@ -1568,14 +1604,22 @@ namespace {
             Log(Channel::Gpu, Level::Info,
                 "記録 {}: 張り出し(左 {} m・右 {} m・flags {})板の上の水 1/5/10/30 秒 {:.1f}/{:.1f}/{:.1f}/{:.1f} "
                 "セル・"
-                "壁を飛び越えたオーバーフロー 累計 {:.1f} セル・天井の下で測った水面の差 30 秒 {:.3f} %(平均 {:.3f} m)",
+                "壁を飛び越えたオーバーフロー 累計 {:.1f} セル・天井の下で測った水面の差 30 秒 {:.3f} %(平均 {:.3f} "
+                "m)・"
+                "天井の下に持った溢れ 最大 {:.3f} セル・30 秒 {:.3f} セル",
                 name, left, right, probe, channel->series[3][1], channel->series[3][5], channel->series[3][10],
                 channel->series[3][30], static_cast<double>(channel->wallJump) / FULL,
-                channel->series[4].back() / channel->series[5].back() * 100.0, channel->series[5].back());
+                channel->series[4].back() / channel->series[5].back() * 100.0, channel->series[5].back(),
+                MaxFrom(channel->series[6], 0), channel->series[6].back());
 
             const double spread = channel->series[0].back() / channel->series[1].back() * 100.0;
             Expect(channel->conserved,
                    std::format("{}: 張り出し(左 {} m・右 {} m)の液体の総量が毎秒ビット単位で同じ", name, left, right));
+            if (probe == 0)
+                Expect(
+                    channel->wallJump == 0,
+                    std::format("{}: 張り出し(左 {} m・右 {} m)30 秒で壁を飛び越えたオーバーフロー {} 単位(0。T-1526)",
+                                name, left, right, channel->wallJump));
             if (probe == 0)
                 Expect(spread < 2.0, std::format("{}: 張り出し(左 {} m・右 {} m)30 秒後の水面の差 {:.3f} %(< 2 %)",
                                                  name, left, right, spread));
@@ -1698,6 +1742,11 @@ namespace {
                 return repeat;
             if (auto dam = CheckDam(context, solve); !dam)
                 return dam;
+        }
+
+        for (const auto [amount, below] : {std::pair{400u, 35u}, std::pair{400u, 0u}, std::pair{204u, 33u}}) {
+            if (auto film = TraceFilm(context, Solve::Float32, amount, below); !film)
+                return film;
         }
 
         if (auto local = CheckLocalHeight(context, Solve::Float32); !local)
