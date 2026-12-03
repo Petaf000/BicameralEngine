@@ -13,6 +13,10 @@
 - **入れた**: t-1471-c5b-sleep(wt3 a66cb91b。T-1471 = 一度に起きる山 +31 % → +8 %・全部起きている時の上乗せ +4.6 %・遅れ 0〔768/768〕・日の熱で起こす SL_WAKE_SUN〔最大 4.62 → 0.19 K〕)。release ビルド OK。断面の画像は対比が弱く読めない → wt3 が直してからユーザーへ。仮: ゆっくり変わり続ける所・日なたは起きたまま(コストは C-6 で)。wt3 は C-6(T-1488)。
 - **入れた**: t-1491b-impact-overlap(wt4 5bcc7a69。T-1491 Done = 塊の箱をボクセルに合わせる fit で 7 場面とも発散 0・30 ティックでスリープ・ctest physics_lab_impact。重なり 100 mm まで残り止まるまで 4〜7.5 s = 薄い合格 → T-1503 凸の当たり〔研究〕を wt4 へ)。§1.2 の読み方 → Q220。§1.3「Voronoi はほぼ凸」は寄せた塊に当たらない。release ビルド OK・physics_lab_impact 合格。
 - **入れた**: t-1500-r7-window-gpuworld(wt6 f65463e0。T-1500 R-7 Done = `bicameral --new-world` で窓が口の向こうの GpuWorld で動く・つつく・置くが世界の mm で同じ形・同じ量で当たる。燃えるのは火をつけたセルだけ = GpuWorld に気体の流れが無い〔W-4・C の列の後〕。箱 32³ を見る体積 64³ の真ん中に置く仮・--editor --new-world は保存点なし〔R-8a 待ち〕)。release ビルド OK・gpu_world・window_newworld_record/play・image_newworld_*・window_place/replay 合格。wt6 は T-1501(自動の操作を mm に・見る体積を箱に・エディタの試験)。
+- サーバーが 2026-12-02 23:1x UTC 頃に止まり作業役 5 本が止まった → 00:28 UTC の見回りで SendMessage で再開。
+- **入れた**: t-1488-c6-coarsen(wt3 69acdf3a。T-1488 C-6 = CPU のモデルで 4 条件合格・行き来は flicker 2 回まで・仮 5 つはチケット)。T-1471 の断面の画像に凡例とラベル(tests/bench_image.h)→ ユーザーへ送った(目視待ち)。wt3 は T-1489(C-6 の GPU)。
+- vcpkg の「Detecting compiler hash」で wt4(00:53)と本体(01:04)のビルドが 20 分ほど止まった(wt4 の vcpkg の子の pwsh が待っていた見込み)。何もせずに 01:2x に解けた。
+- T-1503(wt4・凸の当たり roundedpc = 7 場面合格・重なり 100 → 20〜32 mm・CPU 1.5〜4 倍)は rebase と ctest の後に入れる。design-objects §1.3 を直した(中心の凸包)。
 - 司令塔の一旦の決定(T-1454 §10): ページの面 C の余り 2 B は液体の P の暖めた始まりに仮に使う(面の登録の 1 か所で・押す物質の流れの余りとぶつかったら見直す)。ADR-0567 の範囲は C-3 で決める(Q215 に追記)。
 
 ## 2026-12-02 本体 35 回目(司令塔・並走)
