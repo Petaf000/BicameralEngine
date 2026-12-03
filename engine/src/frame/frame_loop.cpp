@@ -34,6 +34,7 @@
 #include "editor/time_control.h"
 #include "frame/auto_play.h"
 #include "frame/play_metric_runner.h"
+#include "frame/replay_machine.h"
 #include "frame/sim_scheduler.h"
 #include "frame/table_hot_reload.h"
 #include "frame/trace_capture.h"
@@ -356,6 +357,21 @@ namespace bicameral::frame {
             uint64_t frames = 0;  // 作り直す前に描いたフレーム(--frames の残りを数える)
         };
 
+        // --record・--replay: 世界の作りと、今の機械の指紋を記録と再生に渡す(R-10・T-1516・D-709)。指紋は起動の時に 1 回取る
+        void AttachReplayMachine(const FrameLoopOptions& options, ID3D12Device* device, save::ReplayRecorder& recorder,
+                                 std::vector<save::ReplayPlayer>& replay) {
+            recorder.SetSimulation(options.newWorld ? save::ReplaySimulation::GpuWorld : save::ReplaySimulation::Probe);
+            if (options.recordPath.empty() && replay.empty())
+                return;
+
+            save::ReplayMachine machine = MeasureReplayMachine(device);
+            Log(Channel::Sim, Level::Info, "機械の指紋: {}", save::DescribeMachine(machine));
+            if (!replay.empty())
+                replay.front().SetCurrentMachine(machine, options.replayStrict);
+
+            recorder.SetMachine(std::move(machine));
+        }
+
         class FrameLoop {
         public:
             FrameLoop(const FrameLoopOptions& options, FrameLoopParts&& parts)
@@ -401,6 +417,7 @@ namespace bicameral::frame {
 
                 // --record: どの世界の記録か(T-0371)
                 m_recorder.SetWorld(options.world);
+                AttachReplayMachine(options, m_device.Get(), m_recorder, m_replay);
                 m_rebuilds = parts.rebuilds;
                 m_tickCosts = sim::TickCostAccumulator(m_world->UnitsPerTick());
                 m_simSlotCount = m_world->FrameSlotCount();
@@ -968,6 +985,18 @@ namespace bicameral::frame {
                                   .replayTables = std::move(tables.swaps)};
         }
 
+        // 版 3 の再生ファイルの世界の作り(仮の世界 / 新しい世界)で options.newWorld を決める(T-1516)。版 1・2 は起動の値のまま
+        std::expected<void, std::string> ApplyReplaySimulation(save::ReplaySimulation simulation,
+                                                               FrameLoopOptions& options) {
+            if (simulation == save::ReplaySimulation::Probe && options.newWorld)
+                return std::unexpected("再生ファイルは仮の世界の記録(--new-world を外す)");
+
+            if (simulation == save::ReplaySimulation::GpuWorld)
+                options.newWorld = true;
+
+            return {};
+        }
+
         // options.world は再生ファイルの世界に直す(--replay のとき。T-0371)
         std::expected<FrameLoopParts, std::string> CreateParts(FrameLoopOptions& options) {
             // --- 再生ファイル(表の中身を持っていれば、パッケージより先に要る)と反応表 ---
@@ -978,6 +1007,10 @@ namespace bicameral::frame {
                     return std::unexpected(player.error());
 
                 options.world = player->File().world;
+                const auto simulation = ApplyReplaySimulation(player->File().simulation, options);
+                if (!simulation)
+                    return std::unexpected(simulation.error());
+
                 replay.push_back(std::move(*player));
             }
 
@@ -3461,6 +3494,11 @@ namespace bicameral::frame {
                 "再生: {}(ハッシュ 一致 {} / 不一致 {} / 全部 {}、間に合わなかったコマンド {}{})",
                 player.Passed() ? "OK" : "FAILED", player.Matches(), player.Mismatches(), player.HashCount(),
                 player.LateCommands(), player.Finished() ? "" : "、最後まで進む前に終わった");
+            if (player.Drifted()) {
+                Log(Channel::Sim, Level::Warning,
+                    "再生: ティック {} からずれた(ずれたハッシュ {} 個。機械の指紋が違うので失敗にしない。T-1516)",
+                    player.DriftTick(), player.DriftedHashes());
+            }
 
             return passed && player.Passed();
         }

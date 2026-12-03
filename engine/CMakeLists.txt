@@ -285,6 +285,7 @@ add_executable(bicameral
   src/frame/auto_play.cpp  # --auto-play: 編集の状態・元に戻す/やり直す・プレイとやめるの確かめ(T-0497)
   src/frame/auto_play_table.cpp  # --auto-play-table: 表の差し替えを編集として扱う確かめ(T-0548)
   src/frame/frame_loop.cpp
+  src/frame/replay_machine.cpp  # 再生ファイルに書く機械の指紋(R-10・T-1516)
   src/frame/table_hot_reload.cpp
   src/frame/trace_capture.cpp
   src/frame/world_copy_runner.cpp  # 写しの早送りを本物の刻みの合間に回す(T-0412)

@@ -24,7 +24,10 @@
 //   --physics-compute                物理の広域の選別を Compute で(既定は Work Graph。比べる用)
 //   --record <path>                  窓の操作(コマンド)と刻みごとのハッシュを再生ファイルに書く(終わるとき。save/replay_file)
 //   --replay <path>                  再生ファイルのコマンドで世界を進め、刻みごとのハッシュを突き合わせる。
-//                                    最後のハッシュまで確かめたら終わる(全部一致で 0、違えば 1)。窓のクリックは無視する
+//                                    最後のハッシュまで確かめたら終わる(全部一致で 0、違えば 1)。窓のクリックは無視する。
+//                                    版 3 の記録(T-1516)は記録した機械の指紋を持ち、今の機械と違えばずれを失敗にせず
+//                                    「ティック t からずれた」を出す(0 で終わる。D-709)。世界の作り(--new-world)も記録から決まる
+//   --replay-strict                  --replay で、機械の指紋が違っても今まで通りハッシュのずれを失敗にする(T-1516)
 //   --view <volume|mip|slice>        最初のデバッグ表示(既定 volume。窓では 1・2・3 で切り替え。render/debug_view_controller.h)
 //   --camera <yaw>,<pitch>,<距離>    最初のカメラ(度・度・セル。既定 35,25,150。0,0,80 で z = 32 の面を正面から)
 //   --screenshot <path>              最後のフレームを BMP に書く(--frames と一緒に使う。render/screenshot.h)
@@ -58,7 +61,7 @@
 //   --new-world                      新しい世界(sim/gpu_world。仮の名前。R-7・T-1500)で動かす。中身は --world のまま(組み立てから)。
 //                                    箱 32³ セルを世界のセル 16〜47 に置き、見る体積は箱そのもの(32³。T-1501)。
 //                                    反応 + 熱の伝導だけ(流れ・物はまだ。保存点・巻き戻し・元に戻すは R-8a・T-1512 から)。
-//                                    再生ファイルにはまだ残らないので、その記録を --replay する時も付ける(R-10)
+//                                    版 3 の再生ファイルは世界の作りを持つので、--replay の時は要らない(T-1516。版 1・2 の記録は付ける)
 //   --packages <path>                反応表のパッケージのフォルダ(直下のフォルダが 1 つずつパッケージ。sample の既定: exe の横の
 //                                    data/packages)。ゲーム本体はマニフェストに game = true と書いたもの(sample は必須・blank は
 //                                    無ければ全部 Mod。T-0557)。場面は --packages data/scenes/<場面>(ADR-0240)。
@@ -459,6 +462,8 @@ namespace {
                 options.frameLoop.recordPath = arguments[++i];
             else if (argument == L"--replay" && hasValue)
                 options.frameLoop.replayPath = arguments[++i];
+            else if (argument == L"--replay-strict")
+                options.frameLoop.replayStrict = true;
             else if (argument == L"--packages" && hasValue)
                 options.frameLoop.packageRoot = arguments[++i];
             else if (argument == L"--mix" && hasValue) {

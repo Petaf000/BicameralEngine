@@ -20,6 +20,7 @@ namespace bicameral::save {
         constexpr uint64_t HEADER_BYTES = 64;
         constexpr uint64_t HASH_BYTES = 16;
         constexpr uint64_t TABLE_HEADER_BYTES = 32;
+        constexpr uint64_t MACHINE_BYTES = 64;
         constexpr uint64_t ALIGNMENT = 8;
         // 壊れたファイルで巨大な確保をしないための上限(1 GiB)
         constexpr uint64_t MAX_FILE_BYTES = uint64_t{1} << 30;
@@ -27,6 +28,10 @@ namespace bicameral::save {
         constexpr uint32_t MAX_TABLES = 4096;
         constexpr uint32_t MAX_PACKAGES = 4096;
         constexpr uint32_t TABLE_FLAG_MODIFIED_WORLD = 1;
+        constexpr uint32_t MACHINE_FLAG_KNOWN = 1;     // 指紋を取れた
+        constexpr uint32_t MACHINE_FLAG_SOFTWARE = 2;  // ソフトウェアの GPU(WARP)
+        constexpr uint32_t MACHINE_FLAGS = MACHINE_FLAG_KNOWN | MACHINE_FLAG_SOFTWARE;
+        constexpr uint32_t MACHINE_FIRST_VERSION = 3;  // 機械のブロックを持つ最初の版
 
         // ファイルの先頭 64 バイト(並びは replay_file.h の先頭の表)
         struct Header {
@@ -60,19 +65,61 @@ namespace bicameral::save {
 
         static_assert(sizeof(TableHeader) == TABLE_HEADER_BYTES);
 
+        // 版 3〜: 見出しのすぐ後ろの 64 バイト(世界の作りと機械の指紋。replay_file.h の先頭の表)
+        struct MachineBlock {
+            // --- 世界の作り ---
+            uint32_t simulation = 0;  // ReplaySimulation
+            uint32_t flags = 0;       // MACHINE_FLAG_*
+
+            // --- GPU とドライバ ---
+            uint32_t vendorId = 0;
+            uint32_t deviceId = 0;
+            uint32_t subSysId = 0;
+            uint32_t revision = 0;
+            uint64_t driverVersion = 0;
+
+            // --- エンジン ---
+            uint64_t engineBuild = 0;
+            uint64_t shaderVersion = 0;
+
+            // --- 後ろに続くもの ---
+            uint64_t nameBytes = 0;  // アダプタ名のバイト数(埋める前)
+            uint64_t reserved = 0;   // 0
+        };
+
+        static_assert(sizeof(MachineBlock) == MACHINE_BYTES);
+
         constexpr uint64_t AlignUp(uint64_t value) {
             return (value + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
         }
 
-        // 見出しの数から、表の前までの大きさ(桁あふれしないように、上限で先に切る)
-        std::expected<uint64_t, std::string> FixedBytes(const Header& header) {
+        // 見出しの数から、表の前までの大きさ(桁あふれしないように、上限で先に切る)。
+        // prefixBytes = 初期状態の差分の前まで(見出し + 版 3〜の機械のブロックとアダプタ名)
+        std::expected<uint64_t, std::string> FixedBytes(const Header& header, uint64_t prefixBytes) {
             if (header.deltaBytes > MAX_FILE_BYTES || header.commandCount > MAX_FILE_BYTES / sim::COMMAND_BYTES ||
                 header.hashCount > MAX_FILE_BYTES / HASH_BYTES) {
                 return std::unexpected("再生ファイルの見出しの数が大きすぎる");
             }
 
-            return HEADER_BYTES + AlignUp(header.deltaBytes) + header.commandCount * sim::COMMAND_BYTES +
+            return prefixBytes + AlignUp(header.deltaBytes) + header.commandCount * sim::COMMAND_BYTES +
                    header.hashCount * HASH_BYTES;
+        }
+
+        // 版 3〜の機械のブロックとアダプタ名の大きさ
+        uint64_t MachineSectionBytes(const ReplayFile& replay) {
+            return MACHINE_BYTES + AlignUp(replay.machine.adapterName.size());
+        }
+
+        std::expected<void, std::string> CheckMachine(const ReplayFile& replay) {
+            if (static_cast<uint32_t>(replay.simulation) > static_cast<uint32_t>(ReplaySimulation::GpuWorld))
+                return std::unexpected(std::format("知らない世界の作り {}", static_cast<uint32_t>(replay.simulation)));
+
+            if (replay.machine.adapterName.size() > REPLAY_MAX_ADAPTER_NAME_BYTES) {
+                return std::unexpected(std::format("アダプタ名が長すぎる({} バイト。上限 {})",
+                                                   replay.machine.adapterName.size(), REPLAY_MAX_ADAPTER_NAME_BYTES));
+            }
+
+            return {};
         }
 
         // 表の約束: 版の昇順(重なりなし)・中身がある・数が上限の中・表があれば初期状態の表を含む
@@ -129,6 +176,26 @@ namespace bicameral::save {
 
         void AppendPadding(std::vector<std::byte>& bytes) {
             bytes.resize(AlignUp(bytes.size()), std::byte{0});
+        }
+
+        // 版 3〜: 機械のブロック → アダプタ名(8 バイトの境界まで埋める)
+        void AppendMachine(std::vector<std::byte>& bytes, const ReplayFile& replay) {
+            const ReplayMachine& machine = replay.machine;
+            const MachineBlock block{
+                .simulation = static_cast<uint32_t>(replay.simulation),
+                .flags = (machine.known ? MACHINE_FLAG_KNOWN : 0) | (machine.software ? MACHINE_FLAG_SOFTWARE : 0),
+                .vendorId = machine.vendorId,
+                .deviceId = machine.deviceId,
+                .subSysId = machine.subSysId,
+                .revision = machine.revision,
+                .driverVersion = machine.driverVersion,
+                .engineBuild = machine.engineBuild,
+                .shaderVersion = machine.shaderVersion,
+                .nameBytes = machine.adapterName.size()};
+
+            Append(bytes, std::as_bytes(std::span(&block, 1)));
+            Append(bytes, std::as_bytes(std::span(machine.adapterName)));
+            AppendPadding(bytes);
         }
 
         // 表 1 つ: 見出し → 名前(長さ u32 + バイト)→ 中身。名前と中身はそれぞれ 8 バイトの境界まで埋める
@@ -232,6 +299,41 @@ namespace bicameral::save {
                                .content = std::string(reinterpret_cast<const char*>(content->data()), content->size())};
         }
 
+        // 版 3〜の機械のブロックとアダプタ名を読む(見出しのすぐ後ろ)。読んだら reader は初期状態の差分の前にいる
+        std::expected<void, std::string> ParseMachine(ByteReader& reader, ReplayFile& replay) {
+            const auto blockBytes = reader.Take(MACHINE_BYTES);
+            if (!blockBytes)
+                return std::unexpected("機械のブロックが途中で切れている");
+
+            MachineBlock block;
+            std::memcpy(&block, blockBytes->data(), MACHINE_BYTES);
+            if (block.simulation > static_cast<uint32_t>(ReplaySimulation::GpuWorld))
+                return std::unexpected(std::format("知らない世界の作り {}", block.simulation));
+
+            if ((block.flags & ~MACHINE_FLAGS) != 0 || block.reserved != 0 ||
+                block.nameBytes > REPLAY_MAX_ADAPTER_NAME_BYTES)
+                return std::unexpected("機械のブロックが壊れている");
+
+            const auto name = reader.Take(block.nameBytes);
+            if (!name || !reader.SkipPadding())
+                return std::unexpected("アダプタ名が途中で切れている");
+
+            replay.simulation = static_cast<ReplaySimulation>(block.simulation);
+            replay.machine = ReplayMachine{
+                .known = (block.flags & MACHINE_FLAG_KNOWN) != 0,
+                .software = (block.flags & MACHINE_FLAG_SOFTWARE) != 0,
+                .vendorId = block.vendorId,
+                .deviceId = block.deviceId,
+                .subSysId = block.subSysId,
+                .revision = block.revision,
+                .driverVersion = block.driverVersion,
+                .adapterName = std::string(reinterpret_cast<const char*>(name->data()), name->size()),
+                .engineBuild = block.engineBuild,
+                .shaderVersion = block.shaderVersion};
+
+            return {};
+        }
+
         // offset から values の大きさだけ写す(大きさは呼ぶ前に確かめてある)
         template <typename T>
         void CopyOut(std::span<const std::byte> bytes, uint64_t offset, std::span<T> values) {
@@ -249,11 +351,27 @@ namespace bicameral::save {
         return found == tables.end() ? nullptr : &*found;
     }
 
+    std::string DescribeMachine(const ReplayMachine& machine) {
+        if (!machine.known)
+            return "指紋なし";
+
+        const uint64_t driver = machine.driverVersion;
+        return std::format(
+            "{}({:04x}:{:04x} サブシステム {:08x} rev {:02x}{})ドライバ {}.{}.{}.{} / ビルド {:016x} / シェーダー "
+            "{:016x}",
+            machine.adapterName, machine.vendorId, machine.deviceId, machine.subSysId, machine.revision,
+            machine.software ? "・ソフトウェア" : "", driver >> 48, (driver >> 32) & 0xFFFF, (driver >> 16) & 0xFFFF,
+            driver & 0xFFFF, machine.engineBuild, machine.shaderVersion);
+    }
+
     // --- 書く ---
 
     std::expected<std::vector<std::byte>, std::string> SerializeReplay(const ReplayFile& replay) {
         if (auto order = CheckOrder(replay); !order)
             return std::unexpected(order.error());
+
+        if (auto machine = CheckMachine(replay); !machine)
+            return std::unexpected(machine.error());
 
         const Header header{.world = static_cast<uint32_t>(replay.world),
                             .tableCount = static_cast<uint32_t>(replay.tables.size()),
@@ -264,15 +382,17 @@ namespace bicameral::save {
                             .commandCount = replay.commands.size(),
                             .hashCount = replay.tickHashes.size()};
 
-        const auto fixed = FixedBytes(header);
+        const uint64_t prefixBytes = HEADER_BYTES + MachineSectionBytes(replay);
+        const auto fixed = FixedBytes(header, prefixBytes);
         if (!fixed)
             return std::unexpected(fixed.error());
 
         std::vector<std::byte> bytes;
         bytes.reserve(*fixed);
         Append(bytes, std::as_bytes(std::span(&header, 1)));
+        AppendMachine(bytes, replay);
         Append(bytes, replay.initialDelta);
-        bytes.resize(HEADER_BYTES + AlignUp(replay.initialDelta.size()), std::byte{0});
+        bytes.resize(prefixBytes + AlignUp(replay.initialDelta.size()), std::byte{0});
         Append(bytes, std::as_bytes(std::span(replay.commands)));
 
         for (const ReplayTickHash& entry : replay.tickHashes) {
@@ -330,7 +450,20 @@ namespace bicameral::save {
             header.world != static_cast<uint32_t>(ReplayWorld::Blank))
             return std::unexpected(std::format("知らない世界の種類 {}", header.world));
 
-        const auto fixed = FixedBytes(header);
+        // --- 版 3〜: 世界の作りと機械の指紋(版 1・2 は Unknown・指紋なし)---
+        ReplayFile replay{.world = static_cast<ReplayWorld>(header.world),
+                          .tableVersion = header.tableVersion,
+                          .seed = header.seed,
+                          .startTick = header.startTick};
+
+        ByteReader prefix(bytes, HEADER_BYTES);
+        if (header.formatVersion >= MACHINE_FIRST_VERSION) {
+            if (auto machine = ParseMachine(prefix, replay); !machine)
+                return std::unexpected(machine.error());
+        }
+
+        const uint64_t prefixBytes = bytes.size() - prefix.Remaining();
+        const auto fixed = FixedBytes(header, prefixBytes);
         if (!fixed)
             return std::unexpected(fixed.error());
 
@@ -339,15 +472,10 @@ namespace bicameral::save {
             return std::unexpected(
                 std::format("再生ファイルの大きさが合わない: 見出しから {} 実際 {}", *fixed, bytes.size()));
 
-        ReplayFile replay{.world = static_cast<ReplayWorld>(header.world),
-                          .tableVersion = header.tableVersion,
-                          .seed = header.seed,
-                          .startTick = header.startTick};
-
         replay.initialDelta.resize(header.deltaBytes);
         replay.commands.resize(header.commandCount);
         std::vector<std::array<uint64_t, 2>> hashes(header.hashCount);
-        uint64_t offset = HEADER_BYTES;
+        uint64_t offset = prefixBytes;
         CopyOut(bytes, offset, std::span(replay.initialDelta));
         offset += AlignUp(header.deltaBytes);
         CopyOut(bytes, offset, std::span(replay.commands));

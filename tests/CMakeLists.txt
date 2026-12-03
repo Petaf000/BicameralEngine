@@ -1402,14 +1402,28 @@ add_test(NAME image_newworld_slice_capture
                  --screenshot ${IMAGE_ACTUAL_DIR}/newworld_slice.bmp --view slice --camera 0,0,40)
 set_tests_properties(image_newworld_fire_capture image_newworld_slice_capture PROPERTIES LABELS gpu TIMEOUT 600)
 # 新しい世界の窓の操作の記録 → 再生(window_replay_* と同じ形。目標 fps を変えた別の起動で、刻みごとのハッシュが全部一致)。
-# 再生ファイルに世界の作りはまだ残らない(R-10)ので再生にも --new-world
+# 再生ファイルの版 3(R-10・T-1516)が世界の作りを持つので、再生には --new-world を付けない(ファイルが新しい世界を選ぶ)
 set(WINDOW_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld.bcreplay)
 add_test(NAME window_newworld_record
          COMMAND bicameral --new-world --world sample --frames 300 --auto-ignite --auto-click --record ${WINDOW_NEWWORLD_FILE})
-add_test(NAME window_newworld_play COMMAND bicameral --new-world --replay ${WINDOW_NEWWORLD_FILE} --target-fps 30)
+add_test(NAME window_newworld_play COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --target-fps 30)
 set_tests_properties(window_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_newworld TIMEOUT 600)
 set_tests_properties(window_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
-  PASS_REGULAR_EXPRESSION "再生: OK")
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*再生: OK.*一致 [1-9]")
+# 別の機械の記録(D-709・T-1516): 指紋を変えて真ん中のハッシュを 1 つ変えた記録を流すと、止まらずに最後まで進み「ティック t からずれた」を出す。
+# --replay-strict なら今まで通り失敗(終了コードを見ない形で、FAILED と不一致の数を見る)
+set(WINDOW_NEWWORLD_OTHER_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_other.bcreplay)
+add_test(NAME window_newworld_forge_other
+         COMMAND replay_file_test --forge-other-machine ${WINDOW_NEWWORLD_FILE} ${WINDOW_NEWWORLD_OTHER_FILE})
+set_tests_properties(window_newworld_forge_other PROPERTIES
+  FIXTURES_REQUIRED window_newworld FIXTURES_SETUP window_newworld_other TIMEOUT 60)
+add_test(NAME window_newworld_play_other_machine COMMAND bicameral --replay ${WINDOW_NEWWORLD_OTHER_FILE} --target-fps 30)
+set_tests_properties(window_newworld_play_other_machine PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld_other
+  TIMEOUT 600 PASS_REGULAR_EXPRESSION "再生: OK.*ティック [0-9]+ からずれた.ずれたハッシュ 1 個")
+add_test(NAME window_newworld_play_strict
+         COMMAND bicameral --replay ${WINDOW_NEWWORLD_OTHER_FILE} --replay-strict --target-fps 30)
+set_tests_properties(window_newworld_play_strict PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld_other
+  TIMEOUT 600 PASS_REGULAR_EXPRESSION "再生: FAILED.ハッシュ 一致 [0-9]+ / 不一致 1 ")
 # 新しい世界のエディタ(T-1501。R-8a = T-1512 で保存点を持った): プレイで起動し、刻み 0 と 40 の保存点ができたら刻み 0 へ巻き戻す
 # (戻した後の一致は window_newworld_rewind が記録と突き合わせる)。--auto-play(編集の状態の置く・元に戻す・やめる)は
 # 1 刻み 1 単位の世界の編集の止まり方 (E, 1) が要る = T-1513
@@ -1419,7 +1433,7 @@ set_tests_properties(window_newworld_editor PROPERTIES LABELS gpu TIMEOUT 600
   PASS_REGULAR_EXPRESSION "巻き戻し: 刻み [0-9]+.*→ 保存点の刻み 0")
 # 新しい世界の巻き戻し(R-8a・T-1512。window_replay_rewind と同じ形): 再生しながら刻み 0 と 40 で写し、刻み 0 へ戻して再生し直しても記録と同じハッシュ列
 add_test(NAME window_newworld_rewind
-         COMMAND bicameral --new-world --replay ${WINDOW_NEWWORLD_FILE} --editor --auto-rewind --save-interval 40)
+         COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --editor --auto-rewind --save-interval 40)
 set_tests_properties(window_newworld_rewind PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600)
 # 比べ方そのもの(読み書き・許容・差の画像)の試験。GPU 無し(CI でも回る)
 add_test(NAME image_compare_selftest COMMAND ${Python3_EXECUTABLE} ${IMAGE_COMPARE} selftest)
