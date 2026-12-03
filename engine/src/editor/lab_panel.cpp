@@ -193,6 +193,14 @@ namespace bicameral::editor {
         m_loaded = std::move(loaded);
         m_table = std::shared_ptr<const sim::BakedReactionTable>(m_loaded, &m_loaded->table);
         m_tableVersion = m_loaded->tableVersion;
+        if (m_worldSession) {
+            // 新しい世界の実験室は表の差し替えがまだ(T-1533): 箱は前の表のまま。作り直すと新しい表で始まる
+            m_message = std::format("反応表が版 {:016x} に替わった。新しい世界の箱は作り直すと新しい表で始まる(T-1533)",
+                                    m_tableVersion);
+            Log(Channel::Sim, Level::Info, "実験室: {}", m_message);
+            return;
+        }
+
         if (!m_session)
             return;
 
@@ -248,6 +256,11 @@ namespace bicameral::editor {
     // --- 窓 ---
 
     void LabPanel::Build() {
+        if (m_newWorld) {
+            BuildWorld();
+            return;
+        }
+
         if (m_autoPending) {
             m_autoPending = false;
             RunAuto();

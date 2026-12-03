@@ -12,6 +12,8 @@
 // 反応表は世界と同じ表(フレームのループが毎フレーム UseTable で渡す。T-0172・T-0194)。ホットリロードで世界の表が替わったら、
 // 次の刻みから箱も新しい表で続ける(sim::LabSession::ChangeTable。T-0218・ADR-0055)。「最新の表で初めから」は今までの操作を
 // 初めの箱から新しい表で同じ刻みまで流し直す(RerunWithLatestTable。T-0194 の案 A)。
+// 新しい世界(--new-world)では、箱は世界と同じ sim::GpuWorld の箱の形(sim::LabWorldSession。R-12・T-1532)で、待たずに進め、
+// CPU とはボタン「CPU と比べる」で許容誤差つきで比べる(editor/lab_world_panel.cpp)。表の差し替え・細かくする・記録のファイルはまだ(T-1533)。
 #pragma once
 
 #include <array>
@@ -28,6 +30,7 @@
 #include "gpu/com_ptr.h"
 #include "script/reaction_table_loader.h"
 #include "sim/lab_session.h"
+#include "sim/lab_world_session.h"
 
 namespace bicameral::editor {
 
@@ -46,6 +49,9 @@ namespace bicameral::editor {
 
         // ImGui のフレームの中で呼ぶ
         void Build();
+
+        // 新しい世界の実験室にする(--new-world。R-12・T-1532)。箱を作る前に呼ぶ
+        void UseNewWorld(bool newWorld) { m_newWorld = newWorld; }
 
         // --- 人がいない確認(--auto-lab): 最初の Build で、木を置いて火を付ける実験 → 記録 → 再生を流して確かめる ---
         void StartAuto() { m_autoPending = true; }
@@ -87,6 +93,18 @@ namespace bicameral::editor {
         void BuildRecording();
         void Report(const std::expected<void, std::string>& result);
 
+        // --- 新しい世界の実験室(editor/lab_world_panel.cpp。R-12・T-1532)---
+        bool CreateWorldSession();
+        void BuildWorld();
+        void BuildWorldControls();
+        void BuildWorldStepControls();
+        void BuildWorldCell() const;
+        [[nodiscard]] sim::LabCellRange WorldPlaceRange() const;
+        void RunAutoWorld();
+        [[nodiscard]] std::expected<void, std::string> RunAutoWorldBox(size_t shapeIndex,
+                                                                       std::span<const sim::SpeciesAmount> wood);
+        [[nodiscard]] std::expected<void, std::string> ReplayWorldInNewSession(const sim::LabRecording& recorded);
+
         ComPtr<ID3D12Device5> m_device;
         std::shared_ptr<const script::LoadedReactionTable> m_loaded;  // 世界と同じ表と中身(UseTable)
         std::shared_ptr<const sim::BakedReactionTable> m_table;       // その表(m_loaded の中を指す)
@@ -115,6 +133,12 @@ namespace bicameral::editor {
 
         bool m_autoPending = false;
         bool m_autoFailed = false;
+
+        // --- 新しい世界(T-1532)---
+        bool m_newWorld = false;
+        size_t m_worldShapeChoice = 0;  // lab_world_panel.cpp の WORLD_BOX_SHAPES の添字
+        std::optional<sim::LabWorldSession> m_worldSession;
+        std::optional<sim::LabWorldComparison> m_comparison;  // 最後に「CPU と比べる」を押した結果
     };
 
 }  // namespace bicameral::editor

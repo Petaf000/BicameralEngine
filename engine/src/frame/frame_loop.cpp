@@ -1868,6 +1868,8 @@ namespace bicameral::frame {
             m_editor = std::move(*overlay);
             // 筆は見る体積のセルを世界の mm に直して置く(R-4a)。大きさの上限は仮の世界が断らない値(口にまだ欄が無い。T-1442)
             m_editor->Brush().SetWorldVolume(m_world->ViewVolume(), sim::PROBE_MAX_PLACE_SIZE_MM);
+            // 実験室は世界と同じ作り(新しい世界なら GpuWorld の箱の形。R-12・T-1532)
+            m_editor->Lab().UseNewWorld(m_options.newWorld);
             if (m_options.autoLab)
                 m_editor->Lab().StartAuto();
 
