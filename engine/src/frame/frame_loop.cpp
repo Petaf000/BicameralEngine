@@ -415,7 +415,8 @@ namespace bicameral::frame {
                 } else {
                     Log(Channel::Sim, Level::Info,
                         "新しい世界: "
-                        "覗き窓・面に沿っての印・写しの早送り・トレース・伝導のグラフのカウンタ・保存点は仮の世界だけ("
+                        "覗き窓・面に沿っての印・写しの早送り・トレース・伝導のグラフのカウンタ・保存点・遊びの指標は仮"
+                        "の世界だけ("
                         "止めた。R-8 以降)");
                 }
                 if (options.autoCopy)
@@ -779,9 +780,10 @@ namespace bicameral::frame {
                 return std::unexpected(std::format("新しい世界: {}", world.error()));
 
             Log(Channel::Sim, Level::Info,
-                "新しい世界(GpuWorld・R-7): 箱 {}³ セル(角はセル {})を見る体積 {}³ の中に。反応 + "
+                "新しい世界(GpuWorld・R-7): 箱 {}³ セル(角はセル {})・見る体積 {}³。反応 + "
                 "熱の伝導だけ(流れ・物はまだ)",
-                NEW_WORLD_ROOTS_PER_AXIS * sim::LAB_BOX_EDGE, NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_VIEW_CELLS);
+                NEW_WORLD_ROOTS_PER_AXIS * sim::LAB_BOX_EDGE, NEW_WORLD_BOX_ORIGIN_CELLS,
+                (*world)->ViewVolume().cellsPerSide);
             return CreatedWorld{.world = std::move(*world)};
         }
 
@@ -2098,7 +2100,8 @@ namespace bicameral::frame {
         // 遊びの指標(T-0432・ADR-0206): パネルの依頼と「表を変えたら測る」を渡し、写しの早送りの後ろに、残りの余りで指標の写しを
         // 回す(同じ compute キュー。写しの早送りが走っている間は譲る。frame/play_metric_runner)。エディタだけ
         void FrameLoop::UpdatePlayMetrics() {
-            if (!m_editor)
+            // 遊びの指標は仮の世界の作りで測る(新しい世界の指標は R-9。T-1501: 新しい世界で測る物を作ろうとして落ちていた)
+            if (!m_editor || m_probe == nullptr)
                 return;
 
             if (m_editor->PlayMetrics().TakeRequest())
@@ -2147,7 +2150,8 @@ namespace bicameral::frame {
             if (!memory)
                 return std::nullopt;
 
-            const uint64_t worldBytes = std::max(m_probe->Probe().DefaultHeapBytes(), m_worldVramBytes);
+            const uint64_t heapBytes = m_probe != nullptr ? m_probe->Probe().DefaultHeapBytes() : 0;
+            const uint64_t worldBytes = std::max(heapBytes, m_worldVramBytes);
             const uint64_t needed = worldBytes * worldCount;
             const uint64_t available = memory->AvailableBytes(VRAM_HEADROOM_PERCENT);
             if (needed <= available)
