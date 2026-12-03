@@ -363,6 +363,17 @@ foreach(_entry IN ITEMS Init:init ListBuild:list_build Wake:wake Events:events F
   bicameral_add_shader(bench/cell_sleep.hlsl PROFILE cs_6_8 ENTRY Sl${_function} NAME cell_sleep_${_name})
 endforeach()
 
+# 器が尽きたら粗く の GPU の捨てる試作(T-1489 = C-6。design-cells §5.4。呼ぶ順は tests/gpu_cell_coarsen_bench.cpp)
+foreach(_entry IN ITEMS Init:init ScanLocal:scan_local Grant:grant Args:args EventMark:event_mark
+                        EventMeasure:event_measure EventApply:event_apply Page:page Control:control
+                        CoarsenMark:coarsen_mark CoarsenApply:coarsen_apply RefineMark:refine_mark
+                        RefineApply:refine_apply TickEnd:tick_end)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  bicameral_add_shader(bench/cell_coarsen.hlsl PROFILE cs_6_8 ENTRY Cc${_function} NAME cell_coarsen_${_name})
+endforeach()
+
 # 気体の流れの 1 小刻みの Compute の段(T-0185 G3 の第 1 段。呼ぶ順は engine/src/sim/gpu_gas.cpp)
 foreach(_entry IN ITEMS GasDerive GasFaceForce GasApplyForce GasFaceFlow GasOutflow GasFaceMoved GasMovedSum GasFaceFinal GasTransfer
                       GasViscosity GasViscosityApply)
