@@ -96,13 +96,13 @@ namespace bicameral::editor {
 
         // --- --auto-place の面に沿って塗る(T-0332)---
         // 2 つ目の元に戻すが済んだ後(残る置いたのは 1 回ずつの 5 つで、木箱の東の壁から離れている)に、+x の側から -x へ向く決まった光線
-        // (画面の画素ではなく格子の座標。カメラに依らない)で、物の印から拾ったセルに木の 1 セル(球・半径 0・置き換え)を z = 30 の
+        // (画面の画素ではなく世界の mm。カメラに依らない。T-1501)で、物の印から拾ったセルに木の 1 セル(球・半径 0・置き換え)を z = 30 の
         // y = 29 で押し、y = 31・34 へドラッグする。拾うのは東の壁 x = 35 の外に接する x = 36(初めの世界の木箱 28〜35。
-        // 試験のパッケージの world_cells.luau)で、(36, 29〜34, 30) に間隔 1 で 6 個が当たる
-        constexpr float AUTO_SURFACE_ORIGIN_X = 60.5f;
-        constexpr uint32_t AUTO_SURFACE_X = 36;
-        constexpr uint32_t AUTO_SURFACE_Z = 30;
-        constexpr std::array<uint32_t, 3> AUTO_SURFACE_Y = {29, 31, 34};
+        // 試験のパッケージの world_cells.luau)で、(36, 29〜34, 30) に間隔 1 で 6 個が当たる(括弧は仮の世界 64³・原点 0 のセル)
+        constexpr int64_t AUTO_SURFACE_ORIGIN_X_MM = 30250;                          // セル 60.5
+        constexpr int64_t AUTO_SURFACE_X_MM = 18250;                                 // セル 36 の中心
+        constexpr int64_t AUTO_SURFACE_Z_MM = 15250;                                 // セル 30 の中心
+        constexpr std::array<int64_t, 3> AUTO_SURFACE_Y_MM = {14750, 15750, 17250};  // セル 29・31・34 の中心
         constexpr uint32_t AUTO_SURFACE_PAINTED = 6;
 
         constexpr size_t MAX_UNDO_STROKES = 64;  // 控える運び(古いものから忘れる。保存点より古い運びはどうせ戻せない)
@@ -629,16 +629,23 @@ namespace bicameral::editor {
         m_temperatureKelvin = 300;
 
         // --- 決まった光線で拾う(窓のカーソルと同じ PickSurfaceCell)---
+        // 世界の mm → 見る体積のセルの座標(光線は格子の座標で進む)
+        const auto toCells = [&](int64_t pointMm, int64_t originMm) {
+            return static_cast<float>(static_cast<double>(pointMm - originMm) / m_volume.cellSizeMm);
+        };
+
         std::vector<render::CellCoordinate> cells;
-        for (const uint32_t y : AUTO_SURFACE_Y) {
-            const render::CameraRay ray{.origin = {AUTO_SURFACE_ORIGIN_X, static_cast<float>(y) + 0.5f,
-                                                   static_cast<float>(AUTO_SURFACE_Z) + 0.5f},
-                                        .direction = {-1.0f, 0.0f, 0.0f}};
+        for (const int64_t yMm : AUTO_SURFACE_Y_MM) {
+            const render::CameraRay ray{
+                .origin = {toCells(AUTO_SURFACE_ORIGIN_X_MM, m_volume.originMm.x), toCells(yMm, m_volume.originMm.y),
+                           toCells(AUTO_SURFACE_Z_MM, m_volume.originMm.z)},
+                .direction = {-1.0f, 0.0f, 0.0f}};
             const auto hit = PickSurfaceCell(ray, surface, m_volume.cellsPerSide);
             if (!hit)
                 continue;
 
-            const render::CellCoordinate expected{.x = AUTO_SURFACE_X, .y = y, .z = AUTO_SURFACE_Z};
+            const render::CellCoordinate expected = AutoCell(
+                m_volume, {.x = AUTO_SURFACE_X_MM, .y = yMm, .z = AUTO_SURFACE_Z_MM});
             m_autoSurfaceMatched += hit->cell == expected && hit->normalAxis == 0 ? 1 : 0;
             cells.push_back(hit->cell);
         }
@@ -650,7 +657,7 @@ namespace bicameral::editor {
         const std::span<const render::CellCoordinate> dragged = std::span(cells).subspan(1);
         const std::vector<sim::Command> painted = Paint(pressed, dragged, true, waitingCommands, sequence);
         Log(Channel::Sim, Level::Info, "--auto-place: フレーム {} に面に沿って {} 個(拾った {} / {})", frame,
-            painted.size(), m_autoSurfaceMatched, AUTO_SURFACE_Y.size());
+            painted.size(), m_autoSurfaceMatched, AUTO_SURFACE_Y_MM.size());
         m_autoSurfacePainted = static_cast<uint32_t>(painted.size());
         m_autoExpected += m_autoSurfacePainted;
         commands.insert(commands.end(), painted.begin(), painted.end());
@@ -661,7 +668,7 @@ namespace bicameral::editor {
                             !m_autoUndoFailed && m_undoChecks.size() == AUTO_UNDO_COUNT &&
                             std::ranges::all_of(m_undoChecks, [](const UndoCheck& check) { return check.changed; });
 
-        const bool surface = m_autoSurfaceMatched == AUTO_SURFACE_Y.size() &&
+        const bool surface = m_autoSurfaceMatched == AUTO_SURFACE_Y_MM.size() &&
                              m_autoSurfacePainted == AUTO_SURFACE_PAINTED;
 
         return m_autoSent == AUTO_STROKES.size() && m_autoPaintSteps == AUTO_PAINT_STEPS &&
@@ -677,7 +684,7 @@ namespace bicameral::editor {
             "戻す前と違う状態になった {} / {}・面に沿って拾った {} / {} で {} 個(はず {})・残って当たった {}(はず {})",
             m_autoSent, AUTO_STROKES.size(), m_autoPaintSteps, m_autoPainted, AUTO_PAINTED, m_autoUndone,
             m_autoUndoneCommands, AUTO_UNDO_COUNT, AUTO_UNDONE_COMMANDS, changed, m_undoChecks.size(),
-            m_autoSurfaceMatched, AUTO_SURFACE_Y.size(), m_autoSurfacePainted, AUTO_SURFACE_PAINTED,
+            m_autoSurfaceMatched, AUTO_SURFACE_Y_MM.size(), m_autoSurfacePainted, AUTO_SURFACE_PAINTED,
             m_placedTicks.size(), m_autoExpected - m_autoUndoneCommands);
     }
 

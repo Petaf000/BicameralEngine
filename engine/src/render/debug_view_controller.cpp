@@ -34,13 +34,22 @@ namespace bicameral::render {
             return {vector.x, vector.y, vector.z, 0.0f};
         }
 
+        // 最初のカメラの注視点は見る体積の真ん中(N = 64 なら前の既定の (32, 32, 32)。見る体積が箱そのもの〔N = 32〕の世界でも箱を見る。T-1501)
+        OrbitCameraState CenteredOnGrid(OrbitCameraState camera, uint32_t gridSize) {
+            const float middle = static_cast<float>(gridSize) / 2.0f;
+            camera.target = {middle, middle, middle};
+            return camera;
+        }
+
     }  // namespace
 
     DebugViewController::DebugViewController(uint32_t gridSize, const DebugViewSettings& settings,
                                              const OrbitCameraState& camera)
-        : m_gridSize(gridSize), m_settings(settings), m_camera(camera) {
+        : m_gridSize(gridSize), m_settings(settings), m_camera(CenteredOnGrid(camera, gridSize)) {
         m_settings.sliceAxis = std::min(m_settings.sliceAxis, 2u);
-        m_settings.slicePosition = std::min(m_settings.slicePosition, gridSize - 1);
+        // 見る体積の外の断面は真ん中へ(既定の 32 は N = 64 の真ん中。N = 32 なら 16。T-1501)
+        if (m_settings.slicePosition >= gridSize)
+            m_settings.slicePosition = gridSize / 2;
     }
 
     std::vector<CellCoordinate> DebugViewController::HandleInput(std::span<const InputEvent> events, uint32_t width,
