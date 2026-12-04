@@ -36,3 +36,8 @@ T-1533 の「分けたもの」のパネルの側: 計器(sim/lab_gauge)と比�
   GpuWorld には触っていない(読み戻しの口 readBodies・ReadState を使うだけ)。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
+- 2026-12-04 wt2: LabWorldSession の計器(読み戻しのたび・既定は待たない・ティックごとに読む選択)・新しい世界の RunLabComparison・
+  GaugePanel の両方の実験室・FirstGaugeOutside。--new-world で比べるを押すと m_session を読んで落ちた所(ComposedCommand)も直した。
+  release 警告 0(rebase の後も)。RTX 3070 Ti でマージの試験: lab_box・world_port・float_check 系 5 本・dxil_alloca_check・gpu_lab_box・
+  gpu_world・gpu_world_reference・gpu_lab_world・gpu_world_copy・window_lab*(6 本。window_lab_compare_newworld 2.5 s・A のグラフと CPU はビットも同じ)・
+  window_newworld_* 9 本・archmap --check が通った。
