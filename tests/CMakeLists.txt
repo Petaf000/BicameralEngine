@@ -821,6 +821,11 @@ target_link_libraries(gpu_lab_world_test PRIVATE bicameral_sim)
 bicameral_add_gpu_test_case(gpu_lab_world gpu_lab_world_test gpu --no-gbv)
 set_tests_properties(gpu_lab_world PROPERTIES TIMEOUT 900)
 
+# 2 ティックを 1 本のリストにまとめた時に減る固定費(T-1547 (a)。GpuWorld を窓のループと同じ形で 1 本に 1 ティック / 2 ティック)。
+# 計測なので ctest には登録しない。走らせ方: job.py run -Preset release -Exe gpu_world_tick_batch_bench [-- --roots 1,4 --rounds 7]
+bicameral_add_gpu_test(gpu_world_tick_batch_bench)
+target_link_libraries(gpu_world_tick_batch_bench PRIVATE bicameral_sim bicameral_test_reaction_table)
+
 bicameral_add_gpu_test(gpu_gas_test)  # 気体の流れの GPU と CPU の毎刻みのビット一致・G1・G2 の合格の条件(T-0185)
 target_link_libraries(gpu_gas_test PRIVATE bicameral_sim)
 # GPU の順番待ち(D-460)に合わせて場面を 3 組に分ける(T-0426。1 本 10 分以内。比べ方は同じ)。release の WARP の目安(2026-10-12):

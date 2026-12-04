@@ -10,6 +10,8 @@
 // 確かめ(合わなければ終了コード 1): 2 つの形のページがビット単位で同じ / 液体の総量・煙の総量が同じ(落ちた包み 0)/
 // まとめた形を 2 回でビット単位で同じ / 水と煙と熱が動いた。
 // 走らせ方: job.py run -Preset release -Exe gpu_cell_same_pass_bench [-- --ticks 120] [--sides 1,11,22]
+// --lists(T-1547 (b)): まとめた形を、窓のループと同じく枠 4 つのリストで待たずに投げ、1 本に 1 ティックと 2 ティックで
+// 1 ティックあたりの GPU の幅(リストの間の空きを含む)・リストの中・記録の CPU・壁時計を比べる([--rounds 7] [--warm 3])。
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -714,9 +716,172 @@ namespace {
         return {};
     }
 
+    // --- 2 ティックを 1 本のリストに(T-1547 (b))---
+    // 1 ティックの中のパスはどれも前のパスの結果を読む(Height は前のティックの Settle の後のページ・解きは前の反復)ので、
+    // 2 ティックの同じパスを 1 回の Dispatch にはできない(パスの数とバリアは減らない)。減るのはリストの固定費だけで、それを測る。
+    // リストの始めと終わりにだけタイムスタンプを打つ(ティックの中には打たない)。
+    constexpr uint32_t LIST_SLOTS = 4;
+
+    struct ListRing {
+        std::array<ComPtr<ID3D12CommandAllocator>, LIST_SLOTS> allocators;
+        std::array<ComPtr<ID3D12GraphicsCommandList>, LIST_SLOTS> lists;
+        ComPtr<ID3D12Fence> fence;
+        uint64_t fenceValue = 0;
+    };
+
+    std::expected<ListRing, std::string> CreateListRing(ID3D12Device5* device, D3D12_COMMAND_LIST_TYPE type) {
+        ListRing ring;
+        for (uint32_t slot = 0; slot < LIST_SLOTS; ++slot) {
+            if (FAILED(device->CreateCommandAllocator(type, IID_PPV_ARGS(&ring.allocators[slot]))) ||
+                FAILED(device->CreateCommandList(0, type, ring.allocators[slot].Get(), nullptr,
+                                                 IID_PPV_ARGS(&ring.lists[slot]))) ||
+                FAILED(ring.lists[slot]->Close()))
+                return std::unexpected("リストを作れない");
+        }
+
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ring.fence))))
+            return std::unexpected("フェンスを作れない");
+
+        return ring;
+    }
+
+    void WaitFence(ID3D12Fence* fence, uint64_t value) {
+        if (fence->GetCompletedValue() < value)
+            static_cast<void>(fence->SetEventOnCompletion(value, nullptr));  // nullptr = 終わるまで待つ
+    }
+
+    double MillisecondsSince(chr::steady_clock::time_point start) {
+        return chr::duration<double, std::milli>(chr::steady_clock::now() - start).count();
+    }
+
+    // 1 ティックあたりの ms
+    struct ListSample {
+        double spanMs = 0;    // 最初のリストの始め〜最後のリストの終わり(GPU。リストの間の空きを含む)
+        double insideMs = 0;  // リストの中の和(GPU)
+        double recordMs = 0;  // 記録の CPU
+        double wallMs = 0;    // 最初の記録〜最後のフェンス
+    };
+
+    std::expected<ListSample, std::string> RunLists(Context& context, ListRing& ring, World& world, uint32_t ticks,
+                                                    uint32_t ticksPerList) {
+        const uint32_t listCount = ticks / ticksPerList;
+        if (listCount * 2 > MAX_QUERIES)
+            return std::unexpected("リストが多すぎる");
+
+        ID3D12CommandQueue* queue = context.queue->Native();
+        const uint64_t base = ring.fenceValue;
+        double recordMs = 0;
+        const auto wallStart = chr::steady_clock::now();
+        for (uint32_t index = 0; index < listCount; ++index) {
+            const uint32_t slot = index % LIST_SLOTS;
+            if (index >= LIST_SLOTS)
+                WaitFence(ring.fence.Get(), base + index - LIST_SLOTS + 1);
+
+            const auto recordStart = chr::steady_clock::now();
+            ID3D12GraphicsCommandList* list = ring.lists[slot].Get();
+            if (FAILED(ring.allocators[slot]->Reset()) || FAILED(list->Reset(ring.allocators[slot].Get(), nullptr)))
+                return std::unexpected("リストを記録し直せない");
+
+            list->EndQuery(context.queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index * 2);
+            Recorder recorder{.context = &context, .list = list};
+            for (uint32_t tick = 0; tick < ticksPerList; ++tick)
+                RecordTick(recorder, world, Mode::Merged);
+
+            list->EndQuery(context.queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (index * 2) + 1);
+            list->ResolveQueryData(context.queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index * 2, 2,
+                                   context.timestampReadback.Get(), uint64_t{index} * 16);
+            if (FAILED(list->Close()))
+                return std::unexpected("リストを閉じられない");
+
+            recordMs += MillisecondsSince(recordStart);
+            ID3D12CommandList* lists[] = {list};
+            queue->ExecuteCommandLists(1, lists);
+            if (FAILED(queue->Signal(ring.fence.Get(), base + index + 1)))
+                return std::unexpected("フェンスを打てない");
+        }
+
+        ring.fenceValue = base + listCount;
+        WaitFence(ring.fence.Get(), ring.fenceValue);
+        const double wallMs = MillisecondsSince(wallStart);
+
+        std::vector<uint64_t> stamps(size_t{listCount} * 2);
+        if (!gpu::ReadBuffer(context.timestampReadback.Get(), std::as_writable_bytes(std::span(stamps))))
+            return std::unexpected("タイムスタンプを読み戻せない");
+
+        uint64_t inside = 0;
+        for (uint32_t index = 0; index < listCount; ++index)
+            inside += stamps[(index * 2) + 1] - stamps[index * 2];
+
+        const double perTick = context.ticksPerMillisecond * ticks;
+        return ListSample{.spanMs = static_cast<double>(stamps.back() - stamps.front()) / perTick,
+                          .insideMs = static_cast<double>(inside) / perTick,
+                          .recordMs = recordMs / ticks,
+                          .wallMs = wallMs / ticks};
+    }
+
+    ListSample MedianOf(const std::vector<ListSample>& samples) {
+        const auto pick = [&](double ListSample::* field) {
+            std::vector<double> values;
+            for (const ListSample& sample : samples)
+                values.push_back(sample.*field);
+            return Median(values);
+        };
+
+        return {.spanMs = pick(&ListSample::spanMs),
+                .insideMs = pick(&ListSample::insideMs),
+                .recordMs = pick(&ListSample::recordMs),
+                .wallMs = pick(&ListSample::wallMs)};
+    }
+
+    std::expected<void, std::string> MeasureLists(Context& context, ListRing& ring, uint32_t side, uint32_t warm,
+                                                  uint32_t rounds) {
+        const Scene scene{.pagesX = side, .pagesY = side == 1 ? 1u : 4u, .pagesZ = side};
+        auto world = CreateWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+        if (!InitWorld(context, *world))
+            return std::unexpected("初めのパスに失敗");
+
+        constexpr uint32_t LIST_TICKS = 120;
+        constexpr std::array<uint32_t, 2> TICKS_PER_LIST = {1, 2};
+        std::array<std::vector<ListSample>, TICKS_PER_LIST.size()> samples;
+        for (uint32_t round = 0; round < warm + rounds; ++round) {
+            for (size_t index = 0; index < TICKS_PER_LIST.size(); ++index) {
+                auto sample = RunLists(context, ring, *world, LIST_TICKS, TICKS_PER_LIST[index]);
+                if (!sample)
+                    return std::unexpected(sample.error());
+
+                if (round >= warm)
+                    samples[index].push_back(*sample);
+            }
+        }
+
+        std::array<ListSample, TICKS_PER_LIST.size()> medians;
+        for (size_t index = 0; index < TICKS_PER_LIST.size(); ++index) {
+            medians[index] = MedianOf(samples[index]);
+            const ListSample& m = medians[index];
+            Log(Channel::Gpu, Level::Info, "| {}×{}×{} | {} | {} | {:.4f} | {:.4f} | {:.4f} | {:.4f} |", scene.pagesX,
+                scene.pagesY, scene.pagesZ, scene.CellCount(), TICKS_PER_LIST[index], m.spanMs, m.insideMs, m.recordMs,
+                m.wallMs);
+        }
+
+        Log(Channel::Gpu, Level::Info,
+            "ページ {}×{}×{}: 2 ティックを 1 本にまとめた減り(1 ティックあたり)GPU の幅 {:.4f} ms・リストの中 {:.4f} "
+            "ms・"
+            "記録の CPU {:.4f} ms・壁時計 {:.4f} ms(温め {} 回の後 {} 回の中央値)",
+            scene.pagesX, scene.pagesY, scene.pagesZ, medians[0].spanMs - medians[1].spanMs,
+            medians[0].insideMs - medians[1].insideMs, medians[0].recordMs - medians[1].recordMs,
+            medians[0].wallMs - medians[1].wallMs, warm, rounds);
+        return {};
+    }
+
     struct Arguments {
         uint32_t ticks = 120;
         std::vector<uint32_t> sides = {1, 11, 22};
+        bool lists = false;  // T-1547 (b)
+        uint32_t warm = 3;
+        uint32_t rounds = 7;
+        D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;  // gpu_test_options の --queue
     };
 
     std::vector<uint32_t> ParseList(const std::string& text) {
@@ -741,6 +906,12 @@ namespace {
                 taken.ticks = static_cast<uint32_t>(std::stoul(arguments[++index]));
             else if (name == "--sides" && hasValue)
                 taken.sides = ParseList(arguments[++index]);
+            else if (name == "--lists")
+                taken.lists = true;
+            else if (name == "--warm" && hasValue)
+                taken.warm = static_cast<uint32_t>(std::stoul(arguments[++index]));
+            else if (name == "--rounds" && hasValue)
+                taken.rounds = static_cast<uint32_t>(std::stoul(arguments[++index]));
             else
                 rest.push_back(arguments[index]);
         }
@@ -752,6 +923,23 @@ namespace {
     std::expected<void, std::string> RunAll(Context& context, const Arguments& arguments) {
         if (auto same = CheckSame(context, arguments.ticks); !same)
             return same;
+
+        if (arguments.lists) {
+            auto ring = CreateListRing(context.device, arguments.listType);
+            if (!ring)
+                return std::unexpected(ring.error());
+
+            Log(Channel::Gpu, Level::Info,
+                "| ページ | セル | ティック / リスト | GPU の幅 ms / ティック | リストの中 ms | 記録の CPU ms | 壁時計 "
+                "ms |");
+            Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|");
+            for (const uint32_t side : arguments.sides) {
+                if (auto measured = MeasureLists(context, *ring, side, arguments.warm, arguments.rounds); !measured)
+                    return measured;
+            }
+
+            return {};
+        }
 
         Log(Channel::Gpu, Level::Info,
             "| 形 | ページ | セル | Dispatch / ティック | ms / ティック(中央値)| ns / セル | 気体のパス ms | "
@@ -768,12 +956,12 @@ namespace {
     }
 
     int Run(std::vector<char*> arguments) {
-        const Arguments taken = TakeArguments(arguments);
+        Arguments taken = TakeArguments(arguments);
         const auto options = test::ParseGpuTestOptions(std::span(arguments));
         if (!options) {
             Log(Channel::Gpu, Level::Error,
                 "使い方: gpu_cell_same_pass_bench [--warp] [--queue direct|compute] [--no-gbv] [--ticks N] [--sides "
-                "1,11,22]");
+                "1,11,22] [--lists] [--warm 3] [--rounds 7]");
             return 2;
         }
 
@@ -787,6 +975,7 @@ namespace {
         if (!queue)
             return 1;
 
+        taken.listType = options->queueType;
         auto context = CreateContext(device->Get(), *queue);
         if (!context) {
             Log(Channel::Gpu, Level::Error, "gpu_cell_same_pass_bench: {}", context.error());
