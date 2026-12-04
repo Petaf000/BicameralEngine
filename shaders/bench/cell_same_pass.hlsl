@@ -4,7 +4,7 @@
 //
 // 液体の式は shaders/sim/liquid_pressure.hlsl をそのまま include して、その入口の関数を呼ぶだけ(式は変えない。wt5 の T-1506 と並走)。
 // 気体と温度は C-2b(T-1433)+ C-1a の伝導の形(shaders/bench/cell_sleep.hlsl の ② ③ ④ からスリープと預かりを除いたもの)を、
-// 液体と同じページの番地(LqThread・CellAt・PlaneAddress)で書き直した。
+// 液体と同じページの番地(LqThread・CellAt・PlaneAddress)で書き直した。場面はレベル 0 だけ(T-1536 のページの表のレベルの頭は 1 段)。
 //
 // 入口:
 //   別々の形: CsGasFace → CsGasLimit → CsGasApply(読み → 書き。入れ替え)→ 液体の本物のパス一式(liquid_pages_*。入れ替え)
@@ -229,7 +229,7 @@ bool CsFaceOpen(int3 p, uint axis, CsSummary me, uint marks) {
     if (!CsIsOpen(me) || ((marks >> axis) & 1u) != 0u)
         return false;
 
-    const uint neighbor = CellAt(p + CsAxisOffset(axis));
+    const uint neighbor = CellAt(p + CsAxisOffset(axis), 0u);
     return neighbor != LQ_NONE && CsIsOpen(CsLoadSummary(pagesRead, neighbor));
 }
 
@@ -255,7 +255,7 @@ void GasFaceCell(LqThread self) {
             continue;
 
         const int3 offset = CsAxisOffset(axis);
-        const uint neighbor = CellAt(self.p + offset);
+        const uint neighbor = CellAt(self.p + offset, self.level);
         const uint2 dn = pagesRead.Load2(PlaneAddress(neighbor, LQ_PLANE_D, 8u));
         const uint2 cn = pagesRead.Load2(PlaneAddress(neighbor, LQ_PLANE_C, 8u));
 
@@ -265,7 +265,7 @@ void GasFaceCell(LqThread self) {
 
         const float u = CsFaceSpeed(d, axis);
         float upwind = 0.0f;
-        const uint upwindCell = CellAt(self.p + (u > 0.0f ? -offset : offset));
+        const uint upwindCell = CellAt(self.p + (u > 0.0f ? -offset : offset), self.level);
         if (upwindCell != LQ_NONE)
             upwind = CsFaceSpeed(pagesRead.Load2(PlaneAddress(upwindCell, LQ_PLANE_D, 8u)), axis);
 
@@ -282,7 +282,7 @@ uint CsNewFaceBits(LqThread self, uint face, uint2 own) {
     if (face < 3u)
         return HalfBitsAt(own, axis);
 
-    const uint neighbor = CellAt(self.p + CS_FACE_OFFSETS[face]);
+    const uint neighbor = CellAt(self.p + CS_FACE_OFFSETS[face], self.level);
     if (neighbor == LQ_NONE)
         return 0u;
 
@@ -300,7 +300,7 @@ void GasLimitCell(LqThread self, uint group, uint thread) {
     uint outgoing = 0;
     uint incoming = 0;
     [unroll] for (uint face = 0; face < 6u; ++face) {
-        const uint neighbor = CellAt(self.p + CS_FACE_OFFSETS[face]);
+        const uint neighbor = CellAt(self.p + CS_FACE_OFFSETS[face], self.level);
         if (neighbor == LQ_NONE)
             continue;
 
@@ -347,7 +347,7 @@ void GasApplyCell(LqThread self, bool merged) {
 
     [unroll] for (uint face = 0; face < 6u; ++face) {
         const int3 neighborP = self.p + CS_FACE_OFFSETS[face];
-        const uint neighbor = CellAt(neighborP);
+        const uint neighbor = CellAt(neighborP, self.level);
         if (neighbor == LQ_NONE)
             continue;
 
@@ -468,7 +468,7 @@ void GasApplyCell(LqThread self, bool merged) {
 
 // 液体のオーバーフロー(LqSettle と同じ式。気体の ④ が書いた面 A・B を書きのページから読む所だけが違う)
 [numthreads(LQ_COLUMN_GROUP, 1, 1)] void CsSettle(uint3 id : SV_DispatchThreadID) {
-    const uint3 world = WorldCells();
+    const uint3 world = WorldCells(0u);
     const uint column = id.x;
     if (column >= world.x * world.z)
         return;
@@ -478,7 +478,7 @@ void GasApplyCell(LqThread self, bool merged) {
     const bool keepF32 = (flags & LQ_FLAG_VELOCITY_F32) != 0u && (flags & LQ_FLAG_NO_CARRY) == 0u;
     uint carry = 0;
     for (uint pageY = 0; pageY < pagesY; ++pageY) {
-        const uint slot = pageOf[PageCoordIndex(uint3(x >> 3u, pageY, z >> 3u))];
+        const uint slot = SlotAt(uint3(x >> 3u, pageY, z >> 3u), 0u);
         if (slot == LQ_NONE) {
             InterlockedAdd(stats[0], carry);
             carry = 0;
@@ -493,7 +493,7 @@ void GasApplyCell(LqThread self, bool merged) {
                 continue;
 
             const uint total = amountNext[cell] + carry;
-            const uint kept = KeptAmount(total, (int3)uint3(x, pageY * 8u + y, z));
+            const uint kept = KeptAmount(total, (int3)uint3(x, pageY * 8u + y, z), 0u);
             carry = total - kept;
             SetLiquid(ids, amounts, kept);
             pagesWrite.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);

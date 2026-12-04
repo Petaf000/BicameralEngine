@@ -11,6 +11,8 @@
 //   - 3 次元の波を 2 回流して量・面の速さ・P がビット単位で同じ・一覧の順を変えても同じ(D-709)
 //   - T-1477: 堤を抜く解析解(Ritter・Stoker。前の位置 ÷ 解析解 2・3 秒で ±10 %・形の誤差 3 秒 ≤ 0.15)・局所の水面 η_run の場面
 //     (滝・張り出しの下の水路・宙の塊が池に落ちる。総量・幕が宙で止まらない・水面の差)。移流なし・1 ティック遅れの η と並べて記録
+//   - T-1536: ページの表のレベル(右半分をレベル 1 で)。壁で分けた 2 レベルの量がレベルごとに厳密・レベルをまたぐ面を
+//     細かい側と粗い側の両方から同じ数だけ見つける(面は T-1544 まで閉じる)
 // 測り(--measure): 液体 約 39 万セル(22×2×22 ページ)の ms/ティック(中央値 30 ティック)。--int で解きの数の形 (b) も。
 // 走らせ方: `job.py test -Filter gpu_liquid_pages` / `job.py run -Preset release -Exe gpu_liquid_pages_test -- --measure [--int]`
 #include <algorithm>
@@ -52,6 +54,9 @@ namespace {
     constexpr uint32_t WALL_ID = 1;
     constexpr uint32_t COLUMN_GROUP = 64;
     constexpr uint32_t UAV_COUNT = 19;
+    constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
+    constexpr uint32_t LEVEL_SHIFT = 30;  // awakeList の値 = 位置 | レベル << 30
+    constexpr uint32_t NO_PAGE = 0xFFFFFFFFu;
     constexpr uint32_t ROOT_CONSTANTS = 12;
     constexpr uint32_t REDUCE_MODE_CONSTANT = 7;
     constexpr uint32_t FLAGS_CONSTANT = 11;
@@ -144,12 +149,49 @@ namespace {
         std::vector<uint32_t> amounts;  // 量(x + X (z + Z y))
         std::vector<uint8_t> walls;     // 壁(空 = 壁なし。同じ並び)
 
+        // --- レベル 1(T-1536): 0 = 1 レベル。偶数 n なら、レベル 0 のページ x ≥ n は無く、レベル 1 のページ x ≥ n/2 が覆う ---
+        uint32_t coarseFromPageX = 0;
+        std::vector<uint32_t> coarseAmounts;  // レベル 1 のセルの量(CoarseIndex。粗い単位 = 満ち 60000)
+
         [[nodiscard]] uint32_t X() const { return pagesX * 8; }
         [[nodiscard]] uint32_t Y() const { return pagesY * 8; }
         [[nodiscard]] uint32_t Z() const { return pagesZ * 8; }
         [[nodiscard]] uint32_t PageCount() const { return pagesX * pagesY * pagesZ; }
-        [[nodiscard]] uint64_t CellCount() const { return uint64_t{PageCount()} * PAGE_CELLS; }
-        [[nodiscard]] uint32_t ColumnCount() const { return X() * Z(); }
+        [[nodiscard]] uint32_t Levels() const { return coarseFromPageX == 0 ? 1 : 2; }
+        [[nodiscard]] uint32_t CoarseX() const { return (pagesX + 1) / 2; }
+        [[nodiscard]] uint32_t CoarseY() const { return (pagesY + 1) / 2; }
+        [[nodiscard]] uint32_t CoarseZ() const { return (pagesZ + 1) / 2; }
+        // レベル 1 の表の大きさ(1 レベルなら 0)。プールの番号はレベル 0 の全部の後に、表の位置の順で取る(無いページも番号は空ける)
+        [[nodiscard]] uint32_t CoarsePageCount() const { return Levels() == 1 ? 0 : CoarseX() * CoarseY() * CoarseZ(); }
+        [[nodiscard]] uint32_t PoolPages() const { return PageCount() + CoarsePageCount(); }
+        [[nodiscard]] uint64_t CellCount() const { return uint64_t{PoolPages()} * PAGE_CELLS; }
+        [[nodiscard]] uint32_t ColumnCount() const {
+            return X() * Z() + (Levels() == 1 ? 0 : CoarseX() * 8 * CoarseZ() * 8);
+        }
+        [[nodiscard]] bool FinePresent(uint32_t coord) const {
+            return coarseFromPageX == 0 || coord % pagesX < coarseFromPageX;
+        }
+        [[nodiscard]] bool CoarsePresent(uint32_t coarseCoord) const {
+            return Levels() == 2 && (coarseCoord % CoarseX()) * 2 >= coarseFromPageX;
+        }
+        [[nodiscard]] uint32_t AwakeCount() const {
+            uint32_t count = 0;
+            for (uint32_t coord = 0; coord < PageCount(); ++coord)
+                count += FinePresent(coord) ? 1 : 0;
+            for (uint32_t coord = 0; coord < CoarsePageCount(); ++coord)
+                count += CoarsePresent(coord) ? 1 : 0;
+
+            return count;
+        }
+        [[nodiscard]] uint64_t CoarseIndex(uint32_t x, uint32_t y, uint32_t z) const {
+            return x + uint64_t{CoarseX() * 8} * (z + uint64_t{CoarseZ() * 8} * y);
+        }
+        [[nodiscard]] uint64_t CoarseAddress(uint32_t x, uint32_t y, uint32_t z, uint32_t plane,
+                                             uint32_t stride) const {
+            const uint32_t coord = (x / 8) + CoarseX() * ((z / 8) + CoarseZ() * (y / 8));
+            const uint32_t local = ((z % 8) * 8 + (y % 8)) * 8 + (x % 8);
+            return uint64_t{PageCount() + coord} * PAGE_BYTES + plane + uint64_t{local} * stride;
+        }
         [[nodiscard]] uint64_t Index(uint32_t x, uint32_t y, uint32_t z) const {
             return x + uint64_t{X()} * (z + uint64_t{Z()} * y);
         }
@@ -177,7 +219,21 @@ namespace {
     }
 
     std::vector<std::byte> BuildPages(const Scene& scene) {
-        std::vector<std::byte> pages(uint64_t{scene.PageCount()} * PAGE_BYTES, std::byte{0});
+        std::vector<std::byte> pages(uint64_t{scene.PoolPages()} * PAGE_BYTES, std::byte{0});
+        for (uint64_t index = 0; index < scene.coarseAmounts.size(); ++index) {
+            const uint32_t amount = scene.coarseAmounts[index];
+            const uint32_t sideX = scene.CoarseX() * 8;
+            const uint32_t sideZ = scene.CoarseZ() * 8;
+            const auto x = static_cast<uint32_t>(index % sideX);
+            const auto z = static_cast<uint32_t>((index / sideX) % sideZ);
+            const auto y = static_cast<uint32_t>(index / (uint64_t{sideX} * sideZ));
+            if (amount == 0)
+                continue;
+
+            std::memcpy(&pages[scene.CoarseAddress(x, y, z, PLANE_A, 8)], &LIQUID_ID, 4);
+            std::memcpy(&pages[scene.CoarseAddress(x, y, z, PLANE_B, 16)], &amount, 4);
+        }
+
         for (uint32_t y = 0; y < scene.Y(); ++y) {
             for (uint32_t z = 0; z < scene.Z(); ++z) {
                 for (uint32_t x = 0; x < scene.X(); ++x) {
@@ -270,18 +326,34 @@ namespace {
         return context;
     }
 
+    // 頭(レベルごとの表の始まり)+ レベル 0 の表 + レベル 1 の表(T-1536)
     std::vector<uint32_t> PageOfTable(const Scene& scene) {
-        std::vector<uint32_t> table(scene.PageCount());
+        std::vector<uint32_t> table(LEVEL_HEADER + scene.PageCount() + scene.CoarsePageCount(), NO_PAGE);
+        table[0] = LEVEL_HEADER;
         for (uint32_t coord = 0; coord < scene.PageCount(); ++coord)
-            table[coord] = scene.SlotOf(coord);
+            table[LEVEL_HEADER + coord] = scene.FinePresent(coord) ? scene.SlotOf(coord) : NO_PAGE;
+        if (scene.Levels() == 1)
+            return table;
+
+        table[1] = LEVEL_HEADER + scene.PageCount();
+        for (uint32_t coord = 0; coord < scene.CoarsePageCount(); ++coord)
+            table[table[1] + coord] = scene.CoarsePresent(coord) ? scene.PageCount() + coord : NO_PAGE;
 
         return table;
     }
 
     std::vector<uint32_t> AwakeListOf(const Scene& scene) {
-        std::vector<uint32_t> list(scene.PageCount());
-        for (uint32_t index = 0; index < scene.PageCount(); ++index)
-            list[index] = static_cast<uint32_t>((uint64_t{index} * scene.listStride) % scene.PageCount());
+        std::vector<uint32_t> list;
+        for (uint32_t index = 0; index < scene.PageCount(); ++index) {
+            const auto coord = static_cast<uint32_t>((uint64_t{index} * scene.listStride) % scene.PageCount());
+            if (scene.FinePresent(coord))
+                list.push_back(coord);
+        }
+
+        for (uint32_t coord = 0; coord < scene.CoarsePageCount(); ++coord) {
+            if (scene.CoarsePresent(coord))
+                list.push_back(coord | (1u << LEVEL_SHIFT));
+        }
 
         return list;
     }
@@ -303,10 +375,10 @@ namespace {
             return gpu::CreateBuffer(context.device, std::max<uint64_t>(bytes, 256), gpu::BufferKind::UnorderedAccess);
         };
 
-        world.pages[0] = make(uint64_t{world.scene.PageCount()} * PAGE_BYTES);
-        world.pages[1] = make(uint64_t{world.scene.PageCount()} * PAGE_BYTES);
-        world.pageOf = make(uint64_t{world.scene.PageCount()} * 4);
-        world.awakeList = make(uint64_t{world.scene.PageCount()} * 4);
+        world.pages[0] = make(uint64_t{world.scene.PoolPages()} * PAGE_BYTES);
+        world.pages[1] = make(uint64_t{world.scene.PoolPages()} * PAGE_BYTES);
+        world.pageOf = make((uint64_t{LEVEL_HEADER} + world.scene.PoolPages()) * 4);
+        world.awakeList = make(uint64_t{world.scene.PoolPages()} * 4);
         world.etaRun = make(cells * 4);
         world.velocity = make(cells * 12);
         world.coefficients = make(cells * 16);
@@ -316,12 +388,12 @@ namespace {
         world.directions[1] = make(cells * 8);
         world.preconditioned = make(cells * 8);
         world.product = make(cells * 8);
-        world.partials = make(uint64_t{world.scene.PageCount()} * 8);
+        world.partials = make(uint64_t{world.scene.PoolPages()} * 8);
         world.scalars = make(256);
         world.outflowTotal = make(cells * 4);
         world.amountNext = make(cells * 4);
         world.stats = make(256);
-        world.runTops = make(uint64_t{world.scene.PageCount()} * RUN_COLUMNS * 2 * 4);
+        world.runTops = make(uint64_t{world.scene.PoolPages()} * RUN_COLUMNS * 2 * 4);
         const ID3D12Resource* const buffers[] = {
             world.pages[0].Get(),   world.pages[1].Get(),      world.pageOf.Get(),        world.awakeList.Get(),
             world.etaRun.Get(),     world.velocity.Get(),      world.coefficients.Get(),  world.pressure.Get(),
@@ -405,12 +477,12 @@ namespace {
         const uint32_t constants[ROOT_CONSTANTS] = {scene.pagesX,
                                                     scene.pagesY,
                                                     scene.pagesZ,
-                                                    scene.PageCount(),
+                                                    scene.AwakeCount(),
                                                     std::bit_cast<uint32_t>(static_cast<float>(scene.dx)),
                                                     std::bit_cast<uint32_t>(damp),
                                                     std::bit_cast<uint32_t>(WET_DEPTH_METERS),
                                                     0,
-                                                    scene.PageCount(),
+                                                    scene.PoolPages(),
                                                     LIQUID_ID,
                                                     WALL_ID,
                                                     recorder.context->flags};
@@ -431,7 +503,7 @@ namespace {
     constexpr const char* STAGE_NAMES[STAGES] = {"組み立て", "解き", "速さ", "移し"};
 
     void RecordTick(Recorder& recorder, World& world) {
-        const uint32_t groups = world.scene.PageCount();
+        const uint32_t groups = world.scene.AwakeCount();
         Bind(recorder, world);
         recorder.Stamp();
 
@@ -473,7 +545,7 @@ namespace {
 
         Recorder recorder{.context = &context, .list = list, .solve = solve};
         Bind(recorder, world);
-        recorder.Dispatch(Entry::Capture, world.scene.PageCount());
+        recorder.Dispatch(Entry::Capture, world.scene.AwakeCount());
         recorder.Dispatch(Entry::Settle, ColumnGroups(world));
         world.readIndex = 1 - world.readIndex;
 
@@ -481,8 +553,8 @@ namespace {
         const uint32_t flags = context.flags;
         context.flags &= ~FLAG_HEIGHT_LAGGED;
         Bind(recorder, world);
-        recorder.Dispatch(Entry::Height, world.scene.PageCount());
-        recorder.Dispatch(Entry::Resolve, world.scene.PageCount());
+        recorder.Dispatch(Entry::Height, world.scene.AwakeCount());
+        recorder.Dispatch(Entry::Resolve, world.scene.AwakeCount());
         context.flags = flags;
         return context.queue->ExecuteAndWait();
     }
@@ -518,8 +590,11 @@ namespace {
         std::vector<float> etaRun;       // 局所の水面(everything の時・セルの番号の順。最後の段の初めの値)
         uint32_t lost = 0;
         uint32_t noSlot = 0;
-        uint32_t fastFaces = 0;  // |v| dt / dx > 1 の面(初めからの累計)
-        uint32_t wallJump = 0;   // 壁を飛び越えたオーバーフロー(量。初めからの累計)
+        uint32_t fastFaces = 0;               // |v| dt / dx > 1 の面(初めからの累計)
+        uint32_t wallJump = 0;                // 壁を飛び越えたオーバーフロー(量。初めからの累計)
+        uint32_t boundaryFromFine = 0;        // レベルをまたぐ開き得る面を細かい側から見つけた数(累計。T-1536)
+        uint32_t boundaryFromCoarse = 0;      // 同じく粗い側から(細かい面 4 つずつ)
+        std::vector<uint32_t> coarseAmounts;  // レベル 1 のセルの量(Scene::CoarseIndex)
         float dotStart = 0;
         float dotEnd = 0;
     };
@@ -543,7 +618,7 @@ namespace {
 
     std::expected<Snapshot, std::string> ReadWorld(const Context& context, const World& world, bool everything) {
         const Scene& scene = world.scene;
-        const uint64_t pageBytes = uint64_t{scene.PageCount()} * PAGE_BYTES;
+        const uint64_t pageBytes = uint64_t{scene.PoolPages()} * PAGE_BYTES;
         const ComPtr<ID3D12Resource> pagesBack = gpu::CreateBuffer(context.device, pageBytes,
                                                                    gpu::BufferKind::Readback);
         const ComPtr<ID3D12Resource> statsBack = gpu::CreateBuffer(context.device, 256, gpu::BufferKind::Readback);
@@ -594,10 +669,28 @@ namespace {
             }
         }
 
+        snapshot.coarseAmounts.assign(
+            scene.Levels() == 1 ? 0 : uint64_t{scene.CoarseX()} * scene.CoarseY() * scene.CoarseZ() * PAGE_CELLS, 0);
+        for (uint64_t index = 0; index < snapshot.coarseAmounts.size(); ++index) {
+            const uint32_t sideX = scene.CoarseX() * 8;
+            const uint32_t sideZ = scene.CoarseZ() * 8;
+            const auto x = static_cast<uint32_t>(index % sideX);
+            const auto z = static_cast<uint32_t>((index / sideX) % sideZ);
+            const auto y = static_cast<uint32_t>(index / (uint64_t{sideX} * sideZ));
+            const uint64_t ids = LoadAt<uint64_t>(snapshot.pages, scene.CoarseAddress(x, y, z, PLANE_A, 8));
+            for (uint32_t slot = 0; slot < 8; ++slot) {
+                if (((ids >> (slot * 8)) & 0xFF) == LIQUID_ID)
+                    snapshot.coarseAmounts[index] = LoadAt<uint16_t>(
+                        snapshot.pages, scene.CoarseAddress(x, y, z, PLANE_B, 16) + slot * 2);
+            }
+        }
+
         snapshot.lost = stats[0];
         snapshot.noSlot = stats[1];
         snapshot.fastFaces = stats[2];
         snapshot.wallJump = stats[3];
+        snapshot.boundaryFromFine = stats[4];
+        snapshot.boundaryFromCoarse = stats[5];
         snapshot.dotStart = std::bit_cast<float>(scalars[4]);
         snapshot.dotEnd = std::bit_cast<float>(scalars[5]);
         return snapshot;
@@ -1589,6 +1682,89 @@ namespace {
         return {};
     }
 
+    // --- ページの表のレベル(T-1536)---
+    // 16 m × 8 m × 8 m。左 8 m はレベル 0(0.5 m・ページ 2 × 2 × 2)・右 8 m はレベル 1(1 m・ページ 1)。
+    // 左は波(深さ 3 m)・右は斜めの水面(1〜2 m)。wall = レベル 0 の右端の列を壁にする(境目の面はすべて閉じる)。
+    // 確かめ: レベルごとの量が毎秒厳密(境目の面はまだ閉じている = T-1544)・境目の面を細かい側と粗い側から同じ数(256 × ティック)見つける
+    Scene LevelScene(bool wall) {
+        Scene scene{.pagesX = 4, .pagesY = 2, .pagesZ = 2, .dx = 0.5, .frictionShift = 7, .listStride = 3};
+        scene.coarseFromPageX = 2;
+        FillScene(scene, [](double x, double) { return x < 8.0 ? 3.0 + 0.5 * std::cos(2.0 * PI / 8.0 * x) : 0.0; });
+        const uint32_t sideX = scene.CoarseX() * 8;
+        const uint32_t sideY = scene.CoarseY() * 8;
+        const uint32_t sideZ = scene.CoarseZ() * 8;
+        scene.coarseAmounts.assign(uint64_t{sideX} * sideY * sideZ, 0);
+        for (uint32_t z = 0; z < sideZ; ++z) {
+            for (uint32_t x = sideX / 2; x < sideX; ++x) {
+                const double height = 1.0 + (x + 0.5 - sideX / 2) / 8.0;  // 1 m 単位のセル: 1〜2 m
+                for (uint32_t y = 0; y < sideY; ++y) {
+                    const double fill = std::clamp(height - y, 0.0, 1.0);
+                    scene.coarseAmounts[scene.CoarseIndex(x, y, z)] = static_cast<uint32_t>(std::lround(fill * FULL));
+                }
+            }
+        }
+
+        if (wall)
+            MarkWalls(scene, [&](uint32_t x, uint32_t, uint32_t) { return x == scene.coarseFromPageX * 8 - 1; });
+
+        return scene;
+    }
+
+    std::expected<void, std::string> CheckLevels(Context& context, Solve solve) {
+        const std::string name = SolveName(solve);
+        constexpr uint32_t SECONDS = 5;
+        constexpr uint32_t BOUNDARY_FACES = 256;  // 細かい面 16 × 16(粗いセル 8 × 8 × 4)
+        for (const bool wall : {true, false}) {
+            const Scene scene = LevelScene(wall);
+            auto world = CreateWorld(context, scene);
+            if (!world)
+                return std::unexpected(world.error());
+            if (!InitWorld(context, *world, solve))
+                return std::unexpected("初めの段に失敗");
+
+            auto first = ReadWorld(context, *world, false);
+            if (!first)
+                return std::unexpected(first.error());
+
+            const auto sums = [](const Snapshot& snapshot) {
+                return std::pair{TotalAmount(snapshot), std::accumulate(snapshot.coarseAmounts.begin(),
+                                                                        snapshot.coarseAmounts.end(), uint64_t{0})};
+            };
+            const auto start = sums(*first);
+            bool exact = start.second != 0;
+            uint64_t moved = 0;  // 右の水面が動いたか(セルの量の変わった和。止まったままの場面ではない確かめ)
+            Snapshot last = *first;
+            for (uint32_t second = 0; second < SECONDS; ++second) {
+                if (auto run = RunTicks(context, *world, solve, 60, false); !run)
+                    return std::unexpected(run.error());
+
+                auto snapshot = ReadWorld(context, *world, false);
+                if (!snapshot)
+                    return std::unexpected(snapshot.error());
+
+                exact = exact && sums(*snapshot) == start && snapshot->noSlot == 0;
+                for (uint64_t index = 0; index < snapshot->coarseAmounts.size(); ++index)
+                    moved += snapshot->coarseAmounts[index] != first->coarseAmounts[index] ? 1 : 0;
+
+                last = std::move(*snapshot);
+            }
+
+            const char* label = wall ? "壁で分けた" : "壁なし";
+            const uint32_t expected = wall ? 0 : BOUNDARY_FACES * SECONDS * 60;
+            Expect(exact && moved != 0,
+                   std::format("{}: 2 レベル({})の量がレベルごとに {} 秒の毎秒厳密(細かい {}・粗い {} 単位・"
+                               "粗いセルの量が動いた回数 {})",
+                               name, label, SECONDS, start.first, start.second, moved));
+            Expect(
+                last.boundaryFromFine == expected && last.boundaryFromCoarse == expected,
+                std::format(
+                    "{}: 2 レベル({})のレベルをまたぐ開き得る面 細かい側 {}・粗い側 {}(どちらも {}。T-1544 まで閉じる)",
+                    name, label, last.boundaryFromFine, last.boundaryFromCoarse, expected));
+        }
+
+        return {};
+    }
+
     std::expected<void, std::string> CheckLocalHeight(Context& context, Solve solve) {
         const std::string name = SolveName(solve);
         const uint32_t flags = context.flags;
@@ -1778,6 +1954,8 @@ namespace {
             return top;
         if (auto local = CheckLocalHeight(context, Solve::Float32); !local)
             return local;
+        if (auto levels = CheckLevels(context, Solve::Float32); !levels)
+            return levels;
 
         if (!arguments.measure)
             return {};
