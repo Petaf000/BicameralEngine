@@ -115,7 +115,7 @@ FX_CONST uint32_t CPS_FIELD_COUNT = 3;
 //   1. 止まったページに返す要求を足す(GPU: cell_page_store.hlsl の CpsPushFlowQuiet・CPU: CellPageStore::AddPushFlowReleases)。
 //      スリープしたページ(CP_FLAG_ASLEEP)は見ない(器はスリープしたページの中身を変えない。止まった流れは眠る前のティックで返る)。
 //   2. 動き始めるページに取る要求を足す(流れの式の側 = 未)→ 器の段 → 流れの式が書く。
-//   取れない要求は断って数える(CPS_H_SHORTAGE)。断ったページを粗くする(D-725)のは C-6 を世界に入れる時(未)。
+//   取れない要求は断って数える(CPS_H_SHORTAGE)。GpuWorld の C-6 の制御が増えを読み、次のティックに輪を粗くする(D-725・T-1565。common/cell_coarsen.hlsli)。
 FX_CONST uint32_t CPS_PUSH_FLOW_CELL_WORDS = 2;
 
 FX_FN uint32_t CpsPushFlowWord(uint32_t cell, uint32_t item) {

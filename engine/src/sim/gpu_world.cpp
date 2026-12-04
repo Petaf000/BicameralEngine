@@ -747,6 +747,8 @@ namespace bicameral::sim {
                                        m_cellPageBundleBytes);
                 CopiedToUav(list, m_cellPageSide.Get());
                 CopiedToUav(list, m_cellPageBundle.Get());
+                list->CopyBufferRegion(m_cellCoarsen.Get(), 0, m_cellCoarsenUpload.Get(), 0, m_cellCoarsenBytes);
+                CopiedToUav(list, m_cellCoarsen.Get());
             }
             m_uploaded = true;
             GlobalUavBarrier(list);
@@ -874,6 +876,10 @@ namespace bicameral::sim {
                 // (E, 1) から始めるフレーム: 前の段(足したコマンド・保存点の置き場)を読み書きし終えてから刻む
                 if (index == 0)
                     GlobalUavBarrier(list);
+
+                // ティックの初めにセルのページの器の段と C-6 の制御(器を持つ世界だけ。T-1565。gpu_world_cell_pages.cpp)
+                if (m_cellPageSide)
+                    RecordCellPageTick(list, slot, summaryIndex, tick);
 
                 // コマンドは単位 0 が当てたので、箱の刻みにはコマンドなしで(細かくする印も無い = 細かくする枠を持たない箱)
                 if (!m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, {}, 0)) {
@@ -1148,7 +1154,10 @@ namespace bicameral::sim {
                                                                 summary[gpuworld::GW_SUMMARY_ENERGY_HIGH]),
                                             .liquidAmount = JoinWords(summary[gpuworld::GW_SUMMARY_LIQUID_LOW],
                                                                       summary[gpuworld::GW_SUMMARY_LIQUID_HIGH]),
-                                            .scheduledBlocks = summary[gpuworld::GW_SUMMARY_BLOCKS]});
+                                            .scheduledBlocks = summary[gpuworld::GW_SUMMARY_BLOCKS],
+                                            .coarsenSteps = summary[gpuworld::GW_SUMMARY_COARSEN_STEPS],
+                                            .pageShortage = summary[gpuworld::GW_SUMMARY_PAGE_SHORTAGE],
+                                            .coarsenChange = summary[gpuworld::GW_SUMMARY_COARSEN_CHANGE]});
             }
         }
 

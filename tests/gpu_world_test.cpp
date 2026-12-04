@@ -26,6 +26,7 @@
 #include "gpu/resources.h"
 #include "gpu_test_options.h"
 #include "reaction_test_table.h"
+#include "sim/cell_coarsen.h"
 #include "sim/cell_page_store.h"
 #include "sim/gpu_world.h"
 #include "sim/lab_box.h"
@@ -759,6 +760,120 @@ namespace {
         return {};
     }
 
+    // --- C-6 の制御を世界の中で回す(T-1565・ADR-0607)---
+
+    // 要求の語を世界のバッファへ写す(フレームの間。法則の段の代わり = フレームの最初のティックの器の段が当てる)
+    bool WriteCellPageRequests(ID3D12Device5* device, gpu::ImmediateQueue& queue, const sim::GpuWorld& world,
+                               std::span<const uint32_t> requests) {
+        const ComPtr<ID3D12Resource> upload = gpu::CreateFilledUpload(device, std::as_bytes(requests));
+        ID3D12GraphicsCommandList10* list = queue.Begin();
+        if (!upload || list == nullptr)
+            return false;
+
+        list->CopyBufferRegion(world.CellPageRequests(), 0, upload.Get(), 0, requests.size_bytes());
+        return queue.ExecuteAndWait();
+    }
+
+    std::expected<std::vector<uint32_t>, std::string> ReadCellCoarsen(ID3D12Device5* device, gpu::ImmediateQueue& queue,
+                                                                      const sim::GpuWorld& world) {
+        const ComPtr<ID3D12Resource> back = gpu::CreateBuffer(device, world.CellCoarsenBytes(),
+                                                              gpu::BufferKind::Readback);
+        ID3D12GraphicsCommandList10* list = queue.Begin();
+        if (!back || list == nullptr)
+            return std::unexpected("制御の読み戻しを作れない");
+
+        list->CopyBufferRegion(back.Get(), 0, world.CellCoarsenState(), 0, world.CellCoarsenBytes());
+        std::vector<uint32_t> words(world.CellCoarsenBytes() / 4);
+        if (!queue.ExecuteAndWait() || !gpu::ReadBuffer(back.Get(), std::as_writable_bytes(std::span(words))))
+            return std::unexpected("制御を読み戻せない");
+
+        return words;
+    }
+
+    // フレーム 1〜7 の最初のティックで全部のページが境目の端数を取りたがり(容量 4 → 毎回 12 を断る)、フレーム 8 で全部返す。
+    // CPU の参照(CellPageStore::Step + CellCoarsenControl::Step)とティックごとの計器・最後の器と制御の像がビット単位で同じ。
+    // 粗くする 6 段(輪 {4, 16, 40} → {2, 8, 16}。遠い境から縮められる所を順に)・もう粗くできない 1 回・返した後に 6 段とも戻す
+    std::expected<void, std::string> CheckCellCoarsen(ID3D12Device5* device, const test::GpuTestOptions& options,
+                                                      const sim::BakedReactionTable& table, const Scene& scene) {
+        constexpr uint32_t POOL = 16;
+        constexpr uint32_t TAKE_FRAMES = 8;  // フレーム 1〜7 で取る(0 は空の器を写すフレーム)
+        auto queue = gpu::ImmediateQueue::Create(device, options.queueType);
+        ComPtr<ID3D12Fence> fence;
+        if (!queue || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+            return std::unexpected("キューかフェンスを作れない");
+
+        sim::GpuWorldOptions worldOptions = scene.worldOptions;
+        worldOptions.listType = options.queueType;
+        worldOptions.cellPages.poolPages = POOL;
+        worldOptions.cellPages.fieldCapacity[cell_page::CPS_FIELD_BOUNDARY_FRACTION] = 4;
+        worldOptions.coarsen = {
+            .enabled = true, .holdTicks = 6, .holdMaxTicks = 64, .calmTicks = 40, .oscillationWindowTicks = 20};
+        auto created = sim::GpuWorld::Create(device, table, worldOptions);
+        if (!created)
+            return std::unexpected("C-6 の制御を持つ世界を作れない");
+
+        sim::GpuWorld& world = **created;
+        SaveDriver driver{.queue = &*queue, .fence = fence.Get(), .world = &world};
+        sim::CellPageStore cpuStore(worldOptions.cellPages);
+        sim::CellCoarsenControl cpuControl(worldOptions.coarsen);
+        std::vector<sim::WorldTickSummary> summaries;
+        for (uint32_t frame = 0; frame < FRAME_COUNT; ++frame) {
+            const uint32_t pattern = frame < TAKE_FRAMES    ? (1u << cell_page::CPS_FIELD_BOUNDARY_FRACTION)
+                                     : frame == TAKE_FRAMES ? (1u << (cell_page::CPS_REQUEST_RELEASE_SHIFT +
+                                                                      cell_page::CPS_FIELD_BOUNDARY_FRACTION))
+                                                            : 0u;
+            const std::vector<uint32_t> requests(POOL, pattern);
+            if (frame > 0 && !WriteCellPageRequests(device, *queue, world, requests))
+                return std::unexpected("要求を写せない");
+
+            // 最初のフレームは器を空の像で写すので、要求は 2 つ目のフレームから(CPU も同じ)
+            const uint64_t first = uint64_t{frame} * TICKS_PER_FRAME;
+            if (auto stepped = driver.Step(first, {}, sim::WORLD_NO_SAVE_POINT, sim::WORLD_NO_SAVE_POINT, summaries);
+                !stepped)
+                return stepped;
+
+            for (uint32_t index = 0; index < TICKS_PER_FRAME; ++index) {
+                std::vector<uint32_t> tickRequests(POOL, 0);
+                if (index == 0 && frame > 0)
+                    tickRequests = requests;
+
+                cpuStore.AddPushFlowReleases(tickRequests);
+                cpuStore.Step(tickRequests);
+                const sim::CellCoarsenTick expected = cpuControl.Step(first + index, cpuStore);
+                const sim::WorldTickSummary& got = summaries[first + index];
+                const sim::CellCoarsenTick actual{
+                    .steps = got.coarsenSteps, .shortage = got.pageShortage, .change = got.coarsenChange};
+                if (actual != expected)
+                    return std::unexpected(
+                        std::format("刻み {} の計器が CPU と違う(段 {} / {}・断った {} / {}・したこと {} / {})",
+                                    first + index, actual.steps, expected.steps, actual.shortage, expected.shortage,
+                                    actual.change, expected.change));
+            }
+        }
+
+        auto pages = ReadCellPages(device, *queue, world);
+        auto control = ReadCellCoarsen(device, *queue, world);
+        if (!pages || *pages != ImagesOf(cpuStore))
+            return std::unexpected("最後の器の像が CPU と違う");
+        if (!control || *control != cpuControl.Image())
+            return std::unexpected("最後の制御の像が CPU と違う");
+
+        using namespace cell_coarsen;
+        const std::vector<uint32_t>& w = cpuControl.Image();
+        const bool shape = w[CC_W_COARSEN_EVENTS] == 6 && w[CC_W_CANNOT] == 1 && w[CC_W_RESTORE_EVENTS] == 6 &&
+                           w[CC_W_STEPS] == 0 && w[CC_W_RADIUS] == 4 && w[CC_W_RADIUS + 1] == 16 &&
+                           w[CC_W_RADIUS + 2] == 40 && w[CC_W_OSCILLATIONS] == 0;
+        if (!shape)
+            return std::unexpected(std::format("制御の流れが見込みと違う(粗く {}・もう粗くできない {}・戻す {}・段 {})",
+                                               w[CC_W_COARSEN_EVENTS], w[CC_W_CANNOT], w[CC_W_RESTORE_EVENTS],
+                                               w[CC_W_STEPS]));
+
+        Log(Channel::Gpu, Level::Info,
+            "gpu_world_test: C-6 の制御(粗く 6・もう粗くできない 1・戻す 6・断った累計 {})が {} 刻みで CPU と同じ(OK)",
+            w[CC_W_SHORTAGE_TOTAL], summaries.size());
+        return {};
+    }
+
     // --- スナップショットの早送り(R-8b・T-1528)---
 
     // 本物を刻み ADOPT_TICK まで流し、写しが本物の S(ADOPT_TICK) を写して同じコマンドで終わりまで流す → 写しの要約は最初から流した要約と同じ
@@ -915,6 +1030,15 @@ namespace {
             run = std::move(*result);
         }
 
+        // 器を持たない既定の世界は C-6 の計器を書かない(T-1565)
+        const bool quiet = std::ranges::all_of(runs[0].summaries, [](const sim::WorldTickSummary& summary) {
+            return summary.coarsenSteps == 0 && summary.pageShortage == 0 && summary.coarsenChange == 0;
+        });
+        if (!quiet) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(器を持たない世界に C-6 の計器が出た)");
+            return 1;
+        }
+
         if (runs[0].summaries != runs[1].summaries || runs[0].view != runs[1].view) {
             Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(同じ機械の 2 回で要約か見る体積が違う)");
             return 1;
@@ -929,6 +1053,12 @@ namespace {
         // --- セルのページの器をセーブポイントと早送りに(T-1541)---
         if (auto pages = CheckCellPageSavePoints(device->Get(), *options, *table, *scene); !pages) {
             Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(セルのページの器: {})", pages.error());
+            return 1;
+        }
+
+        // --- C-6 の制御を世界の中で回す(T-1565)---
+        if (auto coarsen = CheckCellCoarsen(device->Get(), *options, *table, *scene); !coarsen) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(C-6 の制御: {})", coarsen.error());
             return 1;
         }
 

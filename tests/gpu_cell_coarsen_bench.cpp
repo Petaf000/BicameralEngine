@@ -28,7 +28,7 @@
 #include "gpu_test_options.h"
 
 using namespace bicameral;
-namespace cc = cell_coarsen;
+namespace cc = ::cell_coarsen;  // 試作の CPU のモデル(bicameral::cell_coarsen = 共通の部品と分ける)
 
 namespace {
 
