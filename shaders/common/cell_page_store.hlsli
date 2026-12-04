@@ -1,7 +1,7 @@
 // cell_page_store.hlsli — 新しいセルのページ(8³・48 B の面の SoA)の器のうち、ページの見出しと見出しの隣の密な並び、
 // 疎なフィールドの置き場の並び(T-1539・ADR-0593・docs/inbox/design-foundation-gaps.md §3 の 2・3 = 司令塔の一旦の決定)。
 // HLSL と C++ の両方でコンパイルする(fixed.hlsli の約束)。CPU の参照は sim/cell_page_store.h(同じ並びの uint32 の像を書き換える)、
-// GPU は shaders/sim/cell_page_store.hlsl(取る・返す・ページを返す の 1 スレッドの段)。中身の式(液体のコア・スリープ)はここに無い。
+// GPU は shaders/sim/cell_page_store.hlsl(取る・返す・ページを返す を前置和の共通の部品 page_scan.hlsli で並べて回す段。T-1540)。中身の式(液体のコア・スリープ)はここに無い。
 //
 // ページの見出し + 密な並び(ページのプールの番号 page で引く。ページ 1 つ = CP_SIDE_WORDS 語 = 616 B。スリープしたページも持つ):
 //   [見出し 8 語: CP_H_*(C-5 の試作 SL_H_* と同じ意味)]
@@ -25,11 +25,13 @@
 #define BICAMERAL_CELL_PAGE_STORE_HLSLI
 
 #include "fixed.hlsli"
+#include "page_scan.hlsli"
 
 #ifdef __cplusplus
-#define CP_NAMESPACE_BEGIN           \
-    namespace bicameral::cell_page { \
-        using namespace ::bicameral::fx;
+#define CP_NAMESPACE_BEGIN               \
+    namespace bicameral::cell_page {     \
+        using namespace ::bicameral::fx; \
+        using namespace ::bicameral::page_scan;
 #define CP_NAMESPACE_END }
 #else
 #define CP_NAMESPACE_BEGIN
@@ -164,6 +166,41 @@ FX_CONST uint32_t CPS_REQUEST_FREE_PAGE = 1u
                                           << 16;  // セルのページを返す: 全部のフィールドを返し、見出しと密な並びを 0 に
 FX_CONST uint32_t
     CPS_REQUEST_USE_PAGE = 1u << 17;  // セルのページを使い始める: 見出しを CP_FLAG_IN_USE に・密な並びを 0 に
+
+// --- 並べて回す段の前置和の作業の並び(T-1540・ADR-0601。GPU の段の中だけで使う。セーブポイントに入れない)---
+// フィールドごと: [合計など CPS_SCAN_HEAD_WORDS 語][グループの和 × グループ][グループの始まり × グループ][グループの中の順位 × poolPages]
+// 返す段と取る段で同じ並びを使い回す(返す段の値は取る段の前置和の前に使い終わる)。
+FX_CONST uint32_t CPS_SCAN_REQUESTS = 0;  // 要求の合計
+FX_CONST uint32_t CPS_SCAN_FREE = 1;      // 段の前の空きの数
+FX_CONST uint32_t CPS_SCAN_TOP = 2;       // 段の前の使った高さ(取る段)
+FX_CONST uint32_t CPS_SCAN_GRANTED = 3;   // 配った数(取る段)
+FX_CONST uint32_t CPS_SCAN_HEAD_WORDS = 4;
+FX_CONST uint32_t
+    CPS_CLEAR_GROUPS = 256;  // 取ったページを 0 にする段のグループの数(配った順位をこの数ずつ飛ばして回す)
+
+FX_FN uint32_t CpsScanFieldWords(uint32_t poolPages) {
+    return CPS_SCAN_HEAD_WORDS + 2u * PsGroupCount(poolPages) + poolPages;
+}
+
+FX_FN uint32_t CpsScanWords(uint32_t poolPages) {
+    return CPS_FIELD_COUNT * CpsScanFieldWords(poolPages);
+}
+
+FX_FN uint32_t CpsScanHeadAddress(uint32_t poolPages, uint32_t field, uint32_t word) {
+    return field * CpsScanFieldWords(poolPages) + word;
+}
+
+FX_FN uint32_t CpsScanGroupSumAddress(uint32_t poolPages, uint32_t field, uint32_t group) {
+    return CpsScanHeadAddress(poolPages, field, CPS_SCAN_HEAD_WORDS + group);
+}
+
+FX_FN uint32_t CpsScanGroupStartAddress(uint32_t poolPages, uint32_t field, uint32_t group) {
+    return CpsScanHeadAddress(poolPages, field, CPS_SCAN_HEAD_WORDS + PsGroupCount(poolPages) + group);
+}
+
+FX_FN uint32_t CpsScanRankAddress(uint32_t poolPages, uint32_t field, uint32_t cellPage) {
+    return CpsScanHeadAddress(poolPages, field, CPS_SCAN_HEAD_WORDS + 2u * PsGroupCount(poolPages) + cellPage);
+}
 
 // 試験の書く段(CpsFill)と CPU の写しが同じ値を書くための値(決まった混ぜ方)
 FX_FN uint32_t CpsFillValue(uint32_t seed, uint32_t cellPage, uint32_t word, uint32_t field) {

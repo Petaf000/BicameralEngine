@@ -11,7 +11,8 @@
 //   終わり   CcTickEnd(使用・段数を記録)
 // ページの要求はスキャン(要求の数の前置和)で順位を決め、パスの初めの空きの数までを番号の順に配る(原子的な順に頼らない)。
 // 返すページはキューの尾へ原子的に足す(番号の並びは変わるが、結果はページの番号によらない)。
-// 計測専用なので shaders/bench/ に置く(シミュの共通部分には足さない)。
+// 計測専用なので shaders/bench/ に置く(シミュの共通部分には足さない)。グループの中の前置和は共通の部品 common/page_scan.hlsli(T-1540・ADR-0601)。
+#include "common/page_scan.hlsli"
 
 RWByteAddressBuffer slots : register(u0);   // スロット 16 B: 状態(0 外・1 葉・2 内側)・ページ・一様の値・出来事の足す量
 RWByteAddressBuffer pool : register(u1);    // ページ × 512 セル(u32)
@@ -38,7 +39,7 @@ cbuffer CcConstants : register(b0) {
 #define SLOT_COUNT 84240
 #define NO_PAGE 0xFFFFFFFFu
 #define FOLD_EPS 64
-#define SCAN_GROUP 1024
+#define SCAN_GROUP PS_GROUP_ITEMS  // 1024(256 スレッド × 4)
 #define SCAN_GROUPS_MAX 128
 #define MAX_STEPS 16
 
@@ -228,7 +229,7 @@ uint GrantedPage(uint rank) {
     if (rank >= LoadState(S_GRANTED))
         return NO_PAGE;
 
-    return freeQueue.Load(((LoadState(S_GRANT_BASE) + rank) % capacity) * 4);
+    return freeQueue.Load(PsRingPosition(LoadState(S_GRANT_BASE), rank, capacity) * 4);
 }
 
 void ReleasePage(uint page) {
@@ -259,7 +260,6 @@ groupshared uint gsOctantHigh[8];
 groupshared uint gsOctantSum[8];
 groupshared uint gsChildPage[8];
 groupshared uint gsChildUniform[8];
-groupshared uint gsScan[64];
 
 void ResetGroupStats(uint index) {
     if (index == 0) {
@@ -341,25 +341,11 @@ uint InitialState(uint word) {
         sum += values[k];
     }
 
-    const uint lanes = WaveGetLaneCount();
-    const uint wave = index / lanes;
-    const uint prefix = WavePrefixSum(sum);
-    if (WaveGetLaneIndex() == lanes - 1)
-        gsScan[wave] = prefix + sum;
-    GroupMemoryBarrierWithGroupSync();
+    uint groupTotal = 0;
+    uint rank = PsGroupExclusive(index, sum, groupTotal);
+    if (index == 0)
+        scan.Store((SCAN_GROUP_SUM + group.x) * 4, groupTotal);
 
-    if (index == 0) {
-        uint running = 0;
-        for (uint w = 0; w < (256 + lanes - 1) / lanes; ++w) {
-            const uint total = gsScan[w];
-            gsScan[w] = running;
-            running += total;
-        }
-        scan.Store((SCAN_GROUP_SUM + group.x) * 4, running);
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    uint rank = gsScan[wave] + prefix;
     [unroll] for (uint j = 0; j < 4; ++j) {
         if (base + j < elementCount)
             scan.Store((SCAN_RANK + base + j) * 4, rank);
@@ -378,7 +364,7 @@ uint InitialState(uint word) {
 
     const uint head = LoadState(S_HEAD);
     const uint available = LoadState(S_TAIL) - head;
-    const uint granted = min(requests, available);
+    const uint granted = PsGranted(requests, available);
     StoreState(S_GRANT_BASE, head);
     StoreState(S_GRANTED, granted);
     StoreState(S_HEAD, head + granted);
