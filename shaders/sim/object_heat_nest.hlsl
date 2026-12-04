@@ -1,5 +1,5 @@
 // object_heat_nest.hlsl — 物の熱の段(object_heat.hlsl)と多重解像度の世界のセルをつなぐ 2 つの Compute(T-1077・ADR-0451・ADR-0360)。
-// ルート署名は多重解像度のもの(multires_bindings.hlsli。sim/gpu_multires.cpp)に、外のバッファ u4・u5 を足して使う(覗き窓・実験室の箱と同じ口。T-0096)。
+// ルート署名は多重解像度のもの(multires_bindings.hlsli。sim/gpu_multires.cpp)に、外のバッファ u4・u5 を足して使う(実験室の箱と同じ口。T-0096)。
 // CPU リファレンスは tests/object_heat_nest_scene.h の LoadCells・StoreCells(試験 gpu_object_heat_nest がビット一致を確かめる)。
 //
 // データの流れ(1 刻み = 世界の刻み → 写す → 物の熱の段 → 頁に広げる → 書き戻す):

@@ -28,7 +28,7 @@ namespace bicameral::script {
     // 物質を足す・消す(物質の一覧が変わる)表を当てるか(T-0223・ADR-0065)
     enum class SpeciesChangePolicy : uint8_t {
         Reject,  // 当てない(世界の側が付け替えられない時。既定)
-        Remap,  // 名前で付け替えて当てる(sim::BuildSpeciesRemap が通る表なら。世界・覗き窓・実験室〔T-0242〕。エディタは --species-remap の時)
+        Remap,  // 名前で付け替えて当てる(sim::BuildSpeciesRemap が通る表なら。世界・実験室〔T-0242〕。エディタは --species-remap の時)
     };
 
     // 新しい表を今の世界に当てられるか: 環境の値(重力・音速の基準)が器の範囲(sim::CheckWorldPhysics。差し替えの刻みから物理と

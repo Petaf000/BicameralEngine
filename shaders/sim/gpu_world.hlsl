@@ -286,7 +286,7 @@ GwViewValues GwLoadViewValues(uint32_t cellIndex, bool values) {
     const LabBoxShape shape = LabUnpackShape(g_external1);
     const uint3 boxCells = GwBoxCells(shape);  // 見る体積は箱を囲む立方体でもよい(箱の外は印 0。T-1558)
 
-    // --- 活性の印・覗きの欄・物の欄(先頭のスレッドが受け持つ)---
+    // --- 活性の印・物の欄(先頭のスレッドが受け持つ)---
     const uint32_t blocksPerSide = ViewVolumeBlocksPerSide(side);
     if (cellIndex < blocksPerSide * blocksPerSide * blocksPerSide) {
         const uint32_t blockX = cellIndex % blocksPerSide;
@@ -297,10 +297,8 @@ GwViewValues GwLoadViewValues(uint32_t cellIndex, bool values) {
         g_worldOut[ViewVolumeBlockFlagsOffset(side) + cellIndex] = inBox ? 1u : 0u;
     }
 
-    if (cellIndex == 0) {
-        g_worldOut[ViewVolumePeekOffset(side)] = 0;  // 覗きの段の数(覗き窓は仮の世界だけの道具)
+    if (cellIndex == 0)
         g_worldOut[ViewVolumeBodyOffset(side)] = 0;  // 物の数(新しい世界はまだ物を持たない)
-    }
 
     // --- セル ---
     const uint32_t base = cellIndex * VIEW_VOLUME_CELL_WORDS;

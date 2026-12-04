@@ -42,9 +42,8 @@ namespace bicameral::sim {
         constexpr uint64_t REFINE_HEADER_BYTES = 256;
 
         // 見る体積は描画の抽出の並び(common/view_volume.hlsli の ViewVolume*。T-1500・T-1564・T-1572): 1 辺 N の区画の先頭が同じ = 窓の描画がそのまま読む。
-        // 1 つにした前の GW_VIEW_* の並び(セル 4 語・4³ のブロックの印・覗きの欄・物の欄)と同じ語の数か(1 辺 64)
-        static_assert(ViewVolumeWords(64) ==
-                      (64 * 64 * 64 * 4) + (16 * 16 * 16) + (64 + (9 * 512 * 4)) + (16 + (64 * 16)));
+        // 並び(セル 4 語・4³ のブロックの印・物の欄)の語の数(1 辺 64。覗きの欄は D-724 で消した。R-13a-3・T-1587)
+        static_assert(ViewVolumeWords(64) == (64 * 64 * 64 * 4) + (16 * 16 * 16) + (16 + (64 * 16)));
         constexpr uint32_t REGION_ITEMS_PER_GROUP = gpuworld::GW_GROUP_THREADS * gpuworld::GW_REGION_ITEMS_PER_THREAD;
         constexpr uint32_t MAX_REGION_ITEMS = 65535 * REGION_ITEMS_PER_GROUP;  // 1 回の起動のグループの数の上限
         constexpr uint32_t MAX_LOGGED_DEBUG_MESSAGES = 32;

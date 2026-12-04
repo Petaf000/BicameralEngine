@@ -186,15 +186,12 @@ namespace bicameral::sim {
         const bool querying = !input.queries.empty();
         probeInput.extract = probeInput.extract || querying;
 
-        // 抽出の後: 問い合わせの写し → 仮の世界のフック(世界のセルを読む)→ 口のフック(見る体積だけ)の順
-        if (m_probeExtractHook || input.afterExtract || querying) {
+        // 抽出の後: 問い合わせの写し → 口のフック(見る体積だけ)の順
+        if (input.afterExtract || querying) {
             probeInput.afterExtract = [this, &input, querying](ID3D12GraphicsCommandList10* list,
                                                                const ProbeExtractContext& context) {
                 if (querying)
                     RecordQueryCopy(list, context.tick);
-
-                if (m_probeExtractHook)
-                    m_probeExtractHook(list, context);
 
                 if (input.afterExtract) {
                     input.afterExtract(list, {.tick = context.tick,
@@ -228,7 +225,7 @@ namespace bicameral::sim {
 
     // --- 問い合わせ(T-1529)---
 
-    // フックの時、セルと熱のキャッシュは UAV(覗き窓もルートの UAV で読む)。S(tick) の世代を写して UAV に戻す
+    // フックの時、セルと熱のキャッシュは UAV。S(tick) の世代を写して UAV に戻す
     void ProbeWorld::RecordQueryCopy(ID3D12GraphicsCommandList10* list, uint64_t tick) {
         constexpr uint64_t CELL_BYTES = uint64_t{PROBE_CELL_COUNT} * sizeof(reaction::RxCell);
         constexpr uint64_t THERMAL_BYTES = uint64_t{PROBE_CELL_COUNT} * sizeof(reaction::HcThermalCache);

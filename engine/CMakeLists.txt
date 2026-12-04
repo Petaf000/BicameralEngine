@@ -171,7 +171,6 @@ add_library(bicameral_sim STATIC
   src/sim/lab_comparison.cpp
   src/sim/lab_session.cpp
   src/sim/lab_world_session.cpp  # 新しい世界(GpuWorld)の箱の形の実験室(R-12・T-1532)
-  src/sim/probe_peek.cpp
   src/sim/gas_cells.cpp  # 世界のセルと気体の箱の間の写し(仮の世界と多重解像度の世界が共有。T-0720)
   src/sim/probe_gas.cpp  # 仮の世界に気体の流れを載せる CPU リファレンス(T-0590)
   src/sim/probe_liquid.cpp  # 仮の世界に液体の流れを載せる CPU リファレンス(T-0609)

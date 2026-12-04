@@ -21,8 +21,8 @@
 //   gpu->RecordStep(list, ring, seed, tick); gpu->RecordPullBack(list, ring, ...);
 //   gpu->RecordReadback(list);  → 投げて待つ →  gpu->Read(nest);
 // 各操作の後に UAV のバリアを入れる(次の操作は前の書き込みを読む)。
-// 覗き窓(sim/probe_peek。T-0096)は、同じルート署名で自分の Compute(世界の写し・抽出)を起動する: SetExternalViews で u4・u5 に
-// 外のバッファを結び、RecordExternalDispatch で外の定数 4 語つきで投げる。
+// 外の段(実験室の箱・太陽の影の柱・新しい世界の段など)は、同じルート署名で自分の Compute を起動する: SetExternalViews で u4・u5 に
+// 外のバッファを結び、RecordExternalDispatch で外の定数 4 語つきで投げる(前は覗き窓が最初の使い手。T-0096。D-724 で消した)。
 #pragma once
 
 #include <array>
@@ -194,7 +194,7 @@ namespace bicameral::sim {
 
         // --- 反応表の差し替え(T-0194。ADR-0047 の続き)---
         // 次に記録する段から table を使う(既定のヒープの新しい写しを作り、次の結び付けで写して結び先を替える。T-0410)。物質の一覧が変わる表なら、
-        // セルの付け替えは呼ぶ側(覗き窓は影の鎖を作り直す・実験室は GpuLabBox::RecordSpeciesRemap。T-0242)。返すのは前の表のバッファで、それを読んだリストが
+        // セルの付け替えは呼ぶ側(実験室は GpuLabBox::RecordSpeciesRemap。T-0242)。返すのは前の表のバッファで、それを読んだリストが
         // GPU で終わるまで呼ぶ側が持つ。作れなければ今の表のまま空を返す
         [[nodiscard]] std::expected<std::vector<ComPtr<ID3D12Resource>>, std::string> ReplaceTable(
             const BakedReactionTable& table);

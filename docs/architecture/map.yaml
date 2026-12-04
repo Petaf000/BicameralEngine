@@ -553,14 +553,9 @@ views:
       - { id: gpumultires, group: simlib, label: "GpuMultires<br/>木の管理は Compute の段 + Work Graph、刻みは Compute",
           code: "engine/src/sim/gpu_multires.cpp::GpuMultires::RecordProcessRequests", ticket: T-0018, doc: docs/design/17-multiresolution.md,
           note: "shaders/sim/multires_tree.hlsl(段)・multires_graph.hlsl(細かくする鎖の再帰・粗くする要求・影)・multires_step.hlsl" }
-      - { id: probepeek, group: simlib, label: "ProbePeek<br/>覗き窓: 世界の写し → 影の鎖 k = 1〜9 → 抽出",
-          code: "engine/src/sim/probe_peek.cpp::ProbePeek::RecordAfterExtract", ticket: T-0096, doc: docs/design/17-multiresolution.md,
-          note: "ProbeSim の抽出の後のフック。世界のバッファは読むだけ(D-403)。shaders/sim/multires_peek.hlsl(MirrorWorld・ExtractShadow)" }
       - { id: probesurface, group: simlib, label: "ViewSolidMarkReadback<br/>筆の面に沿って: 見る体積の固い物の印(N³ ビット)を読み戻す",
           code: "engine/src/sim/view_solid_mark.cpp::ViewSolidMarkReadback::RecordCopy", ticket: T-1441, doc: docs/design/14-editor-tools.md,
           note: "区画はエディタの時だけ世界が持つ(D-733)。口のフック afterExtract で写す(View)。書くのは仮の世界 shaders/sim/probe_surface.hlsl・新しい世界 gpu_world.hlsl の ExtractWorldSolidMark(しきい値 仮 20 mol)。光線は editor/surface_pick(PickSurfaceCell)" }
-      - { id: peektest, group: tests, label: "gpu_probe_peek_test<br/>覗く・移る・やめるで CPU とビット一致・ハッシュ列が変わらない",
-          code: "tests/gpu_probe_peek_test.cpp::RunPeek", ticket: T-0096 }
       - { id: multirestest, group: tests, label: "multires_test<br/>k = 0〜9 の往復・24 段と帳簿・影・たくさんの要求",
           code: "tests/multires_test.cpp::RunRealChain", ticket: T-0017 }
       - { id: gpumultirestest, group: tests, label: "gpu_multires_test<br/>本物の鎖・影の鎖・たくさんの要求を毎刻み GPU と CPU で比べる",
@@ -808,7 +803,6 @@ views:
       - [gpumultirestest, multirestree, "毎刻み比べる"]
       - [gpumultirestest, gpumultires]
       - [gpumultirestest, multiresnest, "毎刻み比べる"]
-      - [probepeek, gpumultires, "同じルート署名に u4・u5 を足して"]
       - [multiresactivity, multiresactivityhlsl]
       - [multiresactivityhlsl, multirestreehlsl, "索引で引く"]
       - [gpumultires, multiresactivityhlsl, "ActivitySeedNode・WakeFaceNode(GPU と CPU で同じ関数)"]
@@ -862,9 +856,7 @@ views:
       - [multiresfold, multirestree, "頁の空きのスタックへ返す"]
       - [uniformtest, multiresfold]
       - [uniformtest, gpumultires, "毎刻み比べる"]
-      - [probesim, probepeek, "抽出の後のフック"]
       - [viewcontroller, frameloop, "P・PageDown → 覗く場所"]
-      - [peektest, probepeek]
       - [gpureactiontest, immediate, "compute キュー"]
       - [debugringhlsl, debugring, "読み戻し(フレームの終わり)"]
       - [debugring, log, "Channel::Gpu / WorkGraph"]
@@ -1073,7 +1065,7 @@ views:
       - { id: hotreload, group: rt, label: "ホットリロード<br/>(ファイルの変更 → 読み直し → 刻みの境界で差し替え)",
           code: "engine/src/script/reaction_hot_reload.cpp::ReactionTableHotReload::Poll", ticket: T-0139,
           doc: docs/design/13-scripting-game-model.md,
-          note: "--editor が数フレームごとに指紋を見て読み直す。落ちたら古い表のまま誤りをパネルへ。物質の一覧が同じ時だけ当てる。差し替えは印のコマンド + 表の写し + RefreshTable(ADR-0047。reaction_hot_reload_test・gpu_probe_sim の表の差し替え)。覗き窓は影の鎖を作り直し、実験室は操作を初めから新しい表で流し直す(ADR-0054。gpu_probe_peek・gpu_lab_box)。窓の確認は --auto-reload(window_hot_reload_*。T-0195)" }
+          note: "--editor が数フレームごとに指紋を見て読み直す。落ちたら古い表のまま誤りをパネルへ。物質の一覧が同じ時だけ当てる。差し替えは印のコマンド + 表の写し + RefreshTable(ADR-0047。reaction_hot_reload_test・gpu_probe_sim の表の差し替え)。実験室は操作を初めから新しい表で流し直す(ADR-0054。gpu_lab_box。覗き窓は D-724 で消した)。窓の確認は --auto-reload(window_hot_reload_*。T-0195)" }
       - { id: speciesremap, group: rt, label: "物質の付け替え<br/>(足す・消す表の差し替え: 名前で ID・消えた物質は元素の単体へ)",
           code: "engine/src/sim/species_remap.cpp::BuildSpeciesRemap", ticket: T-0223,
           doc: docs/design/13-scripting-game-model.md,

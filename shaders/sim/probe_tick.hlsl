@@ -569,10 +569,6 @@ void StoreBodyView(uint32_t index) {
     if (cellIndex < viewBodies)
         StoreBodyView(cellIndex);
 
-    // 覗きの欄は段の数 0(覗いていれば sim/probe_peek が後ろで書き直す。T-0096)
-    if (cellIndex == 0)
-        StoreExtraction(PROBE_EXTRACTION_PEEK_OFFSET, 0);
-
     const uint32_t source = GenerationBase(CurrentTick()) + cellIndex;
     const RxCell cell = cells[source];
     const uint32_t base = cellIndex * VIEW_VOLUME_CELL_WORDS;

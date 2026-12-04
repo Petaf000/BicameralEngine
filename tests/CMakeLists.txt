@@ -955,7 +955,7 @@ bicameral_add_gpu_test_case(gpu_work_graph_stats_warp gpu_work_graph_stats_test 
 # 仮の世界(伝導 + 反応のノード)の WARP のテストは、NuGet の WARP 1.0.21 で動くようになった(T-0097。OS の WARP では落ちる。ADR-0013)
 bicameral_add_gpu_test(gpu_probe_sim_test)
 target_link_libraries(gpu_probe_sim_test PRIVATE bicameral_sim bicameral_save)
-# HW の 4 つ(sim・trace・peek・fire)は GPU-based validation を切る(--no-gbv。2026-10-05 ユーザー決定): 大きいシェーダーを使うたびに
+# HW の 3 つ(sim・trace・fire)は GPU-based validation を切る(--no-gbv。2026-10-05 ユーザー決定): 大きいシェーダーを使うたびに
 # GBV の計装で約 2 分止まり、300 s を超えた。どれも CPU とビット一致を毎回比べる。GBV が要る調べ物の時だけ外して走らせる(BACKLOG)
 # GPU の順番待ち(D-460)に合わせて 2 本ずつに分ける(T-0426。debug で 1 本 10 分を超えた): 分け方・イベント・記録と再生・遅い起こし /
 # 表の差し替え・物質の付け替え・反応の上限(_tables)
@@ -975,7 +975,6 @@ bicameral_add_gpu_test_case(gpu_probe_trace gpu_probe_trace_test gpu --no-gbv)
 bicameral_add_gpu_test_case(gpu_probe_trace_warp gpu_probe_trace_test warp --warp)
 # WARP の仮の世界は重い(2026-10-03 の PC の debug で sim 130 s・trace 65 s)。CI の機械(コアが少ない)で 300 s を越えないよう長めに切る
 set_tests_properties(gpu_probe_sim gpu_probe_sim_tables gpu_probe_sim_warp gpu_probe_sim_tables_warp gpu_probe_trace_warp PROPERTIES TIMEOUT 900)  # gpu_probe_sim は debug で 300 秒を超える(T-0139 で表の差し替えを足した)
-# 覗き窓(T-0096): 影の鎖と抽出の覗きの欄が CPU とビット一致・覗いても世界のハッシュ列が変わらない
 bicameral_add_gpu_test(gpu_probe_physics_test)  # 仮の世界の刻みに入れた物理と押すコマンドの GPU と CPU のビット一致(T-0098)
 target_link_libraries(gpu_probe_physics_test PRIVATE bicameral_sim)
 bicameral_add_gpu_test_case(gpu_probe_physics gpu_probe_physics_test gpu)
@@ -1010,12 +1009,6 @@ bicameral_add_gpu_test(gpu_radiation_cost_test)  # 仮の世界の熱の放射�
 target_link_libraries(gpu_radiation_cost_test PRIVATE bicameral_sim)
 bicameral_add_gpu_test_case(gpu_radiation_cost gpu_radiation_cost_test gpu)
 
-bicameral_add_gpu_test(gpu_probe_peek_test)
-target_link_libraries(gpu_probe_peek_test PRIVATE bicameral_sim)
-bicameral_add_gpu_test_case(gpu_probe_peek gpu_probe_peek_test gpu --no-gbv)
-bicameral_add_gpu_test_case(gpu_probe_peek_warp gpu_probe_peek_test warp --warp)
-# 3 回走らせる(覗く・覗かない・表の差し替え。T-0194)。debug で Multires のグラフの作成が並走中は 1 回数分
-set_tests_properties(gpu_probe_peek gpu_probe_peek_warp PROPERTIES TIMEOUT 900)
 # 木箱に火をつける(T-0089): 刻みごとのエネルギー・最後の元素・もう一度走らせて同じ・燃え広がる。
 # ctest(debug・GBV)は 1 分(3600 刻み)。10 分(36,000 刻み)は release で: job.py run -Preset release -Exe gpu_probe_fire_test
 bicameral_add_gpu_test(gpu_probe_fire_test)
@@ -1355,18 +1348,14 @@ set_tests_properties(window_play_table_record PROPERTIES LABELS gpu TIMEOUT 600
   FIXTURES_REQUIRED window_play_table_packages FIXTURES_SETUP window_play_table PASS_REGULAR_EXPRESSION "--auto-play: .*OK")
 set_tests_properties(window_play_table_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_play_table TIMEOUT 240
   PASS_REGULAR_EXPRESSION "再生ファイルの表を使う.*再生: OK")
-# 覗き窓(T-0096): 覗かずに記録した再生ファイルを、火をつけた木箱の壁を覗いて一番細かい段まで潜りながら再生してもハッシュ列が同じ(D-403)
-add_test(NAME window_replay_peek
-         COMMAND bicameral --replay ${WINDOW_REPLAY_FILE} --peek 28,32,32 --peek-depth 9 --view slice)
-set_tests_properties(window_replay_peek PROPERTIES LABELS gpu FIXTURES_REQUIRED window_replay TIMEOUT 240)
 # 表の中身(T-0170・T-0193): 再生ファイルに残った反応表だけで、パッケージのフォルダが無くても同じハッシュ列で再生できる
 add_test(NAME window_replay_no_packages
          COMMAND bicameral --replay ${WINDOW_REPLAY_FILE} --packages ${CMAKE_CURRENT_BINARY_DIR}/no_such_packages)
 set_tests_properties(window_replay_no_packages PROPERTIES LABELS gpu FIXTURES_REQUIRED window_replay TIMEOUT 240
   PASS_REGULAR_EXPRESSION "再生ファイルの表を使う.*再生: OK")
 # ホットリロード(T-0139・T-0194・T-0195): パッケージの写しの反応表を窓の中で壊す → 古い表のまま → 速度を直す → 刻みの境界で
-# 差し替わる、を火をつけた木箱の壁を覗きながら記録する(--auto-reload が確かめ、通らなければ 1)。再生は写しのフォルダが無くても
-# 再生ファイルの表だけで、同じ刻みに差し替えて同じハッシュ列になる(覗き窓も同じ表へ替わる)。
+# 差し替わる、を火をつけた木箱で記録する(--auto-reload が確かめ、通らなければ 1)。再生は写しのフォルダが無くても
+# 再生ファイルの表だけで、同じ刻みに差し替えて同じハッシュ列になる(覗き窓の --peek は D-724 で消した。R-13a-3・T-1587)。
 # --species-remap: 続けて species.luau にオゾンを足す → 消す(物質の数が変わる差し替え。名前で付け替える。T-0242・T-0254)。再生は差し替え 3 回
 set(WINDOW_HOT_RELOAD_PACKAGES ${CMAKE_CURRENT_BINARY_DIR}/hot_reload_packages)
 set(WINDOW_HOT_RELOAD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_hot_reload.bcreplay)
@@ -1376,10 +1365,9 @@ add_test(NAME window_hot_reload_copy
          COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/data/packages ${WINDOW_HOT_RELOAD_PACKAGES})
 add_test(NAME window_hot_reload_record
          COMMAND bicameral --world sample --editor --play --auto-reload --species-remap --auto-ignite --packages ${WINDOW_HOT_RELOAD_PACKAGES}
-                 --peek 28,32,32 --peek-depth 9 --frames 3000 --record ${WINDOW_HOT_RELOAD_FILE})
+                 --frames 3000 --record ${WINDOW_HOT_RELOAD_FILE})
 add_test(NAME window_hot_reload_play
-         COMMAND bicameral --replay ${WINDOW_HOT_RELOAD_FILE} --peek 28,32,32 --peek-depth 9
-                 --packages ${CMAKE_CURRENT_BINARY_DIR}/no_such_packages)
+         COMMAND bicameral --replay ${WINDOW_HOT_RELOAD_FILE} --packages ${CMAKE_CURRENT_BINARY_DIR}/no_such_packages)
 set_tests_properties(window_hot_reload_copy PROPERTIES FIXTURES_SETUP window_hot_reload_packages)
 set_tests_properties(window_hot_reload_record PROPERTIES LABELS gpu TIMEOUT 600
   FIXTURES_REQUIRED window_hot_reload_packages FIXTURES_SETUP window_hot_reload)
@@ -1564,7 +1552,7 @@ foreach(_name IN ITEMS
     multires_conduction_test multires_edge_test multires_subcycle_test multires_implicit_test multires_implicit_tree_test lab_box_test
     gpu_reaction_test gpu_sun_column_test gpu_cascade_light_test gpu_cascade_tree_grid_test gpu_object_heat_test gpu_object_heat_nest_test gpu_object_shell_flow_test gpu_multires_test gpu_multires_activity_test gpu_multires_quiet_test gpu_multires_uniform_test gpu_multires_layers_test
     gpu_multires_conduction_test gpu_multires_implicit_test gpu_multires_implicit_build_test gpu_multires_implicit_tree_test
-    gpu_multires_implicit_conduction_test gpu_lab_box_test gpu_lab_world_test gpu_probe_sim_test gpu_probe_peek_test gpu_probe_place_test
+    gpu_multires_implicit_conduction_test gpu_lab_box_test gpu_lab_world_test gpu_probe_sim_test gpu_probe_place_test
     gpu_probe_trace_test gpu_probe_rewind_test gpu_world_copy_test gpu_probe_physics_test gpu_probe_fire_test
     gpu_conduct_bench gpu_implicit_box_bench gpu_place_bench blank_world_test gpu_probe_blank_test gpu_probe_gas_test
     gpu_probe_liquid_test world_layout_test play_metric_test

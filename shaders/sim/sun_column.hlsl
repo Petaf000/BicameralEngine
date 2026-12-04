@@ -1,5 +1,5 @@
 // sun_column.hlsl — 太陽の影の柱の GPU(Compute。T-0910・ADR-0396)。1 スレッド = 光線 1 本で shaders/common/sun_column.hlsli の SunWalkRay を呼ぶ。
-// ルート署名は多重解像度のもの(multires_bindings.hlsli。sim/gpu_multires.cpp)に、外のバッファ u4・u5 を足して使う(覗き窓と同じ形)。
+// ルート署名は多重解像度のもの(multires_bindings.hlsli。sim/gpu_multires.cpp)に、外のバッファ u4・u5 を足して使う(実験室の箱と同じ形)。
 //
 // データの流れ(sim/gpu_sun_column.cpp が記録する):
 //   u4 作業(CPU の MakeSunParams の SunParams + 物質の光の値。既定のヒープへ写したもの。読むだけ)+ 木(u0・u1・u6 の索引)

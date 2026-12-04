@@ -75,13 +75,10 @@ PROBE_CONST uint32_t PROBE_WORLD_SEED_HIGH = 0x0000C0DEu;
 // 抽出 n は組 n % 3 に書き、終わっている抽出が n − 2 以上のときだけ投げる(frame/frame_loop.cpp)→ 描画が読む組と重ならない
 PROBE_CONST uint32_t PROBE_EXTRACTION_COUNT = 3;
 // 抽出の中身 = 見る体積の並び(common/view_volume.hlsli)を 1 辺 PROBE_GRID_SIZE で書いたもの。
-//   見る物質 3 つはフレームの入力の見出しの PROBE_HEADER_VIEW_SPECIES。覗きの欄は sim/probe_peek が抽出の後に書く(覗いていなければ段の数 0 だけを Extract が書く)。
-//   物の欄は物理を入れたときだけ中身がある
+//   見る物質 3 つはフレームの入力の見出しの PROBE_HEADER_VIEW_SPECIES。物の欄は物理を入れたときだけ中身がある
 //   (C++ の static_assert が view_volume.hlsli の区画の先頭と同じかを確かめる)
 PROBE_CONST uint32_t PROBE_EXTRACTION_BLOCK_OFFSET = PROBE_CELL_COUNT * VIEW_VOLUME_CELL_WORDS;
-PROBE_CONST uint32_t PROBE_EXTRACTION_PEEK_OFFSET = PROBE_EXTRACTION_BLOCK_OFFSET + PROBE_BLOCK_COUNT;
-PROBE_CONST uint32_t PROBE_EXTRACTION_PEEK_CELL_OFFSET = PROBE_EXTRACTION_PEEK_OFFSET + VIEW_VOLUME_PEEK_HEADER_WORDS;
-PROBE_CONST uint32_t PROBE_EXTRACTION_BODY_OFFSET = PROBE_EXTRACTION_PEEK_OFFSET + VIEW_VOLUME_PEEK_WORDS;
+PROBE_CONST uint32_t PROBE_EXTRACTION_BODY_OFFSET = PROBE_EXTRACTION_BLOCK_OFFSET + PROBE_BLOCK_COUNT;
 PROBE_CONST uint32_t PROBE_EXTRACTION_WORDS = PROBE_EXTRACTION_BODY_OFFSET + VIEW_VOLUME_BODY_HEADER_WORDS +
                                               VIEW_VOLUME_MAX_BODIES * VIEW_VOLUME_BODY_WORDS;
 
@@ -298,7 +295,6 @@ PROBE_FN uint64_t ProbeEventKey(uint32_t type, uint32_t place) {
 // 活性のブロックは見る体積の活性の印のブロックと同じ大きさ(抽出がブロックの印をそのまま写す)
 static_assert(PROBE_BLOCK_SIZE == VIEW_VOLUME_BLOCK_EDGE);
 static_assert(ViewVolumeBlockFlagsOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BLOCK_OFFSET);
-static_assert(ViewVolumePeekOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_PEEK_OFFSET);
 static_assert(ViewVolumeBodyOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BODY_OFFSET);
 static_assert(ViewVolumeSolidMarkOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_WORDS);
 #endif

@@ -813,7 +813,7 @@ namespace bicameral::sim {
         return list;
     }
 
-    // 抽出と、その後ろのフック(覗き窓。T-0096)。フックは書き終えた抽出を読めるように UAV のバリアの後
+    // 抽出と、その後ろのフック(包みの問い合わせの写しと口のフック。T-0096)。フックは書き終えた抽出を読めるように UAV のバリアの後
     void ProbeSim::RecordExtractAndHook(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick,
                                         const ProbeFrameInput& input) {
         RecordExtract(list, tick, input.extractionTarget);

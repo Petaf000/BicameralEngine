@@ -522,7 +522,7 @@ namespace {
                 std::format("箱の外 {} mK・箱の上 {} mK・箱の角 {} mK・酸素 {}", outside[0], above[0], air[0], air[1]));
         }
 
-        // --- 描画の抽出の並びの残り: 活性の印(箱に掛かるブロックだけ)・覗きの段の数 0・物の数 0 ---
+        // --- 描画の抽出の並びの残り: 活性の印(箱に掛かるブロックだけ)・物の数 0 ---
         const uint32_t blocks = sim::ViewVolumeBlocksPerSide(side);
         const auto block = [&](uint32_t x, uint32_t y, uint32_t z) {
             return run.view[sim::ViewVolumeBlockFlagsOffset(side) + x + (blocks * (y + (blocks * z)))];
@@ -530,8 +530,8 @@ namespace {
         const uint32_t inBox = WC_CENTER_CELL / sim::VIEW_VOLUME_BLOCK_EDGE;
         const uint32_t aboveBox = WC_ABOVE_BOX_CELL / sim::VIEW_VOLUME_BLOCK_EDGE;
         if (block(0, 0, 0) != 0 || block(inBox, inBox, inBox) != 1 || block(inBox, aboveBox, inBox) != 0 ||
-            run.view[sim::ViewVolumePeekOffset(side)] != 0 || run.view[sim::ViewVolumeBodyOffset(side)] != 0) {
-            return std::unexpected("見る体積の活性の印・覗き・物の欄が描画の並びでない");
+            run.view[sim::ViewVolumeBodyOffset(side)] != 0) {
+            return std::unexpected("見る体積の活性の印・物の欄が描画の並びでない");
         }
 
         return CheckSolidMark(run, side);
