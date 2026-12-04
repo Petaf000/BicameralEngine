@@ -50,3 +50,4 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
 - 2026-12-04(wt4・t-1555-physics-step-joints): 起票。置き場と順を ADR-0605(Proposed)に。本 1 = 転がりの抵抗(PxBody.rollingResistanceQ16・PxManifold.rollingQ16・接触点の行 5 本・PxRollingArm・PxLinearizeRollingRow・PxRowBoundsOf)。
   試験 physics_rolling(CPU)・gpu_physics_pile_rolling(GPU = CPU)を足した。
+- 2026-12-04(同): FX_UNROLL(alloca が減った)・結果(pile 係数 0.1 で +0.49 ms)を perf.md に。rebase main の後に release 警告 0・dxil_alloca_check・float_check_*・physics_lab_impact(_convex)・physics_*・gpu_physics_*(12 本)・gpu_world(_copy・_reference)・gpu_probe_physics(_compute)が通った。次は本 2(ジョイント)。
