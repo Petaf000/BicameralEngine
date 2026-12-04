@@ -6,12 +6,29 @@
 // 初め: Capture → Settle → 読みと書きを入れ替える。float_check の例外のファイル(ADR-0567・liquid_pressure.hlsli の頭)。
 #include "sim/liquid_pressure.hlsli"
 
-// --- 初め: 移す前の量に今の量を置く・スクラッチを 0 に・部分和を 0 に ---
+// 細かいセルの − 側の境目の面(粗い隣 = k 0)が使えるか(T-1544。持ち主 = 細かい側 = このセル)
+bool MinusBoundary(LqThread self, uint axis) {
+    return NeedsBoundary(self.p, self.level, axis, false) &&
+           BoundaryAt(self.cell, self.p, self.level, axis, false, 0u).found;
+}
+
+bool PlusBoundary(LqThread self, uint axis) {
+    return NeedsBoundary(self.p, self.level, axis, true) &&
+           BoundaryAt(self.cell, self.p, self.level, axis, true, 0u).found;
+}
+
+// --- 初め: 移す前の量に今の量を置く(勘定の単位)・スクラッチを 0 に・部分和を 0 に ---
 [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqCapture(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     const LqThread self = ThreadOf(group.x, thread.x);
-    amountNext[self.cell] = LiquidOf(self.cell);
+    amountNext[self.cell] = HeldUnits(self.cell, self.level);
     velocity.Store3(self.cell * 12u, asuint(float3(StateVelocity(self.cell, 0), StateVelocity(self.cell, 1),
                                                    StateVelocity(self.cell, 2))));
+
+    [unroll] for (uint axis = 0; axis < 3u; axis += 2u) {
+        if (MinusBoundary(self, axis))
+            velocity.Store(MinusVelocityAddress(self.cell, axis), asuint(StateMinusVelocity(self.cell, self.p, axis)));
+    }
+
     pressure[self.cell] = 0;
     directionOld[self.cell] = 0;
     directionNew[self.cell] = 0;
@@ -151,7 +168,7 @@ float SurfaceBelow(LqThread self, uint localY) {
         const LqPair pair = PairPlus(self.cell, self.p, self.level, axis);
         float speed = StateVelocity(self.cell, axis) * damp;
         if (!pair.open)
-            speed = 0;
+            speed = PlusBoundary(self, axis) ? speed : 0.0f;
         else if (axis == 1u && !unknownSelf && !IsUnknown(pair.cellB, pair.pointB, pair.level))
             speed -= LQ_G * LQ_DT;
 
@@ -159,12 +176,45 @@ float SurfaceBelow(LqThread self, uint localY) {
     }
 
     velocity.Store3(self.cell * 12u, asuint(float3(speeds[0], speeds[1], speeds[2])));
+
+    [unroll] for (uint boundaryAxis = 0; boundaryAxis < 3u; boundaryAxis += 2u) {
+        if (MinusBoundary(self, boundaryAxis))
+            velocity.Store(MinusVelocityAddress(self.cell, boundaryAxis),
+                           asuint(StateMinusVelocity(self.cell, self.p, boundaryAxis) * damp));
+    }
 }
 
-    // --- L1a 組み立て: 係数・対角・右辺(r に)・暖めた始まりの P = g η + 面 C のずれ ---
-    [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqAssemble(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
+// 境目の面の行の項(T-1544。係数は置かずに両側が計算し直す = RowOf の BoundaryRow と同じ値)
+void BoundaryAssemble(LqThread self, inout float diag, inout uint diagSum, inout float rhs, inout float divergence) {
+    [unroll] for (uint axis = 0; axis < 3u; axis += 2u) {
+        [unroll] for (uint side = 0; side < 2u; ++side) {
+            const bool plus = side == 0u;
+            if (!NeedsBoundary(self.p, self.level, axis, plus))
+                continue;
+
+            for (uint k = 0; k < 5u; ++k) {
+                const LqFaceRef face = BoundaryAt(self.cell, self.p, self.level, axis, plus, k);
+                if (!face.found)
+                    continue;
+
+                const LqFace shape = BoundaryShape(face);
+                const float coef = BoundaryCoef(face, shape);
+                const float flux = face.weight * BoundarySpeed(face);
+                diag += coef;
+                diagSum += CoefBits(coef);
+                rhs += shape.ghost ? coef * shape.surface : 0.0f;
+                divergence += plus ? flux : -flux;
+            }
+        }
+    }
+}
+
+// --- L1a 組み立て: 係数・対角・右辺(r に)・暖めた始まりの P = g η + 面 C のずれ ---
+[numthreads(LQ_PAGE_CELLS, 1, 1)] void LqAssemble(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     const LqThread self = ThreadOf(group.x, thread.x);
     const bool unknownSelf = IsUnknown(self.cell, self.p, self.level);
+    const float scale = LevelScale(self.level);  // 係数の倍率 2^L(レベル 0 は 1)
+    const float area = scale * scale;            // 同じレベルの面の面積 ÷ cellEdge²
     uint plusBits[3] = {0, 0, 0};
     uint diagSum = 0;
     float diag = 0;
@@ -175,34 +225,62 @@ float SurfaceBelow(LqThread self, uint localY) {
         const LqPair plus = PairPlus(self.cell, self.p, self.level, axis);
         if (plus.open) {
             const LqFace face = FaceOf(plus, axis);
-            plusBits[axis] = face.pressure ? CoefBits(face.coef) : 0u;
+            const float coef = face.coef * scale;
+            plusBits[axis] = face.pressure ? CoefBits(coef) : 0u;
             if (unknownSelf) {
-                divergence += LoadVelocity(self.cell, axis);
-                diag += face.coef;
+                divergence += LoadVelocity(self.cell, axis) * area;
+                diag += coef;
                 diagSum += plusBits[axis];
-                rhs += face.ghost ? face.coef * face.surface : 0;
+                rhs += face.ghost ? coef * face.surface : 0;
             }
         }
 
         const LqPair minus = PairMinus(self.cell, self.p, self.level, axis);
         if (minus.open && unknownSelf) {
             const LqFace face = FaceOf(minus, axis);
-            divergence -= LoadVelocity(minus.cellA, axis);
-            diag += face.coef;
-            diagSum += CoefBits(face.coef);
-            rhs += face.ghost ? face.coef * face.surface : 0;
+            const float coef = face.coef * scale;
+            divergence -= LoadVelocity(minus.cellA, axis) * area;
+            diag += coef;
+            diagSum += CoefBits(coef);
+            rhs += face.ghost ? coef * face.surface : 0;
         }
     }
 
+    if (unknownSelf)
+        BoundaryAssemble(self, diag, diagSum, rhs, divergence);
+
     coefficients[self.cell] = uint4(plusBits[0], plusBits[1], plusBits[2], unknownSelf ? DiagBits(diag, diagSum) : 0u);
     // 天井の下に持った溢れは発散の目標(出す速さの和)にして押し出す(T-1526)
-    const float target = OverfillSpeed(LiquidOf(self.cell), self.edge);
-    residual[self.cell] = unknownSelf ? ToVec(rhs - (divergence - target) * self.edge / LQ_DT) : 0;
+    const float target = OverfillSpeed(LiquidOf(self.cell), self.edge) * area;
+    residual[self.cell] = unknownSelf ? ToVec(rhs - (divergence - target) * cellEdge / LQ_DT) : 0;
     const float warm = LQ_G * etaRun[self.cell] + WarmOf(self.cell);
     pressure[self.cell] = unknownSelf ? ToVec(warm) : 0;
 }
 
-// A の行(隣は 1 セルの縁。− 側の係数は隣のセルが持つ)
+// 境目の面の隣の項の和(T-1544。係数は BoundaryAssemble と同じ関数で計算し直す)
+LqSum BoundaryRow(uint cell, int3 p, uint level, uint axis, bool plus, bool useDirection) {
+    LqSum sum = 0;
+    if (axis == 1u)
+        return sum;
+
+    for (uint k = 0; k < 5u; ++k) {
+        const LqFaceRef face = BoundaryAt(cell, p, level, axis, plus, k);
+        if (!face.found)
+            continue;
+
+        const uint bits = CoefBits(BoundaryCoef(face, BoundaryShape(face)));
+        const uint other = plus ? face.cellB : face.cellA;
+        if (bits != 0u) {
+            const LqVec value = useDirection ? preconditioned[other] + Scale(BetaOf(), directionOld[other])
+                                             : pressure[other];
+            sum += CoefOf(bits) * value;
+        }
+    }
+
+    return sum;
+}
+
+// A の行(隣は 1 セルの縁。− 側の係数は隣のセルが持つ。同じレベルの隣が無い横の面はレベルをまたぐ面)
 LqSum RowOf(uint cell, int3 p, uint level, uint4 coef, LqVec self, bool useDirection) {
     LqSum sum = CoefOf(coef.w) * self;
 
@@ -222,6 +300,14 @@ LqSum RowOf(uint cell, int3 p, uint level, uint4 coef, LqVec self, bool useDirec
                                                  : pressure[minus];
                 sum -= CoefOf(bits) * other;
             }
+        }
+    }
+
+    // 境目の面は軸の回しの外で(中に置くと回しが展開されず coef[axis] が局所の配列になった = dxil_alloca_check)
+    [unroll] for (uint boundaryAxis = 0; boundaryAxis < 3u; boundaryAxis += 2u) {
+        [unroll] for (uint side = 0; side < 2u; ++side) {
+            if (NeedsBoundary(p, level, boundaryAxis, side == 0u))
+                sum -= BoundaryRow(cell, p, level, boundaryAxis, side == 0u, useDirection);
         }
     }
 
@@ -340,6 +426,41 @@ float PressureAt(uint cell, bool unknown, LqFace face) {
     return unknown ? FromVec(pressure[cell]) : face.surface;
 }
 
+// 境目の面の新しい速さ(L4。中心の間 d = distance × cellEdge =(dx細 + dx粗)/ 2。式は同じレベルの面と同じ)
+float BoundaryNewSpeed(LqFaceRef face, float speed) {
+    const bool unknownA = IsUnknown(face.cellA, face.pointA, face.levelA);
+    const bool unknownB = IsUnknown(face.cellB, face.pointB, face.levelB);
+    const LqFace shape = BoundaryShape(face);
+    const float distance = face.distance * cellEdge;
+    if (shape.pressure) {
+        const float difference = PressureAt(face.cellB, unknownB, shape) - PressureAt(face.cellA, unknownA, shape);
+        return speed - LQ_DT * difference * shape.coef / distance;
+    }
+
+    const bool wet = IsWet(LiquidOf(face.cellA), EdgeOf(face.levelA)) ||
+                     IsWet(LiquidOf(face.cellB), EdgeOf(face.levelB));
+    const float slope = etaRun[face.cellB] - etaRun[face.cellA];
+    return wet ? speed - LQ_DT * LQ_G * slope / distance : 0.0f;
+}
+
+// 細かいセルの − 側の境目の面の速さを B-2(f16)とスクラッチへ(このセルだけが書く)
+void MinusBoundaryVelocity(LqThread self, bool keepF32) {
+    [unroll] for (uint axis = 0; axis < 3u; axis += 2u) {
+        if (!NeedsBoundary(self.p, self.level, axis, false))
+            continue;
+
+        const LqFaceRef face = BoundaryAt(self.cell, self.p, self.level, axis, false, 0u);
+        if (!face.found)
+            continue;
+
+        const float speed = BoundaryNewSpeed(face, LoadMinusVelocity(self.cell, axis));
+        const uint bits = ToHalfNearest(speed);
+        const uint address = MinusFaceAddress(self.cell, self.p, axis);
+        pageStore[address] = (pageStore[address] & 0xFFFFu) | (bits << 16u);
+        velocity.Store(MinusVelocityAddress(self.cell, axis), asuint(keepF32 ? speed : f16tof32(bits)));
+    }
+}
+
 uint2 PackFaces(float3 v, uint marks) {
     return uint2(ToHalfNearest(v.x) | (ToHalfNearest(v.y) << 16u), ToHalfNearest(v.z) | (marks << 16u));
 }
@@ -373,6 +494,16 @@ uint2 PackFaces(float3 v, uint marks) {
         speeds[axis] = speed;
     }
 
+    // 細かいセルの + 側の境目の面(持ち主 = このセル。T-1544)
+    [unroll] for (uint boundaryAxis = 0; boundaryAxis < 3u; boundaryAxis += 2u) {
+        if (!NeedsBoundary(self.p, self.level, boundaryAxis, true))
+            continue;
+
+        const LqFaceRef face = BoundaryAt(self.cell, self.p, self.level, boundaryAxis, true, 0u);
+        if (face.found)
+            speeds[boundaryAxis] = BoundaryNewSpeed(face, LoadVelocity(self.cell, boundaryAxis));
+    }
+
     // 状態は f16(面 E)。移しはスクラッチを読むので、f16 の時は丸めた値をスクラッチにも置く(面の両側が同じ値)
     const uint2 e = pagesRead.Load2(PlaneAddress(self.cell, LQ_PLANE_E, 8u));
     const uint2 packed = PackFaces(float3(speeds[0], speeds[1], speeds[2]), e.y >> 16u);
@@ -382,6 +513,7 @@ uint2 PackFaces(float3 v, uint marks) {
                                 : float3(f16tof32(HalfBitsAt(packed, 0)), f16tof32(HalfBitsAt(packed, 1)),
                                          f16tof32(HalfBitsAt(packed, 2)));
     velocity.Store3(self.cell * 12u, asuint(kept));
+    MinusBoundaryVelocity(self, keepF32);
 
     // 面 C: 液体の P の暖めた始まり(静水からのずれ)を f16 で。ほかの欄と面 D はそのまま写す
     const uint2 c = pagesRead.Load2(PlaneAddress(self.cell, LQ_PLANE_C, 8u));
@@ -401,6 +533,7 @@ void CountBoundaryFaces(LqThread self) {
 
     uint fromFine = 0;
     uint fromCoarse = 0;
+    uint missing = 0;
 
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
         [unroll] for (uint side = 0; side < 2u; ++side) {
@@ -409,7 +542,9 @@ void CountBoundaryFaces(LqThread self) {
             if (CellAt(neighbor, self.level) != LQ_NONE)
                 continue;
 
-            fromFine += BoundaryOpen(CoarseFace(self.cell, self.p, self.level, axis, plus)) ? 1u : 0u;
+            const LqFaceRef coarse = CoarseFace(self.cell, self.p, self.level, axis, plus);
+            fromFine += BoundaryOpen(coarse) ? 1u : 0u;
+            missing += BoundaryOpen(coarse) && !BoundaryUsable(coarse) ? 1u : 0u;
             [unroll] for (uint sub = 0; sub < 4u; ++sub)
                 fromCoarse += BoundaryOpen(FineFace(self.cell, self.p, self.level, axis, plus, sub)) ? 1u : 0u;
         }
@@ -419,28 +554,79 @@ void CountBoundaryFaces(LqThread self) {
         InterlockedAdd(stats[4], fromFine);
     if (fromCoarse != 0u)
         InterlockedAdd(stats[5], fromCoarse);
+    if (missing != 0u)
+        InterlockedAdd(stats[6], missing);
+}
+
+// 境目の面で出る量(出し手 = このセルの勘定の単位。T-1544)
+uint BoundaryOutflow(LqThread self) {
+    uint total = 0;
+
+    [unroll] for (uint axis = 0; axis < 3u; axis += 2u) {
+        [unroll] for (uint side = 0; side < 2u; ++side) {
+            const bool plus = side == 0u;
+            if (!NeedsBoundary(self.p, self.level, axis, plus))
+                continue;
+
+            for (uint k = 0; k < 5u; ++k) {
+                const LqFaceRef face = BoundaryAt(self.cell, self.p, self.level, axis, plus, k);
+                if (!face.found)
+                    continue;
+
+                const LqTransfer transfer = BoundaryTransferOf(face);
+                if (transfer.upward == plus)
+                    total += transfer.amount * BoundaryUnits(face, plus);
+            }
+        }
+    }
+
+    return total;
+}
+
+// 境目の面で入る・出る量をこのセルの勘定の単位で next に当てる(T-1544)
+uint BoundaryApply(LqThread self, uint next) {
+    [unroll] for (uint axis = 0; axis < 3u; axis += 2u) {
+        [unroll] for (uint side = 0; side < 2u; ++side) {
+            const bool plus = side == 0u;
+            if (!NeedsBoundary(self.p, self.level, axis, plus))
+                continue;
+
+            for (uint k = 0; k < 5u; ++k) {
+                const LqFaceRef face = BoundaryAt(self.cell, self.p, self.level, axis, plus, k);
+                if (!face.found)
+                    continue;
+
+                const LqTransfer transfer = BoundaryTransferOf(face);
+                const uint units = BoundaryScaled(transfer, face) * BoundaryUnits(face, plus);
+                next = transfer.upward == plus ? next - units : next + units;
+            }
+        }
+    }
+
+    return next;
 }
 
 // --- ③ 出る合計 ---
 [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqOutflow(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     const LqThread self = ThreadOf(group.x, thread.x);
+    const uint scale = UnitScale(self.cell, self.level);  // 勘定の単位(端数を持つ粗いセル = 細かい単位)
     uint total = 0;
 
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
         const LqPair plus = PairPlus(self.cell, self.p, self.level, axis);
         if (plus.open) {
             const LqTransfer transfer = TransferOf(plus, axis);
-            total += transfer.upward ? transfer.amount : 0u;
+            total += transfer.upward ? transfer.amount * scale : 0u;
         }
 
         const LqPair minus = PairMinus(self.cell, self.p, self.level, axis);
         if (minus.open) {
             const LqTransfer transfer = TransferOf(minus, axis);
-            total += transfer.upward ? 0u : transfer.amount;
+            total += transfer.upward ? 0u : transfer.amount * scale;
         }
     }
 
-    outflowTotal[self.cell] = total;
+    outflowTotal[self.cell] = total + BoundaryOutflow(self);
     CountBoundaryFaces(self);
 }
 
@@ -477,25 +663,28 @@ void CarryMomentum(LqThread self) {
         return;
     }
 
-    uint next = data.liquid;
+    // 勘定の単位(端数を持つ粗いセルは細かい単位 = 量 × 8 + 端数。LqSettle が量と端数に分ける)
+    const uint fractionPage = FractionPage(self.cell, self.level);
+    const uint scale = fractionPage == CPS_NO_PAGE ? 1u : 8u;
+    uint next = fractionPage == CPS_NO_PAGE ? data.liquid : data.liquid * 8u + FractionOf(self.cell, fractionPage);
 
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
         const LqPair plus = PairPlus(self.cell, self.p, self.level, axis);
         if (plus.open) {
             const LqTransfer transfer = TransferOf(plus, axis);
-            const uint moved = Scaled(transfer, plus);
+            const uint moved = Scaled(transfer, plus) * scale;
             next = transfer.upward ? next - moved : next + moved;
         }
 
         const LqPair minus = PairMinus(self.cell, self.p, self.level, axis);
         if (minus.open) {
             const LqTransfer transfer = TransferOf(minus, axis);
-            const uint moved = Scaled(transfer, minus);
+            const uint moved = Scaled(transfer, minus) * scale;
             next = transfer.upward ? next + moved : next - moved;
         }
     }
 
-    amountNext[self.cell] = next;
+    amountNext[self.cell] = BoundaryApply(self, next);
     CarryMomentum(self);
 }
 
@@ -518,6 +707,16 @@ bool ColumnOf(uint id, out uint level, out uint column) {
     }
 
     return false;
+}
+
+// 端数(B-1)をセルの液体の枠へ(ほかの枠は 0。端数を使うのは液体だけ)
+void StoreFraction(uint cell, uint fractionPage, uint2 ids, uint fraction) {
+    const uint slot = LiquidSlot(ids);
+
+    [unroll] for (uint word = 0; word < 4u; ++word) {
+        const uint value = word == (slot >> 1u) ? fraction << ((slot & 1u) * 16u) : 0u;
+        pageStore[FieldWordAddress(CPS_FIELD_BOUNDARY_FRACTION, fractionPage, (cell & 511u) * 4u + word)] = value;
+    }
 }
 
 [numthreads(LQ_COLUMN_GROUP, 1, 1)] void LqSettle(uint3 id : SV_DispatchThreadID) {
@@ -552,10 +751,17 @@ bool ColumnOf(uint id, out uint level, out uint column) {
                 continue;
             }
 
-            const uint total = amountNext[cell] + carry;
+            // 端数を持つ粗いセルは勘定の単位(細かい単位)から量と端数に分ける(T-1544・ADR-0590)
+            const uint fractionPage = FractionPage(cell, level);
+            const uint held = amountNext[cell];
+            const uint fraction = fractionPage == CPS_NO_PAGE ? 0u : held & 7u;
+            const uint total = (fractionPage == CPS_NO_PAGE ? held : held >> 3u) + carry;
             const uint kept = KeptAmount(total, (int3)uint3(x, pageY * 8u + y, z), level);
             carry = total - kept;
-            SetLiquid(ids, amounts, kept);
+            SetLiquid(ids, amounts, kept, fraction != 0u);
+            if (fractionPage != CPS_NO_PAGE)
+                StoreFraction(cell, fractionPage, ids, fraction);
+
             pagesWrite.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);
             pagesWrite.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);
             if (keepF32) {

@@ -12,7 +12,9 @@
 //   - T-1477: 堤を抜く解析解(Ritter・Stoker。前の位置 ÷ 解析解 2・3 秒で ±10 %・形の誤差 3 秒 ≤ 0.15)・局所の水面 η_run の場面
 //     (滝・張り出しの下の水路・宙の塊が池に落ちる。総量・幕が宙で止まらない・水面の差)。移流なし・1 ティック遅れの η と並べて記録
 //   - T-1536: ページの表のレベル(右半分をレベル 1 で)。壁で分けた 2 レベルの量がレベルごとに厳密・レベルをまたぐ面を
-//     細かい側と粗い側の両方から同じ数だけ見つける(面は T-1544 まで閉じる)
+//     細かい側と粗い側の両方から同じ数だけ見つける
+//   - T-1544: レベルをまたぐ面を式に入れた。2 レベルの静水(粗いレベルが右 / 左)が止まったまま(面の速さ < 1e-4 m/s)・
+//     量(細かい単位 = 細かいセル + 粗いセル × 8 + 端数)が毎秒厳密・η_run が両方のレベルで CPU の参照と合う・水位の差が境目を流れても厳密
 // 測り(--measure): 液体 約 39 万セル(22×2×22 ページ)の ms/ティック(中央値 30 ティック)。--int で解きの数の形 (b) も。
 // 走らせ方: `job.py test -Filter gpu_liquid_pages` / `job.py run -Preset release -Exe gpu_liquid_pages_test -- --measure [--int]`
 #include <algorithm>
@@ -23,6 +25,7 @@
 #include <expected>
 #include <format>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -36,6 +39,7 @@
 #include "gpu/immediate_queue.h"
 #include "gpu/resources.h"
 #include "gpu_test_options.h"
+#include "sim/cell_page_store.h"
 
 using namespace bicameral;
 
@@ -53,11 +57,12 @@ namespace {
     constexpr uint32_t LIQUID_ID = 3;
     constexpr uint32_t WALL_ID = 1;
     constexpr uint32_t COLUMN_GROUP = 64;
-    constexpr uint32_t UAV_COUNT = 19;
+    constexpr uint32_t UAV_COUNT = 20;
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t LEVEL_SHIFT = 30;  // awakeList の値 = 位置 | レベル << 30
     constexpr uint32_t NO_PAGE = 0xFFFFFFFFu;
     constexpr uint32_t ROOT_CONSTANTS = 12;
+    constexpr uint32_t VELOCITY_BYTES = 20;  // セルの +x・+y・+z の f32 × 3 + − 側の境目の面の f32 × 2(T-1544)
     constexpr uint32_t REDUCE_MODE_CONSTANT = 7;
     constexpr uint32_t FLAGS_CONSTANT = 11;
     constexpr uint32_t FLAG_VELOCITY_F32 = 1;
@@ -151,6 +156,7 @@ namespace {
 
         // --- レベル 1(T-1536): 0 = 1 レベル。偶数 n なら、レベル 0 のページ x ≥ n は無く、レベル 1 のページ x ≥ n/2 が覆う ---
         uint32_t coarseFromPageX = 0;
+        bool coarseLeft = false;  // T-1544: 粗いレベルを左に(レベル 0 のページ x ≥ n・レベル 1 のページ x < n/2)
         std::vector<uint32_t> coarseAmounts;  // レベル 1 のセルの量(CoarseIndex。粗い単位 = 満ち 60000)
 
         [[nodiscard]] uint32_t X() const { return pagesX * 8; }
@@ -169,10 +175,10 @@ namespace {
             return X() * Z() + (Levels() == 1 ? 0 : CoarseX() * 8 * CoarseZ() * 8);
         }
         [[nodiscard]] bool FinePresent(uint32_t coord) const {
-            return coarseFromPageX == 0 || coord % pagesX < coarseFromPageX;
+            return coarseFromPageX == 0 || ((coord % pagesX < coarseFromPageX) != coarseLeft);
         }
         [[nodiscard]] bool CoarsePresent(uint32_t coarseCoord) const {
-            return Levels() == 2 && (coarseCoord % CoarseX()) * 2 >= coarseFromPageX;
+            return Levels() == 2 && (((coarseCoord % CoarseX()) * 2 >= coarseFromPageX) != coarseLeft);
         }
         [[nodiscard]] uint32_t AwakeCount() const {
             uint32_t count = 0;
@@ -270,6 +276,8 @@ namespace {
 
     struct World {
         Scene scene;
+        std::optional<sim::CellPageStore> store;  // 器の疎なフィールド(B-1・B-2。T-1544)の CPU の像
+        ComPtr<ID3D12Resource> pageStore;
         uint32_t readIndex = 0;
         ComPtr<ID3D12Resource> pages[2];
         ComPtr<ID3D12Resource> pageOf;
@@ -358,6 +366,49 @@ namespace {
         return list;
     }
 
+    // 器の疎なフィールド(T-1544): B-1 = 細かい隣(x の向き)を持つ粗いページ・B-2 = − 側(x)に粗い隣を持つ細かいページ。
+    // 初めに 1 回取る(取る・返すは器の段 = 輪が動く W-5 まで初めだけ)。場面は x の向きだけでレベルが分かれる
+    sim::CellPageStore BuildStore(const Scene& scene) {
+        using namespace bicameral::cell_page;
+        const uint32_t pool = scene.PoolPages();
+        sim::CellPageStore store({.poolPages = pool, .fieldCapacity = {scene.CoarsePageCount(), scene.PageCount()}});
+        if (scene.Levels() == 1)
+            return store;
+
+        std::vector<uint32_t> requests(pool, 0);
+        for (uint32_t coord = 0; coord < scene.PageCount(); ++coord) {
+            if (scene.FinePresent(coord) && coord % scene.pagesX != 0 && !scene.FinePresent(coord - 1))
+                requests[scene.SlotOf(coord)] |= 1u << (CPS_REQUEST_TAKE_SHIFT + CPS_FIELD_MINUS_FACE_SPEED);
+        }
+
+        for (uint32_t coarse = 0; coarse < scene.CoarsePageCount(); ++coarse) {
+            if (!scene.CoarsePresent(coarse))
+                continue;
+
+            const uint32_t cx = coarse % scene.CoarseX();
+            const uint32_t cz = (coarse / scene.CoarseX()) % scene.CoarseZ();
+            const uint32_t cy = coarse / (scene.CoarseX() * scene.CoarseZ());
+            bool fineNeighbor = false;
+            for (const int64_t fx : {int64_t{cx} * 2 - 1, int64_t{cx} * 2 + 2}) {
+                for (uint32_t fy = cy * 2; fy < std::min(cy * 2 + 2, scene.pagesY); ++fy) {
+                    for (uint32_t fz = cz * 2; fz < std::min(cz * 2 + 2, scene.pagesZ); ++fz) {
+                        if (fx < 0 || fx >= scene.pagesX)
+                            continue;
+
+                        const auto coord = static_cast<uint32_t>(fx) + scene.pagesX * (fz + scene.pagesZ * fy);
+                        fineNeighbor = fineNeighbor || scene.FinePresent(coord);
+                    }
+                }
+            }
+
+            if (fineNeighbor)
+                requests[scene.PageCount() + coarse] |= 1u << (CPS_REQUEST_TAKE_SHIFT + CPS_FIELD_BOUNDARY_FRACTION);
+        }
+
+        store.Step(requests);
+        return store;
+    }
+
     bool Upload(Context& context, ID3D12Resource* target, std::span<const std::byte> bytes) {
         const ComPtr<ID3D12Resource> upload = gpu::CreateFilledUpload(context.device, bytes);
         ID3D12GraphicsCommandList10* list = context.queue->Begin();
@@ -380,7 +431,7 @@ namespace {
         world.pageOf = make((uint64_t{LEVEL_HEADER} + world.scene.PoolPages()) * 4);
         world.awakeList = make(uint64_t{world.scene.PoolPages()} * 4);
         world.etaRun = make(cells * 4);
-        world.velocity = make(cells * 12);
+        world.velocity = make(cells * VELOCITY_BYTES);
         world.coefficients = make(cells * 16);
         world.pressure = make(cells * 8);
         world.residual = make(cells * 8);
@@ -402,6 +453,12 @@ namespace {
             world.amountNext.Get(), world.stats.Get(),         world.runTops.Get()};
         if (rng::any_of(buffers, [](const ID3D12Resource* buffer) { return buffer == nullptr; }))
             return std::unexpected("世界のバッファを作れない");
+
+        world.store.emplace(BuildStore(world.scene));
+        const std::vector<uint32_t>& bundle = world.store->BundleImage();
+        world.pageStore = make(bundle.size() * 4);
+        if (!world.pageStore || !Upload(context, world.pageStore.Get(), std::as_bytes(std::span(bundle))))
+            return std::unexpected("器の置き場を作れない");
 
         const std::vector<std::byte> pages = BuildPages(world.scene);
         const std::vector<uint32_t> pageOf = PageOfTable(world.scene);
@@ -468,7 +525,8 @@ namespace {
                                                     world.outflowTotal.Get(),
                                                     world.amountNext.Get(),
                                                     world.stats.Get(),
-                                                    world.runTops.Get()};
+                                                    world.runTops.Get(),
+                                                    world.pageStore.Get()};
         for (uint32_t slot = 0; slot < UAV_COUNT; ++slot)
             list->SetComputeRootUnorderedAccessView(slot, buffers[slot]->GetGPUVirtualAddress());
 
@@ -595,6 +653,9 @@ namespace {
         uint32_t boundaryFromFine = 0;        // レベルをまたぐ開き得る面を細かい側から見つけた数(累計。T-1536)
         uint32_t boundaryFromCoarse = 0;      // 同じく粗い側から(細かい面 4 つずつ)
         std::vector<uint32_t> coarseAmounts;  // レベル 1 のセルの量(Scene::CoarseIndex)
+        std::vector<uint32_t> bundle;         // 器の置き場の束(2 レベルの時。T-1544)
+        uint64_t fractionTotal = 0;           // 粗いセルの端数の和(細かい単位。B-1)
+        uint32_t missingFields = 0;           // 器のフィールドが無く閉じた境目の面(累計。stats[6])
         float dotStart = 0;
         float dotEnd = 0;
     };
@@ -616,6 +677,47 @@ namespace {
         return 0;
     }
 
+    // 器の像を読み戻した束で作り直す(フィールドの語を引くため)
+    sim::CellPageStore StoreOf(const World& world, const std::vector<uint32_t>& bundle) {
+        sim::CellPageStore store = *world.store;
+        store.LoadImages(store.SideImage(), bundle);
+        return store;
+    }
+
+    // 液体の枠の番号(無ければ 0。シェーダーの LiquidSlot)
+    uint32_t LiquidSlotOf(uint64_t ids) {
+        uint32_t slot = 0;
+        for (uint32_t k = 0; k < 8; ++k) {
+            if (((ids >> (k * 8)) & 0xFF) == LIQUID_ID)
+                slot = k;
+        }
+
+        return slot;
+    }
+
+    // 粗いセルの端数の和(細かい単位。B-1 = セル × 8 枠 × u16 の液体の枠)
+    uint64_t FractionTotal(const World& world, const Snapshot& snapshot) {
+        using namespace bicameral::cell_page;
+        const Scene& scene = world.scene;
+        const sim::CellPageStore store = StoreOf(world, snapshot.bundle);
+        uint64_t total = 0;
+        for (uint32_t coarse = 0; coarse < scene.CoarsePageCount(); ++coarse) {
+            const uint32_t slot = scene.PageCount() + coarse;
+            if (store.FieldPage(CPS_FIELD_BOUNDARY_FRACTION, slot) == CPS_NO_PAGE)
+                continue;
+
+            for (uint32_t local = 0; local < PAGE_CELLS; ++local) {
+                const uint64_t ids = LoadAt<uint64_t>(snapshot.pages,
+                                                      uint64_t{slot} * PAGE_BYTES + PLANE_A + local * 8);
+                const uint32_t liquidSlot = LiquidSlotOf(ids);
+                const uint32_t word = store.FieldWord(CPS_FIELD_BOUNDARY_FRACTION, slot, local * 4 + liquidSlot / 2);
+                total += (word >> ((liquidSlot & 1) * 16)) & 0xFFFFu;
+            }
+        }
+
+        return total;
+    }
+
     std::expected<Snapshot, std::string> ReadWorld(const Context& context, const World& world, bool everything) {
         const Scene& scene = world.scene;
         const uint64_t pageBytes = uint64_t{scene.PoolPages()} * PAGE_BYTES;
@@ -630,9 +732,17 @@ namespace {
         const ComPtr<ID3D12Resource> etaBack = everything ? gpu::CreateBuffer(context.device, scene.CellCount() * 4,
                                                                               gpu::BufferKind::Readback)
                                                           : ComPtr<ID3D12Resource>{};
+        const uint64_t bundleBytes = scene.Levels() == 2 ? world.store->BundleImage().size() * 4 : 0;
+        const ComPtr<ID3D12Resource> bundleBack = bundleBytes != 0 ? gpu::CreateBuffer(context.device, bundleBytes,
+                                                                                       gpu::BufferKind::Readback)
+                                                                   : ComPtr<ID3D12Resource>{};
         ID3D12GraphicsCommandList10* list = context.queue->Begin();
-        if (!pagesBack || !statsBack || !scalarsBack || list == nullptr || (everything && (!pressureBack || !etaBack)))
+        if (!pagesBack || !statsBack || !scalarsBack || list == nullptr ||
+            (everything && (!pressureBack || !etaBack)) || (bundleBytes != 0 && !bundleBack))
             return std::unexpected("読み戻しを作れない");
+
+        if (bundleBytes != 0)
+            list->CopyBufferRegion(bundleBack.Get(), 0, world.pageStore.Get(), 0, bundleBytes);
 
         list->CopyBufferRegion(pagesBack.Get(), 0, world.pages[world.readIndex].Get(), 0, pageBytes);
         list->CopyBufferRegion(statsBack.Get(), 0, world.stats.Get(), 0, 256);
@@ -656,6 +766,11 @@ namespace {
             snapshot.etaRun.resize(scene.CellCount());
             read = read && gpu::ReadBuffer(pressureBack.Get(), std::as_writable_bytes(std::span(snapshot.pressure))) &&
                    gpu::ReadBuffer(etaBack.Get(), std::as_writable_bytes(std::span(snapshot.etaRun)));
+        }
+
+        if (bundleBytes != 0) {
+            snapshot.bundle.resize(bundleBytes / 4);
+            read = read && gpu::ReadBuffer(bundleBack.Get(), std::as_writable_bytes(std::span(snapshot.bundle)));
         }
 
         if (!read)
@@ -691,6 +806,9 @@ namespace {
         snapshot.wallJump = stats[3];
         snapshot.boundaryFromFine = stats[4];
         snapshot.boundaryFromCoarse = stats[5];
+        snapshot.missingFields = stats[6];
+        if (!snapshot.bundle.empty())
+            snapshot.fractionTotal = FractionTotal(world, snapshot);
         snapshot.dotStart = std::bit_cast<float>(scalars[4]);
         snapshot.dotEnd = std::bit_cast<float>(scalars[5]);
         return snapshot;
@@ -698,6 +816,13 @@ namespace {
 
     uint64_t TotalAmount(const Snapshot& snapshot) {
         return std::accumulate(snapshot.amounts.begin(), snapshot.amounts.end(), uint64_t{snapshot.lost});
+    }
+
+    // 2 レベルの液体の総量(細かい単位 = 細かいセル + 粗いセル × 8 + 端数。T-1544)
+    uint64_t FineUnitsTotal(const Snapshot& snapshot) {
+        return TotalAmount(snapshot) +
+               8 * std::accumulate(snapshot.coarseAmounts.begin(), snapshot.coarseAmounts.end(), uint64_t{0}) +
+               snapshot.fractionTotal;
     }
 
     // 柱(z = 0 の行)の水面の高さ(m)
@@ -967,6 +1092,32 @@ namespace {
     // ===== T-1477: 堤を抜く解析解と局所の水面の場面 =====
 
     // 局所の水面 η_run の CPU の参照(T-1454 §3 の定義を素直に。輪の上端・ページが無い所は無い = 全部のページがある場面だけ)
+    // 1 つの柱(rows セル・辺 dx。amountAt(row)・wall(row))の y の η_run(T-1544: レベルごとに同じ式)
+    double EtaRunColumn(uint32_t rows, double dx, const auto& amountAt, const auto& wall, uint32_t y) {
+        // 満ち = 空きが濡れの線より薄い(シェーダーの IsFull と同じ)
+        const auto wet = static_cast<uint32_t>(std::ceil(WET_DEPTH_METERS * FULL / dx));
+        const auto full = [&](uint32_t row) {
+            return amountAt(row) + wet > FULL;
+        };
+        // 連なりが通る = 満ち、または濡れていて上が満ち(シェーダーの RunPasses)
+        const auto passes = [&](uint32_t row) {
+            const bool upperFull = row + 1 < rows && !wall(row + 1) && full(row + 1);
+            return !wall(row) && (full(row) || (amountAt(row) >= wet && upperFull));
+        };
+        if (!wall(y) && amountAt(y) == 0 && y > 0 && !wall(y - 1) && amountAt(y - 1) != 0 && !full(y - 1))
+            return (y - 1 + static_cast<double>(amountAt(y - 1)) / FULL) * dx;
+
+        double deficit = 0;  // 辿った満ちたセルの空き(m)
+        for (uint32_t row = y; row < rows; ++row) {
+            if (!passes(row))
+                return (row + (wall(row) ? 0.0 : static_cast<double>(amountAt(row)) / FULL)) * dx - deficit;
+
+            deficit += static_cast<double>(FULL - std::min(amountAt(row), FULL)) / FULL * dx;
+        }
+
+        return rows * dx - deficit;
+    }
+
     double EtaRunReference(const Scene& scene, const Snapshot& snapshot, uint32_t x, uint32_t y, uint32_t z) {
         const auto wall = [&](uint32_t row) {
             return !scene.walls.empty() && scene.walls[scene.Index(x, row, z)] != 0;
@@ -974,28 +1125,7 @@ namespace {
         const auto amountAt = [&](uint32_t row) {
             return snapshot.amounts[scene.Index(x, row, z)];
         };
-        // 満ち = 空きが濡れの線より薄い(シェーダーの IsFull と同じ)
-        const auto wet = static_cast<uint32_t>(std::ceil(WET_DEPTH_METERS * FULL / scene.dx));
-        const auto full = [&](uint32_t row) {
-            return amountAt(row) + wet > FULL;
-        };
-        // 連なりが通る = 満ち、または濡れていて上が満ち(シェーダーの RunPasses)
-        const auto passes = [&](uint32_t row) {
-            const bool upperFull = row + 1 < scene.Y() && !wall(row + 1) && full(row + 1);
-            return !wall(row) && (full(row) || (amountAt(row) >= wet && upperFull));
-        };
-        if (!wall(y) && amountAt(y) == 0 && y > 0 && !wall(y - 1) && amountAt(y - 1) != 0 && !full(y - 1))
-            return (y - 1 + static_cast<double>(amountAt(y - 1)) / FULL) * scene.dx;
-
-        double deficit = 0;  // 辿った満ちたセルの空き(m)
-        for (uint32_t row = y; row < scene.Y(); ++row) {
-            if (!passes(row))
-                return (row + (wall(row) ? 0.0 : static_cast<double>(amountAt(row)) / FULL)) * scene.dx - deficit;
-
-            deficit += static_cast<double>(FULL - std::min(amountAt(row), FULL)) / FULL * scene.dx;
-        }
-
-        return scene.Y() * scene.dx - deficit;
+        return EtaRunColumn(scene.Y(), scene.dx, amountAt, wall, y);
     }
 
     // GPU の η_run(最後の段の初め = 1 つ前の状態)を、その状態の量から CPU の参照で作った値と比べる。最大の差(m)
@@ -1731,6 +1861,7 @@ namespace {
                                                                         snapshot.coarseAmounts.end(), uint64_t{0})};
             };
             const auto start = sums(*first);
+            const uint64_t startFine = FineUnitsTotal(*first);
             bool exact = start.second != 0;
             uint64_t moved = 0;  // 右の水面が動いたか(セルの量の変わった和。止まったままの場面ではない確かめ)
             Snapshot last = *first;
@@ -1742,7 +1873,9 @@ namespace {
                 if (!snapshot)
                     return std::unexpected(snapshot.error());
 
-                exact = exact && sums(*snapshot) == start && snapshot->noSlot == 0;
+                // 壁で分けた = レベルごとに厳密・壁なし = 境目の面を流れるので細かい単位の総量で厳密(T-1544)
+                const bool same = wall ? sums(*snapshot) == start : FineUnitsTotal(*snapshot) == startFine;
+                exact = exact && same && snapshot->noSlot == 0 && snapshot->missingFields == 0;
                 for (uint64_t index = 0; index < snapshot->coarseAmounts.size(); ++index)
                     moved += snapshot->coarseAmounts[index] != first->coarseAmounts[index] ? 1 : 0;
 
@@ -1751,15 +1884,186 @@ namespace {
 
             const char* label = wall ? "壁で分けた" : "壁なし";
             const uint32_t expected = wall ? 0 : BOUNDARY_FACES * SECONDS * 60;
-            Expect(exact && moved != 0,
-                   std::format("{}: 2 レベル({})の量がレベルごとに {} 秒の毎秒厳密(細かい {}・粗い {} 単位・"
-                               "粗いセルの量が動いた回数 {})",
-                               name, label, SECONDS, start.first, start.second, moved));
-            Expect(
-                last.boundaryFromFine == expected && last.boundaryFromCoarse == expected,
-                std::format(
-                    "{}: 2 レベル({})のレベルをまたぐ開き得る面 細かい側 {}・粗い側 {}(どちらも {}。T-1544 まで閉じる)",
-                    name, label, last.boundaryFromFine, last.boundaryFromCoarse, expected));
+            const auto crossed = static_cast<int64_t>(8 * sums(last).second + last.fractionTotal) -
+                                 static_cast<int64_t>(8 * start.second);
+            Expect(exact && moved != 0, std::format("{}: 2 レベル({})の量が{} {} 秒の毎秒厳密(細かい {}・粗い {} 単位・"
+                                                    "粗いセルの量が動いた回数 {}・粗い側へ渡った量 {} 細かい単位)",
+                                                    name, label, wall ? "レベルごとに" : "細かい単位の総量で", SECONDS,
+                                                    start.first, start.second, moved, crossed));
+            Expect(last.boundaryFromFine == expected && last.boundaryFromCoarse == expected,
+                   std::format("{}: 2 レベル({})のレベルをまたぐ開き得る面 細かい側 {}・粗い側 {}(どちらも {})", name,
+                               label, last.boundaryFromFine, last.boundaryFromCoarse, expected));
+        }
+
+        return {};
+    }
+
+    // --- 境目の面(T-1544)---
+    // 16 m × 8 m × 8 m を左右でレベル 0(0.5 m)とレベル 1(1 m)に分け、水面をそれぞれ fineDepth・coarseDepth に。
+    // coarseLeft = 粗いレベルを左に(細かい側が + 側の境目の面 = B-2 の速さを通る)
+    Scene BoundaryScene(bool coarseLeft, double fineDepth, double coarseDepth) {
+        Scene scene{.pagesX = 4, .pagesY = 2, .pagesZ = 2, .dx = 0.5, .frictionShift = 14, .listStride = 3};
+        scene.coarseFromPageX = 2;
+        scene.coarseLeft = coarseLeft;
+        const double split = scene.coarseFromPageX * 8 * scene.dx;  // 8 m
+        FillScene(scene, [&](double x, double) { return (x < split) != coarseLeft ? fineDepth : 0.0; });
+        const uint32_t sideX = scene.CoarseX() * 8;
+        const uint32_t sideY = scene.CoarseY() * 8;
+        const uint32_t sideZ = scene.CoarseZ() * 8;
+        scene.coarseAmounts.assign(uint64_t{sideX} * sideY * sideZ, 0);
+        for (uint32_t z = 0; z < sideZ; ++z) {
+            for (uint32_t x = 0; x < sideX; ++x) {
+                if ((x + 0.5 < split) != coarseLeft)
+                    continue;
+
+                for (uint32_t y = 0; y < sideY; ++y) {
+                    const double fill = std::clamp(coarseDepth - y, 0.0, 1.0);
+                    scene.coarseAmounts[scene.CoarseIndex(x, y, z)] = static_cast<uint32_t>(std::lround(fill * FULL));
+                }
+            }
+        }
+
+        return scene;
+    }
+
+    // 面の速さの最大(m/s。ある全部のページの面 E と B-2)
+    double MaxFaceSpeed(const World& world, const Snapshot& snapshot) {
+        using namespace bicameral::cell_page;
+        const Scene& scene = world.scene;
+        const sim::CellPageStore store = StoreOf(world, snapshot.bundle);
+        double worst = 0;
+        for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot) {
+            const bool fine = slot < scene.PageCount();
+            const bool present = fine ? scene.FinePresent(scene.PageCount() - 1 - slot)
+                                      : scene.CoarsePresent(slot - scene.PageCount());
+            if (!present)
+                continue;
+
+            for (uint32_t local = 0; local < PAGE_CELLS; ++local) {
+                for (uint32_t axis = 0; axis < 3; ++axis) {
+                    const auto bits = LoadAt<uint16_t>(snapshot.pages,
+                                                       uint64_t{slot} * PAGE_BYTES + PLANE_E + local * 8 + axis * 2);
+                    worst = std::max(worst, static_cast<double>(std::abs(HalfToFloat(bits))));
+                }
+            }
+
+            for (uint32_t word = 0; fine && word < 3 * CP_PAGE_FACE_CELLS; ++word) {
+                const auto bits = static_cast<uint16_t>(store.FieldWord(CPS_FIELD_MINUS_FACE_SPEED, slot, word) >> 16);
+                worst = std::max(worst, static_cast<double>(std::abs(HalfToFloat(bits))));
+            }
+        }
+
+        return worst;
+    }
+
+    // η_run(after の最後の段の初め)を before の量から両方のレベルで CPU の参照と比べる。最大の差(m)
+    double LevelEtaDifference(const Scene& scene, const Snapshot& before, const Snapshot& after) {
+        double worst = 0;
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = 0; x < scene.X(); ++x) {
+                    const uint32_t coord = (x / 8) + scene.pagesX * ((z / 8) + scene.pagesZ * (y / 8));
+                    if (!scene.FinePresent(coord))
+                        continue;
+
+                    const uint32_t local = ((z % 8) * 8 + (y % 8)) * 8 + (x % 8);
+                    const double gpu = after.etaRun[uint64_t{scene.SlotOf(coord)} * PAGE_CELLS + local];
+                    worst = std::max(worst, std::abs(gpu - EtaRunReference(scene, before, x, y, z)));
+                }
+            }
+        }
+
+        const uint32_t sideX = scene.CoarseX() * 8;
+        const uint32_t sideY = scene.CoarseY() * 8;
+        const uint32_t sideZ = scene.CoarseZ() * 8;
+        for (uint32_t y = 0; y < sideY; ++y) {
+            for (uint32_t z = 0; z < sideZ; ++z) {
+                for (uint32_t x = 0; x < sideX; ++x) {
+                    const uint32_t coord = (x / 8) + scene.CoarseX() * ((z / 8) + scene.CoarseZ() * (y / 8));
+                    if (!scene.CoarsePresent(coord))
+                        continue;
+
+                    const auto amountAt = [&](uint32_t row) {
+                        return before.coarseAmounts[scene.CoarseIndex(x, row, z)];
+                    };
+                    const auto wall = [](uint32_t) {
+                        return false;
+                    };
+                    const uint32_t local = ((z % 8) * 8 + (y % 8)) * 8 + (x % 8);
+                    const double gpu = after.etaRun[uint64_t{scene.PageCount() + coord} * PAGE_CELLS + local];
+                    worst = std::max(worst, std::abs(gpu - EtaRunColumn(sideY, scene.dx * 2, amountAt, wall, y)));
+                }
+            }
+        }
+
+        return worst;
+    }
+
+    std::expected<void, std::string> CheckBoundaryFaces(Context& context, Solve solve) {
+        const std::string name = SolveName(solve);
+        constexpr uint32_t SECONDS = 5;
+        constexpr double STILL_DEPTH = 2.75;  // 細かいセルの中ほど・粗いセルの 3/4(水面の面が境目に掛かる)
+        constexpr double SPEED_LIMIT = 1e-4;
+        for (const bool coarseLeft : {false, true}) {
+            for (const bool still : {true, false}) {
+                const Scene scene = BoundaryScene(coarseLeft, still ? STILL_DEPTH : 2.0, still ? STILL_DEPTH : 3.0);
+                auto world = CreateWorld(context, scene);
+                if (!world)
+                    return std::unexpected(world.error());
+                if (!InitWorld(context, *world, solve))
+                    return std::unexpected("初めの段に失敗");
+
+                auto first = ReadWorld(context, *world, false);
+                if (!first)
+                    return std::unexpected(first.error());
+
+                const uint64_t start = FineUnitsTotal(*first);
+                bool exact = start != 0;
+                double fastest = 0;
+                for (uint32_t second = 0; second < SECONDS; ++second) {
+                    if (auto run = RunTicks(context, *world, solve, 60, false); !run)
+                        return std::unexpected(run.error());
+
+                    auto snapshot = ReadWorld(context, *world, false);
+                    if (!snapshot)
+                        return std::unexpected(snapshot.error());
+
+                    exact = exact && FineUnitsTotal(*snapshot) == start && snapshot->noSlot == 0 &&
+                            snapshot->missingFields == 0 && snapshot->lost == 0;
+                    fastest = std::max(fastest, MaxFaceSpeed(*world, *snapshot));
+                }
+
+                auto before = ReadWorld(context, *world, false);
+                if (auto run = RunTicks(context, *world, solve, 1, false); !run)
+                    return std::unexpected(run.error());
+
+                auto after = ReadWorld(context, *world, true);
+                if (!before || !after)
+                    return std::unexpected("読み戻せない");
+
+                const double gap = LevelEtaDifference(scene, *before, *after);
+                const auto crossed = static_cast<int64_t>(8 * std::accumulate(after->coarseAmounts.begin(),
+                                                                              after->coarseAmounts.end(), uint64_t{0}) +
+                                                          after->fractionTotal) -
+                                     static_cast<int64_t>(8 * std::accumulate(first->coarseAmounts.begin(),
+                                                                              first->coarseAmounts.end(), uint64_t{0}));
+                const char* side = coarseLeft ? "粗いレベルが左 = B-2" : "粗いレベルが右";
+                Expect(exact, std::format("{}: 境目の面({}・{})の量が細かい単位で {} 秒の毎秒厳密(総量 {}・"
+                                          "粗い側へ渡った量 {}・器のフィールドが無い面 {})",
+                                          name, side, still ? "静水" : "水位の差", SECONDS, start, crossed,
+                                          first->missingFields));
+                Expect(gap < 1e-4, std::format("{}: 境目の面({}・{})の η_run が両方のレベルで CPU の参照と合う"
+                                               "(最大の差 {:.2e} m)",
+                                               name, side, still ? "静水" : "水位の差", gap));
+                if (still)
+                    Expect(fastest < SPEED_LIMIT,
+                           std::format("{}: 2 レベルの静水({})が止まったまま(面の速さの最大 {:.2e} m/s < {:.0e})", name,
+                                       side, fastest, SPEED_LIMIT));
+                else
+                    Expect(crossed < 0, std::format("{}: 水位の差({})で粗い側(3 m)から細かい側(2 m)へ流れる"
+                                                    "(粗い側へ渡った量 {} 細かい単位・面の速さの最大 {:.3f} m/s)",
+                                                    name, side, crossed, fastest));
+            }
         }
 
         return {};
@@ -1956,6 +2260,8 @@ namespace {
             return local;
         if (auto levels = CheckLevels(context, Solve::Float32); !levels)
             return levels;
+        if (auto boundary = CheckBoundaryFaces(context, Solve::Float32); !boundary)
+            return boundary;
 
         if (!arguments.measure)
             return {};

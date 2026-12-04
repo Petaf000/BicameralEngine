@@ -19,8 +19,8 @@
 // 入れていないもの(式の変更 = T-1520): 液体が入ると空気が押し出される項(§3.1 の 2 つ目)・液体が熱を運ぶ・液体と気体の面の開きの共有。
 #include "sim/liquid_pressure.hlsl"
 
-RWByteAddressBuffer gasLimits : register(u19);  // 1 セル u32: 出る倍率(下 16 bit)・入る倍率(上 16 bit)。Q15
-RWByteAddressBuffer gasState : register(u20);   // [0] ティック(上限のパスが進める)・[4] 枠が足りず入れられなかった包み
+RWByteAddressBuffer gasLimits : register(u20);  // 1 セル u32: 出る倍率(下 16 bit)・入る倍率(上 16 bit)。Q15
+RWByteAddressBuffer gasState : register(u21);   // [0] ティック(上限のパスが進める)・[4] 枠が足りず入れられなかった包み
 
 static const uint CS_SMOKE = 6u;
 static const uint CS_PHASE_SOLID = 1u;
@@ -496,7 +496,7 @@ void GasApplyCell(LqThread self, bool merged) {
             const uint total = amountNext[cell] + carry;
             const uint kept = KeptAmount(total, (int3)uint3(x, pageY * 8u + y, z), 0u);
             carry = total - kept;
-            SetLiquid(ids, amounts, kept);
+            SetLiquid(ids, amounts, kept, false);
             pagesWrite.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);
             pagesWrite.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);
             if (keepF32) {
