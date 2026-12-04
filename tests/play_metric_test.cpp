@@ -4,6 +4,7 @@
 //           鍵と書いたパッケージの名前付きで落とす / ベイクの誤り(知らない物質・上限が間隔の倍数でない・格子の外・上限より後のつつき)/
 //           判定はつつきを全部当てた後の刻みだけ / 範囲(min_mm・size_mm。T-0559・T-1537)の読み・ベイク・その中だけの量 / 前の版との差(同じ・変わった・初めて・消えた)/ 値のファイルの往復と壊れたファイル。
 // GPU と CPU リファレンスで測った値が同じことは tests/gpu_play_metric_test。失敗すると条件と行を表示して 1 を返す。
+#include <array>
 #include <cstdio>
 #include <expected>
 #include <format>
@@ -12,13 +13,13 @@
 #include <utility>
 #include <vector>
 
-#include "common/probe_sim.hlsli"
 #include "reaction_test_table.h"
 #include "script/luau_sandbox.h"
 #include "script/play_metrics_package.h"
 #include "sim/play_metric.h"
 #include "sim/play_metric_measure.h"
 #include "sim/reaction_table.h"
+#include "sim/world_layout.h"
 
 namespace {
 
@@ -206,33 +207,54 @@ namespace {
         empty.region = {.wholeWorld = false, .minMm = {.x = 10}, .maxMm = {.x = 10, .y = 1, .z = 1}};
         ExpectBakeError(*table, empty, "空");
 
-        // 量: 箱の中のセルだけを数える(箱の外の熱い・物質のあるセルは入らない)
-        std::vector<reaction::RxCell> cells(PROBE_CELL_COUNT);
-        std::vector<reaction::HcThermalCache> thermal(PROBE_CELL_COUNT);
-        const uint32_t inside = ProbeCellIndex(2, 3, 4);
-        const uint32_t beyond = ProbeCellIndex(10, 3, 4);
-        thermal[inside].temperature = 900000;
-        thermal[beyond].temperature = 2000000;
-        for (const uint32_t index : {inside, beyond}) {
-            cells[index].speciesCount = 1;
-            cells[index].species[0] = 7;
-            cells[index].amounts[0] = index == inside ? 11 : 1000;
-        }
+        // 量: 範囲の中のセルだけを数える(範囲の外の熱い・物質のあるセルは入らない)。新しい世界の問い合わせ
+        // (MakePlayMetricWorldQuery → AnswerGpuWorldQueries = GpuWorld と CPU の参照が使う関数。T-1588 で仮の世界のセルの並びから載せ替えた)。
+        // 箱は世界の原点から根 2 × 1 × 1(16 × 8 × 8 セル)・初めのセルは世界の組み立ての 2 セルだけ(ほかは空)
+        ReactionTableDefinition definition = MakeCombustionTestTable();
+        const auto region = [](const char* name, uint32_t x, uint64_t micromoles, int32_t milliKelvin) {
+            return WorldCellRegionDefinition{.name = name,
+                                             .wholeWorld = false,
+                                             .minCell = {x, 3, 4},
+                                             .sizeCells = {1, 1, 1},
+                                             .contents = {{.species = "nitrogen", .micromoles = micromoles}},
+                                             .temperatureMilliKelvin = milliKelvin};
+        };
+        definition.worldLayout = {};
+        definition.worldLayout.cellRegions = {region("inside", 2, 11, 900000), region("beyond", 10, 1000, 2000000)};
+        const auto placed = BakeReactionTable(definition);
+        EXPECT(placed.has_value());
+        if (!placed)
+            return;
+
+        const GpuWorldOptions options{.shape = {.rootsX = 2, .rootsY = 1, .rootsZ = 1, .refineBlocks = 0},
+                                      .start = GpuWorldStart::Layout};
+        const MultiresNest nest = MakeGpuWorldNest(*placed, options);
+        const auto measure = [&](const PlayMetric& metric) {
+            const std::array<WorldQuery, 1> query = {MakePlayMetricWorldQuery(metric)};
+            return AnswerGpuWorldQueries(nest, *placed, options, query)[0];
+        };
+        // 温度はセルのエネルギーから(RxComputeThermal)。組み立てのセルを同じ関数で読んだ値と同じ
+        const auto temperatureOf = [&](uint32_t x) {
+            const reaction::RxCell cell = LayoutCellAt(placed->worldLayout, x, 3, 4).cell;
+            return static_cast<uint64_t>(reaction::RxComputeThermal(placed->View(), cell).temperature);
+        };
+        const uint64_t insideMilliKelvin = temperatureOf(2);
+        EXPECT(insideMilliKelvin > 800000 && insideMilliKelvin < temperatureOf(10));
 
         PlayMetric metric{.key = "m", .label = "m", .maxTicks = 10, .sampleIntervalTicks = 10};
         metric.region = {.wholeWorld = false, .minMm = {}, .maxMm = {.x = 4000, .y = 4000, .z = 4000}};  // セル 0〜7
         metric.quantity = PlayMetricQuantity::MaxTemperature;
-        EXPECT(MeasurePlayMetricQuantity(metric, cells, thermal) == 900000);
+        EXPECT(measure(metric) == insideMilliKelvin);
         metric.quantity = PlayMetricQuantity::VolumeAtOrAbove;
         metric.temperatureMillikelvin = 800000;
-        EXPECT(MeasurePlayMetricQuantity(metric, cells, thermal) == uint64_t{125000000});  // セル 1 個 = 0.5 m 角
+        EXPECT(measure(metric) == uint64_t{125000000});  // セル 1 個 = 0.5 m 角
         metric.quantity = PlayMetricQuantity::SpeciesAmount;
-        metric.species = 7;
-        EXPECT(MeasurePlayMetricQuantity(metric, cells, thermal) == 11);
+        metric.species = placed->SpeciesId("nitrogen");
+        EXPECT(measure(metric) == 11);
 
         // 範囲なし = 世界全体
         metric.region = {};
-        EXPECT(MeasurePlayMetricQuantity(metric, cells, thermal) == 1011);
+        EXPECT(measure(metric) == 1011);
     }
 
     // --- 判定(つつきを全部当てた後だけ)---

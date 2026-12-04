@@ -66,6 +66,15 @@ namespace bicameral::sim {
     };
 
     [[nodiscard]] Command MakeWorldPokeCommand(uint64_t targetTick, uint32_t sequence, const WorldPointMm& point);
+
+    // 反応表の差し替えの印(common/world_command.hlsli の WORLD_COMMAND_TYPE_TABLE。T-0139・ADR-0047)。世界は何も当てず、記録と再生に
+    // 「刻み targetTick の始めに版 version の表に変わった」を残す。表そのものは同じ刻みの WorldFrameInput::tableSwaps で渡す。
+    // どの世界の作りでも同じ印なので、仮の世界(sim/probe_sim)からここへ移した(T-1588)
+    [[nodiscard]] Command MakeTableCommand(uint64_t targetTick, uint32_t sequence, uint64_t version);
+    [[nodiscard]] inline uint64_t TableCommandVersion(const Command& command) {
+        return uint64_t{command.payload[0]} | (uint64_t{command.payload[1]} << 32);
+    }
+
     // contents の数が上限を超えたら、先頭の上限個だけ書き、数はそのまま(当てる側が断る)
     [[nodiscard]] Command MakeWorldPlaceCommand(uint64_t targetTick, uint32_t sequence, const WorldPlace& place,
                                                 std::span<const WorldPlaceAmount> contents);

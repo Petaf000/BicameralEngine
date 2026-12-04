@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "common/world_command.hlsli"
 #include "sim/species_remap.h"
 
 namespace bicameral::sim {
@@ -80,6 +81,18 @@ namespace bicameral::sim {
     Command MakeWorldPokeCommand(uint64_t targetTick, uint32_t sequence, const WorldPointMm& point) {
         Command command{.targetTick = targetTick, .sequence = sequence, .type = WORLD_COMMAND_TYPE_POKE_AT, .size = 12};
         WritePoint(command, point);
+        return command;
+    }
+
+    Command MakeTableCommand(uint64_t targetTick, uint32_t sequence, uint64_t version) {
+        Command command{.targetTick = targetTick,
+                        .sequence = sequence,
+                        .type = static_cast<uint16_t>(WORLD_COMMAND_TYPE_TABLE),
+                        .size = 8};
+
+        command.payload[0] = static_cast<uint32_t>(version);
+        command.payload[1] = static_cast<uint32_t>(version >> 32);
+
         return command;
     }
 

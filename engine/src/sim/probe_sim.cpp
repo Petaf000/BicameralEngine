@@ -250,18 +250,6 @@ namespace bicameral::sim {
         return remapped;
     }
 
-    ProbeCommand MakeTableCommand(uint64_t targetTick, uint32_t sequence, uint64_t version) {
-        ProbeCommand command{.targetTick = targetTick,
-                             .sequence = sequence,
-                             .type = static_cast<uint16_t>(WORLD_COMMAND_TYPE_TABLE),
-                             .size = 8};
-
-        command.payload[0] = static_cast<uint32_t>(version);
-        command.payload[1] = static_cast<uint32_t>(version >> 32);
-
-        return command;
-    }
-
     // --- 作る ---
 
     std::expected<ProbeSim, std::string> ProbeSim::Create(ID3D12Device5* device, D3D12_COMMAND_LIST_TYPE listType,
