@@ -26,13 +26,24 @@ namespace bicameral::editor {
         constexpr float SLICE_MAX_PIXELS = 190.0f;
         constexpr float HOT_KELVIN = 2000.0f;
 
-        // 新しい世界の箱(立方体に並べた根だけ。GpuWorld の約束)
-        constexpr std::array<lab::LabBoxShape, 3> WORLD_BOX_SHAPES = {
+        // 新しい世界の箱(根を x・y・z に並べる。立方体でなくてよい = T-1558。細かくする枠はまだ = T-1557)
+        constexpr std::array<lab::LabBoxShape, 6> WORLD_BOX_SHAPES = {
             lab::LabBoxShape{.rootsX = 1, .rootsY = 1, .rootsZ = 1},
             lab::LabBoxShape{.rootsX = 2, .rootsY = 2, .rootsZ = 2},
-            lab::LabBoxShape{.rootsX = 4, .rootsY = 4, .rootsZ = 4}};
-        constexpr std::array<const char*, 3> WORLD_BOX_LABELS = {"4 m 角(根 1)", "8 m 角(根 2×2×2)",
-                                                                 "16 m 角(根 4×4×4)"};
+            lab::LabBoxShape{.rootsX = 4, .rootsY = 4, .rootsZ = 4},
+            lab::LabBoxShape{.rootsX = 2, .rootsY = 1, .rootsZ = 1},
+            lab::LabBoxShape{.rootsX = 4, .rootsY = 1, .rootsZ = 2},
+            lab::LabBoxShape{.rootsX = 4, .rootsY = 4, .rootsZ = 1}};
+        constexpr std::array<const char*, 6> WORLD_BOX_LABELS = {"4 m 角(根 1)",       "8 m 角(根 2×2×2)",
+                                                                 "16 m 角(根 4×4×4)",  "8×4×4 m(根 2×1×1)",
+                                                                 "16×4×8 m(根 4×1×2)", "16×16×4 m(根 4×4×1)"};
+
+        // 箱の軸ごとのセルの数
+        std::array<int, 3> BoxEdges(lab::LabBoxShape shape) {
+            return {static_cast<int>(sim::LAB_BOX_EDGE * shape.rootsX),
+                    static_cast<int>(sim::LAB_BOX_EDGE * shape.rootsY),
+                    static_cast<int>(sim::LAB_BOX_EDGE * shape.rootsZ)};
+        }
 
         // --auto-lab(新しい世界): 仮の世界の --auto-lab と同じ実験(表の差し替えは T-1533 なので通さない)
         constexpr size_t AUTO_LARGE_SHAPE = 1;  // WORLD_BOX_SHAPES の 2×2×2
@@ -280,7 +291,7 @@ namespace bicameral::editor {
         const auto milliKelvin = static_cast<uint32_t>(m_temperatureKelvin) * 1000u;
         BuildMaterialRowsUi(m_worldSession->Table(), m_rows, milliKelvin);
 
-        // --- 置く範囲(箱は立方体なので 1 辺の上限で収める)---
+        // --- 置く範囲(スライダーの上限はいちばん長い辺・軸ごとに箱の中へ収める)---
         ImGui::SeparatorText("置く(次のティックのコマンド)");
         int rangeKind = static_cast<int>(m_rangeKind);
         ImGui::RadioButton("1 セル", &rangeKind, static_cast<int>(RangeKind::Cell));
@@ -290,7 +301,8 @@ namespace bicameral::editor {
         ImGui::RadioButton("箱全体", &rangeKind, static_cast<int>(RangeKind::Whole));
         m_rangeKind = static_cast<RangeKind>(rangeKind);
 
-        const int maxCell = static_cast<int>(sim::LAB_BOX_EDGE * m_worldSession->Shape().rootsX) - 1;
+        const std::array<int, 3> edges = BoxEdges(m_worldSession->Shape());
+        const int maxCell = std::ranges::max(edges) - 1;
         ImGui::SliderInt3("セル (x, y, z)", m_cell.data(), 0, maxCell);
         if (m_rangeKind == RangeKind::Box) {
             ImGui::SliderInt3("小さい角", m_rangeLow.data(), 0, maxCell);
@@ -298,8 +310,8 @@ namespace bicameral::editor {
         }
 
         for (std::array<int, 3>* cell : {&m_cell, &m_rangeLow, &m_rangeHigh}) {
-            for (int& value : *cell)
-                value = std::clamp(value, 0, maxCell);
+            for (size_t axis = 0; axis < edges.size(); ++axis)
+                cell->at(axis) = std::clamp(cell->at(axis), 0, edges.at(axis) - 1);
         }
 
         const std::vector<sim::SpeciesAmount> contents = ComposeMaterial(m_worldSession->Table(), m_rows, milliKelvin);
@@ -367,10 +379,11 @@ namespace bicameral::editor {
             std::format("断面 z = {}(色 = GPU の温度・S({}))", m_cell[2], m_worldSession->StateTick()).c_str());
         const std::vector<sim::LabSliceCell> slice = sim::LabFineSlice(m_worldSession->State(), m_worldSession->Table(),
                                                                        shape, static_cast<uint32_t>(m_cell[2]), 0);
-        const int edge = static_cast<int>(sim::LAB_BOX_EDGE * shape.rootsX);
-        const float pixels = std::max(6.0f, std::min(SLICE_CELL_PIXELS, SLICE_MAX_PIXELS / static_cast<float>(edge)));
-        for (int y = edge - 1; y >= 0; --y) {
-            for (int x = 0; x < edge; ++x) {
+        const std::array<int, 3> edges = BoxEdges(shape);
+        const float pixels = std::max(
+            6.0f, std::min(SLICE_CELL_PIXELS, SLICE_MAX_PIXELS / static_cast<float>(std::max(edges[0], edges[1]))));
+        for (int y = edges[1] - 1; y >= 0; --y) {
+            for (int x = 0; x < edges[0]; ++x) {
                 const int32_t milliKelvin = SliceTemperature(slice, shape, static_cast<uint32_t>(x),
                                                              static_cast<uint32_t>(y));
                 const std::string id = std::format("##world{}_{}", x, y);
@@ -385,7 +398,7 @@ namespace bicameral::editor {
                                       static_cast<double>(milliKelvin) / 1000.0);
 
                 const bool rootEdge = (x + 1) % static_cast<int>(sim::LAB_BOX_EDGE) == 0;
-                if (x + 1 < edge)
+                if (x + 1 < edges[0])
                     ImGui::SameLine(0.0f, rootEdge ? 6.0f : 2.0f);
             }
         }

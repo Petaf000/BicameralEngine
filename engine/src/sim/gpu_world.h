@@ -115,6 +115,9 @@ namespace bicameral::sim {
 
     // --- CPU の参照(D-709: GPU とは許容誤差で比べる。T-1538。当てる段と問い合わせは GpuWorld と同じ関数)---
 
+    // 箱の軸ごとのセルの数(根を x・y・z に違う数だけ並べてよい。T-1558)
+    [[nodiscard]] std::array<uint32_t, 3> GpuWorldBoxCells(lab::LabBoxShape shape);
+
     // 世界の長さのコマンド(つつく・置く)を箱のセルの形へ直す(GW_COMMAND_TYPE_*。T-1500)。箱の外・押すは無し(当てない)。
     // ほかの型(実験室の箱のセルのコマンド)はそのまま。GpuWorld がリングへ足す前に通すものと同じ
     [[nodiscard]] std::optional<Command> ToGpuWorldBoxCommand(const Command& command, const GpuWorldOptions& options);
@@ -301,8 +304,8 @@ namespace bicameral::sim {
         void RecordReadbacks(ID3D12GraphicsCommandList10* list, uint32_t slot);
         // 問い合わせの答え(T-1529。読み戻した木から CPU で。sim/world_query)
         [[nodiscard]] std::vector<uint64_t> AnswerQueries(std::span<const WorldQuery> queries);
+        // 見る体積の 1 辺。見る体積を決めていなければ箱を囲む立方体(箱の一番長い辺。T-1558)
         [[nodiscard]] uint32_t ViewCellsPerSide() const;
-        [[nodiscard]] uint32_t BoxCellsPerSide() const;
         // 箱の最小の角の、見る体積のセル(見る体積が箱と同じなら 0)
         [[nodiscard]] std::array<uint32_t, 3> BoxOffsetInView() const;
 

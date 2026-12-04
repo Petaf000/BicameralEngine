@@ -63,7 +63,7 @@ namespace bicameral::sim {
     // --- 作る ---
 
     bool LabWorldSession::SupportsShape(lab::LabBoxShape shape) {
-        return shape.rootsX == shape.rootsY && shape.rootsY == shape.rootsZ && shape.refineBlocks == 0;
+        return lab::LabShapeValid(shape) && shape.refineBlocks == 0;
     }
 
     GpuWorldOptions LabWorldSession::WorldOptions(lab::LabBoxShape shape) {
@@ -74,8 +74,9 @@ namespace bicameral::sim {
                                                                         const BakedReactionTable& table,
                                                                         uint64_t tableVersion, lab::LabBoxShape shape) {
         if (!SupportsShape(shape)) {
-            return std::unexpected(std::format("新しい世界の実験室は立方体に並べた根だけ({}×{}×{}・細かくする枠 {})",
-                                               shape.rootsX, shape.rootsY, shape.rootsZ, shape.refineBlocks));
+            return std::unexpected(
+                std::format("新しい世界の実験室は細かくする枠を持たない箱だけ({}×{}×{}・細かくする枠 {})", shape.rootsX,
+                            shape.rootsY, shape.rootsZ, shape.refineBlocks));
         }
 
         auto world = GpuWorld::Create(device, table, WorldOptions(shape));
