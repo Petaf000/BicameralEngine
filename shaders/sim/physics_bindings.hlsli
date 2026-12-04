@@ -2,7 +2,7 @@
 // バッファの結び方・ルート定数・組の置き場所の部品。ルート署名は engine/src/sim/gpu_physics.cpp の ROOT_LAYOUT と同じ順。
 // Work Graph のノードも同じグローバルのルート署名で動く(ノードごとのローカルのルート署名は使わない)。
 //
-// 組の置き場所: 組は「持ち主」の物の枠(1 物 slotsPerBody 個)に、相手の番号の昇順で入る(持ち主 = 片方が動かない物なら動く方、それ以外は小さい番号)。
+// 組の置き場所: 組は「持ち主」の物の枠(1 物 slotsPerBody 個)に、相手の番号の昇順で入る(持ち主 = 片方が動かない物なら動く方、それ以外は OwnsDynamicPair)。
 // 枠は 2 組あり(currentHalf が今の小刻み、もう片方が前の小刻み)、前の小刻みの同じ組から引き継ぐ。点が 0 の枠は「組が無い」。
 // 動く物は、自分が入っている組の枠の一覧(incident)を持つ。並びは原子的な加算の順で決まらないが、読む側(6×6 の和・彩色の隣)は順番に依存しない。
 // 枠・一覧・色が足りなかったら統計の overflow に印を付ける(テストが落とす。M1 の原理の確認なので数は固定。上限なしは T-0045)。
@@ -202,6 +202,13 @@ uint32_t PartnerOf(uint32_t entry) {
 }
 
 // --- 広域の選別と接触の生成(Compute の Broadphase・Narrowphase と Work Graph の physics_graph.hlsl が共有)-----------------
+// 動く物どうしの組 (i, j) の持ち主が i か: 番号の偶奇が同じなら小さい方、違えば大きい方(T-1524)。
+// いつも小さい方にすると、番号の小さい物が山の下で近い相手を全部持って枠(slotsPerBody)があふれる。
+// 偶奇で分けると 1 物の持つ組がおよそ半分になる。組の見出しの bodyA・bodyB は持ち主によらず番号の小さい方・大きい方
+bool OwnsDynamicPair(uint32_t i, uint32_t j) {
+    return ((i ^ j) & 1) == 0 ? i < j : i > j;
+}
+
 // 持ち主 i の、近い相手を番号の昇順に g_candidates へ。枠の数を返す
 uint32_t CollectCandidates(uint32_t i) {
     const PxParameters p = g_parameters[0];
@@ -213,7 +220,7 @@ uint32_t CollectCandidates(uint32_t i) {
             continue;
 
         const PxBody other = g_bodies[j];
-        if (PxIsDynamic(other) && j < i)  // この組の持ち主は j
+        if (PxIsDynamic(other) && !OwnsDynamicPair(i, j))  // この組の持ち主は j
             continue;
 
         int64_t margin = 0;
