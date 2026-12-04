@@ -1,5 +1,5 @@
 // gpu_sun_column.h — 太陽の影の柱を GPU で(Compute。shaders/sim/sun_column.hlsl。T-0910・ADR-0396)。CPU リファレンスは sim/sun_column.h。
-// 多重解像度の木(sim/gpu_multires)のルート署名と外のバッファ u4・u5 を借りる(覗き窓・実験室の箱と同じ形)。木のセルは読むだけ。
+// 多重解像度の木(sim/gpu_multires)のルート署名と外のバッファ u4・u5 を借りる(実験室の箱と同じ形)。木のセルは読むだけ。
 //
 // データの流れ: CPU の MakeSunParams(SunParams)+ 物質の光の値(表から。作る時に 1 度)→ 作業のバッファ(u4。既定のヒープへ写す)
 //   → SunClear・SunSweep → 出力(u5。uint64 の語。CPU の SweepSunColumn と同じ並び)→ 読み戻し

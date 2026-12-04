@@ -24,14 +24,12 @@ namespace bicameral::render {
 
     inline constexpr uint32_t DEBUG_VIEW_QUANTITY_COUNT = 4;
 
-    // flags のビット(debug_view.hlsl の VIEW_FLAG_*)。ビット 8〜9 は色分けする量、12〜14 は減りを塗る枠、16〜19 は潜っている段
+    // flags のビット(debug_view.hlsl の VIEW_FLAG_*)。ビット 8〜9 は色分けする量、12〜14 は減りを塗る枠
     inline constexpr uint32_t VIEW_FLAG_ACTIVE_BLOCKS = 1u << 0;  // 活性なブロックを重ねる
     inline constexpr uint32_t VIEW_FLAG_LOGARITHMIC = 1u << 1;    // 色は対数(無ければ線形)
     inline constexpr uint32_t VIEW_QUANTITY_SHIFT = 8;
     // ビット 12〜14 = 物質の枠 1〜3 が「幅からの減り」を塗る(空気の酸素の減りなど。T-0399)
     inline constexpr uint32_t VIEW_DEPLETION_SHIFT = 12;
-    inline constexpr uint32_t
-        VIEW_PEEK_DEPTH_SHIFT = 16;  // ビット 16〜19 = 覗き窓で潜っている段(0 = 潜っていない。T-0096)
 
     // 並びは debug_view.hlsl の LoadConstants と同じにする(16 バイトずつ読む)
     struct DebugViewConstants {
@@ -59,13 +57,12 @@ namespace bicameral::render {
         // --- 見る体積(sim::WorldViewVolume。描画は格子の大きさを焼き込まずにここで受ける。T-1441)---
         uint32_t cellsPerSide = 0;      // N(N³ のセル)
         uint32_t blockFlagsOffset = 0;  // 抽出のブロックの活性の印の先頭(語)
-        uint32_t peekOffset = 0;        // 覗きの欄の先頭(語)
         uint32_t bodyOffset = 0;        // 物の欄の先頭(語)
         // 物理の座標(2^-20 m)→ セル: 物理 × cellsPerPhysicsUnit − physicsOriginCells(原点の mm ÷ セルの大きさ)
         std::array<float, 3> physicsOriginCells{};
         float cellsPerPhysicsUnit = 0.0f;
     };
 
-    static_assert(sizeof(DebugViewConstants) == 144, "debug_view.hlsl の読み方と合わせる");
+    static_assert(sizeof(DebugViewConstants) == 140, "debug_view.hlsl の読み方と合わせる");
 
 }  // namespace bicameral::render

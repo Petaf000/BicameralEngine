@@ -92,11 +92,6 @@ namespace bicameral::render {
         m_state.distance = std::clamp(m_state.distance, MIN_DISTANCE, MAX_DISTANCE);
     }
 
-    void OrbitCamera::Focus(Vector3 target, float distance) {
-        m_state.target = target;
-        m_state.distance = std::clamp(distance, MIN_DISTANCE, MAX_DISTANCE);
-    }
-
     // --- 描画と拾うための形 ---
 
     CameraBasis OrbitCamera::Basis(uint32_t width, uint32_t height) const {

@@ -54,7 +54,6 @@
 #include "script/standard_packages.h"
 #include "sim/gpu_world.h"
 #include "sim/physics_world.h"
-#include "sim/probe_peek.h"
 #include "sim/probe_sim.h"
 #include "sim/probe_trace.h"
 #include "sim/probe_world.h"
@@ -191,7 +190,6 @@ namespace bicameral::frame {
 
             constants.cellsPerSide = cellsPerSide;
             constants.blockFlagsOffset = sim::ViewVolumeBlockFlagsOffset(cellsPerSide);
-            constants.peekOffset = sim::ViewVolumePeekOffset(cellsPerSide);
             constants.bodyOffset = sim::ViewVolumeBodyOffset(cellsPerSide);
             constants.physicsOriginCells = {static_cast<float>(static_cast<double>(volume.originMm.x) / cellMm),
                                             static_cast<float>(static_cast<double>(volume.originMm.y) / cellMm),
@@ -334,7 +332,6 @@ namespace bicameral::frame {
             // 新しい世界(--new-world。T-1500)なら probe は nullptr で、仮の世界だけの道具は止まる
             std::unique_ptr<sim::World> world;
             sim::ProbeWorld* probe = nullptr;
-            sim::ProbePeek peek;                 // 覗き窓(T-0096)
             sim::ViewSolidMarkReadback surface;  // 筆の面に沿って置く物の印(見る体積の区画の読み戻し。T-0332・T-1441)
             render::DebugView view;
 
@@ -383,7 +380,6 @@ namespace bicameral::frame {
                   m_swapChain(std::move(parts.loopDevice.swapChain)),
                   m_probe(parts.probe),
                   m_world(std::move(parts.world)),
-                  m_peek(std::move(parts.peek)),
                   m_surface(std::move(parts.surface)),
                   m_view(std::move(parts.view)),
                   m_viewController(m_world->ViewVolume().cellsPerSide, options.view, options.camera),
@@ -411,10 +407,6 @@ namespace bicameral::frame {
                 if (!options.tracePath.empty())
                     m_traceCapture.emplace_back(options.tracePath, options.trace);
 
-                // --peek: 起動時から覗く
-                if (options.peek)
-                    m_viewController.Peek(options.peekCell, options.peekDepth);
-
                 // --record: どの世界の記録か(T-0371)
                 m_recorder.SetWorld(options.world);
                 AttachReplayMachine(options, m_device.Get(), m_recorder, m_replay);
@@ -422,15 +414,11 @@ namespace bicameral::frame {
                 m_tickCosts = sim::TickCostAccumulator(m_world->UnitsPerTick());
                 m_simSlotCount = m_world->FrameSlotCount();
 
-                // 覗き窓は仮の世界のセルを読む(口の外の道具。見る体積を書いた後の同じリストへ記録する)。新しい世界では止まる(R-7・T-1500)。
-                // 面に沿っての印は見る体積の区画(エディタの時だけ持つ)を口のフックで読み戻すので、どの世界でも動く(T-1441・D-733)
-                if (m_probe != nullptr) {
-                    m_probe->SetProbeExtractHook(
-                        [this](auto* simList, const auto& context) { m_peek.RecordAfterExtract(simList, context); });
-                } else {
+                // 面に沿っての印は見る体積の区画(エディタの時だけ持つ)を口のフックで読み戻すので、どの世界でも動く(T-1441・D-733)。
+                // 覗き窓は D-724(観察で細かくする影は止める)で消した(R-13a-3・T-1587)
+                if (m_probe == nullptr)
                     Log(Channel::Sim, Level::Info,
-                        "新しい世界: 覗き窓・トレース・伝導のグラフのカウンタは仮の世界だけ(止めた。R-8 以降)");
-                }
+                        "新しい世界: トレース・伝導のグラフのカウンタは仮の世界だけ(止めた。R-8 以降)");
                 if (options.autoCopy)
                     m_worldCopy.StartAuto();
 
@@ -477,7 +465,6 @@ namespace bicameral::frame {
             // --- コマンド(クリックと再生)---
             void QueueClicks();
             void UpdateSurfacePicker();
-            void ApplyPeekChange();
             void AddAutoClick(std::vector<render::CellCoordinate>& cells) const;
             void QueuePushes();
             [[nodiscard]] std::vector<sim::Command> TakeCommands(SimCursor start);
@@ -569,11 +556,10 @@ namespace bicameral::frame {
             gpu::SwapChain m_swapChain;
 
             // --- シミュと表示 ---
-            // 世界は口 sim::World で使う。口に載らない仮の世界の道具(覗き窓・面に沿って・保存点の表・写し・トレース・物理の
+            // 世界は口 sim::World で使う。口に載らない仮の世界の道具(面に沿って・保存点の表・写し・トレース・物理の
             // カウンタ)は、移る間だけ m_probe から(R-3〜R-13 で減らす。T-1406)
             sim::ProbeWorld* m_probe = nullptr;  // 仮の世界なら m_world と同じもの(持たない)。新しい世界なら nullptr
             std::unique_ptr<sim::World> m_world;
-            sim::ProbePeek m_peek;
             sim::ViewSolidMarkReadback m_surface;
             render::DebugView m_view;
             render::DebugViewController m_viewController;
@@ -939,7 +925,7 @@ namespace bicameral::frame {
                               .swapChain = std::move(*swapChain)};
         }
 
-        // 世界の部品(シミュ・覗き窓・面の印・描画)を窓と GPU の上に作る。初めのセルと物は表の世界の組み立てから
+        // 世界の部品(シミュ・面の印・描画)を窓と GPU の上に作る。初めのセルと物は表の世界の組み立てから
         std::expected<FrameLoopParts, std::string> CreateWorldParts(const FrameLoopOptions& options,
                                                                     LoopDevice&& loopDevice,
                                                                     WorldReactionTables&& tables,
@@ -957,10 +943,6 @@ namespace bicameral::frame {
                     world->FrameSlotCount(), MAX_SIM_SLOT_COUNT, world->ViewVolume().targetCount, VIEW_TARGET_COUNT));
             }
 
-            auto peek = sim::ProbePeek::Create(native, tables.initial->table);
-            if (!peek)
-                return std::unexpected(peek.error());
-
             auto surface = sim::ViewSolidMarkReadback::Create(native, world->ViewVolume(), world->FrameSlotCount());
             if (!surface)
                 return std::unexpected(surface.error());
@@ -972,7 +954,6 @@ namespace bicameral::frame {
             return FrameLoopParts{.loopDevice = std::move(loopDevice),
                                   .world = std::move(world),
                                   .probe = created->probe,
-                                  .peek = std::move(*peek),
                                   .surface = std::move(*surface),
                                   .view = std::move(*view),
                                   .replay = std::move(replay),
@@ -1381,11 +1362,9 @@ namespace bicameral::frame {
                                                                                      m_swapChain.Height());
             const render::PointerDrag drag = m_viewController.TakeDrag();  // 筆で塗る(T-0245)
 
-            // トレースと覗き窓は世界に入らない(View)ので、再生中も使える
+            // トレースは世界に入らない(View)ので、再生中も使える
             if (m_viewController.TakeTraceRequest())
                 RequestTrace();
-
-            ApplyPeekChange();
 
             // 再生中は窓の操作を世界に入れない(世界は再生ファイルのコマンドだけで進む)
             if (!m_replay.empty())
@@ -1492,19 +1471,6 @@ namespace bicameral::frame {
             }
         }
 
-        // 覗く場所が変わったら覗き窓へ(次の抽出から効く。T-0096)
-        void FrameLoop::ApplyPeekChange() {
-            static_assert(render::PEEK_MAX_DEPTH == sim::PEEK_LEVEL_COUNT);
-            if (!m_viewController.TakePeekChange())
-                return;
-
-            const render::PeekView& peek = m_viewController.Peeking();
-            if (peek.peeking)
-                m_peek.Look({.x = peek.cell.x, .y = peek.cell.y, .z = peek.cell.z});
-            else
-                m_peek.Stop();
-        }
-
         // このフレームに GPU のキューへ足すコマンド(クリックか再生ファイルから)。記録するならここで控える。
         // 適用する刻みは「まだ記録していない最初の適用の単位の刻み」以上(06 §3)。コマンドはそこまで GPU のキューで待つので、
         // このフレームに適用の単位が無くてもよい。キューの空きを超える分は次のフレームへ
@@ -1562,12 +1528,6 @@ namespace bicameral::frame {
             if (m_replay.empty()) {
                 RemapLivePlaceCommands(commands);
                 NoteQueuedPlaces(commands);
-            }
-
-            // 覗き窓も同じ表へ(世界がその刻みを過ぎた境界を抽出する時に替える。T-0194)
-            for (const sim::WorldTableSwap& swap : m_frameTableSwaps) {
-                if (swap.table != nullptr)
-                    m_peek.QueueTableSwap(swap.tick, *swap.table);
             }
 
             if (m_physicsCheck)
@@ -1728,7 +1688,6 @@ namespace bicameral::frame {
             // 物の印は筆が「面に沿って」の時と --auto-place の時だけ読み戻す(T-0332。View)
             const bool brushOnSurface = m_editor && m_editor->Brush().Holding() && m_editor->Brush().OnSurface();
             m_surface.SetEnabled(brushOnSurface || (m_editor && m_options.autoPlace));
-            // 覗き窓は、見る体積を書いた後に仮の世界のフックが記録する(作る時に付けた。口の外)。
             // 物の印は世界が見る体積の区画へ書き、口のフックで読み戻す(T-1441。区画を持たない世界では Enabled() が偽)
             const bool solidMark = extract && m_surface.Enabled();
             std::function<void(ID3D12GraphicsCommandList10*, const sim::WorldExtractContext&)> afterExtract;
@@ -2530,14 +2489,8 @@ namespace bicameral::frame {
                 return index;
             }
 
-            // 表も保存点の境界の表へ(T-0548): 刻み tick 以降の差し替えは足し直す印でまた当てる。覗き窓も同じ表へ
-            // (覗き窓は仮の世界だけの道具で口の外。D-724 で止め、R-13b で消える。保存点の境界の表は口に足さない。T-1422)
+            // 表も保存点の境界の表へ(T-0548): 刻み tick 以降の差し替えは足し直す印でまた当てる
             m_tableReload.NoteRewound(tick);
-            if (m_probe != nullptr) {
-                m_peek.RewindTables(tick, m_probe->Probe().SavePointChangesTable(index)
-                                              ? &m_probe->Probe().SavePointTable(index)
-                                              : nullptr);
-            }
 
             const SimCursor from = m_scheduler.Cursor();
             m_scheduler.Rewind(tick);

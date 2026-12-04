@@ -433,7 +433,7 @@ namespace bicameral::editor {
             Line("左クリック: つつく(断面)  Shift + 左: 押す");
             Line("右ドラッグ: 回る  中ドラッグ: 平行移動  ホイール: 寄る");
             Line("1/2/3: 表示  X/Y/Z・Q/E: 断面  L: 対数  B: 活性  O: 透視  R: 戻す");
-            Line("T: トレース  P: 覗き窓  Space: 止める  N: 1 刻み");
+            Line("T: トレース  Space: 止める  N: 1 刻み");
         }
 
         ImGui::End();

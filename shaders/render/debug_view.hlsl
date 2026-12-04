@@ -7,8 +7,6 @@
 // フレームの定数(frame。CPU がフレームごとに書く。engine/src/render/debug_view_constants.h と同じ並び)が指す組を読む(06 §4)。
 // 画面いっぱいの三角形 1 枚で、画素ごとにカメラの光線を作り(engine/src/render/debug_camera.h と同じ式)、格子をセルごとに辿る(DDA)。
 // 表示は 3 通り: 吸収と発光・光線の上の最大値・断面。重ね書き: 格子の枠・断面の枠(クリックがつつく面)・活性なブロック・色の凡例。
-// 覗き窓(T-0096): 抽出の覗きの欄に影の鎖があれば、断面の上では各点で一番細かい段のセルの色を描き(段の枠と、大きく見えるセルの線も)、
-// 立体の表示では段の箱の枠だけを重ねる。潜っている段(flags のビット 16〜19)の枠は明るく。
 // 物(T-0098): 抽出の物の欄の動く物を、回った箱として描く(立体では不透明な面と辺、断面では切り口)。物理の座標も格子の座標も y が上なので、
 // 見る体積の原点とセルの大きさ(定数の倍率と原点)だけで置く(probe_sim.hlsli の対応。T-0619・T-1441)。
 // 浮動小数点はここ(描画)だけ。決定性は求めない(10 の目的)。
@@ -17,7 +15,7 @@
 StructuredBuffer<uint32_t> extraction0 : register(t0);
 StructuredBuffer<uint32_t> extraction1 : register(t1);
 StructuredBuffer<uint32_t> extraction2 : register(t2);
-ByteAddressBuffer frame : register(t3);  // DebugViewConstants(144 バイト)
+ByteAddressBuffer frame : register(t3);  // DebugViewConstants(140 バイト)
 
 // --- 表示の仕方と重ね書き(render/debug_view_constants.h の DebugViewMode・VIEW_FLAG_*)---
 static const uint32_t VIEW_MODE_VOLUME = 0;
@@ -29,8 +27,7 @@ static const uint32_t VIEW_FLAG_LOGARITHMIC = 2;
 static const uint32_t
     VIEW_QUANTITY_SHIFT = 8;  // flags のビット 8〜9 = 色分けする量(render/debug_view_constants.h の DebugViewQuantity)
 static const uint32_t VIEW_QUANTITY_TEMPERATURE = 0;
-static const uint32_t VIEW_DEPLETION_SHIFT = 12;   // flags のビット 12〜14 = 物質の枠 1〜3 は幅からの減りを塗る(T-0399)
-static const uint32_t VIEW_PEEK_DEPTH_SHIFT = 16;  // flags のビット 16〜19 = 潜っている段(0 = 潜っていない。T-0096)
+static const uint32_t VIEW_DEPLETION_SHIFT = 12;  // flags のビット 12〜14 = 物質の枠 1〜3 は幅からの減りを塗る(T-0399)
 
 // --- 量を 0〜1 にする幅 ---
 static const float AMBIENT_KELVIN = 300.0;    // 温度はこれより上の分
@@ -41,8 +38,6 @@ static const float3 BACKGROUND = float3(0.02, 0.02, 0.03);
 static const float3 FRAME_COLOR = float3(0.35, 0.37, 0.45);
 static const float3 SLICE_FRAME_COLOR = float3(0.95, 0.8, 0.25);
 static const float3 ACTIVE_COLOR = float3(0.15, 0.75, 0.95);
-static const float3 PEEK_FRAME_COLOR = float3(0.25, 0.8, 0.45);  // 覗きの段の枠
-static const float3 PEEK_DIVE_COLOR = float3(0.6, 1.0, 0.7);     // 潜っている段の枠
 static const float3 BODY_COLOR = float3(0.62, 0.6, 0.56);        // 物の面(熱の色と混ざらない灰色)
 static const float3 BODY_EDGE_COLOR = float3(0.12, 0.12, 0.14);  // 物の辺・切り口の縁
 static const float3 BODY_LIGHT = float3(0.35, 0.8, -0.48);       // 面の明るさの向き(格子の座標。上 = +y)
@@ -63,11 +58,7 @@ static const float OPAQUE_ENOUGH = 0.995;
 // 格子の枠の線の太さ(画素)
 static const float LINE_WIDTH_PIXELS = 1.2;
 
-// 覗きの段のセルの線を描くのは、セルが画面でこの画素数より大きいとき(線の濃さ)
-static const float PEEK_CELL_LINE_MIN_PIXELS = 12.0;
-static const float PEEK_CELL_LINE_SHADE = 0.35;
-
-// フレームの定数(render/debug_view_constants.h の DebugViewConstants と同じ並び。144 バイト)
+// フレームの定数(render/debug_view_constants.h の DebugViewConstants と同じ並び。140 バイト)
 struct ViewConstants {
     // --- 何をどこに描くか ---
     uint32_t extraction;  // 読む抽出(0〜2)
@@ -89,10 +80,10 @@ struct ViewConstants {
     // --- 物質の枠 1〜3 の色が 1 になる量(µmol。0 = 塗らない。T-0399)---
     float3 speciesSpans;
 
-    // 見る体積(バイト 112〜143)は、引数に constants を持たない関数からも読むので ViewCellsPerSide などで直接読む
+    // 見る体積(バイト 112〜139)は、引数に constants を持たない関数からも読むので ViewCellsPerSide などで直接読む
 };
 
-// --- 見る体積(フレームの定数のバイト 112〜143。T-1441)---
+// --- 見る体積(フレームの定数のバイト 112〜139。T-1441)---
 
 // 1 辺のセルの数 N
 uint32_t ViewCellsPerSide() {
@@ -103,26 +94,22 @@ float ViewGridExtent() {
     return (float)ViewCellsPerSide();
 }
 
-// 抽出の区画の先頭(語。セル N³ × 4 語の後ろ: ブロックの活性の印・覗きの欄・物の欄)
+// 抽出の区画の先頭(語。セル N³ × 4 語の後ろ: ブロックの活性の印・物の欄)
 uint32_t ViewBlockFlagsOffset() {
     return frame.Load(116);
 }
 
-uint32_t ViewPeekOffset() {
-    return frame.Load(120);
-}
-
 uint32_t ViewBodyOffset() {
-    return frame.Load(124);
+    return frame.Load(120);
 }
 
 // 物理の座標(2^-20 m)→ 見る体積のセル: 物理 × 倍率 − 原点(セル)
 float3 ViewPhysicsOriginCells() {
-    return asfloat(frame.Load3(128));
+    return asfloat(frame.Load3(124));
 }
 
 float ViewCellsPerPhysicsUnit() {
-    return asfloat(frame.Load(140));
+    return asfloat(frame.Load(136));
 }
 
 // 格子を斜めに抜けるときのセルの数の上限
@@ -160,7 +147,7 @@ uint32_t LoadExtraction(uint32_t extraction, uint32_t index) {
     return extraction2[index];
 }
 
-// 世界のセルの 4 語の始まり(覗きの段のセルも同じ 4 語。PeekCellWordBase)
+// 世界のセルの 4 語の始まり
 uint32_t CellWordBase(uint3 cell) {
     const uint32_t n = ViewCellsPerSide();
 
@@ -186,8 +173,7 @@ float Normalized(float value, float span, uint32_t flags) {
     return fraction;
 }
 
-// セル(4 語が wordBase から)の色分けする量を 0〜1 に(flags が選ぶ量)。覗きの段のセルは単位が 8^-k だが、
-// 同じ濃度・温度なら同じ数なので(17 §1)同じ幅で塗る
+// セル(4 語が wordBase から)の色分けする量を 0〜1 に(flags が選ぶ量)
 float WordsAmount(ViewConstants constants, uint32_t wordBase) {
     const uint32_t quantity = (constants.flags >> VIEW_QUANTITY_SHIFT) & 3;
     const float value = (float)LoadExtraction(constants.extraction, wordBase + quantity);
@@ -267,78 +253,6 @@ float2 IntersectGrid(Ray ray) {
 
 bool OnGridEdge(float3 location, float width) {
     return OnBoxEdge(location, 0.0, ViewGridExtent(), width);
-}
-
-// --- 覗きの段(T-0096。抽出の覗きの欄、並びは common/view_volume.hlsli)---
-
-struct PeekLevel {
-    float cellsPerWorld;  // この段のセルの数 / 世界のセル 1 つ(2^レベル)
-    float3 origin;        // 原点(この段のセルの単位)
-    float3 low;           // 箱(世界のセルの単位)
-    float3 high;
-};
-
-uint32_t PeekLevelCount(uint32_t extraction) {
-    return min(LoadExtraction(extraction, ViewPeekOffset()), VIEW_VOLUME_PEEK_MAX_LEVELS);
-}
-
-PeekLevel LoadPeekLevel(uint32_t extraction, uint32_t index) {
-    const uint32_t header = ViewPeekOffset() + VIEW_VOLUME_PEEK_LEVEL_WORDS + index * VIEW_VOLUME_PEEK_LEVEL_WORDS;
-    PeekLevel level;
-    level.cellsPerWorld = exp2((float)LoadExtraction(extraction, header));
-    level.origin = float3((float)(int)LoadExtraction(extraction, header + 1),
-                          (float)(int)LoadExtraction(extraction, header + 2),
-                          (float)(int)LoadExtraction(extraction, header + 3));
-    level.low = level.origin / level.cellsPerWorld;
-    level.high = (level.origin + (float)VIEW_VOLUME_PEEK_BLOCK_EDGE) / level.cellsPerWorld;
-
-    return level;
-}
-
-bool InsidePeekLevel(PeekLevel level, float3 location) {
-    return all(location >= level.low) && all(location < level.high);
-}
-
-// 段 index のセル(場所 location を含む)の 4 語の始まり
-uint32_t PeekCellWordBase(PeekLevel level, uint32_t index, float3 location) {
-    const uint3 local = (uint3)clamp(floor(location * level.cellsPerWorld - level.origin), 0.0,
-                                     (float)VIEW_VOLUME_PEEK_BLOCK_EDGE - 1.0);
-    const uint32_t cell = local.x + VIEW_VOLUME_PEEK_BLOCK_EDGE * (local.y + VIEW_VOLUME_PEEK_BLOCK_EDGE * local.z);
-
-    const uint32_t cellOffset = ViewPeekOffset() + VIEW_VOLUME_PEEK_HEADER_WORDS;
-
-    return cellOffset + (index * VIEW_VOLUME_PEEK_BLOCK_CELLS + cell) * VIEW_VOLUME_CELL_WORDS;
-}
-
-// 潜っている段(1〜9。0 なら潜っていない)の枠の色
-float3 PeekFrameColor(ViewConstants constants, PeekLevel level) {
-    const uint32_t depth = (constants.flags >> VIEW_PEEK_DEPTH_SHIFT) & 15;
-    const bool dive = depth != 0 && abs(level.cellsPerWorld - exp2((float)depth)) < 0.5;
-
-    return dive ? PEEK_DIVE_COLOR : PEEK_FRAME_COLOR;
-}
-
-// 光線が当たる段の箱の辺(手前の面)。無ければ false
-bool PeekBoxEdges(ViewConstants constants, Ray ray, out float3 color) {
-    color = 0;
-    const uint32_t count = PeekLevelCount(constants.extraction);
-    bool found = false;
-    for (uint32_t index = 0; index < count; ++index) {
-        const PeekLevel level = LoadPeekLevel(constants.extraction, index);
-        const float2 range = IntersectBox(ray, level.low, level.high);
-        if (range.x >= range.y)
-            continue;
-
-        const float width = LINE_WIDTH_PIXELS * PixelSize(constants, range.x);
-        const float3 enter = ray.origin + ray.direction * range.x;
-        const float3 exit = ray.origin + ray.direction * range.y;
-        if (OnBoxEdge(enter, level.low, level.high, width) || OnBoxEdge(exit, level.low, level.high, width)) {
-            color = PeekFrameColor(constants, level);
-            found = true;
-        }
-    }
-
-    return found;
 }
 
 // --- 物(T-0098。抽出の物の欄、並びは common/view_volume.hlsli)---
@@ -560,79 +474,18 @@ SliceHit IntersectSlice(ViewConstants constants, Ray ray) {
     const float plane = (float)constants.slicePosition + 0.5;
     result.t = (plane - ray.origin[constants.sliceAxis]) / along;
     result.location = ray.origin + ray.direction * result.t;
-    // 軸の座標はちょうど面に(覗きの細かい段では面がセルの境目に来るので、丸めの揺れで上下のセルが混ざらないように。
-    // 境目では上のセル = 覗いた点を含むセルを取る)
+    // 軸の座標はちょうど面に(丸めの揺れで上下のセルが混ざらないように)
     result.location[constants.sliceAxis] = plane;
     result.hit = result.t >= 0.0 && all(result.location >= 0.0) && all(result.location < ViewGridExtent());
 
     return result;
 }
 
-// 覗きの段のセルの色(一番細かい段から。どの段にも入っていなければ false)。セルが画面で大きければ境目の線も
-bool PeekSliceColor(ViewConstants constants, float3 location, float pixelSize, out float3 color) {
-    color = 0;
-    const uint32_t count = PeekLevelCount(constants.extraction);
-    for (uint32_t step = 0; step < count; ++step) {
-        const uint32_t index = count - 1 - step;
-        const PeekLevel level = LoadPeekLevel(constants.extraction, index);
-        if (!InsidePeekLevel(level, location))
-            continue;
-
-        const float amount = WordsAmount(constants, PeekCellWordBase(level, index, location));
-        color = amount > 0.0 ? HeatColor(amount) : COLD_SLICE_COLOR;
-
-        // --- 段のセルの境目(断面の 2 つの軸)---
-        const float cellPixels = 1.0 / (level.cellsPerWorld * pixelSize);
-        if (cellPixels > PEEK_CELL_LINE_MIN_PIXELS) {
-            const float3 fine = location * level.cellsPerWorld;
-            const float3 edgePixels = abs(fine - round(fine)) * cellPixels;
-            bool onLine = false;
-            [unroll] for (uint32_t axis = 0; axis < 3; ++axis)
-                onLine = onLine || (axis != constants.sliceAxis && edgePixels[axis] < 0.75);
-
-            color *= onLine ? 1.0 - PEEK_CELL_LINE_SHADE : 1.0;
-        }
-
-        return true;
-    }
-
-    return false;
-}
-
-// 断面の上の覗きの段の枠(段の箱の内側の縁)
-bool OnPeekSliceFrame(ViewConstants constants, float3 location, float width, out float3 color) {
-    color = 0;
-    const uint32_t count = PeekLevelCount(constants.extraction);
-    bool found = false;
-    for (uint32_t index = 0; index < count; ++index) {
-        const PeekLevel level = LoadPeekLevel(constants.extraction, index);
-        if (!InsidePeekLevel(level, location))
-            continue;
-
-        const float3 distance = min(location - level.low, level.high - location);
-        float nearest = 1e30;
-        [unroll] for (uint32_t axis = 0; axis < 3; ++axis) {
-            if (axis != constants.sliceAxis)
-                nearest = min(nearest, distance[axis]);
-        }
-
-        if (nearest < width) {
-            color = PeekFrameColor(constants, level);
-            found = true;
-        }
-    }
-
-    return found;
-}
-
-// 断面の色(覗きの段があればその色。活性なブロックの薄い色は世界のブロックで、覗きの段の上にも同じく重ねる)
-float3 SliceColor(ViewConstants constants, float3 location, float pixelSize) {
+// 断面の色(活性なブロックは薄い色を重ねる)
+float3 SliceColor(ViewConstants constants, float3 location) {
     const uint3 cell = min((uint3)location, ViewCellsPerSide() - 1);
-    float3 color;
-    if (!PeekSliceColor(constants, location, pixelSize, color)) {
-        const float amount = CellAmount(constants, cell);
-        color = amount > 0.0 ? HeatColor(amount) : COLD_SLICE_COLOR;
-    }
+    const float amount = CellAmount(constants, cell);
+    const float3 color = amount > 0.0 ? HeatColor(amount) : COLD_SLICE_COLOR;
 
     const bool active = (constants.flags & VIEW_FLAG_ACTIVE_BLOCKS) != 0 && IsBlockActive(constants.extraction, cell);
 
@@ -718,19 +571,15 @@ float4 PSMain(VertexOutput input) : SV_Target {
     // 断面の表示: 断面だけを不透明に(枠は上に)
     if (constants.mode == VIEW_MODE_SLICE) {
         const float slicePixel = PixelSize(constants, slice.t);
-        float3 peekFrame;
         if (sliceFrame)
             return float4(SLICE_FRAME_COLOR, 1);
-
-        if (slice.hit && OnPeekSliceFrame(constants, slice.location, LINE_WIDTH_PIXELS * slicePixel, peekFrame))
-            return float4(peekFrame, 1);
 
         float3 bodySlice;
         if (slice.hit && BodySliceColor(constants, slice.location, LINE_WIDTH_PIXELS * slicePixel, bodySlice))
             return float4(bodySlice, 1);
 
         if (slice.hit)
-            return float4(SliceColor(constants, slice.location, slicePixel), 1);
+            return float4(SliceColor(constants, slice.location), 1);
 
         return float4(frontEdge || backEdge ? FRAME_COLOR : BACKGROUND, 1);
     }
@@ -752,11 +601,6 @@ float4 PSMain(VertexOutput input) : SV_Target {
 
     if (sliceFrame)
         color = lerp(color, SLICE_FRAME_COLOR, 0.8);
-
-    // 覗きの段の箱(立体の表示では枠だけ。中身は断面の表示で)
-    float3 peekEdge;
-    if (PeekBoxEdges(constants, ray, peekEdge))
-        color = peekEdge;
 
     if (frontEdge)
         color = FRAME_COLOR;

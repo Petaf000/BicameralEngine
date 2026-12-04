@@ -174,7 +174,7 @@ namespace bicameral::sim {
         ID3D12Resource* cells = nullptr;          // 世界のセル(UAV の状態。読むだけ)
         ID3D12Resource* extraction = nullptr;     // 書き終えた抽出(UAV の状態)
         D3D12_GPU_VIRTUAL_ADDRESS debugRing = 0;  // シミュのデバッグのリング(FX_ASSERT の出力。ReadFrame でログへ出る)
-        // このリストを GPU が終えるまで持つもの(覗き窓が差し替えた前の反応表など。T-0194)。GPU のキューは順に終わるので、
+        // このリストを GPU が終えるまで持つもの(前のリストが読んだ反応表など。T-0194)。GPU のキューは順に終わるので、
         // 前のリストが読んだバッファもここへ入れてよい
         std::vector<ComPtr<ID3D12Resource>>* keepAlive = nullptr;
     };
@@ -214,8 +214,8 @@ namespace bicameral::sim {
         // 次に読み戻すリストを投げるまでに Physics()->ReadBodies() / ReadStats() を呼ぶ。このフレームに単位があること
         bool readPhysics = false;
 
-        // 抽出の後に同じリストへ記録するもの(覗き窓 sim/probe_peek。T-0096)。抽出するフレームだけ呼ぶ。
-        // 約束: 世界のバッファは読むだけ、抽出は覗きの欄だけに書く(世界の結果を変えない。D-403)
+        // 抽出の後に同じリストへ記録するもの(包み sim/probe_world の問い合わせの写しと口のフック。T-0096・T-1529)。抽出するフレームだけ呼ぶ。
+        // 約束: 世界のバッファは読むだけ(世界の結果を変えない。D-403)
         std::function<void(ID3D12GraphicsCommandList10* list, const ProbeExtractContext& context)> afterExtract;
 
         // --- 巻き戻し(T-0143。sim/probe_save_point.cpp)。どちらも刻みの境界から始まるフレーム(firstUnit == 0)だけ・同時には使えない ---
@@ -392,7 +392,7 @@ namespace bicameral::sim {
         // GPU が今使っている反応表(最後の差し替えの後。写しの早送りの世界を同じ表で作る。T-0412)
         [[nodiscard]] const BakedReactionTable& Table() const { return m_tableCopy; }
 
-        // 保存点 index へ戻すと表も替わるか(その境界の表が今の表と違う)と、その表(T-0548。覗き窓へ知らせる)
+        // 保存点 index へ戻すと表も替わるか(その境界の表が今の表と違う)と、その表(T-0548)
         [[nodiscard]] bool SavePointChangesTable(uint32_t index) const {
             return index < m_savePoints.size() && m_savePoints[index].tableSerial != m_tableSerial;
         }

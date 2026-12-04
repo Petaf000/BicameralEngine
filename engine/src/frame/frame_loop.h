@@ -75,11 +75,6 @@ namespace bicameral::frame {
         fs::path traceDirectory;  // 窓の T で集めたトレースを書くフォルダ(main の既定は exe の横の traces/)
         bool autoTrace = false;   // 決まったフレームで T を押す(人がいない確認で T の流れを通す)
 
-        // --- 覗き窓(T-0096)---
-        bool peek = false;                // 起動時から peekCell を覗く(窓では P)
-        render::CellCoordinate peekCell;  // 覗く世界のセル
-        uint32_t peekDepth = 0;           // 潜る段(カメラが寄る。0〜9)
-
         // --- 物理(T-0098)---
         bool physics =
             true;  // 表の世界の組み立ての物〔積み木。sim::MakeLayoutPhysicsScene〕を入れる。Shift + 左クリックで押す
