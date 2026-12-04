@@ -682,7 +682,8 @@ FX_FN PxContactPoint PxUpdatePointDuals(PxContactPoint contactPoint, int64_t fri
 FX_CONST uint32_t PX_JOINT_ROWS = 6;
 FX_CONST uint32_t PX_JOINT_FIRST_TURN_ROW = 3;
 FX_CONST int64_t PX_JOINT_HARD = -1;
-FX_CONST uint32_t PX_JOINT_BROKEN = 1;               // flags: 切れた(T-1556 本 3 で使う)
+FX_CONST uint32_t PX_JOINT_BROKEN = 1;               // flags: 切れた(T-1570。刻みの終わりの PxJointDamageStep が立てる)
+FX_CONST uint32_t PX_JOINT_DAMAGE_FULL = 1u << 16;   // 傷み 1(切れる)。傷みと力の比は Q16
 FX_CONST uint32_t PX_TURN_TO_CONSTRAINT_SHIFT = 18;  // 回りの角(Q30)× lever(2^-20 m)/ 2^18 = C(2^-32 m)
 FX_CONST uint32_t PX_GPU_MAX_JOINTS_PER_BODY = 8;    // GPU の物 1 つあたりのジョイントの一覧の数
 
@@ -691,7 +692,7 @@ struct PxJoint {
     uint32_t bodyA;
     uint32_t bodyB;
     uint32_t flags;   // PX_JOINT_BROKEN
-    uint32_t damage;  // 傷み(0〜65535。T-1556 本 3 で使う。今は 0)
+    uint32_t damage;  // 傷み(Q16。0〜PX_JOINT_DAMAGE_FULL。T-1570)
 
     // --- 留める点と休む時の向き ---
     PxVec3 localA;        // A の局所座標の留める点(2^-20 m)
@@ -700,6 +701,17 @@ struct PxJoint {
 
     // --- 行の硬さ(上の約束)---
     int64_t stiffness[PX_JOINT_ROWS];
+
+    // --- 強さと傷み(T-1570・design-objects §3.1。0 の強さはその向きでは切れない)---
+    int64_t breakForce;           // 引き・押しの強さ(A の x の行の力。2^-16 N)
+    int64_t breakShear;           // ずれの強さ(A の y・z の行の力の大きさ。2^-16 N)
+    int64_t breakTorque;          // 曲げの強さ(A の y・z の回りの回る力の大きさ。2^-16 N·m)
+    uint32_t damageThresholdQ16;  // 傷み始めの力の比 θ
+    uint32_t damageRateQ16;       // 傷みの速さ(1/s。力の比が θ を 1 超えた時の 1 秒の傷み)
+    uint32_t loadRatioQ16;        // 最後の力の比(力 ÷ 今の強さ。見る用。切れたら PX_JOINT_DAMAGE_FULL 以上)
+    uint32_t reserved;            // 8 B に揃える
+    int64_t force
+        [PX_JOINT_ROWS];  // 最後の力(最後の本反復の λ か 硬さ × C。2^-16 N。回りの行は腕の位置の力 = 回る力 ÷ lever)
 
     // --- 小刻みの初めに決める(PxPrepareJoint)---
     int64_t lever;       // 回りの行の腕(2^-20 m。動く物の外接球の半径の小さい方)
@@ -753,20 +765,29 @@ FX_FN int64_t PxJointLever(PxBody a, PxBody b) {
     return PxMax(lever, 1);
 }
 
-// 行の小刻みの硬さ: 硬い行は前の硬さを γ 倍して下限〜上限に(接触と同じ)、有限の行は材料の硬さ(回りの行は lever² で割る)を上限まで
-FX_FN int64_t PxJointRowPenalty(int64_t penalty, int64_t stiffness, uint32_t r, int64_t lever, int64_t gammaQ16,
-                                int64_t low, int64_t high) {
+// 傷みで柔らかく: 有限の硬さ × (1 − d)²(design-objects §3.1。d = 0 なら値はそのまま。T-1570)
+FX_FN int64_t PxJointDamagedStiffness(int64_t stiffness, uint32_t damage) {
+    const int64_t remainQ16 = (int64_t)(PX_JOINT_DAMAGE_FULL - damage);  // 32bit で引く(傷みは書く時に 1 で止めてある)
+
+    return FxMulShiftS64(FxMulShiftS64(stiffness, remainQ16, 16), remainQ16, 16);
+}
+
+// 行の小刻みの硬さ: 硬い行は前の硬さを γ 倍して下限〜上限に(接触と同じ)、有限の行は材料の硬さ × (1 − d)²
+// (回りの行は lever² で割る)を上限まで
+FX_FN int64_t PxJointRowPenalty(int64_t penalty, int64_t stiffness, uint32_t damage, uint32_t r, int64_t lever,
+                                int64_t gammaQ16, int64_t low, int64_t high) {
     if (!PxJointRowUsed(stiffness))
         return 0;
 
     if (PxJointRowHard(stiffness))
         return PxClamp(FxMulShiftS64(penalty, gammaQ16, 16), low, high);
 
+    const int64_t softened = PxJointDamagedStiffness(stiffness, damage);
     if (r < PX_JOINT_FIRST_TURN_ROW)
-        return PxMin(stiffness, high);
+        return PxMin(softened, high);
 
     // 2^-8 N·m/rad → 2^-8 N/m: k / lever²(lever は 2^-20 m)
-    return PxMin(FxDivShiftS64(FxDivShiftS64(stiffness, lever, 20), lever, 20), high);
+    return PxMin(FxDivShiftS64(FxDivShiftS64(softened, lever, 20), lever, 20), high);
 }
 
 // 6 行を姿勢(位置 2^-20 m・向き Q1.30)で線形化する: 軸は A の向きの x・y・z、C0 はその姿勢の値(PxPrepareJoint・PxRelinearizeJoint)
@@ -805,8 +826,8 @@ FX_FN PxJoint PxPrepareJoint(PxJoint joint, PxBody a, PxBody b, PxParameters p, 
     joint = PxLinearizeJointAt(joint, a.startPosition, a.startRotation, b.startPosition, b.startRotation);
     FX_UNROLL
     for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
-        joint.rows[r].penalty = PxJointRowPenalty(joint.rows[r].penalty, joint.stiffness[r], r, joint.lever, p.gammaQ16,
-                                                  range.low, range.high);
+        joint.rows[r].penalty = PxJointRowPenalty(joint.rows[r].penalty, joint.stiffness[r], joint.damage, r,
+                                                  joint.lever, p.gammaQ16, range.low, range.high);
         joint.startError[r] = joint.rows[r].c0;
     }
 
@@ -888,6 +909,23 @@ FX_FN PxRow PxUpdateJointRowDual(PxRow row, int64_t stiffness, int64_t startErro
     return row;
 }
 
+// 行の最後の力(2^-16 N。λ を更新した後に): 硬い行は λ、有限の行は 硬さ × C(弾性。λ なし)、使わない行は 0。
+// 反復ごとに書き直すので、刻みの終わりには最後の小刻みの最後の本反復の値が残る(試作 avbd_joints.cpp の RecordJointForces と同じ所)
+FX_FN int64_t PxJointRowLastForce(PxRow row, int64_t stiffness, int64_t startError, int64_t alphaQ16,
+                                  PxVec3 deltaLinearA, PxVec3 deltaAngularA, PxVec3 deltaLinearB,
+                                  PxVec3 deltaAngularB) {
+    if (!PxJointRowUsed(stiffness))
+        return 0;
+
+    if (PxJointRowHard(stiffness))
+        return row.lambda;
+
+    const int64_t constraint = PxJointConstraint(row, stiffness, startError, alphaQ16, deltaLinearA, deltaAngularA,
+                                                 deltaLinearB, deltaAngularB);
+
+    return FxMulShiftS64(row.penalty, constraint, PX_FORCE_FROM_PENALTY_SHIFT);
+}
+
 FX_FN PxJoint PxUpdateJointDuals(PxJoint joint, int64_t alphaQ16, PxVec3 deltaLinearA, PxVec3 deltaAngularA,
                                  PxVec3 deltaLinearB, PxVec3 deltaAngularB) {
     FX_UNROLL
@@ -895,6 +933,67 @@ FX_FN PxJoint PxUpdateJointDuals(PxJoint joint, int64_t alphaQ16, PxVec3 deltaLi
         joint.rows[r] = PxUpdateJointRowDual(joint.rows[r], joint.stiffness[r], joint.startError[r], joint.beta,
                                              joint.maxPenalty, alphaQ16, deltaLinearA, deltaAngularA, deltaLinearB,
                                              deltaAngularB);
+        joint.force[r] = PxJointRowLastForce(joint.rows[r], joint.stiffness[r], joint.startError[r], alphaQ16,
+                                             deltaLinearA, deltaAngularA, deltaLinearB, deltaAngularB);
+    }
+
+    return joint;
+}
+
+// --- ジョイントの傷みと切れ(刻みの終わり。T-1570・design-objects §3.1・試作 avbd_joints.cpp の LoadRatio・UpdateJointDamage)---
+// 1 つの向きの力の比(Q16)= 力 ÷ (強さ × (1 − d))。強さ 0 はこの向きでは切れない(0)。力が今の強さ以上なら PX_JOINT_DAMAGE_FULL
+FX_FN uint32_t PxJointLoadRatio(uint64_t load, int64_t strength, uint32_t damage) {
+    if (strength <= 0)
+        return 0;
+
+    const int64_t remainQ16 = (int64_t)(PX_JOINT_DAMAGE_FULL - damage);  // 32bit で引く
+    const int64_t current = FxMulShiftS64(strength, remainQ16, 16);
+    if (current <= 0 || load >= (uint64_t)current)
+        return PX_JOINT_DAMAGE_FULL;
+
+    return (uint32_t)FxDivShiftS64((int64_t)load, current, 16);
+}
+
+// 力の比 = max(引き・押し ÷ 引きの強さ、ずれ ÷ ずれの強さ、曲げ ÷ 曲げの強さ)。ねじれ(A の x の回り)は数えない(試作と同じ)。
+// 曲げ = 回りの行の力(腕の位置。2^-16 N)× lever(2^-20 m)/ 2^20 = 2^-16 N·m
+FX_FN uint32_t PxJointLoadRatioOf(PxJoint joint) {
+    const uint64_t axial = FxAbsU64(joint.force[0]);
+    const uint64_t shear = PxLength(PxMakeVec3(0, joint.force[1], joint.force[2]));
+    const uint64_t bendingForce = PxLength(PxMakeVec3(0, joint.force[4], joint.force[5]));
+    const uint64_t bending = (uint64_t)FxMulShiftS64((int64_t)bendingForce, joint.lever, 20);
+    const uint32_t axialRatio = PxJointLoadRatio(axial, joint.breakForce, joint.damage);
+    const uint32_t shearRatio = PxJointLoadRatio(shear, joint.breakShear, joint.damage);
+    const uint32_t bendingRatio = PxJointLoadRatio(bending, joint.breakTorque, joint.damage);
+
+    return (uint32_t)PxMaxU64(axialRatio, PxMaxU64(shearRatio, bendingRatio));
+}
+
+FX_FN bool PxJointBreakable(PxJoint joint) {
+    return joint.breakForce > 0 || joint.breakShear > 0 || joint.breakTorque > 0;
+}
+
+// dd/dt = 速さ × max(0, 力の比 − θ)(1 刻み = 1/TICKS_PER_SECOND s)。d ≥ 1 か力の比 ≥ 1 で切れる。
+// 切れたら λ と最後の力を 0 にする(次の刻みから解かず、組は当たりを取る = D-739。PxJointIsLive・IsJoined が印を見る)。
+// 解きに入っていないジョイント(PxJointIsLive でない)は呼ばない(最後の力が古い)
+FX_FN PxJoint PxJointDamageStep(PxJoint joint) {
+    if ((joint.flags & PX_JOINT_BROKEN) != 0 || !PxJointBreakable(joint))
+        return joint;
+
+    const uint32_t ratio = PxJointLoadRatioOf(joint);
+    const uint32_t threshold = joint.damageThresholdQ16;
+    const uint32_t excess = ratio > threshold ? ratio - threshold : 0u;  // 32bit で引く
+    const uint64_t grown = ((uint64_t)joint.damageRateQ16 * (uint64_t)excess >> 16) / (uint64_t)TICKS_PER_SECOND;
+    const uint64_t damage = (uint64_t)joint.damage + grown;
+    joint.damage = damage >= (uint64_t)PX_JOINT_DAMAGE_FULL ? PX_JOINT_DAMAGE_FULL : (uint32_t)damage;
+    joint.loadRatioQ16 = ratio;
+    if (joint.damage < PX_JOINT_DAMAGE_FULL && ratio < PX_JOINT_DAMAGE_FULL)
+        return joint;
+
+    joint.flags |= PX_JOINT_BROKEN;
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
+        joint.rows[r].lambda = 0;
+        joint.force[r] = 0;
     }
 
     return joint;

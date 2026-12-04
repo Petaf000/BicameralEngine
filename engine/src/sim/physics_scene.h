@@ -44,6 +44,13 @@ namespace bicameral::sim {
         // 行の硬さ(0〜2 = 留める点のずれ・A の x/y/z。3〜5 = 回りの差・A の x/y/z の回り)。
         // 0 = 自由 / SCENE_JOINT_HARD = 硬い / 正 = 有限の硬さ(位置は 2^-8 N/m、回りは 2^-8 N·m/rad)
         std::array<int64_t, 6> stiffness{};
+
+        // --- 強さと傷み(T-1570。0 の強さはその向きでは切れない。全部 0 = 切れない)---
+        int64_t breakForce = 0;                  // 引き・押しの強さ(A の x の向きの力。2^-16 N)
+        int64_t breakShear = 0;                  // ずれの強さ(A の y・z の向きの力の大きさ。2^-16 N)
+        int64_t breakTorque = 0;                 // 曲げの強さ(A の y・z の回りの回る力の大きさ。2^-16 N·m)
+        uint32_t damageThresholdQ16 = 1u << 15;  // 傷み始めの力の比 θ(既定 0.5)
+        uint32_t damageRateQ16 = 1u << 16;       // 傷みの速さ(1/s。既定 1: 力の比が θ を 1 超えると 1 秒で切れる)
     };
 
     struct PhysicsScene {
@@ -82,5 +89,9 @@ namespace bicameral::sim {
     // 橋: 2 本の柱の間に 1 m の板 2 枚。柱と板は固める(6 行とも硬い)、板どうしは位置とねじれが硬く曲げが有限の硬さ。
     // 1 s で 30 kg の箱を真ん中の近くに落とす。10 s
     [[nodiscard]] PhysicsScene MakeBridgeScene();
+
+    // 切れる橋(T-1570): 橋と同じ形で、板どうしのジョイントに曲げの強さ 100 N·m。1 s で 100 kg の箱を落とすと切れ、
+    // 切れた後は板どうしが当たりを取る(D-739)。10 s
+    [[nodiscard]] PhysicsScene MakeBridgeBreakScene();
 
 }  // namespace bicameral::sim

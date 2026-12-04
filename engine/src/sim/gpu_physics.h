@@ -152,10 +152,11 @@ namespace bicameral::sim {
             HeatSum,
             HeatShare,
             HeatFinish,
-            PeelRound,        // 彩色の優先度を決める剥がし(T-1524)
-            BuildJointLists,  // 物ごとのジョイントの一覧(初めに 1 回。T-1556)
-            BroadphaseGraph,  // Work Graph(Pipeline は無い。m_graph)
-            SolveColorGraph,  // Work Graph(GpuPhysicsSolver::Graph)
+            PeelRound,          // 彩色の優先度を決める剥がし(T-1524)
+            BuildJointLists,    // 物ごとのジョイントの一覧(初めに 1 回。T-1556)
+            UpdateJointDamage,  // ジョイントの傷みと切れ(刻みの終わり。T-1570)
+            BroadphaseGraph,    // Work Graph(Pipeline は無い。m_graph)
+            SolveColorGraph,    // Work Graph(GpuPhysicsSolver::Graph)
             Count,
         };
 

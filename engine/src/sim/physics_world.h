@@ -29,7 +29,7 @@ namespace bicameral::sim {
     static_assert(sizeof(PhysicsContactPoint) == 560);  // 行 5 本(転がり 2 本。T-1555)
     static_assert(sizeof(PhysicsManifold) == 4552);
     static_assert(sizeof(physics::PxParameters) == 104);
-    static_assert(sizeof(PhysicsJoint) == 800);  // 行 6 本 + 初めの誤差 6 つ(T-1556)
+    static_assert(sizeof(PhysicsJoint) == 888);  // 行 6 本 + 初めの誤差 6 つ(T-1556)+ 強さ・傷み・最後の力(T-1570)
     static_assert(SCENE_JOINT_HARD == physics::PX_JOINT_HARD);
     static_assert(sizeof(physics::PxHeatEntry) == 40);
     static_assert(sizeof(physics::PxHeatLedger) == 32);
@@ -126,6 +126,7 @@ namespace bicameral::sim {
         void UpdateDuals(int64_t alphaQ16);
         void RecordPointBits(const PhysicsContactPoint& point);
         void RecordRowBits(const physics::PxRow& row);
+        void UpdateJointDamage();
         void UpdateVelocities();
         void Finish();
         void CollectHeatEntries();

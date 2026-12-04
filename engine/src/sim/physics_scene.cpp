@@ -237,60 +237,76 @@ namespace bicameral::sim {
         return scene;
     }
 
+    namespace {
+
+        // 橋の場面の共通(MakeBridgeScene・MakeBridgeBreakScene)。middle は板どうしのジョイントの強さを入れる元
+        PhysicsScene MakeBridge(std::string name, uint64_t boxMilligrams, const PhysicsSceneJoint& middle) {
+            constexpr int64_t PILLAR_HALF_X = 10 * CENTIMETER;
+            constexpr int64_t PILLAR_HALF_Y = METER / 2;
+            constexpr int64_t PLANK_HALF_X = METER / 2;
+            constexpr int64_t PLANK_HALF_Y = 25 * METER / 1000;
+            constexpr int64_t DECK_Y = 2 * PILLAR_HALF_Y + PLANK_HALF_Y;  // 板の真ん中の高さ(柱の上の面に載せる)
+            // 板どうしの曲げ(y・z の回り)の硬さ 5000 N·m/rad(有限の行を通す。ねじれは硬い)
+            constexpr int64_t BEND_STIFFNESS = 5000 * 256;
+            constexpr std::array<int64_t, 6> MIDDLE_JOINT = {SCENE_JOINT_HARD, SCENE_JOINT_HARD, SCENE_JOINT_HARD,
+                                                             SCENE_JOINT_HARD, BEND_STIFFNESS,   BEND_STIFFNESS};
+
+            PhysicsScene scene{.name = std::move(name), .tickCount = JOINT_SCENE_TICKS};
+            scene.bodies.push_back(MakeGround());
+            for (const int64_t side : {-1, 1}) {
+                scene.bodies.push_back({
+                    .halfExtent = {PILLAR_HALF_X, PILLAR_HALF_Y, 20 * CENTIMETER},
+                    .position = {side * (2 * PLANK_HALF_X + PILLAR_HALF_X), PILLAR_HALF_Y, 0},
+                });
+            }
+
+            for (const int64_t side : {-1, 1}) {
+                scene.bodies.push_back({
+                    .halfExtent = {PLANK_HALF_X, PLANK_HALF_Y, 15 * CENTIMETER},
+                    .massMilligrams = 20 * MILLIGRAMS_PER_KG,
+                    .position = {side * PLANK_HALF_X, DECK_Y, 0},
+                });
+            }
+
+            scene.bodies.push_back({
+                .halfExtent = {15 * CENTIMETER, 15 * CENTIMETER, 15 * CENTIMETER},
+                .massMilligrams = boxMilligrams,
+                .position = {METER / 4, 2 * METER, 0},
+                .spawnTick = TICKS_PER_SECOND,
+            });
+
+            // 左の柱(1)→ 左の板(3)→ 右の板(4)→ 右の柱(2)。留める点は柱の上の面の内側の縁・板の端
+            const int64_t pillarTopToDeck = PILLAR_HALF_Y + PLANK_HALF_Y;
+            scene.joints.push_back({.bodyA = 1,
+                                    .bodyB = 3,
+                                    .localA = {PILLAR_HALF_X, pillarTopToDeck, 0},
+                                    .localB = {-PLANK_HALF_X, 0, 0},
+                                    .stiffness = WELD_JOINT});
+            PhysicsSceneJoint joint = middle;
+            joint.bodyA = 3;
+            joint.bodyB = 4;
+            joint.localA = {PLANK_HALF_X, 0, 0};
+            joint.localB = {-PLANK_HALF_X, 0, 0};
+            joint.stiffness = MIDDLE_JOINT;
+            scene.joints.push_back(joint);
+            scene.joints.push_back({.bodyA = 4,
+                                    .bodyB = 2,
+                                    .localA = {PLANK_HALF_X, 0, 0},
+                                    .localB = {-PILLAR_HALF_X, pillarTopToDeck, 0},
+                                    .stiffness = WELD_JOINT});
+
+            return scene;
+        }
+
+    }  // namespace
+
     PhysicsScene MakeBridgeScene() {
-        constexpr int64_t PILLAR_HALF_X = 10 * CENTIMETER;
-        constexpr int64_t PILLAR_HALF_Y = METER / 2;
-        constexpr int64_t PLANK_HALF_X = METER / 2;
-        constexpr int64_t PLANK_HALF_Y = 25 * METER / 1000;
-        constexpr int64_t DECK_Y = 2 * PILLAR_HALF_Y + PLANK_HALF_Y;  // 板の真ん中の高さ(柱の上の面に載せる)
-        // 板どうしの曲げ(y・z の回り)の硬さ 5000 N·m/rad(有限の行を通す。ねじれは硬い)
-        constexpr int64_t BEND_STIFFNESS = 5000 * 256;
-        constexpr std::array<int64_t, 6> MIDDLE_JOINT = {SCENE_JOINT_HARD, SCENE_JOINT_HARD, SCENE_JOINT_HARD,
-                                                         SCENE_JOINT_HARD, BEND_STIFFNESS,   BEND_STIFFNESS};
+        return MakeBridge("bridge", 30 * MILLIGRAMS_PER_KG, {});
+    }
 
-        PhysicsScene scene{.name = "bridge", .tickCount = JOINT_SCENE_TICKS};
-        scene.bodies.push_back(MakeGround());
-        for (const int64_t side : {-1, 1}) {
-            scene.bodies.push_back({
-                .halfExtent = {PILLAR_HALF_X, PILLAR_HALF_Y, 20 * CENTIMETER},
-                .position = {side * (2 * PLANK_HALF_X + PILLAR_HALF_X), PILLAR_HALF_Y, 0},
-            });
-        }
-
-        for (const int64_t side : {-1, 1}) {
-            scene.bodies.push_back({
-                .halfExtent = {PLANK_HALF_X, PLANK_HALF_Y, 15 * CENTIMETER},
-                .massMilligrams = 20 * MILLIGRAMS_PER_KG,
-                .position = {side * PLANK_HALF_X, DECK_Y, 0},
-            });
-        }
-
-        scene.bodies.push_back({
-            .halfExtent = {15 * CENTIMETER, 15 * CENTIMETER, 15 * CENTIMETER},
-            .massMilligrams = 30 * MILLIGRAMS_PER_KG,
-            .position = {METER / 4, 2 * METER, 0},
-            .spawnTick = TICKS_PER_SECOND,
-        });
-
-        // 左の柱(1)→ 左の板(3)→ 右の板(4)→ 右の柱(2)。留める点は柱の上の面の内側の縁・板の端
-        const int64_t pillarTopToDeck = PILLAR_HALF_Y + PLANK_HALF_Y;
-        scene.joints.push_back({.bodyA = 1,
-                                .bodyB = 3,
-                                .localA = {PILLAR_HALF_X, pillarTopToDeck, 0},
-                                .localB = {-PLANK_HALF_X, 0, 0},
-                                .stiffness = WELD_JOINT});
-        scene.joints.push_back({.bodyA = 3,
-                                .bodyB = 4,
-                                .localA = {PLANK_HALF_X, 0, 0},
-                                .localB = {-PLANK_HALF_X, 0, 0},
-                                .stiffness = MIDDLE_JOINT});
-        scene.joints.push_back({.bodyA = 4,
-                                .bodyB = 2,
-                                .localA = {PLANK_HALF_X, 0, 0},
-                                .localB = {-PILLAR_HALF_X, pillarTopToDeck, 0},
-                                .stiffness = WELD_JOINT});
-
-        return scene;
+    // 板どうしの曲げの強さ 100 N·m(板 2 枚の重さだけでは約 33 N·m・力の比 0.33 < θ 0.5。100 kg の箱が載ると超える。T-1570)
+    PhysicsScene MakeBridgeBreakScene() {
+        return MakeBridge("bridge_break", 100 * MILLIGRAMS_PER_KG, {.breakTorque = (int64_t)100 << 16});
     }
 
     PhysicsScene MakeWallScene() {
