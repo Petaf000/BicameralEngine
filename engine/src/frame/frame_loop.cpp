@@ -1541,8 +1541,9 @@ namespace bicameral::frame {
 
             // このフレームの単位が記録する最後の適用の次の刻み(巻き戻した後のコマンドは、ここより前の分だけ足す)
             const uint64_t endApplyTick = m_world->NextApplyTick(m_scheduler.Cursor().tick, m_scheduler.Cursor().unit);
-            std::vector<sim::Command> commands = m_replay.empty() ? TakeLiveCommands(applyTick, endApplyTick, limit)
-                                                                  : m_replay.front().TakeCommands(applyTick, limit);
+            std::vector<sim::Command> commands = m_replay.empty()
+                                                     ? TakeLiveCommands(applyTick, endApplyTick, limit)
+                                                     : m_replay.front().TakeCommands(applyTick, limit, endApplyTick);
 
             TakeTableSwaps(start, limit, commands);
             for (const sim::Command& command : commands) {

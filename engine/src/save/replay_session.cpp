@@ -61,11 +61,12 @@ namespace bicameral::save {
         return ReplayPlayer(std::move(*replay));
     }
 
-    std::vector<sim::Command> ReplayPlayer::TakeCommands(uint64_t applyTick, uint32_t limit) {
+    std::vector<sim::Command> ReplayPlayer::TakeCommands(uint64_t applyTick, uint32_t limit, uint64_t endApplyTick) {
+        const uint64_t horizonTick = std::max(applyTick + LOOKAHEAD_TICKS, endApplyTick);
         std::vector<sim::Command> commands;
         while (m_nextCommand < m_replay.commands.size() && commands.size() < limit) {
             const sim::Command& command = m_replay.commands[m_nextCommand];
-            if (command.targetTick >= applyTick + LOOKAHEAD_TICKS)
+            if (command.targetTick >= horizonTick)
                 break;
 
             ++m_nextCommand;
