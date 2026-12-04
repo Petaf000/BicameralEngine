@@ -11,6 +11,12 @@
   D-753 決定は番号だけでなく中身で書く(CLAUDE.md §5・COMMANDER・worker-common)/ D-754「負荷で遅れない」が禁じるのは計算の遅れだけ・演出の遅く・止める・早めるは自由 → 作り手の口が無い(SimScheduler の速さとエディタのボタンだけ)= T-1578。
 - 番号: 本体の次は D-755・Q231(Q231 と T-1579 は使い残し)。
 - 次: runner/ready の印(t-1545・t-1564・t-1558・t-1543・t-1556 ほか)のマージ(司令塔が別に頼む)。
+- **入れた(本体の作業役)**: t-1545-liquid-channel-pages(T-1545 W-2 の水路をページの上で・±0.5 点は記録に)→ t-1564-r13a-1(T-1564 R-13a-1 = 新しい世界が借りている部品を probe_* の外へ: sim/cell_edit・common/view_volume.hlsli・world_command.hlsli)→ t-1558-gpuworld-box-shape(T-1558 立方体でない箱・見る体積は囲む立方体)→ t-1543-lab-panels(T-1543 計器と比べる画面の新しい世界版・ADR-0608 Proposed)→ t-1556-joint-rows(T-1556 物の物理にジョイントの行 6 本・ADR-0609)。
+  衝突: t-1558 × t-1564 は gpu_world_reference.cpp と gpu_world.hlsl の置く操作(CellEdit* の新しい名前 + 軸ごとの boxCells で解いた)・t-1543 は lab_world_session.h の頭のコメント(T-1558 の箱 + T-1543 の計器 + まだは T-1557 の細かくするだけ)・t-1556 は T-1555 のチケットの完了条件(本 2 済 + D-749 の float の注を両方)。
+  t-1556 の後に dxil_alloca の上限を下げた(multires_wide_conduct_flows 15→14・probe_conduct 5→4)。
+  試験(release 警告 0 を 2 回): 3 本の後 = CPU 14 本(dxil_alloca_check・float_check 5 本・world_port・replay_file・edit_table ほか)・gpu_world(_reference/_copy)・gpu_lab_world・gpu_lab_box・gpu_liquid_pages・gpu_cell_page_store・gpu_probe_place・window_newworld_* / window_lab* / window_place_* / window_replay_record/play / image_newworld_* 22 本・gpu_play_metric・gpu_probe_peek・image_probe_* 4 本・run gpu_cell_same_pass_bench(exit 0)(20261204-133507・133534・134324・134351・134418)/ 5 本の後 = CPU 18 本(physics_joints・physics_* の場面・physics_lab_impact(_convex) を含む)・gpu_physics_* 8 本(pendulum / chain / bridge を含む)・gpu_world 系 8 本(gpu_liquid_pages・gpu_probe_physics を含む)・window_lab* / window_newworld_* / image_probe_* 19 本(20261204-140742・140806・140836・140902)。archmap --check OK(237)。全部合格 → push。
+  入れていない: t-1535-liquid-sleep-pages(印は直した後に書き直されたが C-3 の bench のコストが +1.7 / +3.4 % で ±1 % に届かず、印が「マージするかは司令塔が」)・あとから来た t-1566-c6-stage2・t-1570-joint-break・t-1572-r13a-2(この回の頼みの外)。
+  古い印: t-1227-1228-stage2(光の配り手 SF_OWNER_LIGHT ほか。main に無い・2026-11-30 の見直しより前の土台)・t-1356-slope-touch-proto(捨てる試作・マージしない印)・t-1392-occupancy-count(文書だけ 62f933ff で main に・コードは ADR-0543 の答え待ち)= どれも main に入っていないので ready に残した。
 
 ## 2026-12-04 本体 38 回目(司令塔・並走。claude/58 の再開)
 - 未反映の決定は無し(D-733〜D-744 は前のチャットの後に main へ)。ランナーは本体 + wt2〜wt6 とも稼働。H: の空きは 36 GB。
