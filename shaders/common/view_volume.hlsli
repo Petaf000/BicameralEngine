@@ -1,6 +1,6 @@
-// view_volume.hlsli — 見る体積(世界が描画のために写す格子)の語の並びと区画の先頭(T-0015・T-0089・T-1441・T-1564)。
-// HLSL と C++ で共通。世界に依らない置き場: 新しい世界(common/gpu_world.hlsli の GwView* が同じ並び = sim/gpu_world.cpp が確かめる)・
-// 仮の世界(common/probe_sim.hlsli の PROBE_EXTRACTION_* = 1 辺 PROBE_GRID_SIZE で書いたもの)・描画(shaders/render/probe_view.hlsl)が読む。
+// view_volume.hlsli — 見る体積(世界が描画のために写す格子)の語の並びと区画の先頭(T-0015・T-0089・T-1441・T-1564・T-1572)。
+// HLSL と C++ で共通。世界に依らない置き場: 新しい世界(common/gpu_world.hlsli が読み、shaders/sim/gpu_world.hlsl がこの並びで書く)・
+// 仮の世界(common/probe_sim.hlsli の PROBE_EXTRACTION_* = 1 辺 PROBE_GRID_SIZE で書いたもの)・描画(shaders/render/debug_view.hlsl)が読む。
 //
 // 並び(uint32 の語。1 辺 n のセル。n は VIEW_VOLUME_BLOCK_EDGE の倍数):
 //   [0, n³ × 4) セルごとの 4 語(セルの番号 = x + n × (y + n × z)):
@@ -58,8 +58,13 @@ VIEW_VOLUME_FN uint32_t ViewVolumeBlockFlagsOffset(uint32_t n) {
     return n * n * n * VIEW_VOLUME_CELL_WORDS;
 }
 
+// 活性の印のブロックの 1 辺の数(ブロックの番号 = x + b × (y + b × z))
+VIEW_VOLUME_FN uint32_t ViewVolumeBlocksPerSide(uint32_t n) {
+    return n / VIEW_VOLUME_BLOCK_EDGE;
+}
+
 VIEW_VOLUME_FN uint32_t ViewVolumePeekOffset(uint32_t n) {
-    const uint32_t blocks = n / VIEW_VOLUME_BLOCK_EDGE;
+    const uint32_t blocks = ViewVolumeBlocksPerSide(n);
     return ViewVolumeBlockFlagsOffset(n) + (blocks * blocks * blocks);
 }
 
@@ -67,10 +72,15 @@ VIEW_VOLUME_FN uint32_t ViewVolumeBodyOffset(uint32_t n) {
     return ViewVolumePeekOffset(n) + VIEW_VOLUME_PEEK_WORDS;
 }
 
+// 固い物の印を除いた見る体積の語の数(物の欄の終わり)
+VIEW_VOLUME_FN uint32_t ViewVolumeWords(uint32_t n) {
+    return ViewVolumeBodyOffset(n) + VIEW_VOLUME_BODY_HEADER_WORDS + (VIEW_VOLUME_MAX_BODIES * VIEW_VOLUME_BODY_WORDS);
+}
+
 // 固い物の印の区画(T-1441・D-733): エディタの時だけ書き先の最後(物の欄の後ろ)に持つ。ゲームの実行では持たない(VRAM も段も 0)。
 // 1 セル 1 ビット: 語 w のビット b = セルの番号 32w + b(番号は x + n(y + nz))。n は VIEW_VOLUME_BLOCK_EDGE の倍数なので n³ は 32 で割り切れる
 VIEW_VOLUME_FN uint32_t ViewVolumeSolidMarkOffset(uint32_t n) {
-    return ViewVolumeBodyOffset(n) + VIEW_VOLUME_BODY_HEADER_WORDS + (VIEW_VOLUME_MAX_BODIES * VIEW_VOLUME_BODY_WORDS);
+    return ViewVolumeWords(n);
 }
 
 VIEW_VOLUME_FN uint32_t ViewVolumeSolidMarkWords(uint32_t n) {

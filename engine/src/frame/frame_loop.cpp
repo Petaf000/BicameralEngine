@@ -46,8 +46,8 @@
 #include "gpu/swap_chain.h"
 #include "gpu/video_memory.h"
 #include "platform/window.h"
+#include "render/debug_view.h"
 #include "render/debug_view_controller.h"
-#include "render/probe_view.h"
 #include "render/screenshot.h"
 #include "save/replay_session.h"
 #include "script/reaction_table_loader.h"
@@ -181,10 +181,10 @@ namespace bicameral::frame {
             return std::llround(mm * PHYSICS_UNITS_PER_METER / 1000.0);
         }
 
-        // 見る体積の形と抽出の区画の先頭を描画の定数へ(T-1441。描画は格子の大きさを焼き込まない)。区画の並びは仮の世界の抽出
-        // (probe_sim.hlsli の ProbeView*Offset)。物理の座標 → セル = (物理 × 1000 / 2^20 − 原点の mm)÷ セルの大きさ
+        // 見る体積の形と抽出の区画の先頭を描画の定数へ(T-1441。描画は格子の大きさを焼き込まない)。区画の並びは見る体積の並び
+        // (common/view_volume.hlsli の ViewVolume*Offset)。物理の座標 → セル = (物理 × 1000 / 2^20 − 原点の mm)÷ セルの大きさ
         // (セル 0.5 m・原点 0 なら 2^-19 倍で、前の固定の式〔PROBE_PHYSICS_CELL_SHIFT〕と同じ値)
-        void SetViewVolume(render::ProbeViewConstants& constants, const sim::WorldViewVolume& volume) {
+        void SetViewVolume(render::DebugViewConstants& constants, const sim::WorldViewVolume& volume) {
             constexpr double PHYSICS_UNITS_PER_METER = 1048576.0;
             const auto cellMm = static_cast<double>(volume.cellSizeMm);
             const uint32_t cellsPerSide = volume.cellsPerSide;
@@ -217,8 +217,8 @@ namespace bicameral::frame {
         struct FrameSlot {
             ComPtr<ID3D12CommandAllocator> allocator;
             ComPtr<ID3D12GraphicsCommandList10> list;  // 大きさが変わったときだけ記録し直す
-            ComPtr<ID3D12Resource> constants;          // アップロード(render::ProbeViewConstants)
-            render::ProbeViewConstants* mappedConstants = nullptr;
+            ComPtr<ID3D12Resource> constants;          // アップロード(render::DebugViewConstants)
+            render::DebugViewConstants* mappedConstants = nullptr;
             uint64_t renderFence = 0;  // このリストを最後に投げた direct のフェンスの値(0 = まだ)
         };
 
@@ -336,7 +336,7 @@ namespace bicameral::frame {
             sim::ProbeWorld* probe = nullptr;
             sim::ProbePeek peek;                 // 覗き窓(T-0096)
             sim::ViewSolidMarkReadback surface;  // 筆の面に沿って置く物の印(見る体積の区画の読み戻し。T-0332・T-1441)
-            render::ProbeView view;
+            render::DebugView view;
 
             // --replay のときだけ 1 つ(std::optional は tidy の警告が多いので使わない)
             std::vector<save::ReplayPlayer> replay;
@@ -575,7 +575,7 @@ namespace bicameral::frame {
             std::unique_ptr<sim::World> m_world;
             sim::ProbePeek m_peek;
             sim::ViewSolidMarkReadback m_surface;
-            render::ProbeView m_view;
+            render::DebugView m_view;
             render::DebugViewController m_viewController;
             // 筆の「面に沿って」(T-0332): 最後に読み戻した物の印と、光線を通す印(運びの途中は押した時のまま)
             std::vector<uint32_t> m_latestSurface;
@@ -965,7 +965,7 @@ namespace bicameral::frame {
             if (!surface)
                 return std::unexpected(surface.error());
 
-            auto view = render::ProbeView::Create(native, gpu::SwapChain::FORMAT);
+            auto view = render::DebugView::Create(native, gpu::SwapChain::FORMAT);
             if (!view)
                 return std::unexpected(view.error());
 
@@ -1070,7 +1070,7 @@ namespace bicameral::frame {
                 if (FAILED(slot.constants->Map(0, &noRead, &mapped)))
                     return false;
 
-                slot.mappedConstants = static_cast<render::ProbeViewConstants*>(mapped);
+                slot.mappedConstants = static_cast<render::DebugViewConstants*>(mapped);
             }
 
             const D3D12_QUERY_HEAP_DESC queryDesc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
@@ -1790,7 +1790,7 @@ namespace bicameral::frame {
                     m_viewController.UseSpeciesScales(tableVersion, SpeciesScales(loaded->table));
             }
 
-            render::ProbeViewConstants constants = m_viewController.Constants(extraction, m_swapChain.Width(),
+            render::DebugViewConstants constants = m_viewController.Constants(extraction, m_swapChain.Width(),
                                                                               m_swapChain.Height());
             SetViewVolume(constants, m_world->ViewVolume());
             *slot.mappedConstants = constants;

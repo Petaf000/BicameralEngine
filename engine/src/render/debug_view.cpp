@@ -1,5 +1,5 @@
-// probe_view.cpp — T-0004 の仮の世界を描く。使い方は probe_view.h。
-#include "render/probe_view.h"
+// debug_view.cpp — 見る体積のデバッグ表示を描く(T-0004・T-1572)。使い方は debug_view.h。
+#include "render/debug_view.h"
 
 #include <array>
 
@@ -11,20 +11,20 @@
 namespace bicameral::render {
     namespace {
 
-        // t0〜t2 抽出の 3 組・t3 フレームの定数(probe_view.hlsl)
+        // t0〜t2 抽出の 3 組・t3 フレームの定数(debug_view.hlsl)
         constexpr gpu::RootSignatureLayout ROOT_LAYOUT{.srvCount = 4};
         constexpr std::array<float, 4> CLEAR_COLOR = {0.02f, 0.02f, 0.03f, 1.0f};
 
     }  // namespace
 
-    std::expected<ProbeView, std::string> ProbeView::Create(ID3D12Device* device, DXGI_FORMAT renderTargetFormat) {
-        ProbeView view;
+    std::expected<DebugView, std::string> DebugView::Create(ID3D12Device* device, DXGI_FORMAT renderTargetFormat) {
+        DebugView view;
         view.m_rootSignature = gpu::CreateRootSignature(device, ROOT_LAYOUT);
         if (!view.m_rootSignature)
             return std::unexpected("描画のルート署名を作れない");
 
-        const auto vertexShader = gpu::LoadShader("render/probe_view_vs.cso");
-        const auto pixelShader = gpu::LoadShader("render/probe_view_ps.cso");
+        const auto vertexShader = gpu::LoadShader("render/debug_view_vs.cso");
+        const auto pixelShader = gpu::LoadShader("render/debug_view_ps.cso");
         if (!vertexShader)
             return std::unexpected(vertexShader.error());
 
@@ -54,8 +54,8 @@ namespace bicameral::render {
         return view;
     }
 
-    void ProbeView::Record(ID3D12GraphicsCommandList* list, const ProbeViewTarget& target,
-                           const ProbeViewInputs& inputs) const {
+    void DebugView::Record(ID3D12GraphicsCommandList* list, const DebugViewTarget& target,
+                           const DebugViewInputs& inputs) const {
         const D3D12_RESOURCE_BARRIER toRenderTarget = gpu::Transition(target.backBuffer, D3D12_RESOURCE_STATE_PRESENT,
                                                                       D3D12_RESOURCE_STATE_RENDER_TARGET);
         list->ResourceBarrier(1, &toRenderTarget);

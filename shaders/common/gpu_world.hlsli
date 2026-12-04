@@ -26,8 +26,8 @@
 // 出来事のリスト(T-1435。フレームの枠ごと。当てる段 ApplyWorldCommands がコマンドの順に書く = 分け方に依らない):
 //   見出し GW_EVENT_HEADER_WORDS 語([0] 書こうとした数。容量を超えた分は書かずに数えるだけ)+ GW_EVENT_CAPACITY 個 × GW_EVENT_WORDS 語
 //   [0..1] 刻みの下位・上位 [2] 種類(GW_EVENT_*)[3] コマンドの種類 [4] コマンドの番号(sequence)[5..7] 場所 x・y・z(世界の mm。int32)
-// 見る体積(描画の抽出の並び = common/view_volume.hlsli の並びを 1 辺 N で書いたもの。N = 64 なら仮の世界の PROBE_EXTRACTION_WORDS と同じ = 今の描画がそのまま読む。T-1500):
-//   [0, N³ × 4) セルごと GW_VIEW_CELL_WORDS 語(セルの番号 = x + N × (y + N × z)): [0] 温度(mK)[1..3] 見る物質 3 つの量(µmol。uint32 で飽和)。箱の外のセルは 0
+// 見る体積(描画の抽出の並び = common/view_volume.hlsli の並びを 1 辺 N で書いたもの。区画の先頭は ViewVolume*。T-1500・T-1572):
+//   [0, N³ × 4) セルごと VIEW_VOLUME_CELL_WORDS 語(セルの番号 = x + N × (y + N × z)): [0] 温度(mK)[1..3] 見る物質 3 つの量(µmol。uint32 で飽和)。箱の外のセルは 0
 //   → (N / 4)³ 語 ブロック(4³ セル)ごとの活性の印(箱に掛かるブロックは 1)→ 覗きの欄(段の数 0 だけ書く)→ 物の欄(物の数 0 だけ書く)
 //   → 固い物の印(N³ / 32 語。GpuWorldOptions::viewSolidMark = エディタの時だけ持ち、WorldFrameInput::writeSolidMark のフレームだけ書く。
 //     1 セル 1 ビット。物とみなすのは GwIsSolidCell。T-1441・D-733)
@@ -38,6 +38,7 @@
 #define BICAMERAL_GPU_WORLD_HLSLI
 
 #include "reaction.hlsli"
+#include "view_volume.hlsli"
 
 #ifdef __cplusplus
 namespace bicameral::gpuworld {
@@ -68,12 +69,7 @@ namespace bicameral::gpuworld {
     // 液体の物質の印(1 物質 1 ビット。要約の段が u5 で読む)の語の数の上限
     FX_CONST uint32_t GW_LIQUID_MASK_WORDS = 64;
 
-    FX_CONST uint32_t GW_VIEW_CELL_WORDS = 4;
-    FX_CONST uint32_t GW_VIEW_SPECIES_COUNT = 3;
-    FX_CONST uint32_t GW_VIEW_BLOCK_EDGE = 4;  // 活性の印のブロックの 1 辺(view_volume.hlsli の VIEW_VOLUME_BLOCK_EDGE)
-    // 覗きの欄・物の欄の語の数(view_volume.hlsli の VIEW_VOLUME_PEEK_WORDS・物の見出し + 物 64 個。gpu_world.cpp が同じかを確かめる)
-    FX_CONST uint32_t GW_VIEW_PEEK_WORDS = 64 + (9 * 512 * 4);
-    FX_CONST uint32_t GW_VIEW_BODY_WORDS = 16 + (64 * 16);
+    // 見る体積の並びは common/view_volume.hlsli(VIEW_VOLUME_*・ViewVolume*。T-1572 で GW_VIEW_* の写しを 1 つにした)
     FX_CONST uint32_t GW_VIEW_MAX_SIDE = 255;  // 見る体積の 1 辺(段の定数の 8 bit)
 
     // 世界の長さのコマンドを箱のセルへ直した型(sim::Command の type。仮の世界の型 1〜4・実験室の 0x4C01〜・世界の 16・17 と重ねない)
@@ -102,38 +98,6 @@ namespace bicameral::gpuworld {
     FX_CONST uint32_t GW_EVENT_LIST_WORDS = GW_EVENT_HEADER_WORDS + (GW_EVENT_CAPACITY * GW_EVENT_WORDS);
     FX_CONST uint32_t GW_EVENT_PLACED = 1;  // 置くコマンドを当てた(場所 = 形の中心のセルの中心)
     FX_CONST uint32_t GW_EVENT_POKED = 2;   // 温度を決める(つつく)コマンドを当てた(場所 = 形の中心のセルの中心)
-
-    // 見る体積 1 辺 side の語の並び(上の見出しのコメント)
-    FX_FN uint32_t GwViewBlockOffset(uint32_t side) {
-        return side * side * side * GW_VIEW_CELL_WORDS;
-    }
-
-    FX_FN uint32_t GwViewBlocksPerSide(uint32_t side) {
-        return side / GW_VIEW_BLOCK_EDGE;
-    }
-
-    FX_FN uint32_t GwViewPeekOffset(uint32_t side) {
-        const uint32_t blocks = GwViewBlocksPerSide(side);
-
-        return GwViewBlockOffset(side) + (blocks * blocks * blocks);
-    }
-
-    FX_FN uint32_t GwViewBodyOffset(uint32_t side) {
-        return GwViewPeekOffset(side) + GW_VIEW_PEEK_WORDS;
-    }
-
-    FX_FN uint32_t GwViewWords(uint32_t side) {
-        return GwViewBodyOffset(side) + GW_VIEW_BODY_WORDS;
-    }
-
-    // 固い物の印の区画(持つ時だけ。上の並びの後ろ)
-    FX_FN uint32_t GwViewSolidMarkOffset(uint32_t side) {
-        return GwViewWords(side);
-    }
-
-    FX_FN uint32_t GwViewSolidMarkWords(uint32_t side) {
-        return (side * side * side) / 32;
-    }
 
     // 筆の「面に沿って置く」が物とみなすセル(T-1441・D-733): 物質量の合計がしきい値以上。仮の世界と同じ見分け方・同じしきい値
     // (common/probe_surface.hlsli の ProbeIsSolidCell。空気のセル 0.125 m³ は約 5 mol なので空気の約 4 倍の 20 mol。仮)。

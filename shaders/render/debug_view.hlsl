@@ -1,10 +1,10 @@
-// probe_view.hlsl — 世界の見る体積(N³ のセル。sim/world_port.h の WorldViewVolume)のデバッグ表示(T-0015。前は z = 32 の面だけ: T-0004・T-0005)。
+// debug_view.hlsl — 世界の見る体積(N³ のセル。sim/world_port.h の WorldViewVolume)のデバッグ表示(T-0015。前は z = 32 の面だけ: T-0004・T-0005)。
 // 格子の大きさ N・抽出の区画の先頭・物理の座標からセルへの倍率と原点は、フレームの定数の値で受ける(T-1441。格子の大きさを焼き込まない)。
 // 色分けする量は 4 通り(T-0089): 温度と、抽出に写す物質の枠 1〜3(抽出の 4 語。common/view_volume.hlsli。どの物質か・色が 1 になる量・
 // 幅からの減りを塗るかはパッケージの view_quantities。T-0399)。
 //
 // データの流れ: シミュ(compute キュー)が抽出の 3 組のどれかに全部のセルと活性の印を書く → 描画(direct キュー)がフェンスを待ってから、
-// フレームの定数(frame。CPU がフレームごとに書く。engine/src/render/probe_view_constants.h と同じ並び)が指す組を読む(06 §4)。
+// フレームの定数(frame。CPU がフレームごとに書く。engine/src/render/debug_view_constants.h と同じ並び)が指す組を読む(06 §4)。
 // 画面いっぱいの三角形 1 枚で、画素ごとにカメラの光線を作り(engine/src/render/debug_camera.h と同じ式)、格子をセルごとに辿る(DDA)。
 // 表示は 3 通り: 吸収と発光・光線の上の最大値・断面。重ね書き: 格子の枠・断面の枠(クリックがつつく面)・活性なブロック・色の凡例。
 // 覗き窓(T-0096): 抽出の覗きの欄に影の鎖があれば、断面の上では各点で一番細かい段のセルの色を描き(段の枠と、大きく見えるセルの線も)、
@@ -17,9 +17,9 @@
 StructuredBuffer<uint32_t> extraction0 : register(t0);
 StructuredBuffer<uint32_t> extraction1 : register(t1);
 StructuredBuffer<uint32_t> extraction2 : register(t2);
-ByteAddressBuffer frame : register(t3);  // ProbeViewConstants(144 バイト)
+ByteAddressBuffer frame : register(t3);  // DebugViewConstants(144 バイト)
 
-// --- 表示の仕方と重ね書き(render/probe_view_constants.h の DebugViewMode・VIEW_FLAG_*)---
+// --- 表示の仕方と重ね書き(render/debug_view_constants.h の DebugViewMode・VIEW_FLAG_*)---
 static const uint32_t VIEW_MODE_VOLUME = 0;
 static const uint32_t VIEW_MODE_MAXIMUM = 1;
 static const uint32_t VIEW_MODE_SLICE = 2;
@@ -27,7 +27,7 @@ static const uint32_t VIEW_MODE_SLICE = 2;
 static const uint32_t VIEW_FLAG_ACTIVE_BLOCKS = 1;
 static const uint32_t VIEW_FLAG_LOGARITHMIC = 2;
 static const uint32_t
-    VIEW_QUANTITY_SHIFT = 8;  // flags のビット 8〜9 = 色分けする量(render/probe_view_constants.h の DebugViewQuantity)
+    VIEW_QUANTITY_SHIFT = 8;  // flags のビット 8〜9 = 色分けする量(render/debug_view_constants.h の DebugViewQuantity)
 static const uint32_t VIEW_QUANTITY_TEMPERATURE = 0;
 static const uint32_t VIEW_DEPLETION_SHIFT = 12;   // flags のビット 12〜14 = 物質の枠 1〜3 は幅からの減りを塗る(T-0399)
 static const uint32_t VIEW_PEEK_DEPTH_SHIFT = 16;  // flags のビット 16〜19 = 潜っている段(0 = 潜っていない。T-0096)
@@ -67,7 +67,7 @@ static const float LINE_WIDTH_PIXELS = 1.2;
 static const float PEEK_CELL_LINE_MIN_PIXELS = 12.0;
 static const float PEEK_CELL_LINE_SHADE = 0.35;
 
-// フレームの定数(render/probe_view_constants.h の ProbeViewConstants と同じ並び。144 バイト)
+// フレームの定数(render/debug_view_constants.h の DebugViewConstants と同じ並び。144 バイト)
 struct ViewConstants {
     // --- 何をどこに描くか ---
     uint32_t extraction;  // 読む抽出(0〜2)

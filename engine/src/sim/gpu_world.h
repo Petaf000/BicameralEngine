@@ -68,7 +68,7 @@ namespace bicameral::sim {
         // 根を並べた数(今は x・y・z が同じ数 = 見る体積が立方体。細かくする枠は使わない)
         lab::LabBoxShape shape = LAB_SINGLE_ROOT_SHAPE;
         // 見る体積に量を書く物質(表の ID。仮の世界の見る物質 3 つと同じ役。口には選ぶ欄が無い = T-1434「口に足りないもの」)
-        std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT> viewSpecies{};
+        std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT> viewSpecies{};
         // 初めの世界(T-1436)
         GpuWorldStart start = GpuWorldStart::LabFill;
 
@@ -216,7 +216,7 @@ namespace bicameral::sim {
                                                                                const BakedReactionTable& to);
 
         // 見る体積に量を書く物質(作った時の GpuWorldOptions::viewSpecies を、物質の一覧が変わるたびに名前で追う。消えた物質は 0 = 無し)
-        [[nodiscard]] const std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT>& ViewSpecies() const {
+        [[nodiscard]] const std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT>& ViewSpecies() const {
             return m_viewSpecies;
         }
 
@@ -334,7 +334,7 @@ namespace bicameral::sim {
 
         BakedReactionTable m_table;
         GpuLabBox m_box;
-        std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT> m_viewSpecies{};  // 今の表の ID(ViewSpecies)
+        std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT> m_viewSpecies{};  // 今の表の ID(ViewSpecies)
         gpu::DebugRing m_ring;
         GpuWorldOptions m_options;
 

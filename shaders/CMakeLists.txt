@@ -289,8 +289,8 @@ bicameral_add_shader(sim/gpu_world_adopt.hlsl PROFILE cs_6_8 ENTRY AdoptSpan NAM
 # GpuWorld のティックの初めの器の段の後ろ: C-6 の制御と計器・要求を 0 に(T-1565・ADR-0607。呼ぶ順は sim/gpu_world_cell_pages.cpp)
 bicameral_add_shader(sim/gpu_world_cell_pages.hlsl PROFILE cs_6_8 ENTRY GwCellCoarsenControl NAME gpu_world_cell_coarsen_control)
 bicameral_add_shader(sim/gpu_world_cell_pages.hlsl PROFILE cs_6_8 ENTRY GwCellPageClearRequests NAME gpu_world_cell_page_clear_requests)
-bicameral_add_shader(render/probe_view.hlsl PROFILE vs_6_8 ENTRY VSMain NAME probe_view_vs)
-bicameral_add_shader(render/probe_view.hlsl PROFILE ps_6_8 ENTRY PSMain NAME probe_view_ps)
+bicameral_add_shader(render/debug_view.hlsl PROFILE vs_6_8 ENTRY VSMain NAME debug_view_vs)
+bicameral_add_shader(render/debug_view.hlsl PROFILE ps_6_8 ENTRY PSMain NAME debug_view_ps)
 
 # 整数のルーチンの費用のマイクロベンチ(T-0010、04 §6)。1 つのソースを計測する演算ごとにコンパイルする。
 # 一覧は tests/gpu_fixed_bench.cpp の BENCH_OPERATIONS と同じ順・同じ名前にする(番号 = BENCH_OP)。

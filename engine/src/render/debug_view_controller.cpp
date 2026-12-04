@@ -278,7 +278,7 @@ namespace bicameral::render {
 
     // --- 描画へ ---
 
-    ProbeViewConstants DebugViewController::Constants(uint32_t extractionIndex, uint32_t width, uint32_t height) const {
+    DebugViewConstants DebugViewController::Constants(uint32_t extractionIndex, uint32_t width, uint32_t height) const {
         const CameraBasis basis = m_camera.Basis(width, height);
         uint32_t flags = 0;
         if (m_settings.showActiveBlocks)
