@@ -17,6 +17,8 @@
 #ifndef LIQUID_PRESSURE_HLSLI
 #define LIQUID_PRESSURE_HLSLI
 
+#include "common/f16_pack.hlsli"  // f16 に詰める共通の決まり(整数だけ。読む向きは sim → common だけ)
+
 // ★ 解きの数の形をここ 1 か所で選ぶ(Q215。仮 = (c) 32bit の浮動小数点。(b) 64bit の整数に戻す時は 1 にする)。
 // liquid_pages_int_* は比べのために常に 1 で作る(shaders/CMakeLists.txt)
 #ifndef LIQUID_SOLVE_INT64
@@ -357,16 +359,10 @@ float StateVelocity(uint cell, uint axis) {
 }
 
 // f32 → f16 を最も近い値へ(T-1476 の測り: f32tof16 のままだと定在波の 1 周期で残る振れが f32 の 0.980 に対して 0.958 =
-// 0 へ向かう丸めと同じ減り方。HLSL の f32tof16 の丸めの決まりは未確認なので、隣の値と比べて近い方を選ぶ = 決まった式)
+// 0 へ向かう丸めと同じ減り方)。T-1560 で共通の決まり(common/f16_pack.hlsli・ADR-0604。整数のビットの操作)へ移し、ここは名前だけ残した。
+// 前の形(f32tof16 の後に隣と比べる)と違うのは「ちょうど真ん中」と「f16 の最大を越える」だけ(tests/gpu_f16_pack_test.cpp が数える)
 uint ToHalfNearest(float value) {
-    const uint bits = f32tof16(value);
-    if ((bits & 0x7C00u) == 0x7C00u)
-        return bits;
-
-    const uint next = bits + 1u;  // 大きさが 1 つ上(符号は同じ)
-    const float low = f16tof32(bits);
-    const float high = f16tof32(next);
-    return abs(value - low) <= abs(high - value) ? bits : next;
+    return F16NearestFromF32Bits(asuint(value));
 }
 
 // 液体の P の暖めた始まり(面 C の f16。静水からのずれ)

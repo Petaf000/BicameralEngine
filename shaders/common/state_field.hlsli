@@ -43,7 +43,8 @@ FX_CONST uint32_t SF_TYPE_I32 = 1;
 FX_CONST uint32_t SF_TYPE_U32 = 2;
 // 新しいセルの型(T-1407。D-709・design-cells §1.1): 物質 ID(u8)・量と温度と印(u16)・面の速さと圧のずれ(f16)。
 // F16 は IEEE の半精度のビット(0〜65535)として持つ。共通のコード(ここ・sim)は値を読まず並びと範囲だけ扱う
-// (変換 f32tof16 / f16tof32 は浮動小数点の検査の外 = 使う段の側。tools/float_check)。F16 は頁の面だけ・保存量にしない
+// (変換は浮動小数点の検査の外 = 使う段の側。tools/float_check。詰める時は common/f16_pack.hlsli の決まり = ADR-0604)。
+// F16 は頁の面だけ・保存量にしない
 FX_CONST uint32_t SF_TYPE_U8 = 3;
 FX_CONST uint32_t SF_TYPE_U16 = 4;
 FX_CONST uint32_t SF_TYPE_F16 = 5;

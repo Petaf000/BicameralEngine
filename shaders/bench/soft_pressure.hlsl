@@ -28,6 +28,13 @@
 // つ目)は無い・
 // 爆風の遮り(光線)は無い・気体の重さの違い(煙の密度)は浮力に入れない(温度だけ)・頁の変化の最大(眠り)は
 // bench が読み戻して数える。
+#include "common/f16_pack.hlsli"
+
+// f16 に詰める共通の決まり(最も近い値。T-1560・ADR-0604。前は f32tof16 のまま = この機械では 0 へ向かう丸めと同じ減り方)
+uint ToHalfNearest(float value) {
+    return F16NearestFromF32Bits(asuint(value));
+}
+
 
 RWByteAddressBuffer pagesRead : register(u0);
 RWByteAddressBuffer pagesWrite : register(u1);
@@ -297,8 +304,8 @@ SpInitCell SceneCell(uint3 cell) {
   const uint slot = CellSlot(cell);
   const uint2 c = uint2(init.temperature, 0);
   const uint2 d =
-      uint2(f32tof16(init.velocity.x) | (f32tof16(init.velocity.y) << 16u),
-            f32tof16(init.velocity.z) | (f32tof16(init.pressure) << 16u));
+      uint2(ToHalfNearest(init.velocity.x) | (ToHalfNearest(init.velocity.y) << 16u),
+            ToHalfNearest(init.velocity.z) | (ToHalfNearest(init.pressure) << 16u));
   const uint2 e = uint2(0, init.marks << 16u);
 
   pagesRead.Store2(PlaneAddress(slot, SP_PLANE_A, 8u), init.ids);
@@ -370,8 +377,8 @@ bool FaceOpen(uint3 cell, uint axis, SpSummary me, uint myMarks) {
   }
 
   if (changed)
-    pagesRead.Store2(address, uint2(f32tof16(u.x) | (f32tof16(u.y) << 16u),
-                                    f32tof16(u.z) | (d.y & 0xFFFF0000u)));
+    pagesRead.Store2(address, uint2(ToHalfNearest(u.x) | (ToHalfNearest(u.y) << 16u),
+                                    ToHalfNearest(u.z) | (d.y & 0xFFFF0000u)));
 }
 
 // --- ② 面の段: 気体の面の速さ
@@ -425,8 +432,8 @@ float AdvanceFace(float u, float accelerationDt, float upwind) {
 
   // p' はそのまま写す(④ が書き換える)
   pagesWrite.Store2(PlaneAddress(slot, SP_PLANE_D, 8u),
-                    uint2(f32tof16(next[0]) | (f32tof16(next[1]) << 16u),
-                          f32tof16(next[2]) | (d.y & 0xFFFF0000u)));
+                    uint2(ToHalfNearest(next[0]) | (ToHalfNearest(next[1]) << 16u),
+                          ToHalfNearest(next[2]) | (d.y & 0xFFFF0000u)));
 }
 
 // 面の新しい速さのビット(+ 側は自分の欄・− 側は − 側の隣の欄)
@@ -623,13 +630,13 @@ void PackCell(SpCell result, out uint2 ids, out uint4 amounts) {
   if (IsOpen(me))
     nextPressure = pressure - soundSquaredDtOverDx * divergence -
                    pressureRelax * pressure - oscillationRelax * oscillation;
-  const uint pressureBits = f32tof16(nextPressure);
+  const uint pressureBits = ToHalfNearest(nextPressure);
   const float change = f16tof32(pressureBits) - pressure;
-  const uint deltaBits = f32tof16(change);
+  const uint deltaBits = ToHalfNearest(change);
   float nextOscillation = 0.0f;
   if (IsOpen(me))
     nextOscillation = (oscillation + change) * (1.0f - memoryRate);
-  const uint oscillationBits = f32tof16(nextOscillation);
+  const uint oscillationBits = ToHalfNearest(nextOscillation);
 
   pagesWrite.Store2(PlaneAddress(slot, SP_PLANE_A, 8u), newIds);
   pagesWrite.Store4(PlaneAddress(slot, SP_PLANE_B, 16u), newAmounts);

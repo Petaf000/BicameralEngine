@@ -585,6 +585,11 @@ add_executable(fixed_test fixed_test.cpp)
 target_link_libraries(fixed_test PRIVATE bicameral_fixed)
 add_test(NAME fixed COMMAND fixed_test)
 
+# f16 に詰める決まり(shaders/common/f16_pack.hlsli・ADR-0604。T-1560)を別の作り方の参照(f16_pack_reference.h)と比べる
+add_executable(f16_pack_test f16_pack_test.cpp)
+target_link_libraries(f16_pack_test PRIVATE bicameral_fixed)
+add_test(NAME f16_pack COMMAND f16_pack_test)
+
 # 整数の AVBD(T-0016)。場面のテストは数十秒かかる(debug はもっと)
 add_executable(physics_test physics_test.cpp)
 target_link_libraries(physics_test PRIVATE bicameral_physics bicameral_core)
@@ -633,6 +638,11 @@ endfunction()
 bicameral_add_gpu_test(gpu_fixed_test)
 bicameral_add_gpu_test_case(gpu_fixed gpu_fixed_test gpu --queue compute)
 bicameral_add_gpu_test_case(gpu_fixed_warp gpu_fixed_test warp --warp --queue compute)
+
+# f16 に詰める決まりを GPU で(T-1560・ADR-0604。決まりは CPU とビット一致・液体の前の形と違うのは真ん中と最大越えだけ・f32tof16 の丸め方を出す)
+bicameral_add_gpu_test(gpu_f16_pack_test)
+bicameral_add_gpu_test_case(gpu_f16_pack gpu_f16_pack_test gpu --queue compute)
+bicameral_add_gpu_test_case(gpu_f16_pack_warp gpu_f16_pack_test warp --warp --queue compute)
 
 bicameral_add_gpu_test(gpu_reaction_test)
 target_link_libraries(gpu_reaction_test PRIVATE bicameral_reaction)
