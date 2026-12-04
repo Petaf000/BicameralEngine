@@ -12,6 +12,7 @@
 // ページの要求はスキャン(要求の数の前置和)で順位を決め、パスの初めの空きの数までを番号の順に配る(原子的な順に頼らない)。
 // 返すページはキューの尾へ原子的に足す(番号の並びは変わるが、結果はページの番号によらない)。
 // 計測専用なので shaders/bench/ に置く(シミュの共通部分には足さない)。グループの中の前置和は共通の部品 common/page_scan.hlsli(T-1540・ADR-0601)。
+#include "common/cell_coarsen.hlsli"
 #include "common/page_scan.hlsli"
 
 RWByteAddressBuffer slots : register(u0);   // スロット 16 B: 状態(0 外・1 葉・2 内側)・ページ・一様の値・出来事の足す量
@@ -521,13 +522,35 @@ uint InitialState(uint word) {
 // --- ⑤ の制御(1 スレッド。tests/cell_coarsen_order.h の Control と同じ)---
 // ------------------------------------------------------------------------------------------------
 
-int CoarsenableBoundary() {
-    for (int b = 2; b >= 0; --b) {
-        const int inner = b == 0 ? 0 : Radius((uint)(b - 1));
-        if (Radius((uint)b) - ((int)2 << b) >= inner + ((int)2 << b))
-            return b;
-    }
-    return -1;
+// ⑤ の制御は共通の部品(common/cell_coarsen.hlsli の CcControlDecide。T-1565 で世界と同じにした)。輪の形と予測はここで渡す
+CcControlState LoadControl() {
+    CcControlState c;
+    c.steps = (int)LoadState(S_STEPS);
+    c.hold = (int)LoadState(S_HOLD);
+    c.lastChange = (int)LoadState(S_LAST_CHANGE);
+    c.lastRestore = (int)LoadState(S_LAST_RESTORE);
+    c.lastCoarsen = (int)LoadState(S_LAST_COARSEN);
+    c.shortageTicks = LoadState(S_SHORT_TICKS);
+    c.lastShortage = (int)LoadState(S_LAST_SHORT);
+    c.coarsenEvents = LoadState(S_COARSEN_EVENTS);
+    c.restoreEvents = LoadState(S_RESTORE_EVENTS);
+    c.oscillations = LoadState(S_OSCILLATIONS);
+    c.cannot = LoadState(S_CANNOT);
+    return c;
+}
+
+void StoreControl(CcControlState c) {
+    StoreState(S_STEPS, (uint)c.steps);
+    StoreState(S_HOLD, (uint)c.hold);
+    StoreState(S_LAST_CHANGE, (uint)c.lastChange);
+    StoreState(S_LAST_RESTORE, (uint)c.lastRestore);
+    StoreState(S_LAST_COARSEN, (uint)c.lastCoarsen);
+    StoreState(S_SHORT_TICKS, c.shortageTicks);
+    StoreState(S_LAST_SHORT, (uint)c.lastShortage);
+    StoreState(S_COARSEN_EVENTS, c.coarsenEvents);
+    StoreState(S_RESTORE_EVENTS, c.restoreEvents);
+    StoreState(S_OSCILLATIONS, c.oscillations);
+    StoreState(S_CANNOT, c.cannot);
 }
 
 [numthreads(1, 1, 1)] void CcControl() {
@@ -535,50 +558,27 @@ int CoarsenableBoundary() {
     const bool shortage = LoadState(S_SHORT_TICK) > 0;
     StoreState(S_SHORT_TICK, 0);
 
-    int steps = (int)LoadState(S_STEPS);
-    int hold = (int)LoadState(S_HOLD);
-    int lastCoarsen = (int)LoadState(S_LAST_COARSEN);
-    uint change = 0;
-    if (shortage) {
-        StoreState(S_SHORT_TICKS, LoadState(S_SHORT_TICKS) + 1);
-        StoreState(S_LAST_SHORT, (uint)now);
-        const int b = CoarsenableBoundary();
-        if (b < 0 || steps >= MAX_STEPS) {
-            StoreState(S_CANNOT, LoadState(S_CANNOT) + 1);
-        } else {
-            StoreState((uint)(S_RADIUS + b), (uint)(Radius((uint)b) - ((int)2 << b)));
-            StoreState((uint)(S_STACK + steps), (uint)b);
-            ++steps;
-            StoreState(S_COARSEN_EVENTS, LoadState(S_COARSEN_EVENTS) + 1);
-            const int lastRestore = (int)LoadState(S_LAST_RESTORE);
-            if (lastRestore >= 0 && now - lastRestore <= OSCILLATION_WINDOW) {
-                StoreState(S_OSCILLATIONS, LoadState(S_OSCILLATIONS) + 1);
-                hold = min(hold * 2, HOLD_MAX);
-            }
-            lastCoarsen = now;
-            StoreState(S_LAST_CHANGE, (uint)now);
-            change = 1;
-        }
-    } else if (steps > 0 && now - (int)LoadState(S_LAST_CHANGE) >= hold) {
-        const int b = (int)LoadState((uint)(S_STACK + steps - 1));
-        const int used = (int)capacity - (int)(LoadState(S_TAIL) - LoadState(S_HEAD));
-        const int predicted = used + (int)LoadState((uint)(S_PREDICT + b));
-        if (predicted * 20 <= (int)capacity * 17) {
-            StoreState((uint)(S_RADIUS + b), (uint)(Radius((uint)b) + ((int)2 << b)));
-            --steps;
-            StoreState(S_RESTORE_EVENTS, LoadState(S_RESTORE_EVENTS) + 1);
-            StoreState(S_LAST_RESTORE, (uint)now);
-            StoreState(S_LAST_CHANGE, (uint)now);
-            change = 2;
-        }
+    CcControlState c = LoadControl();
+    CcControlRules rules;
+    rules.holdTicks = HOLD_TICKS;
+    rules.holdMaxTicks = HOLD_MAX;
+    rules.calmTicks = CALM_TICKS;
+    rules.oscillationWindow = OSCILLATION_WINDOW;
+    rules.maxSteps = MAX_STEPS;
+    const int b = CcCoarsenableBoundary(Radius(0), Radius(1), Radius(2));
+    const int top = c.steps > 0 ? (int)LoadState((uint)(S_STACK + c.steps - 1)) : 0;
+    const int used = (int)capacity - (int)(LoadState(S_TAIL) - LoadState(S_HEAD));
+    const int predicted = used + (int)LoadState((uint)(S_PREDICT + top));
+    const uint change = CcControlDecide(c, rules, now, shortage, b, predicted * 20 <= (int)capacity * 17);
+    if (change == CC_CHANGE_COARSEN) {
+        StoreState((uint)(S_RADIUS + b), (uint)(Radius((uint)b) - CcBoundaryStepPages((uint)b)));
+        StoreState((uint)(S_STACK + c.steps - 1), (uint)b);
+    } else if (change == CC_CHANGE_RESTORE) {
+        StoreState((uint)(S_RADIUS + top), (uint)(Radius((uint)top) + CcBoundaryStepPages((uint)top)));
     }
 
-    if (now - lastCoarsen >= CALM_TICKS)
-        hold = HOLD_TICKS;
-    StoreState(S_STEPS, (uint)steps);
-    StoreState(S_HOLD, (uint)hold);
-    StoreState(S_LAST_COARSEN, (uint)lastCoarsen);
-    StoreState(S_CHANGE, change);
+    StoreControl(c);
+    StoreState(S_CHANGE, change == CC_CHANGE_CANNOT ? 0u : change);
 }
 
     // ------------------------------------------------------------------------------------------------

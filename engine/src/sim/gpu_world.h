@@ -28,6 +28,8 @@
 // 新しいセルのページの器(T-1539・T-1541・ADR-0593・ADR-0598): GpuWorldOptions::cellPages でページの見出し + 密な並びと疎なフィールドの
 //   置き場の束を持つ(最初のフレームで空の像を写す)。中身を書く段はまだ無い(C の列)。状態の置き場(StateSpans)に入るので、
 //   セーブポイントと早送りは木の置き場と同じ形(1 KiB のチャンク・前と同じチャンクは共有)でこれも写す。
+//   器を持つ世界は、刻む単位の初めに器の段(要求を当てる)と C-6 の制御(器が尽きたら粗くする D-725。既定は眠らせて計器だけ)を回す
+//   (T-1565・ADR-0607。gpu_world_cell_pages.cpp)。要求を書く法則の段と、輪のセルを粗くする段はまだ無い。
 // 表の差し替え(T-1533・T-1542・ADR-0603): 物質の一覧が変わる表なら、差し替えのティックのコマンドの前に世界の全部のセルを名前で付け替える
 //   (GpuLabBox::RecordSpeciesRemap = CPU の RemapLabBox と同じ RxRemapCell)。表から決まるもの(GPU の表・要約の液体の印・見る物質)は
 //   RecordTableChange が一緒に替える(差し替え・セーブポイントへ戻す・早送りの 3 か所が同じ道)。帳簿の列の数は作った時の表のまま。
@@ -48,6 +50,7 @@
 #include "common/gpu_world.hlsli"
 #include "gpu/com_ptr.h"
 #include "gpu/debug_ring.h"
+#include "sim/cell_coarsen.h"
 #include "sim/cell_page_store.h"
 #include "sim/gpu_lab_box.h"
 #include "sim/world.h"
@@ -85,6 +88,9 @@ namespace bicameral::sim {
         // --- 新しいセルのページの器(T-1541・ADR-0598)---
         // ページのプールの大きさと疎なフィールドの容量。poolPages = 0 なら持たない(既定。状態の置き場も今のまま)
         CellPageStoreSizes cellPages{};
+        // C-6 器が尽きたらその場所のセルを粗くする(D-725・T-1565・ADR-0607): 作り手が決める制御の値。器を持つ世界だけが使う。
+        // 既定は眠らせる(enabled = 偽: 断った要求を計器で数えるだけ)。ページのプールの上限は上の cellPages
+        CellCoarsenSettings coarsen{};
     };
 
     // 初めの世界の木(CPU。GpuWorld が最初のフレームで GPU へ写すもの = CPU の参照の試験の出発点)。根は x → y → z の順に枠 0 から・
@@ -167,6 +173,12 @@ namespace bicameral::sim {
         [[nodiscard]] ID3D12Resource* CellPageBundle() const { return m_cellPageBundle.Get(); }
         [[nodiscard]] uint64_t CellPageSideBytes() const { return m_cellPageSideBytes; }
         [[nodiscard]] uint64_t CellPageBundleBytes() const { return m_cellPageBundleBytes; }
+        // セルのページの要求の語(CPS_REQUEST_* × poolPages。T-1565): 法則の段(液体・スリープ・押す物質の流れ)が原子的な OR で書き、
+        // 次のティックの初めの器の段が当てて 0 に戻す。C-6 の制御の並び(common/cell_coarsen.hlsli の CC_*。CC_W_PAGE_SHORTAGE・
+        // CC_W_USED_PAGES・CC_W_PREDICT はページの表の段が書くインターフェース)
+        [[nodiscard]] ID3D12Resource* CellPageRequests() const { return m_cellPageRequests.Get(); }
+        [[nodiscard]] ID3D12Resource* CellCoarsenState() const { return m_cellCoarsen.Get(); }
+        [[nodiscard]] uint64_t CellCoarsenBytes() const { return m_cellCoarsenBytes; }
 
         // --- World: 保存点(T-1512。gpu_world_save_point.cpp)---
         // 保存点が全部変わっても入るプールの自動の上限(これを超える世界では自動の数を縮める = 古い保存点が失敗しうる)
@@ -268,6 +280,10 @@ namespace bicameral::sim {
 
         [[nodiscard]] bool CreateResources(ID3D12Device5* device);
         [[nodiscard]] bool CreateCellPageStore(ID3D12Device5* device);  // gpu_world_save_point.cpp
+        // --- セルのページの器の段と C-6 の制御(gpu_world_cell_pages.cpp。T-1565)---
+        [[nodiscard]] bool CreateCellPageStep(ID3D12Device5* device);
+        // ティック tick の初め: 押す物質の流れが止まったページを返す → 器の段 → C-6 の制御(要約 summaryIndex へ計器)→ 要求を 0 に
+        void RecordCellPageTick(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex, uint64_t tick);
         [[nodiscard]] bool ValidateInput(uint32_t slot, const WorldFrameInput& input) const;
         // 新しいコマンドを枠へ移す(刻みを過ぎたコマンドは捨てて出来事に)。並びがリングの末尾より前なら false(何も変えない)
         [[nodiscard]] bool TakeFrameCommands(FrameSlot& frame, const WorldFrameInput& input);
@@ -376,6 +392,16 @@ namespace bicameral::sim {
         ComPtr<ID3D12Resource> m_cellPageBundleUpload;
         uint64_t m_cellPageSideBytes = 0;
         uint64_t m_cellPageBundleBytes = 0;
+
+        // --- 器の段と C-6 の制御(T-1565): 要求の語・前置和の作業・制御の並び(状態の置き場に入る)と段 ---
+        ComPtr<ID3D12Resource> m_cellPageRequests;
+        ComPtr<ID3D12Resource> m_cellPageScan;
+        ComPtr<ID3D12Resource> m_cellCoarsen;
+        ComPtr<ID3D12Resource> m_cellCoarsenUpload;
+        uint64_t m_cellCoarsenBytes = 0;
+        ComPtr<ID3D12RootSignature> m_cellPageRoot;
+        std::vector<ComPtr<ID3D12PipelineState>>
+            m_cellPagePipelines;  // gpu_world_cell_pages.cpp の CELL_PAGE_SHADERS の順
 
         // --- 保存点(T-1512)---
         std::vector<SaveRow> m_saveRows;

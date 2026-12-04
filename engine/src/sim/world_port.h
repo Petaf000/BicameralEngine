@@ -74,6 +74,11 @@ namespace bicameral::sim {
         uint32_t productsHeld = 0;       // 9 種目の生成物を作る規則を待たせたセルの数
         uint32_t candidatesLimited = 0;  // 進む規則が多すぎて選んだセルの数
 
+        // --- C-6 の計器(器が尽きたらその場所のセルを粗くする。D-725・T-1565。セルのページの器を持たない世界は 0)---
+        uint32_t coarsenSteps = 0;   // S(tick) を作った刻みの初めの後の、粗くした段の数
+        uint32_t pageShortage = 0;   // その刻みに断ったページの要求の数(疎なフィールド + セルのページ)
+        uint32_t coarsenChange = 0;  // その刻みに制御がしたこと(0 なし・1 粗くした・2 戻した・3 もう粗くできない)
+
         // 世界全体の要約(セル + 物。再生ファイルに入れて突き合わせる値)
         [[nodiscard]] uint64_t WorldHash() const { return cellHash ^ bodyHash; }
 

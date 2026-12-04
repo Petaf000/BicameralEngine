@@ -286,6 +286,9 @@ bicameral_add_shader(sim/gpu_world_save.hlsl PROFILE cs_6_8 ENTRY SaveChunks NAM
 bicameral_add_shader(sim/gpu_world_save.hlsl PROFILE cs_6_8 ENTRY RestoreChunks NAME gpu_world_save_restore)
 bicameral_add_shader(sim/gpu_world_save.hlsl PROFILE cs_6_8 ENTRY FinishSaveStore NAME gpu_world_save_finish)
 bicameral_add_shader(sim/gpu_world_adopt.hlsl PROFILE cs_6_8 ENTRY AdoptSpan NAME gpu_world_adopt)
+# GpuWorld のティックの初めの器の段の後ろ: C-6 の制御と計器・要求を 0 に(T-1565・ADR-0607。呼ぶ順は sim/gpu_world_cell_pages.cpp)
+bicameral_add_shader(sim/gpu_world_cell_pages.hlsl PROFILE cs_6_8 ENTRY GwCellCoarsenControl NAME gpu_world_cell_coarsen_control)
+bicameral_add_shader(sim/gpu_world_cell_pages.hlsl PROFILE cs_6_8 ENTRY GwCellPageClearRequests NAME gpu_world_cell_page_clear_requests)
 bicameral_add_shader(render/probe_view.hlsl PROFILE vs_6_8 ENTRY VSMain NAME probe_view_vs)
 bicameral_add_shader(render/probe_view.hlsl PROFILE ps_6_8 ENTRY PSMain NAME probe_view_ps)
 

@@ -15,6 +15,8 @@
 #include <span>
 #include <vector>
 
+#include "common/cell_coarsen.hlsli"
+
 namespace cell_coarsen {
 
     // --- 世界の形(レベル 0 のページ = 8³ セル・0.5 m = 4 m 角。cell_coarsen.hlsl と同じ)---
@@ -382,56 +384,53 @@ namespace cell_coarsen {
             return over;
         }
 
-        // 縮められる境(体から遠い順)。縮めた後も帯の幅がレベル b+1 のブロック 1 つ以上
-        [[nodiscard]] int CoarsenableBoundary() const {
-            for (int b = LEVELS - 2; b >= 0; --b) {
-                const int inner = b == 0 ? 0 : m_radius[b - 1];
-                if (m_radius[b] - (2 << b) >= inner + (2 << b))
-                    return b;
-            }
-            return -1;
-        }
-
-        // --- ⑤ の制御(T-1488 と同じ)。戻り値: 1 粗くした・2 戻した・0 変えない ---
+        // --- ⑤ の制御(共通の部品 common/cell_coarsen.hlsli の CcControlDecide。T-1565)。戻り値: 1 粗くした・2 戻した・0 変えない ---
         uint32_t Control(int tick) {
+            using namespace bicameral::cell_coarsen;
             const bool shortage = m_shortageThisTick > 0;
             m_shortageThisTick = 0;
-            uint32_t change = 0;
-            if (shortage) {
-                ++m_counters.shortageTicks;
-                m_counters.lastShortageTick = tick;
-                const int b = CoarsenableBoundary();
-                if (b < 0 || m_steps >= MAX_STEPS) {
-                    ++m_counters.cannotCoarsen;
-                } else {
-                    m_radius[b] -= 2 << b;
-                    m_stack[m_steps++] = b;
-                    ++m_counters.coarsenEvents;
-                    if (m_lastRestoreTick >= 0 && tick - m_lastRestoreTick <= OSCILLATION_WINDOW) {
-                        ++m_counters.oscillations;
-                        m_hold = std::min(m_hold * 2, HOLD_MAX);
-                    }
-                    m_lastCoarsenTick = tick;
-                    m_lastChangeTick = tick;
-                    change = 1;
-                }
-            } else if (m_steps > 0 && tick - m_lastChangeTick >= m_hold) {
-                const int b = m_stack[m_steps - 1];
-                const int64_t predicted = static_cast<int64_t>(Used()) + m_predict[b];
-                if (predicted * 20 <= int64_t{m_capacity} * 17) {
-                    m_radius[b] += 2 << b;
-                    --m_steps;
-                    ++m_counters.restoreEvents;
-                    m_lastRestoreTick = tick;
-                    m_lastChangeTick = tick;
-                    change = 2;
-                }
+
+            CcControlState state{.steps = m_steps,
+                                 .hold = m_hold,
+                                 .lastChange = m_lastChangeTick,
+                                 .lastRestore = m_lastRestoreTick,
+                                 .lastCoarsen = m_lastCoarsenTick,
+                                 .shortageTicks = m_counters.shortageTicks,
+                                 .lastShortage = m_counters.lastShortageTick,
+                                 .coarsenEvents = static_cast<uint32_t>(m_counters.coarsenEvents),
+                                 .restoreEvents = static_cast<uint32_t>(m_counters.restoreEvents),
+                                 .oscillations = static_cast<uint32_t>(m_counters.oscillations),
+                                 .cannot = static_cast<uint32_t>(m_counters.cannotCoarsen)};
+            constexpr CcControlRules RULES{.holdTicks = HOLD_TICKS,
+                                           .holdMaxTicks = HOLD_MAX,
+                                           .calmTicks = CALM_TICKS,
+                                           .oscillationWindow = OSCILLATION_WINDOW,
+                                           .maxSteps = MAX_STEPS};
+            const int b = CcCoarsenableBoundary(m_radius[0], m_radius[1], m_radius[2]);
+            const int top = m_steps > 0 ? m_stack[m_steps - 1] : 0;
+            const int64_t predicted = static_cast<int64_t>(Used()) + m_predict[top];
+            const uint32_t change = CcControlDecide(state, RULES, tick, shortage, b,
+                                                    predicted * 20 <= int64_t{m_capacity} * 17);
+            if (change == CC_CHANGE_COARSEN) {
+                m_radius[b] -= CcBoundaryStepPages(static_cast<uint32_t>(b));
+                m_stack[state.steps - 1] = b;
+            } else if (change == CC_CHANGE_RESTORE) {
+                m_radius[top] += CcBoundaryStepPages(static_cast<uint32_t>(top));
             }
 
-            if (tick - m_lastCoarsenTick >= CALM_TICKS)
-                m_hold = HOLD_TICKS;
+            m_steps = state.steps;
+            m_hold = state.hold;
+            m_lastChangeTick = state.lastChange;
+            m_lastRestoreTick = state.lastRestore;
+            m_lastCoarsenTick = state.lastCoarsen;
+            m_counters.shortageTicks = state.shortageTicks;
+            m_counters.lastShortageTick = state.lastShortage;
+            m_counters.coarsenEvents = static_cast<int>(state.coarsenEvents);
+            m_counters.restoreEvents = static_cast<int>(state.restoreEvents);
+            m_counters.oscillations = static_cast<int>(state.oscillations);
+            m_counters.cannotCoarsen = static_cast<int>(state.cannot);
             m_counters.hold = m_hold;
-            return change;
+            return change == CC_CHANGE_CANNOT ? 0 : change;
         }
 
         void Adjust() {

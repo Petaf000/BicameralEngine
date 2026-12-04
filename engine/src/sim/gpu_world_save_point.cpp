@@ -49,12 +49,13 @@ namespace bicameral::sim {
 
     }  // namespace
 
-    // --- 状態の置き場(T-1541): 木の置き場 + セルのページの器(持つ時)---
+    // --- 状態の置き場(T-1541): 木の置き場 + セルのページの器(持つ時。C-6 の制御の並び = 輪の境の状態も。T-1565)---
     std::vector<GpuMultires::StateSpan> GpuWorld::StateSpans() const {
         std::vector<GpuMultires::StateSpan> spans = m_box.Nest().SaveSpans();
         if (m_cellPageSide) {
             spans.push_back({.address = m_cellPageSide->GetGPUVirtualAddress(), .bytes = m_cellPageSideBytes});
             spans.push_back({.address = m_cellPageBundle->GetGPUVirtualAddress(), .bytes = m_cellPageBundleBytes});
+            spans.push_back({.address = m_cellCoarsen->GetGPUVirtualAddress(), .bytes = m_cellCoarsenBytes});
         }
 
         return spans;
@@ -78,7 +79,7 @@ namespace bicameral::sim {
         Log(Channel::Sim, Level::Info,
             "GpuWorld のセルのページの器: {} ページ・見出し + 密な並び {} KiB・置き場の束 {} KiB",
             m_options.cellPages.poolPages, m_cellPageSideBytes >> 10, m_cellPageBundleBytes >> 10);
-        return true;
+        return CreateCellPageStep(device);  // 器の段と C-6 の制御(T-1565。gpu_world_cell_pages.cpp)
     }
 
     // --- 作る ---

@@ -356,6 +356,9 @@ views:
       - { id: pagescan, group: simlib, label: "PsGroupExclusive<br/>ページの要求の前置和と配る の共通の部品(T-1540・C-1)<br/>順位 → 空きのスタック / リングから配る",
           code: "shaders/common/page_scan.hlsli::PsGroupExclusive", ticket: T-1540, doc: docs/decisions/ADR-0601-page-scan-common.md,
           note: "1 グループ 1024 要素のウェーブの前置和 + グループの始まり(1 スレッド)+ 順位 < 配れる数 で配る。整数の和だけなので順やウェーブの幅によらない。使い手: セルのページの器(cell_page_store.hlsl)・C-6 の試作(bench/cell_coarsen.hlsl)。ADR-0601" }
+      - { id: cellcoarsen, group: simlib, label: "CcControlDecide<br/>C-6 器が尽きたら粗く の制御(T-1565・D-725)<br/>断ったら遠い輪を 1 段粗く・HOLD の後に戻す",
+          code: "shaders/common/cell_coarsen.hlsli::CcControlDecide", ticket: T-1565, doc: docs/decisions/ADR-0607-c6-into-world.md,
+          note: "C++ と HLSL の共通。使い手: 新しい世界(GpuWorld がティックの初めに器の段の後で回す。sim/gpu_world_cell_pages.cpp・CPU の参照 CellCoarsenControl)・C-6 の試作。作り手の値は GpuWorldOptions::coarsen(既定は眠らせる)。計器は刻みの要約。D-742 の余りの丸め CcDivideKeyed。ADR-0607" }
       - { id: transportapply, group: simlib, label: "TxFlowCell<br/>面の帳簿と当てる段(土台の段 1 ④。T-0714)<br/>流す → 上限 → 当てる → 欄 → 帳簿 → 起こす",
           code: "shaders/common/transport_apply.hlsli::TxFlowCell", ticket: T-0714, doc: docs/decisions/ADR-0334-transport-apply.md,
           note: "種類は坂・面の式・安定の条件の 3 つだけを渡す(最初の種類は陽の伝導 TxConduction。transport_conduction.hlsli)。世界は面の隣・見立て・端数の置き場・変化の表を渡す。MR の CPU の伝導と GPU の伝導の段(T-0766)がこれを呼び、今の MR の試験とビット一致。上限は出る側・入る側の倍率(Q32。Jacobi)。自分の側の坂・係数はセルごとに 1 回(TxMakeSelfSide。T-0768)。流れを面の並びで解く種類(陰の伝導)は同じ当てる段の面 1 つの形 TxApplyFaceFlow で両側へ(T-0715)。ADR-0334" }

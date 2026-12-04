@@ -5,7 +5,8 @@
 //   [0..1] エネルギーの合計の下位・上位(mJ の和の mod 2^64。下位の桁上がりは段が上位へ足す)
 //   [2..3] 液体の量の合計の下位・上位(表の相が液体の物質の µmol の和。D-709 の帳簿の量)
 //   [4] 本物のブロックの数(今は全部を刻むので = 計算したブロックの数)
-//   [5..7] 空き
+//   [5..7] C-6 の計器(T-1565・ADR-0607。セルのページの器を持つ世界だけ。持たなければ 0): 粗くした段の数・このティックに断った要求の数・
+//          制御がしたこと(common/cell_coarsen.hlsli の CC_CHANGE_*)。書くのは gpu_world_cell_pages.hlsl の GwCellCoarsenControl(足し算でなく書く)
 //   [8..] 状態の区画ごとの要約(区画 r は GW_SUMMARY_REGION_BASE + 2r から 2 語 = 2 つの道)。区画の並びは CPU の状態の区画の一覧
 //         (sim/multires_state.h の VisitNestState)のうちハッシュに入るもの。区画の値は語(セルの区画はセル)ごとの混ぜた値の和
 //         (足す順に依らない = 同じ機械で同じ値。D-709)。CPU が区画の一覧の順に混ぜて 1 つの状態のハッシュにする(GpuWorld::ReadFrame)
@@ -51,6 +52,9 @@ namespace bicameral::gpuworld {
     FX_CONST uint32_t GW_SUMMARY_LIQUID_LOW = 2;
     FX_CONST uint32_t GW_SUMMARY_LIQUID_HIGH = 3;
     FX_CONST uint32_t GW_SUMMARY_BLOCKS = 4;
+    FX_CONST uint32_t GW_SUMMARY_COARSEN_STEPS = 5;  // C-6 の計器(T-1565)
+    FX_CONST uint32_t GW_SUMMARY_PAGE_SHORTAGE = 6;
+    FX_CONST uint32_t GW_SUMMARY_COARSEN_CHANGE = 7;
     FX_CONST uint32_t GW_SUMMARY_REGION_BASE = 8;
     FX_CONST uint32_t GW_SUMMARY_MAX_REGIONS = (GW_SUMMARY_WORDS - GW_SUMMARY_REGION_BASE) / 2;
 
