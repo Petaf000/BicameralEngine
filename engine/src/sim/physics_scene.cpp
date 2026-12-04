@@ -126,6 +126,18 @@ namespace bicameral::sim {
             };
         }
 
+        // --- ジョイントの場面(T-1556)---
+        constexpr std::array<int64_t, 6> BALL_JOINT = {SCENE_JOINT_HARD, SCENE_JOINT_HARD, SCENE_JOINT_HARD, 0, 0, 0};
+        constexpr std::array<int64_t, 6> WELD_JOINT = {SCENE_JOINT_HARD, SCENE_JOINT_HARD, SCENE_JOINT_HARD,
+                                                       SCENE_JOINT_HARD, SCENE_JOINT_HARD, SCENE_JOINT_HARD};
+        constexpr int64_t CENTIMETER = METER / 100;
+        constexpr uint64_t JOINT_SCENE_TICKS = (uint64_t)10 * TICKS_PER_SECOND;
+
+        // 動かない留め具(辺 0.1 m)
+        PhysicsSceneBody MakeAnchor(int64_t x, int64_t y) {
+            return {.halfExtent = {5 * CENTIMETER, 5 * CENTIMETER, 5 * CENTIMETER}, .position = {x, y, 0}};
+        }
+
     }  // namespace
 
     PhysicsScene MakeStackScene() {
@@ -180,6 +192,103 @@ namespace bicameral::sim {
             box.spawnTick = index * SPAWN_INTERVAL_TICKS;
             scene.bodies.push_back(box);
         }
+
+        return scene;
+    }
+
+    PhysicsScene MakePendulumScene() {
+        PhysicsScene scene{.name = "pendulum", .tickCount = JOINT_SCENE_TICKS};
+        scene.bodies.push_back(MakeGround());
+        scene.bodies.push_back(MakeAnchor(0, 3 * METER));
+        scene.bodies.push_back({
+            .halfExtent = {10 * CENTIMETER, 10 * CENTIMETER, 10 * CENTIMETER},
+            .massMilligrams = 10 * MILLIGRAMS_PER_KG,
+            .position = {METER, 3 * METER, 0},
+        });
+        scene.joints.push_back({.bodyA = 1, .bodyB = 2, .localB = {-METER, 0, 0}, .stiffness = BALL_JOINT});
+
+        return scene;
+    }
+
+    PhysicsScene MakeChainScene() {
+        constexpr uint32_t LINK_COUNT = 10;
+        constexpr int64_t LINK_HALF = 15 * CENTIMETER;
+
+        PhysicsScene scene{.name = "chain", .tickCount = JOINT_SCENE_TICKS};
+        scene.bodies.push_back(MakeGround());
+        scene.bodies.push_back(MakeAnchor(0, 5 * METER));
+        for (uint32_t link = 0; link < LINK_COUNT; ++link) {
+            scene.bodies.push_back({
+                .halfExtent = {LINK_HALF, 3 * CENTIMETER, 3 * CENTIMETER},
+                .massMilligrams = 2 * MILLIGRAMS_PER_KG,
+                .position = {LINK_HALF + 2 * LINK_HALF * link, 5 * METER, 0},
+            });
+
+            // 留め具の真ん中 → 1 本目の左の端 / 前の棒の右の端 → この棒の左の端
+            const uint32_t previous = link + 1;
+            const int64_t previousEnd = link == 0 ? 0 : LINK_HALF;
+            scene.joints.push_back({.bodyA = previous,
+                                    .bodyB = link + 2,
+                                    .localA = {previousEnd, 0, 0},
+                                    .localB = {-LINK_HALF, 0, 0},
+                                    .stiffness = BALL_JOINT});
+        }
+
+        return scene;
+    }
+
+    PhysicsScene MakeBridgeScene() {
+        constexpr int64_t PILLAR_HALF_X = 10 * CENTIMETER;
+        constexpr int64_t PILLAR_HALF_Y = METER / 2;
+        constexpr int64_t PLANK_HALF_X = METER / 2;
+        constexpr int64_t PLANK_HALF_Y = 25 * METER / 1000;
+        constexpr int64_t DECK_Y = 2 * PILLAR_HALF_Y + PLANK_HALF_Y;  // 板の真ん中の高さ(柱の上の面に載せる)
+        // 板どうしの曲げ(y・z の回り)の硬さ 5000 N·m/rad(有限の行を通す。ねじれは硬い)
+        constexpr int64_t BEND_STIFFNESS = 5000 * 256;
+        constexpr std::array<int64_t, 6> MIDDLE_JOINT = {SCENE_JOINT_HARD, SCENE_JOINT_HARD, SCENE_JOINT_HARD,
+                                                         SCENE_JOINT_HARD, BEND_STIFFNESS,   BEND_STIFFNESS};
+
+        PhysicsScene scene{.name = "bridge", .tickCount = JOINT_SCENE_TICKS};
+        scene.bodies.push_back(MakeGround());
+        for (const int64_t side : {-1, 1}) {
+            scene.bodies.push_back({
+                .halfExtent = {PILLAR_HALF_X, PILLAR_HALF_Y, 20 * CENTIMETER},
+                .position = {side * (2 * PLANK_HALF_X + PILLAR_HALF_X), PILLAR_HALF_Y, 0},
+            });
+        }
+
+        for (const int64_t side : {-1, 1}) {
+            scene.bodies.push_back({
+                .halfExtent = {PLANK_HALF_X, PLANK_HALF_Y, 15 * CENTIMETER},
+                .massMilligrams = 20 * MILLIGRAMS_PER_KG,
+                .position = {side * PLANK_HALF_X, DECK_Y, 0},
+            });
+        }
+
+        scene.bodies.push_back({
+            .halfExtent = {15 * CENTIMETER, 15 * CENTIMETER, 15 * CENTIMETER},
+            .massMilligrams = 30 * MILLIGRAMS_PER_KG,
+            .position = {METER / 4, 2 * METER, 0},
+            .spawnTick = TICKS_PER_SECOND,
+        });
+
+        // 左の柱(1)→ 左の板(3)→ 右の板(4)→ 右の柱(2)。留める点は柱の上の面の内側の縁・板の端
+        const int64_t pillarTopToDeck = PILLAR_HALF_Y + PLANK_HALF_Y;
+        scene.joints.push_back({.bodyA = 1,
+                                .bodyB = 3,
+                                .localA = {PILLAR_HALF_X, pillarTopToDeck, 0},
+                                .localB = {-PLANK_HALF_X, 0, 0},
+                                .stiffness = WELD_JOINT});
+        scene.joints.push_back({.bodyA = 3,
+                                .bodyB = 4,
+                                .localA = {PLANK_HALF_X, 0, 0},
+                                .localB = {-PLANK_HALF_X, 0, 0},
+                                .stiffness = MIDDLE_JOINT});
+        scene.joints.push_back({.bodyA = 4,
+                                .bodyB = 2,
+                                .localA = {PLANK_HALF_X, 0, 0},
+                                .localB = {-PILLAR_HALF_X, pillarTopToDeck, 0},
+                                .stiffness = WELD_JOINT});
 
         return scene;
     }

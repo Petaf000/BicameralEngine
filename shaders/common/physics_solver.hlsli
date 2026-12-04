@@ -159,9 +159,12 @@ FX_FN PxBodySystem PxAddRow(PxBodySystem system, PxVec3 linearJacobian, PxVec3 a
                             int64_t force) {
     int64_t jacobian[6] = {linearJacobian.x,  linearJacobian.y,  linearJacobian.z,
                            angularJacobian.x, angularJacobian.y, angularJacobian.z};
+    // 回しを開く(呼ぶ所ごとに J と 6×6 が局所の配列〔alloca〕に残らないように。T-1556)
+    FX_UNROLL
     for (uint32_t i = 0; i < 6; ++i) {
         system.rhs.v[i] += FxMulShiftS64(jacobian[i], force, PX_UNIT_SHIFT);
         const int64_t scaled = FxMulShiftS64(penalty, jacobian[i], PX_UNIT_SHIFT);
+        FX_UNROLL
         for (uint32_t j = 0; j < 6; ++j)
             system.lhs.m[i * 6 + j] += FxMulShiftS64(scaled, jacobian[j], PX_UNIT_SHIFT);
     }

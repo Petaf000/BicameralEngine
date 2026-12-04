@@ -35,7 +35,9 @@ struct ManifoldHeader {
 // u13 色ごとの「その色の物がいる」(uint64 × PX_GPU_MAX_COLORS。色ごとの解の述語。T-0094)/
 // u14 熱の入口 [substeps][bodyCount × slotsPerBody][PX_MANIFOLD_POINTS](PxHeatEntry。T-0542)/
 // u15 熱の帳簿(PxHeatLedger 32 バイト + 刻みの中の和 HEAT_SUM_*)/
-// t0 パラメータ 1 個 / t1 場面から作った初めの物
+// u16 ジョイント [max(1, jointCount)](PxJoint。T-1556)/
+// u17 物ごとのジョイントの一覧 [bodyCount][1 + PX_GPU_MAX_JOINTS_PER_BODY](先頭が数、続けてジョイントの番号 | 物が A なら INCIDENT_IS_A。動く物だけ)/
+// t0 パラメータ 1 個 / t1 場面から作った初めの物 / t2 場面から作った初めのジョイント
 RWStructuredBuffer<PxBody> g_bodies : register(u0);
 RWStructuredBuffer<ManifoldHeader> g_manifolds : register(u1);
 RWStructuredBuffer<uint32_t> g_slotCounts : register(u2);
@@ -53,8 +55,11 @@ RWStructuredBuffer<uint32_t> g_colorBodies : register(u12);
 RWByteAddressBuffer g_colorPredicates : register(u13);
 RWStructuredBuffer<PxHeatEntry> g_heatEntries : register(u14);
 RWByteAddressBuffer g_heat : register(u15);
+RWStructuredBuffer<PxJoint> g_joints : register(u16);
+RWStructuredBuffer<uint32_t> g_jointLists : register(u17);
 StructuredBuffer<PxParameters> g_parameters : register(t0);
 StructuredBuffer<PxBody> g_initialBodies : register(t1);
+StructuredBuffer<PxJoint> g_initialJoints : register(t2);
 
 cbuffer RootConstants : register(b0) {
     uint32_t g_bodyCount;
@@ -75,6 +80,7 @@ cbuffer RootConstants : register(b0) {
     // (環境の値のホットリロード。表の差し替えの刻みから新しい重力。T-0444)
     uint32_t g_gravityLow;
     uint32_t g_gravityHigh;
+    uint32_t g_jointCount;  // ジョイントの数(T-1556)
 };
 
 // --- 色ごとの GPU の入力(D3D12_NODE_GPU_INPUT: 入口・レコードの数・レコードのアドレスと間隔、24 バイト)---
@@ -93,6 +99,7 @@ static const uint32_t OVERFLOW_SLOTS = 1;      // 持ち主の枠が足りない
 static const uint32_t OVERFLOW_INCIDENT = 2;   // 物の組の一覧が足りない
 static const uint32_t OVERFLOW_UNCOLORED = 4;  // 彩色の回数が足りない(塗れなかった物がある)
 static const uint32_t OVERFLOW_COLORS = 8;     // 色の数が PX_GPU_MAX_COLORS を超えた
+static const uint32_t OVERFLOW_JOINTS = 16;    // 物のジョイントの一覧が足りない(PX_GPU_MAX_JOINTS_PER_BODY。T-1556)
 
 static const uint32_t INCIDENT_IS_A = 0x80000000u;
 
@@ -201,6 +208,66 @@ uint32_t PartnerOf(uint32_t entry) {
     return (entry & INCIDENT_IS_A) != 0 ? g_manifolds[index].bodyB : g_manifolds[index].bodyA;
 }
 
+// --- ジョイントの一覧(T-1556)---
+// 物ごとの一覧は初め(BuildJointLists)に 1 回だけ作る。切れたジョイントも残し、読む側が飛ばす(IsJointLive・IsJoinedPair)
+static const uint32_t JOINT_LIST_STRIDE = 1 + PX_GPU_MAX_JOINTS_PER_BODY;
+static const uint32_t NO_NEIGHBOR = 0xFFFFFFFFu;
+
+uint32_t JointListCount(uint32_t body) {
+    return min(g_jointLists[body * JOINT_LIST_STRIDE], PX_GPU_MAX_JOINTS_PER_BODY);
+}
+
+uint32_t JointListEntry(uint32_t body, uint32_t e) {
+    return g_jointLists[body * JOINT_LIST_STRIDE + 1 + e];
+}
+
+void AddJointListEntry(uint32_t body, uint32_t entry) {
+    uint32_t position = 0;
+    InterlockedAdd(g_jointLists[body * JOINT_LIST_STRIDE], 1, position);
+    if (position >= PX_GPU_MAX_JOINTS_PER_BODY) {
+        Flag(OVERFLOW_JOINTS);
+        return;
+    }
+
+    g_jointLists[body * JOINT_LIST_STRIDE + 1 + position] = entry;
+}
+
+uint32_t JointPartnerOf(uint32_t entry) {
+    const uint32_t joint = entry & ~INCIDENT_IS_A;
+    return (entry & INCIDENT_IS_A) != 0 ? g_joints[joint].bodyB : g_joints[joint].bodyA;
+}
+
+bool IsJointLive(uint32_t joint) {
+    return PxJointIsLive(g_joints[joint].flags, g_bodies[g_joints[joint].bodyA], g_bodies[g_joints[joint].bodyB]);
+}
+
+// 動く物 i と j が切れていないジョイントで直接つながっているか(D-739。PhysicsWorld::IsJoined)
+bool IsJoinedPair(uint32_t i, uint32_t j) {
+    const uint32_t count = JointListCount(i);
+    for (uint32_t e = 0; e < count; ++e) {
+        const uint32_t entry = JointListEntry(i, e);
+        if (JointPartnerOf(entry) == j && (g_joints[entry & ~INCIDENT_IS_A].flags & PX_JOINT_BROKEN) == 0)
+            return true;
+    }
+
+    return false;
+}
+
+// 彩色の隣: 組の一覧の相手に続けて、ジョイントの相手(切れた・世界にいないジョイントは NO_NEIGHBOR)。
+// PhysicsWorld::DynamicNeighbors と同じ数え方(ジョイント 1 つ = 隣 1 つ。動かない相手は読む側が飛ばす)
+uint32_t NeighborCount(uint32_t i) {
+    return IncidentCount(i) + JointListCount(i);
+}
+
+uint32_t NeighborOf(uint32_t i, uint32_t e) {
+    const uint32_t contacts = IncidentCount(i);
+    if (e < contacts)
+        return PartnerOf(g_incident[i * g_incidentPerBody + e]);
+
+    const uint32_t entry = JointListEntry(i, e - contacts);
+    return IsJointLive(entry & ~INCIDENT_IS_A) ? JointPartnerOf(entry) : NO_NEIGHBOR;
+}
+
 // --- 広域の選別と接触の生成(Compute の Broadphase・Narrowphase と Work Graph の physics_graph.hlsl が共有)-----------------
 // 動く物どうしの組 (i, j) の持ち主が i か: 番号の偶奇が同じなら小さい方、違えば大きい方(T-1524)。
 // いつも小さい方にすると、番号の小さい物が山の下で近い相手を全部持って枠(slotsPerBody)があふれる。
@@ -229,7 +296,7 @@ uint32_t CollectCandidates(uint32_t i) {
         else
             margin = PxPairMargin(other, self, p, rate);
 
-        if (margin < 0)
+        if (margin < 0 || IsJoinedPair(i, j))  // D-739: 直接ジョイントでつながった組は当たりを取らない
             continue;
 
         if (count == g_slotsPerBody) {
@@ -393,6 +460,43 @@ PxBodySystem PointContribution(uint32_t i, PxBody body, uint32_t e, uint32_t k, 
                           angularB);
 }
 
+// 物 i のジョイントの一覧の e 番目のジョイントの行 r(切れた・世界にいないジョイントは 0)
+static const uint32_t SOLVE_JOINT_LANES = 8;  // ジョイント 1 つに 8 スレッド(行 6 本 + 空き 2)
+static const uint32_t SOLVE_GROUP_JOINTS = SOLVE_GROUP_THREADS / SOLVE_JOINT_LANES;
+
+PxBodySystem JointRowContribution(uint32_t i, PxBody body, uint32_t e, uint32_t r, int64_t alphaQ16) {
+    const uint32_t entry = JointListEntry(i, e);
+    const uint32_t joint = entry & ~INCIDENT_IS_A;
+    const bool isA = (entry & INCIDENT_IS_A) != 0;
+    PxBodySystem contribution = (PxBodySystem)0;
+    if (!IsJointLive(joint))
+        return contribution;
+
+    const uint32_t partner = JointPartnerOf(entry);
+    const PxVec3 partnerLinear = g_bodies[partner].deltaLinear;
+    const PxVec3 partnerAngular = g_bodies[partner].deltaAngular;
+    const PxVec3 linearA = PxSelect(isA, body.deltaLinear, partnerLinear);
+    const PxVec3 angularA = PxSelect(isA, body.deltaAngular, partnerAngular);
+    const PxVec3 linearB = PxSelect(isA, partnerLinear, body.deltaLinear);
+    const PxVec3 angularB = PxSelect(isA, partnerAngular, body.deltaAngular);
+
+    // 行 r を決まった添字で選ぶ(動的な添字で読むと DXC がジョイントの行を局所の配列に写す = alloca。T-0397)
+    PxRow row = g_joints[joint].rows[0];
+    int64_t stiffness = g_joints[joint].stiffness[0];
+    int64_t startError = g_joints[joint].startError[0];
+    FX_UNROLL
+    for (uint32_t k = 1; k < PX_JOINT_ROWS; ++k) {
+        if (k != r)
+            continue;
+
+        row = g_joints[joint].rows[k];
+        stiffness = g_joints[joint].stiffness[k];
+        startError = g_joints[joint].startError[k];
+    }
+
+    return PxAddJointRow(contribution, row, stiffness, startError, isA, alphaQ16, linearA, angularA, linearB, angularB);
+}
+
 // 1 つの値をグループの和に足す: ウェーブで足して代表が足す(グループは 64 スレッドなので、ウェーブが 2 つのグループにまたがることはない)
 void AddToSum(uint32_t word, int64_t value) {
     const uint64_t sum = WaveActiveSum((uint64_t)value);
@@ -465,9 +569,29 @@ void SolveBodyInGroup(uint32_t i, uint32_t lane) {
             continue;
 
         const PxBodySystem contribution = PointContribution(i, body, e, lane % PX_MANIFOLD_POINTS, alphaQ16, p);
+        FX_UNROLL
         for (uint32_t v = 0; v < 36; ++v)
             local.lhs.m[v] += contribution.lhs.m[v];
 
+        FX_UNROLL
+        for (uint32_t v = 0; v < 6; ++v)
+            local.rhs.v[v] += contribution.rhs.v[v];
+    }
+
+    // --- ジョイントの行: スレッド lane はジョイント base + lane / 8 の行 lane % 8(T-1556)---
+    const uint32_t jointCount = JointListCount(i);
+    for (uint32_t base = 0; base < jointCount; base += SOLVE_GROUP_JOINTS) {
+        const uint32_t e = base + lane / SOLVE_JOINT_LANES;
+        const uint32_t r = lane % SOLVE_JOINT_LANES;
+        if (e >= jointCount || r >= PX_JOINT_ROWS)
+            continue;
+
+        const PxBodySystem contribution = JointRowContribution(i, body, e, r, alphaQ16);
+        FX_UNROLL
+        for (uint32_t v = 0; v < 36; ++v)
+            local.lhs.m[v] += contribution.lhs.m[v];
+
+        FX_UNROLL
         for (uint32_t v = 0; v < 6; ++v)
             local.rhs.v[v] += contribution.rhs.v[v];
     }
@@ -556,6 +680,24 @@ void UpdateDualsSlot(uint32_t slot, int64_t alphaQ16) {
     }
 }
 
+// ジョイントの λ と硬さの更新(行ごとにバッファの上で。ジョイント〔752 B〕を局所に写さない)
+void UpdateJointDualsOf(uint32_t joint, int64_t alphaQ16) {
+    const uint32_t a = g_joints[joint].bodyA;
+    const uint32_t b = g_joints[joint].bodyB;
+    const PxVec3 linearA = g_bodies[a].deltaLinear;
+    const PxVec3 angularA = g_bodies[a].deltaAngular;
+    const PxVec3 linearB = g_bodies[b].deltaLinear;
+    const PxVec3 angularB = g_bodies[b].deltaAngular;
+    const int64_t beta = g_joints[joint].beta;
+    const int64_t maxPenalty = g_joints[joint].maxPenalty;
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
+        g_joints[joint].rows[r] = PxUpdateJointRowDual(g_joints[joint].rows[r], g_joints[joint].stiffness[r],
+                                                       g_joints[joint].startError[r], beta, maxPenalty, alphaQ16,
+                                                       linearA, angularA, linearB, angularB);
+    }
+}
+
 // --- 彩色の優先度を決める剥がし(smallest-last。PeelRound。T-1524)---
 // g_colors の [2N, 4N) は剥がした回の 2 組(PX_NO_COLOR = まだ残っている)、[4N, 4N + 3) は「残りの隣の数の最小」の 3 つの置き場。
 // パス p(0〜PX_COLOR_PEEL_ROUNDS)は組 p % 2 を読んで (p + 1) % 2 に書き、最小を置き場 p % 3 から読んで (p + 1) % 3 へ集め、(p + 2) % 3 を空にする。
@@ -584,9 +726,12 @@ bool IsPeelCandidate(uint32_t i, uint32_t inBase) {
 // まだ残っている動く隣の数(隣の数え方は IsLocalMaximum と同じ)
 int32_t RemainingDegree(uint32_t i, uint32_t inBase) {
     int32_t degree = 0;
-    const uint32_t count = IncidentCount(i);
+    const uint32_t count = NeighborCount(i);
     for (uint32_t e = 0; e < count; ++e) {
-        const uint32_t j = PartnerOf(g_incident[i * g_incidentPerBody + e]);
+        const uint32_t j = NeighborOf(i, e);
+        if (j == NO_NEIGHBOR)
+            continue;
+
         if (g_bodies[j].massMilligrams != 0 && g_colors[inBase + j] < 0)
             degree += 1;
     }
@@ -611,9 +756,12 @@ void PeelBody(uint32_t i, uint32_t pass) {
         return;
 
     int32_t degree = 0;
-    const uint32_t count = IncidentCount(i);
+    const uint32_t count = NeighborCount(i);
     for (uint32_t e = 0; e < count; ++e) {
-        const uint32_t j = PartnerOf(g_incident[i * g_incidentPerBody + e]);
+        const uint32_t j = NeighborOf(i, e);
+        if (j == NO_NEIGHBOR)
+            continue;
+
         if (g_bodies[j].massMilligrams != 0 && g_colors[inBase + j] < 0 && !PeelsInPass(j, inBase, pass, minDegree))
             degree += 1;
     }
@@ -626,10 +774,10 @@ void PeelBody(uint32_t i, uint32_t pass) {
 // inBase は前の回の色の組(g_colors の先頭からの位置)
 bool IsLocalMaximum(uint32_t i, uint32_t inBase) {
     const int32_t peelI = FinalPeelRound(i);
-    const uint32_t count = IncidentCount(i);
+    const uint32_t count = NeighborCount(i);
     for (uint32_t e = 0; e < count; ++e) {
-        const uint32_t j = PartnerOf(g_incident[i * g_incidentPerBody + e]);
-        if (g_bodies[j].massMilligrams == 0)
+        const uint32_t j = NeighborOf(i, e);
+        if (j == NO_NEIGHBOR || g_bodies[j].massMilligrams == 0)
             continue;
 
         if (g_colors[inBase + j] < 0 && !PxColorPriorityBelow(j, FinalPeelRound(j), i, peelI))
@@ -640,9 +788,12 @@ bool IsLocalMaximum(uint32_t i, uint32_t inBase) {
 }
 
 bool IsColorUsedByNeighbor(uint32_t i, uint32_t inBase, int32_t color) {
-    const uint32_t count = IncidentCount(i);
+    const uint32_t count = NeighborCount(i);
     for (uint32_t e = 0; e < count; ++e) {
-        const uint32_t j = PartnerOf(g_incident[i * g_incidentPerBody + e]);
+        const uint32_t j = NeighborOf(i, e);
+        if (j == NO_NEIGHBOR)
+            continue;
+
         if (g_bodies[j].massMilligrams != 0 && g_colors[inBase + j] == color)
             return true;
     }

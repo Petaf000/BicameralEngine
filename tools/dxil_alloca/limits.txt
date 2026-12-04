@@ -55,11 +55,11 @@ phase_layer_cells 6
 phase_layer_faces 6
 physics_build_manifolds 8
 physics_collect_heat 0
-physics_graph 71
+physics_graph 67
 physics_narrowphase 62
 physics_prepare_manifolds 0
 physics_recollide 62
-physics_solve_color 16
+physics_solve_color 11
 physics_update_duals 0
 probe_conduct 5
 probe_surface_mask 1

@@ -672,6 +672,234 @@ FX_FN PxContactPoint PxUpdatePointDuals(PxContactPoint contactPoint, int64_t fri
     return contactPoint;
 }
 
+// --- ジョイント(T-1556・ADR-0605 決定 3・ADR-0609)----------------------------------------------------------------
+// ジョイント 1 つ = 6 行(留める点のずれ 3 本 + 回りの差 3 本。軸は A の小刻みの初めの向きの x・y・z。試作 tools/physics_lab/avbd_joints.cpp と同じ形)。
+// 接触の行と同じく小刻みの初めの姿勢で線形化する(C = C0 + J·Δ。試作は今の推定で毎回求め直す。違いは ADR-0609)。
+// 回りの行は腕 lever(2^-20 m)を掛けて長さの行にする(C = 回りの角 × lever・J = ±軸 × lever。硬さと 6×6 の桁を位置の行と揃える)。
+// 行の硬さ(stiffness): 0 = 行を使わない(自由な向き)/ PX_JOINT_HARD = 硬い行(拡張ラグランジュ: λ あり・硬さを β で増やす。接触の行と同じ)/
+// 正 = 有限の硬さ(弾性: 力 = 硬さ × C、λ なし。位置の行は 2^-8 N/m、回りの行は 2^-8 N·m/rad。組の硬さの上限で止める)。
+// D-739: 直接ジョイントでつながった組は接触を作らない(PhysicsWorld::UpdateContacts・physics_bindings.hlsli の CollectCandidates)。
+FX_CONST uint32_t PX_JOINT_ROWS = 6;
+FX_CONST uint32_t PX_JOINT_FIRST_TURN_ROW = 3;
+FX_CONST int64_t PX_JOINT_HARD = -1;
+FX_CONST uint32_t PX_JOINT_BROKEN = 1;               // flags: 切れた(T-1556 本 3 で使う)
+FX_CONST uint32_t PX_TURN_TO_CONSTRAINT_SHIFT = 18;  // 回りの角(Q30)× lever(2^-20 m)/ 2^18 = C(2^-32 m)
+FX_CONST uint32_t PX_GPU_MAX_JOINTS_PER_BODY = 8;    // GPU の物 1 つあたりのジョイントの一覧の数
+
+struct PxJoint {
+    // --- つなぐ物 ---
+    uint32_t bodyA;
+    uint32_t bodyB;
+    uint32_t flags;   // PX_JOINT_BROKEN
+    uint32_t damage;  // 傷み(0〜65535。T-1556 本 3 で使う。今は 0)
+
+    // --- 留める点と休む時の向き ---
+    PxVec3 localA;        // A の局所座標の留める点(2^-20 m)
+    PxVec3 localB;        // B の局所座標の留める点
+    PxQuat restRelative;  // 休む時の conj(qA) × qB(Q1.30。PxJointRestRelative)
+
+    // --- 行の硬さ(上の約束)---
+    int64_t stiffness[PX_JOINT_ROWS];
+
+    // --- 小刻みの初めに決める(PxPrepareJoint)---
+    int64_t lever;       // 回りの行の腕(2^-20 m。動く物の外接球の半径の小さい方)
+    int64_t beta;        // 硬さの増え方(組の重い方の質量 × β)
+    int64_t minPenalty;  // 硬い行の硬さの下限・上限(接触の組と同じ決め方 PxPairPenaltyRange)
+    int64_t maxPenalty;
+    int64_t
+        startError[PX_JOINT_ROWS];  // 小刻みの初めの C(2^-32 m。硬い行が α で弱める元。PxRelinearizeJoint は変えない)
+    PxRow rows[PX_JOINT_ROWS];      // C = rows.c0 + J·Δ(小刻みの初めか、途中で線形化し直した姿勢で)
+};
+
+FX_FN bool PxJointRowUsed(int64_t stiffness) {
+    return stiffness != 0;
+}
+
+FX_FN bool PxJointRowHard(int64_t stiffness) {
+    return stiffness < 0;
+}
+
+// 解きに入るか: 切れていない・両方の物が世界にいる・どちらかが動く
+FX_FN bool PxJointIsLive(uint32_t flags, PxBody a, PxBody b) {
+    return (flags & PX_JOINT_BROKEN) == 0 && a.active != 0 && b.active != 0 && (PxIsDynamic(a) || PxIsDynamic(b));
+}
+
+FX_FN PxQuat PxQuatConjugate(PxQuat q) {
+    return PxMakeQuat(-q.x, -q.y, -q.z, q.w);
+}
+
+// 休む時の向きの差 conj(qA) × qB(ジョイントを作る時の向きから)
+FX_FN PxQuat PxJointRestRelative(PxQuat rotationA, PxQuat rotationB) {
+    return PxQuatMultiply(PxQuatConjugate(rotationA), rotationB);
+}
+
+// 回りの差(世界の向き。Q30 rad): qB × conj(qA × 休む時の差) の回転ベクトルを、短い方の回りの 2 × 虚部で近づける
+// (小さい角で角そのもの。180° まで単調。硬い行は小刻みごとに 0 へ戻すので、使う所は小さい角)
+FX_FN PxVec3 PxJointTwist(PxQuat rotationA, PxQuat rotationB, PxQuat rest) {
+    const PxQuat difference = PxQuatMultiply(rotationB, PxQuatConjugate(PxQuatMultiply(rotationA, rest)));
+    const int64_t factor = difference.w < 0 ? -2 : 2;
+
+    return PxMakeVec3(factor * difference.x, factor * difference.y, factor * difference.z);
+}
+
+// 回りの行の腕(2^-20 m): 動く物の外接球の半径(両方動くなら小さい方)。0 にはしない
+FX_FN int64_t PxJointLever(PxBody a, PxBody b) {
+    int64_t lever = PxMin(a.boundingRadius, b.boundingRadius);
+    if (!PxIsDynamic(a))
+        lever = b.boundingRadius;
+    else if (!PxIsDynamic(b))
+        lever = a.boundingRadius;
+
+    return PxMax(lever, 1);
+}
+
+// 行の小刻みの硬さ: 硬い行は前の硬さを γ 倍して下限〜上限に(接触と同じ)、有限の行は材料の硬さ(回りの行は lever² で割る)を上限まで
+FX_FN int64_t PxJointRowPenalty(int64_t penalty, int64_t stiffness, uint32_t r, int64_t lever, int64_t gammaQ16,
+                                int64_t low, int64_t high) {
+    if (!PxJointRowUsed(stiffness))
+        return 0;
+
+    if (PxJointRowHard(stiffness))
+        return PxClamp(FxMulShiftS64(penalty, gammaQ16, 16), low, high);
+
+    if (r < PX_JOINT_FIRST_TURN_ROW)
+        return PxMin(stiffness, high);
+
+    // 2^-8 N·m/rad → 2^-8 N/m: k / lever²(lever は 2^-20 m)
+    return PxMin(FxDivShiftS64(FxDivShiftS64(stiffness, lever, 20), lever, 20), high);
+}
+
+// 6 行を姿勢(位置 2^-20 m・向き Q1.30)で線形化する: 軸は A の向きの x・y・z、C0 はその姿勢の値(PxPrepareJoint・PxRelinearizeJoint)
+FX_FN PxJoint PxLinearizeJointAt(PxJoint joint, PxVec3 positionA, PxQuat rotationA, PxVec3 positionB,
+                                 PxQuat rotationB) {
+    const PxMat3 frameA = PxRotationMatrix(rotationA);
+    const PxVec3 armA = PxMulMat(frameA, joint.localA, PX_UNIT_SHIFT);
+    const PxVec3 armB = PxMulMat(PxRotationMatrix(rotationB), joint.localB, PX_UNIT_SHIFT);
+    const PxVec3 gap = PxSub(PxAdd(positionB, armB), PxAdd(positionA, armA));
+    const PxVec3 twist = PxJointTwist(rotationA, rotationB, joint.restRelative);
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
+        const PxVec3 axis = PxColumn(frameA, r % 3);
+        PxRow row = joint.rows[r];
+        if (r < PX_JOINT_FIRST_TURN_ROW) {
+            row = PxLinearizeRow(row, axis, armA, armB, gap);
+        } else {
+            row = PxLinearizeRollingRow(row, axis, joint.lever);
+            row.c0 = FxMulShiftS64(PxDot(axis, twist, PX_UNIT_SHIFT), joint.lever, PX_TURN_TO_CONSTRAINT_SHIFT);
+        }
+
+        joint.rows[r] = row;
+    }
+
+    return joint;
+}
+
+// 小刻みの初め: 硬さの範囲・β・腕を決め、6 行を刻みの初めの姿勢で線形化する(PxWarmStartManifold + PxLinearizeManifold の役)。
+// 初めの誤差を startError に残す(硬い行が α で弱める元。途中で線形化し直しても変えない)
+FX_FN PxJoint PxPrepareJoint(PxJoint joint, PxBody a, PxBody b, PxParameters p, int64_t rate) {
+    const PxPenaltyRange range = PxPairPenaltyRange(a, b, p, rate);
+    joint.minPenalty = range.low;
+    joint.maxPenalty = range.high;
+    joint.beta = PxBetaOf(PxMaxU64(PxTouchMass(a), PxTouchMass(b)), p);
+    joint.lever = PxJointLever(a, b);
+    joint = PxLinearizeJointAt(joint, a.startPosition, a.startRotation, b.startPosition, b.startRotation);
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
+        joint.rows[r].penalty = PxJointRowPenalty(joint.rows[r].penalty, joint.stiffness[r], r, joint.lever, p.gammaQ16,
+                                                  range.low, range.high);
+        joint.startError[r] = joint.rows[r].c0;
+    }
+
+    return joint;
+}
+
+// 反復の途中(接触の探し直しと同じ反復)で、今の推定の姿勢(初め + Δ)で線形化し直す(ADR-0609)。
+// C(Δ) = C0′ + J′·Δ が今の推定で本当の値になるように C0′ = C(推定) − J′·Δ。1 小刻みで大きく回る物で、留める点が回りの 2 次の分だけ離れるのを防ぐ
+FX_FN PxJoint PxRelinearizeJoint(PxJoint joint, PxBody a, PxBody b) {
+    const int64_t divisor = (int64_t)1 << PX_DELTA_EXTRA_BITS;
+    const PxVec3 positionA = PxAdd(
+        a.startPosition, PxMakeVec3(a.deltaLinear.x / divisor, a.deltaLinear.y / divisor, a.deltaLinear.z / divisor));
+    const PxVec3 positionB = PxAdd(
+        b.startPosition, PxMakeVec3(b.deltaLinear.x / divisor, b.deltaLinear.y / divisor, b.deltaLinear.z / divisor));
+    const PxQuat rotationA = PxIntegrateRotation(a.startRotation, a.deltaAngular);
+    const PxQuat rotationB = PxIntegrateRotation(b.startRotation, b.deltaAngular);
+    joint = PxLinearizeJointAt(joint, positionA, rotationA, positionB, rotationB);
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
+        PxRow slope = joint.rows[r];
+        slope.c0 = 0;
+        const int64_t moved = PxConstraintValue(slope, false, 0, 0, a.deltaLinear, a.deltaAngular, b.deltaLinear,
+                                                b.deltaAngular);
+        joint.rows[r].c0 -= moved;
+    }
+
+    return joint;
+}
+
+// 行の C(2^-32 m)= C0 + J·Δ − α × 初めの誤差(硬い行。接触と同じく初めの誤差を α で弱める)。有限の行は弾性なので弱めない
+FX_FN int64_t PxJointConstraint(PxRow row, int64_t stiffness, int64_t startError, int64_t alphaQ16, PxVec3 deltaLinearA,
+                                PxVec3 deltaAngularA, PxVec3 deltaLinearB, PxVec3 deltaAngularB) {
+    const int64_t value = PxConstraintValue(row, false, 0, 0, deltaLinearA, deltaAngularA, deltaLinearB, deltaAngularB);
+    if (!PxJointRowHard(stiffness))
+        return value;
+
+    return value - FxMulShiftS64(startError, alphaQ16, 16);
+}
+
+// ジョイントの 1 行を物の 6×6 に足す(物が A なら向きを逆に)。力に上下限は無い(有限の行の λ は 0 のまま)
+FX_FN PxBodySystem PxAddJointRow(PxBodySystem system, PxRow row, int64_t stiffness, int64_t startError, bool isA,
+                                 int64_t alphaQ16, PxVec3 deltaLinearA, PxVec3 deltaAngularA, PxVec3 deltaLinearB,
+                                 PxVec3 deltaAngularB) {
+    if (!PxJointRowUsed(stiffness))
+        return system;
+
+    const int64_t constraint = PxJointConstraint(row, stiffness, startError, alphaQ16, deltaLinearA, deltaAngularA,
+                                                 deltaLinearB, deltaAngularB);
+    const int64_t force = PxRowForce(row, constraint, PX_MOST_NEGATIVE, -PX_MOST_NEGATIVE);
+    const PxVec3 direction = PxSelect(isA, PxNegate(row.direction), row.direction);
+
+    return PxAddRow(system, direction, PxSelect(isA, row.angularA, row.angularB), row.penalty, force);
+}
+
+FX_FN PxBodySystem PxAddJointRows(PxBodySystem system, PxJoint joint, bool isA, int64_t alphaQ16, PxVec3 deltaLinearA,
+                                  PxVec3 deltaAngularA, PxVec3 deltaLinearB, PxVec3 deltaAngularB) {
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
+        system = PxAddJointRow(system, joint.rows[r], joint.stiffness[r], joint.startError[r], isA, alphaQ16,
+                               deltaLinearA, deltaAngularA, deltaLinearB, deltaAngularB);
+    }
+
+    return system;
+}
+
+// 硬い行の λ = kC + λ と、硬さを β|C| だけ上げる(上限まで)。有限の行は何もしない
+FX_FN PxRow PxUpdateJointRowDual(PxRow row, int64_t stiffness, int64_t startError, int64_t beta, int64_t maxPenalty,
+                                 int64_t alphaQ16, PxVec3 deltaLinearA, PxVec3 deltaAngularA, PxVec3 deltaLinearB,
+                                 PxVec3 deltaAngularB) {
+    if (!PxJointRowHard(stiffness))
+        return row;
+
+    const int64_t constraint = PxJointConstraint(row, stiffness, startError, alphaQ16, deltaLinearA, deltaAngularA,
+                                                 deltaLinearB, deltaAngularB);
+    row.lambda = PxRowForce(row, constraint, PX_MOST_NEGATIVE, -PX_MOST_NEGATIVE);
+    const int64_t grown = row.penalty + FxMulShiftS64(beta, PxAbs(constraint), PX_FORCE_FROM_PENALTY_SHIFT);
+    row.penalty = PxMin(grown, maxPenalty);
+
+    return row;
+}
+
+FX_FN PxJoint PxUpdateJointDuals(PxJoint joint, int64_t alphaQ16, PxVec3 deltaLinearA, PxVec3 deltaAngularA,
+                                 PxVec3 deltaLinearB, PxVec3 deltaAngularB) {
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
+        joint.rows[r] = PxUpdateJointRowDual(joint.rows[r], joint.stiffness[r], joint.startError[r], joint.beta,
+                                             joint.maxPenalty, alphaQ16, deltaLinearA, deltaAngularA, deltaLinearB,
+                                             deltaAngularB);
+    }
+
+    return joint;
+}
+
 // --- 刻みの終わり -----------------------------------------------------------------------------
 // 速度 = Δ / h(2^-20 m/s = 2^-32 m × rate / 2^12)
 FX_FN PxBody PxUpdateVelocity(PxBody body, int64_t rate) {

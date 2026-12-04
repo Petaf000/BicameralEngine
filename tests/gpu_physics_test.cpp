@@ -6,6 +6,7 @@
 //   --broadphase compute|graph: 広域の選別 → 接触の幾何を Compute の 2 パスか Work Graph か(既定 graph。T-0092)
 //   --solver compute|graph: 色ごとの解き方を Compute の Dispatch か Work Graph か(既定 compute。T-0092)
 //   --scene wall: れんが 300 個の壁(1 つの大きな島)
+//   --scene pendulum|chain|bridge: ジョイントの場面(振り子・鎖 10 本・板 2 枚の橋。T-1556)
 //   --keep-empty-colors: 使わない色の解も投げる(述語で飛ばさない。T-0094 の比べる用)
 //   --profile: CPU とは比べず、2 回目の実行でパスの種類ごとの GPU 時間(タイムスタンプ)を出す(T-0092)
 //   --iterations n / --color-rounds n: 反復の回数と彩色の回数を替える(測りの口。既定は変えない。T-1410)。
@@ -153,6 +154,15 @@ namespace {
 
         if (name == "wall")
             return sim::MakeWallScene();
+
+        if (name == "pendulum")
+            return sim::MakePendulumScene();
+
+        if (name == "chain")
+            return sim::MakeChainScene();
+
+        if (name == "bridge")
+            return sim::MakeBridgeScene();
 
         return sim::MakeStackScene();
     }
@@ -434,7 +444,8 @@ namespace {
             arguments.erase(arguments.begin() + (std::ptrdiff_t)index, arguments.begin() + (std::ptrdiff_t)index + 2);
         }
 
-        const std::array<std::string_view, 4> scenes = {"stack", "mass_ratio", "pile", "wall"};
+        const std::array<std::string_view, 7> scenes = {"stack",    "mass_ratio", "pile",  "wall",
+                                                        "pendulum", "chain",      "bridge"};
         if (std::ranges::find(scenes, options.sceneName) == scenes.end())
             return std::nullopt;
 
@@ -471,7 +482,8 @@ namespace {
         const auto options = test::ParseGpuTestOptions(std::span(arguments));
         if (!physicsOptions || !options) {
             Log(Channel::Physics, Level::Error,
-                "使い方: gpu_physics_test [--warp] [--queue direct|compute] [--scene stack|mass_ratio|pile|wall] "
+                "使い方: gpu_physics_test [--warp] [--queue direct|compute] "
+                "[--scene stack|mass_ratio|pile|wall|pendulum|chain|bridge] "
                 "[--ticks n] [--segment n] [--gravity µm/s²] [--gravity-change 刻み:µm/s²,...] [--broadphase "
                 "compute|graph] "
                 "[--solver compute|graph] "
