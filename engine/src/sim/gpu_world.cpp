@@ -392,6 +392,9 @@ namespace bicameral::sim {
         if (!m_liquidMaskUpload || !m_liquidMask)
             return false;
 
+        if (!CreateCellPageStore(device))
+            return false;
+
         const D3D12_QUERY_HEAP_DESC queryDesc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
                                               .Count = FRAME_SLOT_COUNT * TIMESTAMPS_PER_SLOT};
         if (!m_summaryZeros || FAILED(device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&m_timestamps))))
@@ -698,6 +701,13 @@ namespace bicameral::sim {
             RecordRingClear(list);
             list->CopyBufferRegion(m_liquidMask.Get(), 0, m_liquidMaskUpload.Get(), 0, LIQUID_MASK_BYTES);
             CopiedToUav(list, m_liquidMask.Get());
+            if (m_cellPageSide) {
+                list->CopyBufferRegion(m_cellPageSide.Get(), 0, m_cellPageSideUpload.Get(), 0, m_cellPageSideBytes);
+                list->CopyBufferRegion(m_cellPageBundle.Get(), 0, m_cellPageBundleUpload.Get(), 0,
+                                       m_cellPageBundleBytes);
+                CopiedToUav(list, m_cellPageSide.Get());
+                CopiedToUav(list, m_cellPageBundle.Get());
+            }
             m_uploaded = true;
             GlobalUavBarrier(list);
         }

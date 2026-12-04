@@ -26,6 +26,7 @@
 #include "gpu/resources.h"
 #include "gpu_test_options.h"
 #include "reaction_test_table.h"
+#include "sim/cell_page_store.h"
 #include "sim/gpu_world.h"
 #include "sim/lab_box.h"
 #include "sim/world_command.h"
@@ -548,6 +549,166 @@ namespace {
         return SameAfter(reference.summaries, *tightRerun, 0, "小さいプールで刻み 0 へ戻す");
     }
 
+    // --- セルのページの器をセーブポイントと早送りに入れる(T-1541・ADR-0598)---
+
+    struct CellPageImages {
+        std::vector<uint32_t> side;
+        std::vector<uint32_t> bundle;
+        bool operator==(const CellPageImages&) const = default;
+    };
+
+    CellPageImages ImagesOf(const sim::CellPageStore& store) {
+        return {store.SideImage(), store.BundleImage()};
+    }
+
+    std::expected<CellPageImages, std::string> ReadCellPages(ID3D12Device5* device, gpu::ImmediateQueue& queue,
+                                                             const sim::GpuWorld& world) {
+        const ComPtr<ID3D12Resource> sideBack = gpu::CreateBuffer(device, world.CellPageSideBytes(),
+                                                                  gpu::BufferKind::Readback);
+        const ComPtr<ID3D12Resource> bundleBack = gpu::CreateBuffer(device, world.CellPageBundleBytes(),
+                                                                    gpu::BufferKind::Readback);
+        ID3D12GraphicsCommandList10* list = queue.Begin();
+        if (!sideBack || !bundleBack || list == nullptr)
+            return std::unexpected("セルのページの読み戻しを作れない");
+
+        list->CopyBufferRegion(sideBack.Get(), 0, world.CellPageSide(), 0, world.CellPageSideBytes());
+        list->CopyBufferRegion(bundleBack.Get(), 0, world.CellPageBundle(), 0, world.CellPageBundleBytes());
+        if (!queue.ExecuteAndWait())
+            return std::unexpected("セルのページを読み戻せない");
+
+        CellPageImages images{std::vector<uint32_t>(world.CellPageSideBytes() / 4),
+                              std::vector<uint32_t>(world.CellPageBundleBytes() / 4)};
+        if (!gpu::ReadBuffer(sideBack.Get(), std::as_writable_bytes(std::span(images.side))) ||
+            !gpu::ReadBuffer(bundleBack.Get(), std::as_writable_bytes(std::span(images.bundle))))
+            return std::unexpected("セルのページを読めない");
+
+        return images;
+    }
+
+    // 中身を書く段の代わりに、CPU の器の像をそのまま世界のバッファへ写す(フレームの間)
+    bool WriteCellPages(ID3D12Device5* device, gpu::ImmediateQueue& queue, const sim::GpuWorld& world,
+                        const sim::CellPageStore& store) {
+        const ComPtr<ID3D12Resource> side = gpu::CreateFilledUpload(device,
+                                                                    std::as_bytes(std::span(store.SideImage())));
+        const ComPtr<ID3D12Resource> bundle = gpu::CreateFilledUpload(device,
+                                                                      std::as_bytes(std::span(store.BundleImage())));
+        ID3D12GraphicsCommandList10* list = queue.Begin();
+        if (!side || !bundle || list == nullptr)
+            return false;
+
+        list->CopyBufferRegion(world.CellPageSide(), 0, side.Get(), 0, world.CellPageSideBytes());
+        list->CopyBufferRegion(world.CellPageBundle(), 0, bundle.Get(), 0, world.CellPageBundleBytes());
+        return queue.ExecuteAndWait();
+    }
+
+    // 器を使い始めて両方のフィールドを取り、決まった値を書いた像(seed ごとに違う)
+    sim::CellPageStore FilledCellPages(const sim::CellPageStoreSizes& sizes, uint32_t seed) {
+        sim::CellPageStore store(sizes);
+        std::vector<uint32_t> requests(sizes.poolPages, 0);
+        for (uint32_t page = 0; page < sizes.poolPages; page += 1 + (seed % 2))
+            requests[page] = cell_page::CPS_REQUEST_USE_PAGE | 1u | 2u;
+        store.Step(requests);
+        for (uint32_t page = 0; page < sizes.poolPages; ++page) {
+            store.SetSideWord(page, cell_page::CP_SIDE_FROZEN + (page % 70),
+                              cell_page::CpsFillValue(seed, page, 0, 0xFF));
+            store.SetFieldWord(cell_page::CPS_FIELD_BOUNDARY_FRACTION, page, page * 7, seed + page);
+            store.SetFieldWord(cell_page::CPS_FIELD_MINUS_FACE_SPEED, page, page, seed * 3 + page);
+        }
+
+        return store;
+    }
+
+    // セーブポイント: 刻み 0 で空の器(row 0)・器を書き換えて刻み 4 で row 1 → さらに書き換えて row 1 へ戻すと row 1 の像・row 0 へ戻すと空の像。
+    // 早送り: 別の世界が写すと写す元の器と同じ像
+    std::expected<void, std::string> CheckCellPageSavePoints(ID3D12Device5* device, const test::GpuTestOptions& options,
+                                                             const sim::BakedReactionTable& table, const Scene& scene) {
+        auto queue = gpu::ImmediateQueue::Create(device, options.queueType);
+        ComPtr<ID3D12Fence> fence;
+        if (!queue || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+            return std::unexpected("キューかフェンスを作れない");
+
+        sim::GpuWorldOptions worldOptions = scene.worldOptions;
+        worldOptions.listType = options.queueType;
+        worldOptions.cellPages.poolPages = 16;
+        worldOptions.cellPages.fieldCapacity[cell_page::CPS_FIELD_BOUNDARY_FRACTION] = 4;
+        worldOptions.cellPages.fieldCapacity[cell_page::CPS_FIELD_MINUS_FACE_SPEED] = 8;
+        auto created = sim::GpuWorld::Create(device, table, worldOptions);
+        if (!created || !(*created)->CreateSavePoints(device, 2))
+            return std::unexpected("セルのページの器と保存点のある世界を作れない");
+
+        sim::GpuWorld& world = **created;
+        SaveDriver driver{.queue = &*queue, .fence = fence.Get(), .world = &world};
+        std::vector<sim::WorldTickSummary> summaries;
+        const CellPageImages empty = ImagesOf(sim::CellPageStore(worldOptions.cellPages));
+        const sim::CellPageStore first = FilledCellPages(worldOptions.cellPages, 1);
+        const sim::CellPageStore second = FilledCellPages(worldOptions.cellPages, 2);
+
+        // 刻み 0: 最初のフレームが空の器を写してから row 0 へ
+        if (auto stepped = driver.Step(0, {}, 0, sim::WORLD_NO_SAVE_POINT, summaries); !stepped)
+            return stepped;
+
+        auto start = ReadCellPages(device, *queue, world);
+        if (!start || *start != empty)
+            return std::unexpected("最初のフレームの後の器が空の像でない");
+
+        // 刻み 4: 書き換えた器を row 1 へ
+        if (!WriteCellPages(device, *queue, world, first))
+            return std::unexpected("器を写せない");
+        if (auto stepped = driver.Step(TICKS_PER_FRAME, {}, 1, sim::WORLD_NO_SAVE_POINT, summaries); !stepped)
+            return stepped;
+
+        const sim::GpuWorld::SavePointUsage usage = world.SavePointUse();
+        Log(Channel::Gpu, Level::Info, "gpu_world_test: 器ありの保存点 2 個で使ったチャンク {} / 丸ごと写すと {}",
+            usage.usedChunks, usage.stateChunks * 2);
+
+        // さらに書き換えて row 1 へ戻す → row 1 の像
+        if (!WriteCellPages(device, *queue, world, second))
+            return std::unexpected("器を写せない");
+        world.DiscardSavePointsAfter(TICKS_PER_FRAME);
+        if (auto stepped = driver.Step(TICKS_PER_FRAME, {}, sim::WORLD_NO_SAVE_POINT, 1, summaries); !stepped)
+            return stepped;
+
+        auto restored = ReadCellPages(device, *queue, world);
+        if (!restored || *restored != ImagesOf(first))
+            return std::unexpected("row 1 へ戻した器が写した時の像でない");
+
+        // row 0 へ戻す → 空の像
+        world.DiscardSavePointsAfter(0);
+        if (auto stepped = driver.Step(0, {}, sim::WORLD_NO_SAVE_POINT, 0, summaries); !stepped)
+            return stepped;
+
+        auto restoredEmpty = ReadCellPages(device, *queue, world);
+        if (!restoredEmpty || *restoredEmpty != empty)
+            return std::unexpected("row 0 へ戻した器が空の像でない");
+
+        // --- 早送り: 写す元(world)に second を写し、別の世界が刻み 4 で写す → second の像 ---
+        if (!WriteCellPages(device, *queue, world, second))
+            return std::unexpected("器を写せない");
+
+        auto copy = sim::GpuWorld::Create(device, table, worldOptions);
+        if (!copy)
+            return std::unexpected("写す側の世界を作れない");
+
+        SaveDriver copyDriver{
+            .queue = &*queue, .fence = fence.Get(), .world = &**copy, .fenceValue = driver.fenceValue};
+        if (auto stepped = copyDriver.Step(0, {}, sim::WORLD_NO_SAVE_POINT, sim::WORLD_NO_SAVE_POINT, summaries);
+            !stepped)
+            return stepped;
+
+        copyDriver.adoptNext = &world;
+        if (auto stepped = copyDriver.Step(TICKS_PER_FRAME, {}, sim::WORLD_NO_SAVE_POINT, sim::WORLD_NO_SAVE_POINT,
+                                           summaries);
+            !stepped)
+            return stepped;
+
+        auto adopted = ReadCellPages(device, *queue, **copy);
+        if (!adopted || *adopted != ImagesOf(second))
+            return std::unexpected("早送りで写した器が写す元の像でない");
+
+        Log(Channel::Gpu, Level::Info, "gpu_world_test: セルのページの器はセーブポイントに戻る・早送りで写る(OK)");
+        return {};
+    }
+
     // --- スナップショットの早送り(R-8b・T-1528)---
 
     // 本物を刻み ADOPT_TICK まで流し、写しが本物の S(ADOPT_TICK) を写して同じコマンドで終わりまで流す → 写しの要約は最初から流した要約と同じ
@@ -712,6 +873,12 @@ namespace {
         // --- 保存点と戻す(R-8a・T-1512)---
         if (auto saved = CheckSavePoints(device->Get(), *options, *table, *scene, runs[0]); !saved) {
             Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(保存点: {})", saved.error());
+            return 1;
+        }
+
+        // --- セルのページの器をセーブポイントと早送りに(T-1541)---
+        if (auto pages = CheckCellPageSavePoints(device->Get(), *options, *table, *scene); !pages) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(セルのページの器: {})", pages.error());
             return 1;
         }
 

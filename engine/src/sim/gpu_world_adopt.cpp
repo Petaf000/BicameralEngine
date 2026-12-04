@@ -1,7 +1,7 @@
 // gpu_world_adopt.cpp — 新しい世界(GpuWorld)のスナップショットの早送りの写す側(R-8b・T-1528・design-rehome §2.1 の adoptFrom)。
 //
 // WorldFrameInput::adoptFrom: 同じ作りの別の GpuWorld(写す元)の、ティックの境界の状態 S(firstTick) をこの世界へ GPU → GPU で写す。
-// 写す元は読むだけ(D-403)。写すのはセーブポイントが写すのと同じ状態の置き場(GpuMultires::SaveSpans)と、写す元が今使っている表。
+// 写す元は読むだけ(D-403)。写すのはセーブポイントが写すのと同じ状態の置き場(StateSpans = 木の置き場 + セルのページの器)と、写す元が今使っている表。
 // 写した後は待っていたコマンドを捨てる(戻すと同じ。呼ぶ側が firstTick からのコマンドを足す)。
 // 同じ機械・同じプロセスなので、写しに本物と同じコマンドを当てれば本物と同じ要約の列になる(design-rehome §4。tests/gpu_world_test)。
 // 呼ぶ側の約束: 写す元の最後のリストがティック firstTick の境界で終わった後・写す元の次のリストより前に、同じキューに投げる
@@ -47,8 +47,8 @@ namespace bicameral::sim {
         if (!source->m_uploaded)
             return std::unexpected("写す元がまだ最初のフレームを投げていない");
 
-        const std::vector<GpuMultires::StateSpan> to = m_box.Nest().SaveSpans();
-        const std::vector<GpuMultires::StateSpan> from = source->m_box.Nest().SaveSpans();
+        const std::vector<GpuMultires::StateSpan> to = StateSpans();
+        const std::vector<GpuMultires::StateSpan> from = source->StateSpans();
         const bool sameShape = to.size() == from.size() &&
                                std::ranges::equal(to, from, {}, &GpuMultires::StateSpan::bytes,
                                                   &GpuMultires::StateSpan::bytes);
@@ -66,8 +66,8 @@ namespace bicameral::sim {
         GlobalUavBarrier(list);  // 前の段(初めの箱・セーブポイントの置き場)を書き終える
 
         GpuMultires& nest = m_box.Nest();
-        const std::vector<GpuMultires::StateSpan> to = nest.SaveSpans();
-        const std::vector<GpuMultires::StateSpan> from = source.m_box.Nest().SaveSpans();
+        const std::vector<GpuMultires::StateSpan> to = StateSpans();
+        const std::vector<GpuMultires::StateSpan> from = source.StateSpans();
         for (size_t i = 0; i < to.size(); ++i) {
             const uint64_t words = to[i].bytes / 4;
             nest.SetExternalViews(to[i].address, from[i].address);

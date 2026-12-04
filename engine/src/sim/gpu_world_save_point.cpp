@@ -49,6 +49,38 @@ namespace bicameral::sim {
 
     }  // namespace
 
+    // --- 状態の置き場(T-1541): 木の置き場 + セルのページの器(持つ時)---
+    std::vector<GpuMultires::StateSpan> GpuWorld::StateSpans() const {
+        std::vector<GpuMultires::StateSpan> spans = m_box.Nest().SaveSpans();
+        if (m_cellPageSide) {
+            spans.push_back({.address = m_cellPageSide->GetGPUVirtualAddress(), .bytes = m_cellPageSideBytes});
+            spans.push_back({.address = m_cellPageBundle->GetGPUVirtualAddress(), .bytes = m_cellPageBundleBytes});
+        }
+
+        return spans;
+    }
+
+    // セルのページの器(T-1541・ADR-0598): 空の器の像(CellPageStore と同じ並び)を最初のフレームで既定のヒープへ写す
+    bool GpuWorld::CreateCellPageStore(ID3D12Device5* device) {
+        if (m_options.cellPages.poolPages == 0)
+            return true;
+
+        const CellPageStore store(m_options.cellPages);
+        m_cellPageSideBytes = store.SideImage().size() * 4;
+        m_cellPageBundleBytes = store.BundleImage().size() * 4;
+        m_cellPageSideUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(store.SideImage())));
+        m_cellPageBundleUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(store.BundleImage())));
+        m_cellPageSide = gpu::CreateBuffer(device, m_cellPageSideBytes, gpu::BufferKind::UnorderedAccess);
+        m_cellPageBundle = gpu::CreateBuffer(device, m_cellPageBundleBytes, gpu::BufferKind::UnorderedAccess);
+        if (!m_cellPageSideUpload || !m_cellPageBundleUpload || !m_cellPageSide || !m_cellPageBundle)
+            return false;
+
+        Log(Channel::Sim, Level::Info,
+            "GpuWorld のセルのページの器: {} ページ・見出し + 密な並び {} KiB・置き場の束 {} KiB",
+            m_options.cellPages.poolPages, m_cellPageSideBytes >> 10, m_cellPageBundleBytes >> 10);
+        return true;
+    }
+
     // --- 作る ---
 
     bool GpuWorld::CreateSavePoints(ID3D12Device5* device, uint32_t count) {
@@ -63,7 +95,7 @@ namespace bicameral::sim {
         }
 
         // --- 状態の置き場をチャンクに切る ---
-        m_saveSpans = m_box.Nest().SaveSpans();
+        m_saveSpans = StateSpans();
         uint64_t chunks = 0;
         for (const GpuMultires::StateSpan& span : m_saveSpans) {
             m_saveSpanFirstChunk.push_back(static_cast<uint32_t>(chunks));
