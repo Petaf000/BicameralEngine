@@ -42,6 +42,17 @@
 #define LQ_RUN_CONTINUES -1.0f        // η_run がページの上端まで満ちたまま(LqResolve が上のページを辿る)
 #define LQ_LEVELS 4u                  // ページの表のレベルの数(0 = 一番細かい。pageOf の頭の 4 語)
 #define LQ_LEVEL_SHIFT 30u            // awakeList の値 = レベルの中のページの位置 | レベル << 30
+
+// どの一覧を回すか(コンパイルの定義。T-1535 2 本目・ADR-0613)。境の面のコード(スリープした隣との面)を持つパス
+// (Predict・Assemble・Velocity・Apply)は「内側」と「境」の 2 つの版で作り、LqSplit が分けた一覧を間接の Dispatch で回す。
+// 内側 = 同じレベルの 6 つの隣のページがどれも起きている(または無い)ページ = 境のコードをコンパイルで外す(何も眠らない場面のコストを 0 に)。
+// ほかのパスは全部の一覧(awakeList の頭。グループの数 = listCount)
+#define LQ_LIST_ALL 0
+#define LQ_LIST_INTERIOR 1
+#define LQ_LIST_BORDER 2
+#ifndef LQ_LIST
+#define LQ_LIST LQ_LIST_ALL
+#endif
 #define LQ_COORD_MASK 0x3FFFFFFFu
 #define LQ_STATS 7u  // stats の語の数(LqCapture が 0 にする)
 // ウェイクの要求の bit は器の CP_WAKE_*(common/cell_page_store.hlsli)。液体は CP_WAKE_NEIGHBOR(境の面の速さ)と CP_WAKE_DEPOSIT(預かり)
@@ -119,6 +130,9 @@ RWStructuredBuffer<uint> pageStore : register(u19);
 // ページの見出しと見出しの隣の密な並び(cell_page_store.hlsli の CP_SIDE_*。ページのプールの番号で引く。T-1535):
 // スリープの印(CP_FLAG_ASLEEP)を読み、スリープしたページの預かり(CP_FACE_LIQUID)とウェイクの要求(CP_H_WAKE)へ原子的に足す
 RWStructuredBuffer<uint> pageSide : register(u20);
+// 間接の Dispatch の引数(LqSplit が書く。[0] 内側のページの数・1・1 / [16] 境のページの数・1・1。T-1535 2 本目)。
+// 間接の引数の状態に移すので、シェーダーが読む一覧(awakeList の後ろ半分)とは別のバッファ
+RWByteAddressBuffer listArgs : register(u21);
 
 // --- 番地(T-1536: レベル L のページの数 = レベル 0 の数を 2^L で割って切り上げ・セルの辺 = cellEdge × 2^L)---
 bool LevelPresent(uint level) {
@@ -191,8 +205,20 @@ struct LqThread {
     float edge;  // セルの辺(m)
 };
 
+// 一覧の group 番目(awakeList の並び: [0, listCount) = 全部の一覧・[poolPages, …) = 内側を前から・[…, 2 × poolPages) = 境を後ろから。
+// 後ろの 2 つは LqSplit が書く。内側 + 境 = listCount ≤ poolPages なので重ならない)
+uint ListEntryOf(uint group) {
+#if LQ_LIST == LQ_LIST_INTERIOR
+    return awakeList[poolPages + group];
+#elif LQ_LIST == LQ_LIST_BORDER
+    return awakeList[2u * poolPages - 1u - group];
+#else
+    return awakeList[group];
+#endif
+}
+
 LqThread ThreadOf(uint group, uint thread) {
-    const uint awake = awakeList[group];
+    const uint awake = ListEntryOf(group);
     const uint coord = awake & LQ_COORD_MASK;
     LqThread self;
     self.level = awake >> LQ_LEVEL_SHIFT;
@@ -401,40 +427,45 @@ bool PageAsleep(uint slot) {
     return (pageSide[CpSideWord(slot, CP_H_FLAGS)] & CP_FLAG_ASLEEP) != 0u;
 }
 
-// このスレッドのページの同じレベルの 6 つの隣のページのどれかがスリープしているか(グループで同じ値 = 分岐がそろう)。
-// 境の面を何度も調べるパス(Velocity・Apply)が初めに LoadNearAsleep で置く。置かないパスは true = 縁のセルだけ見出しを読む
-// (Predict・Assemble は調べる所が少なく、置くための引きの方が重かった: 解き 1.570 → 1.578 ms。T-1535 2 本目)
-static bool s_nearAsleep = true;
+// 同じレベルの 6 つの隣のページがどれも起きている(または無い)か = 内側のページ(LqSplit が一覧を分ける。T-1535 2 本目)
+bool PageInterior(uint entry) {
+    const uint level = entry >> LQ_LEVEL_SHIFT;
+    const int3 page = (int3)PageCoordOf(entry & LQ_COORD_MASK, level);
+    const int3 pages = (int3)LevelPages(level);
+    bool interior = true;
 
-void LoadNearAsleep(LqThread self) {
-    const int3 pages = (int3)LevelPages(self.level);
-    bool found = false;
-
-    // 6 方向をウェーブのレーンに分けて 1 回ずつ引き、ウェーブでまとめる(スレッドごとに 6 回引くと解きが +1.7 % 重かった)
-    for (uint direction = WaveGetLaneIndex(); direction < 6u; direction += WaveGetLaneCount()) {
+    [unroll] for (uint direction = 0; direction < 6u; ++direction) {
         const uint axis = direction >> 1u;
         const int3 step = int3(axis == 0u ? 1 : 0, axis == 1u ? 1 : 0, axis == 2u ? 1 : 0);
-        const int3 page = (int3)self.page + ((direction & 1u) == 0u ? step : -step);
-        if (any(page < 0) || any(page >= pages))
+        const int3 neighbor = page + ((direction & 1u) == 0u ? step : -step);
+        if (any(neighbor < 0) || any(neighbor >= pages))
             continue;
 
-        const uint slot = SlotAt((uint3)page, self.level);
-        found = found || (slot != LQ_NONE && PageAsleep(slot));
+        const uint slot = SlotAt((uint3)neighbor, level);
+        interior = interior && (slot == LQ_NONE || !PageAsleep(slot));
     }
 
-    s_nearAsleep = WaveActiveAnyTrue(found);
+    return interior;
 }
 
-// 起きたセル awake から見た cell(awake の同じレベルの隣のページまで)がスリープしているか。T-1535 2 本目(何も眠らない場面のコスト +4〜5 % の直し):
-// 隣のページがどれも起きているページ(s_nearAsleep = false。ページで同じ)と、awake と同じページのセルは見出しを読まない。
-// awake = LQ_NONE は「起きたセルが分からない・レベルをまたぐ隣」= いつも見出しを読む
+// 隣のページにスリープしたページがあり得るか(コンパイルの定数)。内側の版は false = 境のコードが消える。
+// 全部の一覧の版(LQ_LIST_ALL。境のコードを持つパスはもう無いが、関数を共有する)は true = 縁のセルだけ見出しを読む
+static const bool LQ_NEAR_ASLEEP = LQ_LIST != LQ_LIST_INTERIOR;
+
+// 起きたセル awake(本物のセル)から見た cell(awake の同じレベルの隣のページまで)がスリープしているか。
+// 内側の版(定数で false = 見出しを読むコードが消える)と、awake と同じページのセルは見出しを読まない(T-1535 2 本目)。
+// awake に LQ_NONE を渡さない(渡せると、コンパイラが「awake が LQ_NONE の時」の読みを内側の版にも残す = 何も眠らない場面が +2 % 重かった)
 bool AsleepFrom(uint awake, uint cell) {
-    if (cell == LQ_NONE)
-        return false;
-    if (awake != LQ_NONE && (!s_nearAsleep || (cell >> 9u) == (awake >> 9u)))
+    if (!LQ_NEAR_ASLEEP || cell == LQ_NONE || (cell >> 9u) == (awake >> 9u))
         return false;
 
     return PageAsleep(cell >> 9u);
+}
+
+// レベルをまたぐ隣(BoundaryAt の向こう)がスリープしているか。内側の分け方は同じレベルの隣だけを見るので、いつも見出しを読む
+// (レベルをまたぐ面の向こうがスリープした時の扱いは B-8 = 4 本目。境目のセルだけが通る)
+bool AsleepAcross(uint cell) {
+    return cell != LQ_NONE && PageAsleep(cell >> 9u);
 }
 
 // − 側の隣が別のページか(ページは 8³ に揃う: p = ページ × 8 + ページの中の位置)。同じページの隣はこのセルと同じく起きている

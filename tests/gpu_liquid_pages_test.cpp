@@ -59,7 +59,9 @@ namespace {
     constexpr uint32_t LIQUID_ID = 3;
     constexpr uint32_t WALL_ID = 1;
     constexpr uint32_t COLUMN_GROUP = 64;
-    constexpr uint32_t UAV_COUNT = 21;
+    constexpr uint32_t UAV_COUNT = 22;
+    constexpr uint32_t DISPATCH_ARGS_BYTES = 12;  // 間接の Dispatch の引数(x・y・z)
+    constexpr uint64_t BORDER_ARGS_OFFSET = 16;   // listArgs の境の引数(liquid_pressure.hlsli。T-1535 2 本目)
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t LEVEL_SHIFT = 30;  // awakeList の値 = 位置 | レベル << 30
     constexpr uint32_t NO_PAGE = 0xFFFFFFFFu;
@@ -82,26 +84,48 @@ namespace {
     constexpr double TICK_SECONDS = 1.0 / 60.0;
     constexpr double PI = 3.14159265358979323846;
 
+    // 境のコードを持つパスは 内側(*Interior)と 境(*Border)の 2 つの版を並べて置く(Split が分けた一覧を間接の Dispatch で回す。
+    // T-1535 2 本目・ADR-0613)。Recorder::Split は *Interior の次を境の版として回す
     enum class Entry : uint8_t {
+        Split,
         Capture,
         Height,
         Resolve,
-        Predict,
-        Assemble,
+        PredictInterior,
+        PredictBorder,
+        AssembleInterior,
+        AssembleBorder,
         Residual,
         Direction,
         Update,
         Reduce,
-        Velocity,
+        VelocityInterior,
+        VelocityBorder,
         Outflow,
-        Apply,
+        ApplyInterior,
+        ApplyBorder,
         Settle,
         Count
     };
 
-    constexpr const char* ENTRY_NAMES[] = {"capture",  "height",    "resolve", "predict", "assemble",
-                                           "residual", "direction", "update",  "reduce",  "velocity",
-                                           "outflow",  "apply",     "settle"};
+    constexpr const char* ENTRY_NAMES[] = {"split",
+                                           "capture",
+                                           "height",
+                                           "resolve",
+                                           "predict_interior",
+                                           "predict_border",
+                                           "assemble_interior",
+                                           "assemble_border",
+                                           "residual",
+                                           "direction",
+                                           "update",
+                                           "reduce",
+                                           "velocity_interior",
+                                           "velocity_border",
+                                           "outflow",
+                                           "apply_interior",
+                                           "apply_border",
+                                           "settle"};
 
     enum class Solve : uint8_t { Float32, Int64 };
 
@@ -271,6 +295,7 @@ namespace {
         ComPtr<ID3D12RootSignature> rootSignature;
         gpu::RootSignatureLayout layout;
         std::vector<ComPtr<ID3D12PipelineState>> pipelines[2];
+        ComPtr<ID3D12CommandSignature> dispatchSignature;  // 内側・境の間接の Dispatch(T-1535 2 本目)
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> timestampReadback;
         double ticksPerMillisecond = 0;
@@ -286,7 +311,8 @@ namespace {
         uint32_t readIndex = 0;
         ComPtr<ID3D12Resource> pages[2];
         ComPtr<ID3D12Resource> pageOf;
-        ComPtr<ID3D12Resource> awakeList;
+        ComPtr<ID3D12Resource> awakeList;  // 全部の一覧 + Split が分けた内側・境(プールの大きさ × 2)
+        ComPtr<ID3D12Resource> listArgs;   // 内側・境の間接の Dispatch の引数(Split が書く)
         ComPtr<ID3D12Resource> etaRun;
         ComPtr<ID3D12Resource> velocity;
         ComPtr<ID3D12Resource> coefficients;
@@ -325,6 +351,12 @@ namespace {
                 context.pipelines[variant].push_back(pipeline);
             }
         }
+
+        const D3D12_INDIRECT_ARGUMENT_DESC argument{.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+        const D3D12_COMMAND_SIGNATURE_DESC signature{
+            .ByteStride = DISPATCH_ARGS_BYTES, .NumArgumentDescs = 1, .pArgumentDescs = &argument, .NodeMask = 0};
+        if (FAILED(device->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&context.dispatchSignature))))
+            return std::unexpected("間接の Dispatch の署名を作れない");
 
         context.timestampReadback = gpu::CreateBuffer(device, uint64_t{MAX_QUERIES} * 8, gpu::BufferKind::Readback);
         const D3D12_QUERY_HEAP_DESC heapDesc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = MAX_QUERIES};
@@ -434,7 +466,8 @@ namespace {
         world.pages[0] = make(uint64_t{world.scene.PoolPages()} * PAGE_BYTES);
         world.pages[1] = make(uint64_t{world.scene.PoolPages()} * PAGE_BYTES);
         world.pageOf = make((uint64_t{LEVEL_HEADER} + world.scene.PoolPages()) * 4);
-        world.awakeList = make(uint64_t{world.scene.PoolPages()} * 4);
+        world.awakeList = make(uint64_t{world.scene.PoolPages()} * 2 * 4);
+        world.listArgs = make(256);
         world.etaRun = make(cells * 4);
         world.velocity = make(cells * VELOCITY_BYTES);
         world.coefficients = make(cells * 16);
@@ -455,7 +488,7 @@ namespace {
             world.etaRun.Get(),     world.velocity.Get(),      world.coefficients.Get(),  world.pressure.Get(),
             world.residual.Get(),   world.directions[0].Get(), world.directions[1].Get(), world.preconditioned.Get(),
             world.product.Get(),    world.partials.Get(),      world.scalars.Get(),       world.outflowTotal.Get(),
-            world.amountNext.Get(), world.stats.Get(),         world.runTops.Get()};
+            world.amountNext.Get(), world.stats.Get(),         world.runTops.Get(),       world.listArgs.Get()};
         if (rng::any_of(buffers, [](const ID3D12Resource* buffer) { return buffer == nullptr; }))
             return std::unexpected("世界のバッファを作れない");
 
@@ -503,10 +536,32 @@ namespace {
             list->ResourceBarrier(1, &barrier);
         }
 
+        // 内側の版と境の版(interior の次)を Split が書いた引数で回す。同じパスの 2 つの半分なので間にバリアは要らない
+        void Split(Entry interior, ID3D12Resource* listArgs) {
+            const auto variant = static_cast<uint32_t>(solve);
+            const auto index = static_cast<uint32_t>(interior);
+            list->SetPipelineState(context->pipelines[variant][index].Get());
+            list->ExecuteIndirect(context->dispatchSignature.Get(), 1, listArgs, 0, nullptr, 0);
+            list->SetPipelineState(context->pipelines[variant][index + 1].Get());
+            list->ExecuteIndirect(context->dispatchSignature.Get(), 1, listArgs, BORDER_ARGS_OFFSET, nullptr, 0);
+
+            const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
+            list->ResourceBarrier(1, &barrier);
+        }
+
         void Constant(uint32_t value, uint32_t index) {
             list->SetComputeRoot32BitConstant(context->layout.RootConstantIndex(), value, index);
         }
     };
+
+    // 一覧の引数を間接の引数の状態へ / UAV へ(Split が書く間だけ UAV)
+    void TransitionArgs(const Recorder& recorder, const World& world, bool toIndirect) {
+        const D3D12_RESOURCE_STATES uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const D3D12_RESOURCE_STATES indirect = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        const D3D12_RESOURCE_BARRIER barrier = gpu::Transition(world.listArgs.Get(), toIndirect ? uav : indirect,
+                                                               toIndirect ? indirect : uav);
+        recorder.list->ResourceBarrier(1, &barrier);
+    }
 
     void BindDirections(const Recorder& recorder, const World& world, uint32_t iteration) {
         recorder.list->SetComputeRootUnorderedAccessView(9, world.directions[iteration % 2]->GetGPUVirtualAddress());
@@ -537,7 +592,8 @@ namespace {
                                                     world.stats.Get(),
                                                     world.runTops.Get(),
                                                     world.pageStore.Get(),
-                                                    world.pageSide.Get()};
+                                                    world.pageSide.Get(),
+                                                    world.listArgs.Get()};
         for (uint32_t slot = 0; slot < UAV_COUNT; ++slot)
             list->SetComputeRootUnorderedAccessView(slot, buffers[slot]->GetGPUVirtualAddress());
 
@@ -576,10 +632,14 @@ namespace {
         Bind(recorder, world);
         recorder.Stamp();
 
+        // 一覧を内側と境に分ける(T-1535 2 本目。境のコードを持つパスは 2 つの版を間接の Dispatch で)
+        recorder.Dispatch(Entry::Split, 1);
+        TransitionArgs(recorder, world, true);
+
         recorder.Dispatch(Entry::Height, groups);
         recorder.Dispatch(Entry::Resolve, groups);
-        recorder.Dispatch(Entry::Predict, groups);
-        recorder.Dispatch(Entry::Assemble, groups);
+        recorder.Split(Entry::PredictInterior, world.listArgs.Get());
+        recorder.Split(Entry::AssembleInterior, world.listArgs.Get());
         BindDirections(recorder, world, 0);
         recorder.Dispatch(Entry::Residual, groups);
         Reduce(recorder, 0);
@@ -597,11 +657,12 @@ namespace {
         }
 
         recorder.Stamp();
-        recorder.Dispatch(Entry::Velocity, groups);
+        recorder.Split(Entry::VelocityInterior, world.listArgs.Get());
         recorder.Stamp();
 
         recorder.Dispatch(Entry::Outflow, groups);
-        recorder.Dispatch(Entry::Apply, groups);
+        recorder.Split(Entry::ApplyInterior, world.listArgs.Get());
+        TransitionArgs(recorder, world, false);
         recorder.Dispatch(Entry::Settle, ColumnGroups(world));
         recorder.Stamp();
         world.readIndex = 1 - world.readIndex;
