@@ -49,6 +49,13 @@ namespace bicameral::frame {
         uint32_t targetFps = 60;         // 重いときに描画が保つ fps(ADR-0011。30 以上)
         bool renderHighPriority = true;  // 描画のキューの優先度を HIGH にする
 
+        // --- 世界の時間の速さ(作り手が決める。T-1578・D-754・frame/world_speed.h)---
+        // 起動の時の速さ(--world-speed。0 = 止める・< 1 = スロー・> 1 = 早送り)。世界の結果は変えない(ティックの中身は同じ)
+        double worldSpeed = 1.0;
+        // 決まったフレームで速さを 0 → 0.25 → 2 → 1 と変え、止めている間ティックが進まないかを確かめる(--auto-world-speed。
+        // --replay と一緒に流せば、速さを変えてもハッシュ列が記録と同じかも確かめる)
+        bool autoWorldSpeed = false;
+
         // --- 重さの試験(R-LOOP-2)---
         uint32_t simLoad = 0;   // 1 刻みに足す繰り返し(0 なら無し)
         uint32_t simSplit = 1;  // 何個の単位に分けるか

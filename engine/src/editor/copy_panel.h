@@ -39,7 +39,7 @@ namespace bicameral::editor {
         // --- 重さの検査(T-0413)---
         double tickBudgetMilliseconds = 0.0;  // 等速の 1 刻みの予算(0 = この機械の今の予算。フレームのループが埋める)
         double cautionRatio = 0.8;            // 予算のこの割合を超えた刻みは注意
-        uint64_t slowOffsetTicks = 0;         // 演出のスローの窓(写しの始めから。長さ 0 なら窓なし)
+        uint64_t slowOffsetTicks = 0;         // 演出の速さの窓(スロー・早送り。写しの始めから。長さ 0 なら窓なし)
         uint64_t slowTicks = 0;
         double slowSpeedScale = 1.0;
     };
@@ -105,6 +105,8 @@ namespace bicameral::editor {
         float m_slowStartSeconds = 0.0f;
         float m_slowLengthSeconds = 2.0f;
         int m_slowSpeedPercent = 25;
+        static constexpr int MIN_SPEED_PERCENT = 1;     // 窓の中の速さ(%)の範囲。100 を超えると早送り(T-1578)
+        static constexpr int MAX_SPEED_PERCENT = 1600;  // frame::MAX_WORLD_SPEED(16 倍)
     };
 
 }  // namespace bicameral::editor

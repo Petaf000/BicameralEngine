@@ -40,6 +40,7 @@
 #include "frame/trace_capture.h"
 #include "frame/weight_check.h"
 #include "frame/world_copy_runner.h"
+#include "frame/world_speed.h"
 #include "gpu/com_ptr.h"
 #include "gpu/queue.h"
 #include "gpu/resources.h"
@@ -126,6 +127,23 @@ namespace bicameral::frame {
         constexpr uint64_t AUTO_TIME_RESUME_FRAME = 70;
         constexpr uint64_t AUTO_TIME_SLOWER_FRAME = 100;
         constexpr uint64_t AUTO_TIME_NORMAL_FRAME = 130;
+
+        // --auto-world-speed(T-1578・D-754): 作り手の速さを 0(止める)→ 止まったかを確かめる → 0.25 → 2 → 1。
+        // 止めた後、始めていた刻みが終わるのを待ってから(HOLD)止まった刻みを控え、CHECK まで動かないかを見る
+        constexpr uint64_t AUTO_WORLD_SPEED_HOLD_FRAME = 36;
+        constexpr uint64_t AUTO_WORLD_SPEED_HOLD_CHECK_FRAME = 80;
+
+        struct AutoWorldSpeedStep {
+            uint64_t frame = 0;
+            double speed = 1.0;
+        };
+
+        constexpr std::array<AutoWorldSpeedStep, 4> AUTO_WORLD_SPEEDS = {{
+            {.frame = 20, .speed = WORLD_SPEED_PAUSED},
+            {.frame = AUTO_WORLD_SPEED_HOLD_CHECK_FRAME + 1, .speed = 0.25},
+            {.frame = 140, .speed = 2.0},
+            {.frame = 200, .speed = WORLD_SPEED_NORMAL},
+        }};
 
         editor::TimeRequest AutoTimeRequest(uint64_t frame) {
             if (frame == AUTO_TIME_PAUSE_FRAME || frame == AUTO_TIME_RESUME_FRAME)
@@ -516,6 +534,8 @@ namespace bicameral::frame {
             [[nodiscard]] bool SubmitEditor();
             void ApplyTimeRequest(const editor::TimeRequest& request);
             void CheckAutoTime();
+            void SetWorldSpeed(double speed);
+            void RunAutoWorldSpeed();
             void FilterEditorInput(std::vector<InputEvent>& events) const;
             [[nodiscard]] editor::EditorStatus MakeEditorStatus() const;
             [[nodiscard]] editor::GraphPanelStatus MakeGraphPanelStatus() const;
@@ -636,6 +656,11 @@ namespace bicameral::frame {
             std::unique_ptr<editor::EditorOverlay> m_editor;  // --editor のときだけ(窓より先に壊す)
             SimCursor m_autoTimeHold;                         // --auto-time: 止めた後に控えたカーソル
             bool m_autoTimeFailed = false;
+
+            // --- 世界の時間の速さ(作り手が決める。T-1578・D-754。エディタの速さとは別で、掛け合わせて渡す)---
+            double m_worldSpeed = WORLD_SPEED_NORMAL;
+            SimCursor m_autoWorldSpeedHold;  // --auto-world-speed: 止めた後に控えたカーソル
+            bool m_autoWorldSpeedFailed = false;
             std::optional<AutoReload> m_autoReload;  // --auto-reload(T-0195)
 
             // --- 巻き戻し(T-0143)---
@@ -1214,11 +1239,12 @@ namespace bicameral::frame {
             return m_scheduler.BudgetMilliseconds() * static_cast<double>(m_options.targetFps) / 60.0;
         }
 
-        // 終えた刻みの重さ(単位の GPU 時間の和)を予算と比べる。写しの重さの検査と同じ部品で集める(sim/tick_cost)
+        // 終えた刻みの重さ(単位の GPU 時間の和)を予算と比べる。写しの重さの検査と同じ部品で集める(sim/tick_cost)。
+        // 作り手が世界の時間の速さを変えている間は 予算 ÷ 速さ(早送りは 1 フレームに速さの数だけ刻みが要る。T-1578・D-754)
         void FrameLoop::WatchWeight(const sim::WorldFrameReadback& readback) {
             std::vector<sim::TickCost> costs;
             (void)m_tickCosts.Add(readback, costs);
-            const double allowance = TickBudgetMilliseconds();
+            const double allowance = TickAllowanceAtSpeed(TickBudgetMilliseconds(), m_worldSpeed);
             for (const sim::TickCost& cost : costs) {
                 m_weightWatch.Note(
                     {.tick = cost.tick,
@@ -1236,11 +1262,12 @@ namespace bicameral::frame {
                 return;
 
             Log(Channel::Sim, Level::Warning,
-                "重さ: 刻み {}〜{} のうち {} 刻みが等速の予算 {:.2f} ms を超えた"
+                "重さ: 刻み {}〜{} のうち {} 刻みが世界の速さ ×{:g} の予算 {:.2f} ms を超えた"
                 "(いちばん重い刻み {} が {:.2f} ms = 予算の {:.0f}%・計算したブロック {})。"
                 "負荷で遅れるのは直すべき不具合(D-468。重さの検査は「写しの早送り」のパネル)",
-                span.firstTick, span.lastTick, overTicks, TickBudgetMilliseconds(), span.peakTick,
-                span.peakMilliseconds, span.peakRatio * 100.0, span.peakBlocks);
+                span.firstTick, span.lastTick, overTicks, m_worldSpeed,
+                TickAllowanceAtSpeed(TickBudgetMilliseconds(), m_worldSpeed), span.peakTick, span.peakMilliseconds,
+                span.peakRatio * 100.0, span.peakBlocks);
         }
 
         // 押すコマンド(world_command.hlsli の WORLD_COMMAND_TYPE_PUSH の payload)を CPU の物理へ
@@ -1995,6 +2022,9 @@ namespace bicameral::frame {
 
             request.play = request.play || std::exchange(m_autoPlayRequest.play, false);
             request.stopPlay = request.stopPlay || std::exchange(m_autoPlayRequest.stopPlay, false);
+            if (m_options.autoWorldSpeed)
+                RunAutoWorldSpeed();
+
             if (m_options.autoTime) {
                 CheckAutoTime();
                 const editor::TimeRequest automatic = AutoTimeRequest(m_frameNumber);
@@ -2286,6 +2316,51 @@ namespace bicameral::frame {
             m_autoTimeFailed = true;
             Log(Channel::Sim, Level::Error, "--auto-time: フレーム {} で刻み {}(単位 {})。期待は刻み {}(単位 0)",
                 m_frameNumber, cursor.tick, cursor.unit, holdBroken ? m_autoTimeHold.tick : stepped.tick);
+        }
+
+        // 作り手が決める世界の時間の速さ(D-754)。止めると溜まっている刻みを捨てる(エディタの一時停止と同じ。始めた刻みは
+        // 最後まで進む)。ティックの中身は変えないので世界の結果は変わらない(いつ投げるかだけ。06 §1・§6)
+        void FrameLoop::SetWorldSpeed(double speed) {
+            if (!IsValidWorldSpeed(speed)) {
+                Log(Channel::Sim, Level::Error, "世界の時間の速さ {} は範囲の外(0 か {:g}〜{:g})。今の ×{:g} のまま",
+                    speed, MIN_WORLD_SPEED, MAX_WORLD_SPEED, m_worldSpeed);
+                return;
+            }
+
+            if (speed == m_worldSpeed)
+                return;
+
+            if (speed == WORLD_SPEED_PAUSED)
+                m_scheduler.ClearBacklog();
+
+            m_worldSpeed = speed;
+            const SimCursor cursor = m_scheduler.Cursor();
+            Log(Channel::Sim, Level::Info, "世界の時間の速さ: ×{:g}(作り手。D-754)  刻み {}(単位 {})", speed,
+                cursor.tick, cursor.unit);
+        }
+
+        // --auto-world-speed: 決まったフレームで速さを変え、止めている間は刻みが進まないかを確かめる
+        void FrameLoop::RunAutoWorldSpeed() {
+            for (const AutoWorldSpeedStep& step : AUTO_WORLD_SPEEDS) {
+                if (step.frame == m_frameNumber)
+                    SetWorldSpeed(step.speed);
+            }
+
+            const SimCursor cursor = m_scheduler.Cursor();
+            if (m_frameNumber == AUTO_WORLD_SPEED_HOLD_FRAME)
+                m_autoWorldSpeedHold = cursor;
+
+            if (m_frameNumber != AUTO_WORLD_SPEED_HOLD_CHECK_FRAME)
+                return;
+
+            if (cursor == m_autoWorldSpeedHold && cursor.unit == 0) {
+                Log(Channel::Sim, Level::Info, "--auto-world-speed: 止めている間は刻み {} のまま(OK)", cursor.tick);
+                return;
+            }
+
+            m_autoWorldSpeedFailed = true;
+            Log(Channel::Sim, Level::Error, "--auto-world-speed: フレーム {} で刻み {}(単位 {})。期待は刻み {}(単位 0)",
+                m_frameNumber, cursor.tick, cursor.unit, m_autoWorldSpeedHold.tick);
         }
 
         editor::EditorStatus FrameLoop::MakeEditorStatus() const {
@@ -3128,6 +3203,8 @@ namespace bicameral::frame {
                     m_replay.front().HashCount(), m_replay.front().LastTick());
             }
 
+            SetWorldSpeed(m_options.worldSpeed);  // 作り手の起動の時の速さ(--world-speed。既定 1。T-1578)
+
             const auto start = Clock::now();
             auto lastFrame = start;
             auto intervalStart = start;
@@ -3190,7 +3267,8 @@ namespace bicameral::frame {
 
                 m_swapChain.WaitForFrame(FRAME_WAIT_TIMEOUT_MS);  // フレームの歩調(CPU が GPU より先に行き過ぎない)
                 const auto frameStart = Clock::now();
-                m_timeControl.AdvanceRealTime(chr::duration<double>(frameStart - lastFrame).count(), m_scheduler);
+                m_timeControl.AdvanceRealTime(chr::duration<double>(frameStart - lastFrame).count(), m_scheduler,
+                                              m_worldSpeed);
                 lastFrame = frameStart;
                 if (!RunFrame(frameStart))
                     return Finish(true, start);
@@ -3268,7 +3346,7 @@ namespace bicameral::frame {
                 return 1;
             }
 
-            if (m_autoTimeFailed)
+            if (m_autoTimeFailed || m_autoWorldSpeedFailed)
                 return 1;
 
             if (m_options.autoLab && (!m_editor || m_editor->Lab().AutoFailed())) {

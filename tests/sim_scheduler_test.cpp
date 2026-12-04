@@ -88,6 +88,26 @@ namespace {
         EXPECT(ticksSlow >= 298 && ticksSlow <= 300);
     }
 
+    // 作り手の世界の時間の速さ(T-1578・D-754): 0 は刻みを足さない・早送りは未処理の上限も × 速さ
+    // (速さ 8 で 30 fps = 1 フレーム 16 刻み。上限 8 のままだと軽い世界でも捨てて頼んだより遅くなっていた)
+    void TestWorldSpeed() {
+        const std::vector<double> light = {0.01, 0.02, 0.01};
+        SimScheduler paused(3);
+        paused.AddRealTime(1.0, 0.0);
+        EXPECT(paused.PendingTicks() == 0.0 && paused.TakeUnits() == 0);
+
+        SimScheduler fast(3);  // 30 fps・速さ 8・10 秒 = 4800 刻み
+        const uint64_t ticksFast = RunFrames(fast, 300, 1.0 / 30.0, light, 2.0, 8.0).ticks;
+        EXPECT(ticksFast >= 4750 && ticksFast <= 4800);
+        EXPECT(fast.DroppedTicks() == 0);
+        EXPECT(fast.PendingTicks() <= 8.0 * 8.0);
+
+        SimScheduler twice(3);  // 60 fps・速さ 2・10 秒 = 1200 刻み
+        const uint64_t ticksTwice = RunFrames(twice, 600, 1.0 / 60.0, light, 2.0, 2.0).ticks;
+        EXPECT(ticksTwice >= 1195 && ticksTwice <= 1200);
+        EXPECT(twice.DroppedTicks() == 0);
+    }
+
     // 予算: 1000 / 目標 fps − 描画 − 余裕(下限あり)
     void TestBudget() {
         SimScheduler scheduler(1, {.targetFps = 60.0, .marginMilliseconds = 1.0});
@@ -245,6 +265,7 @@ namespace {
 
 int main() {
     TestRealTimeRates();
+    TestWorldSpeed();
     TestBudget();
     TestHeavySpansFrames();
     TestUnitHeavierThanBudget();

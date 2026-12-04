@@ -49,15 +49,23 @@ namespace bicameral::frame {
 
     }  // namespace
 
-    double WeightBudget::AllowanceMilliseconds(uint64_t tick) const {
-        double allowance = tickMilliseconds;
+    double TickAllowanceAtSpeed(double tickMilliseconds, double speedScale) {
+        return speedScale > 0.0 ? tickMilliseconds / speedScale : tickMilliseconds;
+    }
+
+    double WeightBudget::SpeedAt(uint64_t tick) const {
+        std::optional<double> speed;
         for (const WeightSlowWindow& slow : slows) {
             const bool inside = tick >= slow.firstTick && tick - slow.firstTick < slow.tickCount;
             if (inside && slow.speedScale > 0.0)
-                allowance = std::max(allowance, tickMilliseconds / std::min(slow.speedScale, 1.0));
+                speed = std::min(speed.value_or(slow.speedScale), slow.speedScale);
         }
 
-        return allowance;
+        return speed.value_or(1.0);
+    }
+
+    double WeightBudget::AllowanceMilliseconds(uint64_t tick) const {
+        return TickAllowanceAtSpeed(tickMilliseconds, SpeedAt(tick));
     }
 
     // --- 写しの早送りの重さの列を判定する ---
@@ -80,7 +88,8 @@ namespace bicameral::frame {
         };
 
         for (const WeightTick& tick : ticks) {
-            const double allowance = budget.AllowanceMilliseconds(tick.tick);
+            const double speed = budget.SpeedAt(tick.tick);
+            const double allowance = TickAllowanceAtSpeed(budget.tickMilliseconds, speed);
             const double ratio = Ratio(tick.gpuMilliseconds, allowance);
             ++report.ticks;
             totalMilliseconds += tick.gpuMilliseconds;
@@ -117,8 +126,9 @@ namespace bicameral::frame {
             }
 
             // --- 安全網の見込み: 溜めを超えた仕事は捨てる刻み(世界の時間の遅れ)になる ---
+            // 溜めの刻みの数は早送りの間は × 速さ(SimScheduler::AddRealTime と同じ。T-1578)
             debtMilliseconds = std::max(debtMilliseconds + tick.gpuMilliseconds - allowance, 0.0);
-            const double capacity = budget.backlogTicks * allowance;
+            const double capacity = budget.backlogTicks * std::max(speed, 1.0) * allowance;
             if (debtMilliseconds > capacity && allowance > 0.0) {
                 report.lagTicks += (debtMilliseconds - capacity) / allowance;
                 debtMilliseconds = capacity;

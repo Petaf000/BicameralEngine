@@ -29,7 +29,9 @@ namespace bicameral::frame {
         double smoothing = 0.1;              // 計測の平均の重み(指数移動平均)
 
         // --- 上限 ---
-        double maxBacklogTicks = 8.0;     // 未処理の刻みの上限(約 133 ms 分)。超えた分は捨てる(世界が遅くなる)
+        // 未処理の刻みの上限(等速で約 133 ms 分)。超えた分は捨てる(世界が遅くなる)。早送り(速さ > 1)の間は速さを掛ける
+        // (速さ 8 で 30 fps なら 1 フレーム 16 刻みが要る = 上限 8 のままだと軽い世界でも捨てて頼んだより遅くなる。T-1578)
+        double maxBacklogTicks = 8.0;
         uint32_t maxUnitsPerFrame = 256;  // 1 フレームのリストに積める単位の上限(タイムスタンプの数)
     };
 
@@ -45,7 +47,8 @@ namespace bicameral::frame {
     public:
         SimScheduler(uint32_t unitsPerTick, const SimSchedulerSettings& settings = {});
 
-        // 現実の経過時間を足す。speedScale はゲーム側の指定の速さ(スローの演出。1 = 等速。D-409)
+        // 現実の経過時間を足す。speedScale は世界の時間の速さ(作り手の速さ × エディタの速さ。0 = 止める・< 1 = スロー・
+        // > 1 = 早送り。D-409・D-754・frame/world_speed.h)。未処理の上限は maxBacklogTicks × max(速さ, 1)
         void AddRealTime(double seconds, double speedScale = 1.0);
 
         // 時間の操作(エディタ。T-0023): 未処理の刻みを捨てる(止める)・決まった数の刻みを足す(1 刻み進める)。
