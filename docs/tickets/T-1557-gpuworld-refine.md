@@ -30,9 +30,9 @@
 ## 残り・司令塔へ
 - **要約の energy・liquidAmount が細かくした箱では細かい所を 8^レベル 倍に数える**(T-1435 の要約の段は本物のブロックのセルの数を
   そのまま足す。CPU の SummarizeGpuWorldNest も同じ)。直すなら要約の段(帳簿の共通部分)で、ブロックのレベルで割って足す。ADR-0614 の未決。
-- 根が立方体に並ばない箱(T-1558)は main に入ってから rebase で合わせる(この枝は立方体のまま。lab_world_session.h の頭のコメントの
-  「まだの所」は rebase の時に直す)。T-1558 の残り(世界の長さのコマンドの CPU の参照 ApplyBoxCellCommand の立方体でない形の試験)は
-  この枝に T-1558 のコードが無いので、まだ。
+- T-1558(根が立方体に並ばない箱)とは rebase で合わせた(細かくする枠を持つ箱も LabShapeValid の形なら受ける。見る体積の段は
+  軸ごとの箱の大きさ = GwBoxCells)。立方体でない箱を細かくする試験はまだ(gpu_lab_box の 2×1×1 の細かくできる箱は仮の世界の側だけ)。
+  T-1558 の残り(世界の長さのコマンドの CPU の参照 ApplyBoxCellCommand の立方体でない形の試験)もまだ。
 - 細かくなるのは八分の一(箱のセル 4³)ごと(仮の世界の実験室と同じ LabRefineRounds)。箱のセルの範囲が八分の一の境をまたぐと、
   根 1 の箱ではほぼ全部が細かくなる(隅のセルも覆われる。--auto-lab の隅の窒素は隅を含む葉で見るようにした)。
 - T-1542 から持ち越しの確かめ(眠ったブロックが表の差し替えで起きないか・相が変わる表・見る物質を名前で追う試験・BLAB 版 6 の扱い)はまだ。
@@ -48,3 +48,7 @@
   gpu_world の細かくする場面は八分の一 1 つ(細かくした空気と細かくしない角の窒素が同じ)。通った試験: dxil_alloca_check・
   float_check 系 5 本・world_port・lab_box・gpu_lab_box・gpu_world・gpu_world_reference・gpu_lab_world・gpu_world_copy・gpu_play_metric・
   window_lab* 6 本・window_newworld_* 9 本・archmap --check。
+- 同日 rebase(main = t-1543・t-1558 を入れた後): 衝突は箱の形の約束(Create・SupportsShape = LabShapeValid だけ)・見る体積の段
+  (GwBoxCells と葉の平均)・パネルの箱の一覧(8 つ。--auto-lab の細かくできる箱は添字 6)・試験(T-1558 の RunLongBox と並べた)。
+  rebase の後に release 警告 0・dxil_alloca_check・float_check 系 5 本・world_port・lab_box・gpu_lab_box・gpu_world・gpu_world_reference・
+  gpu_lab_world・gpu_world_copy・gpu_play_metric・window_lab* 6 本・window_newworld_* 9 本・archmap --check が通った。
