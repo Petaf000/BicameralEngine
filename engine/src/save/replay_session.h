@@ -62,9 +62,12 @@ namespace bicameral::save {
         // 仮の世界の再生ファイルを読む(刻み 0 の全部 0 の状態から始まるものだけ)
         [[nodiscard]] static std::expected<ReplayPlayer, std::string> Load(const fs::path& path);
 
-        // このフレームに GPU のキューへ足すコマンド(targetTick < applyTick + LOOKAHEAD_TICKS のものを、最大 limit 個)。
-        // applyTick = まだ記録していない最初の適用の刻み。それより前のコマンドは間に合わないので捨てて失敗に数える
-        [[nodiscard]] std::vector<sim::Command> TakeCommands(uint64_t applyTick, uint32_t limit);
+        // このフレームに GPU のキューへ足すコマンド(targetTick < max(applyTick + LOOKAHEAD_TICKS, endApplyTick) のものを、最大 limit 個)。
+        // applyTick = まだ記録していない最初の適用の刻み。それより前のコマンドは間に合わないので捨てて失敗に数える。
+        // endApplyTick = このフレームの単位が記録する最後の適用の次の刻み(1 フレームに LOOKAHEAD_TICKS より多く進める早送りでも、
+        // そのフレームで当てるコマンドを取りこぼさない。T-1578。0 = 先読みだけ)
+        [[nodiscard]] std::vector<sim::Command> TakeCommands(uint64_t applyTick, uint32_t limit,
+                                                             uint64_t endApplyTick = 0);
 
         // 読み戻した S(tick) のハッシュを、ファイルにあれば突き合わせる(ファイルは間引いてあってよい)
         void CheckHash(uint64_t tick, uint64_t hash);

@@ -59,7 +59,7 @@ namespace bicameral::editor {
                 .cautionRatio = std::clamp(m_cautionPercent, 1, 100) / 100.0,
                 .slowOffsetTicks = m_slow ? SecondsToTicks(m_slowStartSeconds, ticksPerSecond) : 0,
                 .slowTicks = m_slow ? SecondsToTicks(m_slowLengthSeconds, ticksPerSecond) : 0,
-                .slowSpeedScale = std::clamp(m_slowSpeedPercent, 1, 100) / 100.0};
+                .slowSpeedScale = std::clamp(m_slowSpeedPercent, MIN_SPEED_PERCENT, MAX_SPEED_PERCENT) / 100.0};
         }
 
         ImGui::EndDisabled();
@@ -113,11 +113,12 @@ namespace bicameral::editor {
 
         ImGui::InputFloat("1 刻みの予算 (ms。0 = この機械の今の予算)", &m_tickBudgetMilliseconds, 0.5f, 1.0f, "%.2f");
         ImGui::SliderInt("注意 (予算の %)", &m_cautionPercent, 10, 100);
-        ImGui::Checkbox("演出のスローの窓", &m_slow);
+        ImGui::Checkbox("演出の速さの窓 (スロー・早送り)", &m_slow);
         if (m_slow) {
             ImGui::InputFloat("窓の始め (写しの始めから 秒)", &m_slowStartSeconds, 0.5f, 1.0f, "%.1f");
             ImGui::InputFloat("窓の長さ (世界の 秒)", &m_slowLengthSeconds, 0.5f, 1.0f, "%.1f");
-            ImGui::SliderInt("窓の中の速さ (%)", &m_slowSpeedPercent, 1, 100);
+            // 100 % を超えると早送り(1 刻みの予算が ÷ 速さになる。T-1578・D-754)
+            ImGui::SliderInt("窓の中の速さ (%)", &m_slowSpeedPercent, MIN_SPEED_PERCENT, MAX_SPEED_PERCENT);
         }
 
         ImGui::TreePop();

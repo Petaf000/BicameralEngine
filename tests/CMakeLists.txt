@@ -1461,6 +1461,16 @@ add_test(NAME window_newworld_play COMMAND bicameral --replay ${WINDOW_NEWWORLD_
 set_tests_properties(window_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_newworld TIMEOUT 600)
 set_tests_properties(window_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "記録と同じ機械.*再生: OK.*一致 [1-9]")
+# 作り手が決める世界の時間の速さ(T-1578・D-754): 速さを変えて再生しても、ティックごとのハッシュが記録と全部一致する(結果は速さに依らない)。
+# --auto-world-speed は速さを 0(止める)→ 0.25 → 2 → 1 と変え、止めている間ティックが進まないかも確かめる。--world-speed 2 は 30 fps で
+# 1 フレーム 4 ティックの早送り
+add_test(NAME window_newworld_world_speed COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --auto-world-speed)
+set_tests_properties(window_newworld_world_speed PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*止めている間は刻み [0-9]+ のまま.*再生: OK.*一致 [1-9]"
+  FAIL_REGULAR_EXPRESSION "--auto-world-speed: フレーム")
+add_test(NAME window_newworld_fast COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --world-speed 2 --target-fps 30)
+set_tests_properties(window_newworld_fast PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*世界の時間の速さ: ×2.*再生: OK.*一致 [1-9]")
 # 別の機械の記録(D-709・T-1516): 指紋を変えて真ん中のハッシュを 1 つ変えた記録を流すと、止まらずに最後まで進み「ティック t からずれた」を出す。
 # --replay-strict なら今まで通り失敗(終了コードを見ない形で、FAILED と不一致の数を見る)
 set(WINDOW_NEWWORLD_OTHER_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_other.bcreplay)

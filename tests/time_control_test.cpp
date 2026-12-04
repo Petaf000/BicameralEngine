@@ -30,11 +30,12 @@ namespace {
 #define EXPECT(condition) Expect((condition), #condition, __LINE__)
 
     // frames 回、1/60 秒ずつ時間を進めて単位を投げる。始めた刻みの数(カーソルの刻みの進み)を返す
+    // worldSpeed は作り手の世界の時間の速さ(フレームのループが gameSpeed に渡す値。T-1578)
     uint64_t RunFrames(TimeControl& time, SimScheduler& scheduler, int frames,
-                       double unitMilliseconds = UNIT_MILLISECONDS) {
+                       double unitMilliseconds = UNIT_MILLISECONDS, double worldSpeed = 1.0) {
         const uint64_t firstTick = scheduler.Cursor().tick;
         for (int frame = 0; frame < frames; ++frame) {
-            time.AdvanceRealTime(FRAME_SECONDS, scheduler);
+            time.AdvanceRealTime(FRAME_SECONDS, scheduler, worldSpeed);
             static_cast<void>(scheduler.TakeUnits());  // 投げた単位の数はここでは見ない
             for (uint32_t unit = 0; unit < UNITS_PER_TICK; ++unit)
                 scheduler.ReportUnitTime(unit, unitMilliseconds);
@@ -138,6 +139,31 @@ namespace {
         EXPECT(time.SpeedIndex() == editor::NORMAL_SPEED_INDEX);
     }
 
+    // 作り手の世界の時間の速さ(T-1578・D-754): スロー・早送り・止める。エディタの速さと掛け合わせ、エディタの一時停止はそれより先に効く
+    void TestWorldSpeed() {
+        TimeControl time;
+        SimScheduler scheduler = MakeScheduler();
+        uint64_t ticks = RunFrames(time, scheduler, 240, UNIT_MILLISECONDS, 0.25);
+        EXPECT(ticks >= 59 && ticks <= 61);
+
+        ticks = RunFrames(time, scheduler, 60, UNIT_MILLISECONDS, 2.0);
+        EXPECT(ticks >= 119 && ticks <= 121);
+
+        // 止める(フレームのループは止める時に溜まりを捨てる = FrameLoop::SetWorldSpeed)
+        scheduler.ClearBacklog();
+        EXPECT(RunFrames(time, scheduler, 120, UNIT_MILLISECONDS, 0.0) == 0);
+
+        // エディタの 2 倍 × 作り手の 0.5 = 等速
+        time.Apply({.speedSteps = 1}, scheduler);
+        ticks = RunFrames(time, scheduler, 60, UNIT_MILLISECONDS, 0.5);
+        EXPECT(ticks >= 59 && ticks <= 61);
+
+        // エディタの一時停止の間は作り手が早めても進まない
+        time.Apply({.togglePause = true}, scheduler);
+        RunFrames(time, scheduler, 5);
+        EXPECT(RunFrames(time, scheduler, 60, UNIT_MILLISECONDS, 4.0) == 0);
+    }
+
     // 編集の状態(T-0497・D-491): 時間は進まず 1 刻みも効かない。プレイで 60 刻み/秒・Space は一時停止 / 再開・やめると編集の状態
     void TestEditAndPlay() {
         TimeControl time;
@@ -200,6 +226,7 @@ int main() {
     TestPauseInsideTick();
     TestStepAdvancesExactlyOneTick();
     TestSpeed();
+    TestWorldSpeed();
 
     if (failureCount == 0)
         std::printf("time_control: all passed\n");

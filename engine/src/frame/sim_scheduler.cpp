@@ -20,10 +20,14 @@ namespace bicameral::frame {
         if (seconds <= 0.0)
             return;
 
-        m_pendingTicks += seconds * m_settings.ticksPerSecond * std::max(speedScale, 0.0);
-        // 未処理が上限を超えたら、超えた分は捨てる(追いつこうとして重くなり続けるのを防ぐ。世界が遅くなる。D-202)
-        if (m_pendingTicks > m_settings.maxBacklogTicks) {
-            const double dropped = std::floor(m_pendingTicks - m_settings.maxBacklogTicks);
+        const double speed = std::max(speedScale, 0.0);
+        m_pendingTicks += seconds * m_settings.ticksPerSecond * speed;
+
+        // 未処理が上限を超えたら、超えた分は捨てる(追いつこうとして重くなり続けるのを防ぐ。世界が遅くなる。D-202)。
+        // 早送りの間は上限に速さを掛ける(上限は現実の時間で約 133 ms 分のまま。T-1578)
+        const double backlogLimit = m_settings.maxBacklogTicks * std::max(speed, 1.0);
+        if (m_pendingTicks > backlogLimit) {
+            const double dropped = std::floor(m_pendingTicks - backlogLimit);
             m_droppedTicks += static_cast<uint64_t>(dropped);
             m_pendingTicks -= dropped;
         }

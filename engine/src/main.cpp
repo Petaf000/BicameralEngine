@@ -15,6 +15,8 @@
 //   --sim-load <n>                   重さの試験: 刻みに結果に入らない計算を n 回足す(世界が遅くなるのを見る。D-202)
 //   --sim-split <k>                  重さの試験を k 個の単位に分ける(1 フレームに予算ぶんの単位だけ投げる。既定 1)
 //   --render-normal                  描画のキューの優先度を NORMAL にする(既定 HIGH。比較用)
+//   --world-speed <x>                作り手が決める世界の時間の速さ(0 = 止める・0.25 = スロー・2 = 早送り。0 か 1/64〜16。既定 1。
+//                                    結果は変えない。早送りは 1 ティックの予算が ÷ 速さになる。T-1578・D-754)
 //   --auto-click                     決まった場所を自動でクリックする(人がいない確認でイベントの流れを通す)
 //   --auto-push                      60 フレーム目に積み木の 5 段目を押す(人がいない確認で押すコマンドの流れを通す。T-0098)
 //   --auto-ignite                    最初のフレームに木箱の壁に 1 回だけ火をつける(最初の刻みに載るので、どの実行でも同じ世界。
@@ -46,6 +48,8 @@
 //   --auto-play                      編集の状態で置く → 元に戻す・やり直す → プレイ → プレイ中に置く → やめるで戻るかを確かめる
 //                                    (--editor と --world sample と一緒に。--record と使い、--replay でハッシュ列を確かめる。T-0497)
 //   --auto-time                      決まったフレームで止める・1 刻み・速さを操作し、止まった・1 刻みずつ進んだかを確かめる(T-0023)
+//   --auto-world-speed               決まったフレームで世界の時間の速さを 0 → 0.25 → 2 → 1 と変え、止めている間ティックが進まないかを
+//                                    確かめる(--replay と一緒なら、速さを変えてもハッシュ列が同じかも。T-1578)
 //   --save-points <n>                巻き戻しの保存点の数(--editor の既定は 6。0 なら巻き戻さない。1 つ約 33 MiB の VRAM。T-0143)。
 //                                    1 以上なら刻み 0 の保存点を別に 1 つ足す(捨てない。起動直後の筆の運びも戻せる。T-0411)
 //   --save-interval <t>              保存点へ写す間隔(刻み。既定 120)
@@ -112,6 +116,7 @@
 #include "frame/frame_loop.h"
 #include "frame/play_metric_cli.h"
 #include "frame/slope_gauge_cli.h"
+#include "frame/world_speed.h"
 #include "platform/caps.h"
 #include "script/standard_packages.h"
 #include "sim/probe_trace.h"
@@ -144,6 +149,17 @@ namespace {
         const std::string utf8 = ToUtf8(text);
         const auto [end, error] = std::from_chars(utf8.data(), utf8.data() + utf8.size(), value);
         if (error != std::errc{} || end != utf8.data() + utf8.size() || value > maximum)
+            return std::nullopt;
+
+        return value;
+    }
+
+    // 世界の時間の速さ(--world-speed。10 進の小数。0 か frame::MIN_WORLD_SPEED〜MAX_WORLD_SPEED。T-1578)
+    std::optional<double> ParseWorldSpeed(std::wstring_view text) {
+        double value = 0.0;
+        const std::string utf8 = ToUtf8(text);
+        const auto [end, error] = std::from_chars(utf8.data(), utf8.data() + utf8.size(), value);
+        if (error != std::errc{} || end != utf8.data() + utf8.size() || !frame::IsValidWorldSpeed(value))
             return std::nullopt;
 
         return value;
@@ -331,6 +347,8 @@ namespace {
             loop.autoPush = true;
         else if (argument == L"--auto-ignite")
             loop.autoIgnite = true;
+        else if (argument == L"--auto-world-speed")
+            loop.autoWorldSpeed = true;
         else if (argument == L"--new-world")
             loop.newWorld = true;
         else if (argument == L"--no-physics")
@@ -431,7 +449,16 @@ namespace {
                 options.frameLoop.replayPath = arguments[++i];
             else if (argument == L"--replay-strict")
                 options.frameLoop.replayStrict = true;
-            else if (argument == L"--packages" && hasValue)
+            else if (argument == L"--world-speed" && hasValue) {
+                const auto speed = ParseWorldSpeed(arguments[++i]);
+                if (!speed) {
+                    return std::unexpected(std::format("--world-speed の値が不正: {}(0 か {:g}〜{:g})",
+                                                       ToUtf8(arguments[i]), frame::MIN_WORLD_SPEED,
+                                                       frame::MAX_WORLD_SPEED));
+                }
+
+                options.frameLoop.worldSpeed = *speed;
+            } else if (argument == L"--packages" && hasValue)
                 options.frameLoop.packageRoot = arguments[++i];
             else if (argument == L"--mix" && hasValue) {
                 auto mix = script::ParseMixList(ToUtf8(arguments[++i]));

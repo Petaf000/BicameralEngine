@@ -6,7 +6,8 @@
 //   写しの早送り(sim/world_copy の刻みごとの GPU の時間 + 活性のブロック数)→ CheckWeight → エディタのパネル(editor/copy_panel)
 //   本物の刻み(sim/tick_cost で集めた重さ)→ WeightWatch → 開発ビルドとエディタの警告(frame/frame_loop)
 // 1 刻みの予算 = 等速でその刻みに使ってよい GPU の時間(1 フレームのシミュの予算 × 目標 fps ÷ 60 刻み/秒)。
-// 演出のスローの窓(ゲームが前もって長さを決めたもの)の刻みは、予算 ÷ 速さ(速さ 0.25 なら 4 倍)まで使ってよい。
+// 世界の時間の速さを変えた窓(ゲームが前もって長さを決めたもの。D-754)の刻みは、予算 ÷ 速さまで使ってよい:
+// スロー(速さ 0.25)なら 4 倍、早送り(速さ 2)なら半分(1 フレームに 2 刻み進める分を予算で数える。T-1578)。
 // GPU の時間は機械と揺れで変わるので、決定的に比べる値は刻みの数と活性のブロック数(試験はそれで比べる)。
 #pragma once
 
@@ -17,20 +18,28 @@
 
 namespace bicameral::frame {
 
-    // 演出のスロー(ゲームが前もって長さを決めた遅さ。負荷で伸び縮みさせない。D-468)
+    // 世界の時間の速さを変えた窓(演出のスロー・早送り。ゲームが前もって長さを決める。負荷で伸び縮みさせない。D-468・D-754)。
+    // 名前は前の「スローの窓」のまま(T-0413)。止める(速さ 0)の間は刻みが進まないので窓にしない
     struct WeightSlowWindow {
         uint64_t firstTick = 0;   // 窓の始めの刻み(WeightTick::tick と同じ数え方)
         uint64_t tickCount = 0;   // 窓の長さ(世界の刻みの数)
-        double speedScale = 1.0;  // 世界の速さ(0 < 速さ ≤ 1。0.25 = 4 倍のスロー)
+        double speedScale = 1.0;  // 世界の速さ(0.25 = 4 倍のスロー・2 = 2 倍の早送り。frame/world_speed.h の範囲)
     };
+
+    // 速さ speedScale の世界で 1 刻みに使ってよい時間(等速の予算 ÷ 速さ。速さ 0 以下は等速の予算のまま)
+    [[nodiscard]] double TickAllowanceAtSpeed(double tickMilliseconds, double speedScale);
 
     struct WeightBudget {
         double tickMilliseconds = 0.0;  // 等速で 1 刻みに使ってよい GPU の時間
         double cautionRatio = 0.8;      // 予算のこの割合を超えた刻みは「注意」(仮。ADR-0204)
-        double backlogTicks = 8.0;      // 安全網が溜められる刻み(SimSchedulerSettings::maxBacklogTicks)
+        double
+            backlogTicks = 8.0;  // 安全網が溜められる刻み(SimSchedulerSettings::maxBacklogTicks。早送りの間は × 速さ)
         std::vector<WeightSlowWindow> slows;
 
-        // 刻み tick に使ってよい GPU の時間(スローの窓の中なら 予算 ÷ 速さ)
+        // 刻み tick の世界の速さ(窓の外は 1。窓が重なれば遅い方 = 使ってよい時間の多い方)
+        [[nodiscard]] double SpeedAt(uint64_t tick) const;
+
+        // 刻み tick に使ってよい GPU の時間(窓の中なら 予算 ÷ 速さ)
         [[nodiscard]] double AllowanceMilliseconds(uint64_t tick) const;
     };
 

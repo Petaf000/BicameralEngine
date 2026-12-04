@@ -86,6 +86,33 @@ namespace {
         EXPECT(shortSlow.overTicks == 1 && shortSlow.spans.size() == 1 && shortSlow.spans[0].firstTick == 4);
     }
 
+    // 早送りの窓(T-1578・D-754): 窓の中は 予算 ÷ 速さ(1 フレームに速さの数だけ刻みが要る)。窓が重なれば遅い方
+    void TestFastWindow() {
+        const std::vector<double> milliseconds = {5.0, 5.0, 6.0, 5.0};
+        WeightBudget budget{.tickMilliseconds = 10.0};
+        EXPECT(frame::CheckWeight(MakeTicks(milliseconds), budget).verdict == WeightVerdict::Fits);
+
+        budget.slows.push_back({.firstTick = 2, .tickCount = 2, .speedScale = 2.0});
+        EXPECT(budget.SpeedAt(1) == 1.0 && budget.SpeedAt(2) == 2.0 && budget.SpeedAt(4) == 1.0);
+        EXPECT(budget.AllowanceMilliseconds(2) == 5.0 && budget.AllowanceMilliseconds(4) == 10.0);
+        const frame::WeightReport fast = frame::CheckWeight(MakeTicks(milliseconds), budget);
+        EXPECT(fast.verdict == WeightVerdict::Over && fast.overTicks == 1 && fast.spans[0].firstTick == 3);
+        EXPECT(fast.peakRatio == 1.2);
+
+        budget.slows.push_back({.firstTick = 3, .tickCount = 1, .speedScale = 0.5});
+        EXPECT(budget.SpeedAt(3) == 0.5 && budget.AllowanceMilliseconds(3) == 20.0);
+        EXPECT(frame::TickAllowanceAtSpeed(10.0, 0.0) == 10.0 && frame::TickAllowanceAtSpeed(10.0, 4.0) == 2.5);
+
+        // 溜めは × 速さ(刻みの数)・÷ 速さ(1 刻みの時間)で、現実の時間では等速と同じ
+        const std::vector<double> heavy(10, 10.0);  // 速さ 2 の窓の中で毎刻み 5 ms はみ出す
+        const frame::WeightReport lag = frame::CheckWeight(
+            MakeTicks(heavy), {.tickMilliseconds = 10.0,
+                               .backlogTicks = 2.0,
+                               .slows = {{.firstTick = 1, .tickCount = 10, .speedScale = 2.0}}});
+        // はみ出しの溜め: 5, 10, 15, 20(上限 2 × 2 × 5 = 20), 25 → 1 刻み捨てる … 刻み 5〜10 の 6 回
+        EXPECT(lag.lagTicks == 6.0);
+    }
+
     // 安全網の見込み: 溜め(backlogTicks × 予算)を超えた仕事が、捨てる刻み(世界の時間の遅れ)になる
     void TestLag() {
         const std::vector<double> milliseconds(10, 20.0);  // 毎刻み 10 ms はみ出す
@@ -166,6 +193,7 @@ int main() {
     TestFits();
     TestCautionAndOver();
     TestSlowWindow();
+    TestFastWindow();
     TestLag();
     TestGap();
     TestWatch();
