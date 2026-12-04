@@ -2185,12 +2185,29 @@ namespace {
         return result;
     }
 
+    std::expected<void, std::string> ChannelTable(Context& context, bool expect);
+
+    // gpu_liquid_levels_bench --fine の「縦 8・8 回・細かい単位」の行(T-1478・ADR-0590。% = 跳ね返り ÷ 入った波)と並べる
     std::expected<void, std::string> MeasureChannel(Context& context) {
-        // gpu_liquid_levels_bench --fine の「縦 8・8 回・細かい単位」の行(T-1478・ADR-0590。% = 跳ね返り ÷ 入った波)
+        // 比べ: 運動量の移流なし(flags 4 = bench と同じく移流しない形。境目の面の移流が無いことの効きを見る)
+        for (const uint32_t flags : {0u, FLAG_NO_CARRY}) {
+            context.flags = flags;
+            if (auto table = ChannelTable(context, flags == 0); !table) {
+                context.flags = 0;
+                return table;
+            }
+        }
+
+        context.flags = 0;
+        return {};
+    }
+
+    std::expected<void, std::string> ChannelTable(Context& context, bool expect) {
         constexpr double BENCH[3][2] = {{1.3, 0.8}, {1.1, 1.8}, {0.6, 0.3}};
         constexpr double DEPTHS[3] = {2.0, 2.25, 2.5};
         constexpr double TOLERANCE_POINTS = 0.5;
         constexpr double CUTOFF_PERCENT = 5.0;
+        Log(Channel::Gpu, Level::Info, "W-2 の水路 flags {}", context.flags);
         Log(Channel::Gpu, Level::Info,
             "| 深さ | λ | 入った波 | 跳ね返り(差)| **÷ 入った波** | bench --fine | 差 | 通った波 境目 / 一様 | 量 |");
         Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|---|");
@@ -2216,6 +2233,9 @@ namespace {
                     depth, wavelength, uniform->incoming * 1e3, difference * 1e3, percent, BENCH[row][column], gap,
                     100.0 * cross->transmitted / uniform->incoming, 100.0 * uniform->transmitted / uniform->incoming,
                     conserved ? "厳密" : "ずれ");
+                if (!expect)
+                    continue;
+
                 Expect(conserved,
                        std::format("W-2 の水路(深さ {}・λ {:.0f} m)の量が毎ティック厳密", depth, wavelength));
                 Expect(percent <= CUTOFF_PERCENT,
