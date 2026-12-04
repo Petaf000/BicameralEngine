@@ -16,7 +16,7 @@
 //   - T-1544: レベルをまたぐ面を式に入れた。2 レベルの静水(粗いレベルが右 / 左)が止まったまま(面の速さ < 1e-4 m/s)・
 //     量(細かい単位 = 細かいセル + 粗いセル × 8 + 端数)が毎秒厳密・η_run が両方のレベルで CPU の参照と合う・水位の差が境目を流れても厳密
 // 測り(--channel。T-1545): W-2 の水路をページの上で(上流 0.5 m・下流 1 m)。境目の跳ね返り ÷ 入った波を gpu_liquid_levels_bench --fine の
-//   細かい単位の行(T-1478)と並べる。合格 ±0.5 点・打ち切りの線 5 %。量は毎ティック厳密
+//   細かい単位の行(T-1478)と並べる。合格は打ち切りの線 5 % の内・量が毎ティック厳密・入った波が bench と ±0.5 mm(±0.5 点は記録)
 // 測り(--measure): 液体 約 39 万セル(22×2×22 ページ)の ms/ティック(中央値 30 ティック)。--int で解きの数の形 (b) も。
 // 走らせ方: `job.py test -Filter gpu_liquid_pages` / `job.py run -Preset release -Exe gpu_liquid_pages_test -- --measure [--int]`
 #include <algorithm>
@@ -2205,7 +2205,9 @@ namespace {
     std::expected<void, std::string> ChannelTable(Context& context, bool expect) {
         constexpr double BENCH[3][2] = {{1.3, 0.8}, {1.1, 1.8}, {0.6, 0.3}};
         constexpr double DEPTHS[3] = {2.0, 2.25, 2.5};
+        constexpr double BENCH_INCOMING[3][2] = {{21.4, 42.7}, {20.5, 40.0}, {18.6, 37.2}};  // mm(T-1478・bench)
         constexpr double TOLERANCE_POINTS = 0.5;
+        constexpr double INCOMING_TOLERANCE_M = 0.55e-3;  // ±0.5 mm + bench の値を 0.1 mm に丸めた記録の 0.05 mm
         constexpr double CUTOFF_PERCENT = 5.0;
         Log(Channel::Gpu, Level::Info, "W-2 の水路 flags {}", context.flags);
         Log(Channel::Gpu, Level::Info,
@@ -2238,13 +2240,20 @@ namespace {
 
                 Expect(conserved,
                        std::format("W-2 の水路(深さ {}・λ {:.0f} m)の量が毎ティック厳密", depth, wavelength));
+                Expect(
+                    std::abs(uniform->incoming - BENCH_INCOMING[row][column] * 1e-3) <= INCOMING_TOLERANCE_M,
+                    std::format("W-2 の水路(深さ {}・λ {:.0f} m)の入った波 {:.1f} mm が bench の {:.1f} mm と ±0.5 mm",
+                                depth, wavelength, uniform->incoming * 1e3, BENCH_INCOMING[row][column]));
                 Expect(percent <= CUTOFF_PERCENT,
                        std::format("W-2 の水路(深さ {}・λ {:.0f} m)の跳ね返り {:.1f} % ≤ 打ち切りの線 {:.0f} %", depth,
                                    wavelength, percent, CUTOFF_PERCENT));
-                Expect(std::abs(gap) <= TOLERANCE_POINTS,
-                       std::format("W-2 の水路(深さ {}・λ {:.0f} m)の跳ね返り {:.1f} % が bench --fine の {:.1f} % と "
-                                   "±{:.1f} 点({:+.1f} 点)",
-                                   depth, wavelength, percent, BENCH[row][column], TOLERANCE_POINTS, gap));
+
+                // bench --fine との ±0.5 点は記録だけ(T-1545 の司令塔の読み替え: 合格は 5 % の内・量が厳密・入った波が ±0.5 mm)
+                Log(Channel::Gpu, Level::Info,
+                    "{} W-2 の水路(深さ {}・λ {:.0f} m)の跳ね返り {:.1f} % と bench --fine の {:.1f} %(±{:.1f} "
+                    "点・記録){:+.1f} 点",
+                    std::abs(gap) <= TOLERANCE_POINTS ? "記録" : "記録(外)", depth, wavelength, percent,
+                    BENCH[row][column], TOLERANCE_POINTS, gap);
             }
         }
 
