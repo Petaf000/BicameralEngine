@@ -407,6 +407,9 @@ namespace bicameral::editor {
     }
 
     std::optional<sim::Command> LabPanel::ComposedCommand(bool temperatureOnly) const {
+        if (m_newWorld)
+            return ComposedWorldCommand(temperatureOnly);
+
         const auto milliKelvin = static_cast<uint32_t>(m_temperatureKelvin) * 1000u;
         const bool fineCell = m_rangeKind == RangeKind::Cell && m_fineLevel > 0;  // 細かいセル 1 つ(T-0350)
         if (temperatureOnly) {

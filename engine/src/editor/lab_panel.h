@@ -13,7 +13,8 @@
 // 次の刻みから箱も新しい表で続ける(sim::LabSession::ChangeTable。T-0218・ADR-0055)。「最新の表で初めから」は今までの操作を
 // 初めの箱から新しい表で同じ刻みまで流し直す(RerunWithLatestTable。T-0194 の案 A)。
 // 新しい世界(--new-world)では、箱は世界と同じ sim::GpuWorld の箱の形(sim::LabWorldSession。R-12・T-1532)で、待たずに進め、
-// CPU とはボタン「CPU と比べる」で許容誤差つきで比べる(editor/lab_world_panel.cpp)。表の差し替え・細かくする・記録のファイルはまだ(T-1533)。
+// CPU とはボタン「CPU と比べる」で許容誤差つきで比べる(editor/lab_world_panel.cpp)。計器と比べる画面は editor/gauge_world_panel.cpp(T-1543)。
+// 細かくする・根が立方体に並ばない箱はまだ(T-1557・T-1558)。
 #pragma once
 
 #include <array>
@@ -65,6 +66,12 @@ namespace bicameral::editor {
         [[nodiscard]] sim::LabSession* Session() { return m_session ? &*m_session : nullptr; }
         [[nodiscard]] bool EnsureSession() { return m_session.has_value() || CreateSession(); }
         [[nodiscard]] const std::vector<sim::LabMaterial>& Materials() const { return m_materials; }
+        // 新しい世界の側(--new-world。T-1543): 計器と比べる画面はこちらの箱を見る
+        [[nodiscard]] bool UsesNewWorld() const { return m_newWorld; }
+        [[nodiscard]] sim::LabWorldSession* WorldSession() { return m_worldSession ? &*m_worldSession : nullptr; }
+        [[nodiscard]] bool EnsureWorldSession() { return m_worldSession.has_value() || CreateWorldSession(); }
+        // 比べる画面が箱を流し直した(CPU と比べた結果は古い)
+        void ForgetWorldComparison() { m_comparison.reset(); }
 
         // 今このパネルで組んだ「置く」(temperatureOnly なら「温度だけ」)を 1 つのコマンドに(刻みと番号は使う側が決める)。
         // 材料が空の「置く」は無し
@@ -105,6 +112,7 @@ namespace bicameral::editor {
         void BuildWorldSlice();
         void BuildWorldCell() const;
         [[nodiscard]] sim::LabCellRange WorldPlaceRange() const;
+        [[nodiscard]] std::optional<sim::Command> ComposedWorldCommand(bool temperatureOnly) const;
         void RunAutoWorld();
         [[nodiscard]] std::expected<void, std::string> RunAutoWorldBox(size_t shapeIndex,
                                                                        std::span<const sim::SpeciesAmount> wood);

@@ -11,7 +11,10 @@
 //   CPU の参照はそのティックで表を替えて流す。記録では仮の世界と同じ印のコマンド(MakeLabTableCommand)にする。
 //   物質の一覧が変わる表(T-1542・ADR-0603)は、印のティックのコマンドの前に GPU(GpuWorld)と CPU の参照(RemapLabBox)が箱の全部のセルを
 //   名前で付け替える。まだ投げていない置く操作の材料も新しい表の ID にする(RemapLabCommand。消えた物質の材料は落ちる)。
-// 箱の根は x・y・z に違う数だけ並べてよい(T-1558)。まだの所(T-1543・T-1557): 計器(lab_gauge)・細かくする。浮動小数点は使わない。
+// 箱の根は x・y・z に違う数だけ並べてよい(T-1558)。
+// 計器(T-1543): 読み戻した状態(断面・CPU との比べ・ティックごとの読み)のたびに見るセルと箱全体の値を取る(sim/lab_gauge。
+//   世界に何も返さない)。既定は待たない(読めたティックだけ = 間が空く)。比べる画面(sim/lab_comparison)はティックごとに読む。
+// まだの所(T-1557): 細かくする。浮動小数点は使わない。
 #pragma once
 
 #include <array>
@@ -27,6 +30,7 @@
 #include "gpu/queue.h"
 #include "sim/gpu_world.h"
 #include "sim/lab_box.h"
+#include "sim/lab_gauge.h"
 
 namespace bicameral::sim {
 
@@ -121,6 +125,16 @@ namespace bicameral::sim {
         [[nodiscard]] uint64_t StateTick() const { return m_stateTick; }
         [[nodiscard]] LabRecording Recording() const;
 
+        // --- 計器(T-1543。仮の世界の実験室の LabSession::Gauge と同じ値の形)---
+        // 状態を読み戻すたびに、刻み S(t) − 1 を終えた箱の値を 1 つ取る(同じ状態は 1 回だけ)。待たない既定では読めたティックだけ。
+        // ティックごとに読む(SetGaugeEveryTick)と、1 ティックの枠ごとに読み戻しを付けて投げる。読み戻しの置き場は 1 つなので
+        // GPU には 1 ティックずつ(仮の世界の実験室と同じ遅さ。待たないのは変わらない)。見るセル・初めの箱・物質の一覧が変わると値を捨てる
+        void SetGaugeCell(uint32_t cellWord);
+        [[nodiscard]] uint32_t GaugeCell() const { return m_gaugeCell; }
+        void SetGaugeEveryTick(bool everyTick) { m_gaugeEveryTick = everyTick; }
+        [[nodiscard]] bool GaugeEveryTick() const { return m_gaugeEveryTick; }
+        [[nodiscard]] const std::vector<LabGaugeSample>& Gauge() const { return m_gauge; }
+
     private:
         struct Slot {
             uint64_t fence = 0;
@@ -149,6 +163,12 @@ namespace bicameral::sim {
         [[nodiscard]] std::expected<void, std::string> SubmitFrame(uint32_t tickCount, bool readState);
         // 一番古い枠が終えていれば読む(読んだら true)
         [[nodiscard]] std::expected<bool, std::string> ReadOldest(bool wait);
+        // 状態の読み戻しの枠が GPU にあるか(置き場は 1 つ)
+        [[nodiscard]] bool StateReadInFlight() const;
+        // 状態 S(tick) を作った表(ティック 0 の表と、tick より前の印)
+        [[nodiscard]] const BakedReactionTable& TableAt(uint64_t tick) const;
+        // 読み戻した状態から計器の値を 1 つ取る
+        void RecordGauge();
 
         // --- 世界と GPU ---
         ID3D12Device5* m_device = nullptr;
@@ -185,6 +205,12 @@ namespace bicameral::sim {
         MultiresNest m_state;
         uint64_t m_stateTick = 0;
         bool m_hasState = false;
+
+        // --- 計器(T-1543)---
+        uint32_t m_gaugeCell = LabCellPosition{.x = 3, .y = 3, .z = 3}.Index();
+        bool m_gaugeEveryTick = false;
+        std::vector<LabGaugeSample> m_gauge;
+        std::vector<std::string> m_gaugeSpecies;  // 値を取った表の物質の一覧(変われば値を捨てる)
     };
 
 }  // namespace bicameral::sim

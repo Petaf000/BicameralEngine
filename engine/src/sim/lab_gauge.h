@@ -79,7 +79,8 @@ namespace bicameral::sim {
     [[nodiscard]] std::vector<LabSliceCell> LabFineSlice(const MultiresNest& nest, const BakedReactionTable& table,
                                                          lab::LabBoxShape shape, uint32_t cellZ, uint32_t fineZ);
 
-    // 反応の速さ: 物質 species の、前の刻みからの増え方(µmol/刻み。減れば負)。最初の刻み・物質が範囲の外なら 0。
+    // 反応の速さ: 物質 species の、前の値からの 1 刻みあたりの増え方(µmol/刻み。減れば負)。最初の値・物質が範囲の外なら 0。
+    // 前の値と刻みが空いている(新しい世界の実験室の読み戻し。T-1543)なら、間の刻みの数で割る(端数は 0 に向けて切る)。
     // wholeBox = 箱全体の量、でなければ見るセルの量
     [[nodiscard]] int64_t LabGaugeRate(std::span<const LabGaugeSample> samples, size_t index, uint32_t species,
                                        bool wholeBox);
@@ -115,5 +116,19 @@ namespace bicameral::sim {
     // 2 つの計器の列が最初に違った刻み(短い方の終わりまで。同じなら無し)
     [[nodiscard]] std::optional<uint64_t> FirstGaugeDifference(std::span<const LabGaugeSample> a,
                                                                std::span<const LabGaugeSample> b);
+
+    // 2 つの計器の値の許容(新しい世界の実験室の計器と CPU の参照を比べる。D-709・T-1543)。
+    // 一旦の決定: 量は LabWorldTolerance と同じ(差 ≤ 絶対の値か、値の 1/relativeDivisor の大きい方)・温度は 1 K
+    struct LabGaugeTolerance {
+        int32_t temperatureMilliKelvin = 1000;
+        uint64_t amountMicromoles = 1000;
+        uint64_t relativeDivisor = 1000;
+    };
+
+    // 2 つの計器の列で、最初に許容の外になった刻み(刻みが違う所もそこ。短い方の終わりまで。全部許容の内なら無し)。
+    // 量は b を基準にした相対の許容(b = CPU の参照)
+    [[nodiscard]] std::optional<uint64_t> FirstGaugeOutside(std::span<const LabGaugeSample> a,
+                                                            std::span<const LabGaugeSample> b,
+                                                            const LabGaugeTolerance& tolerance = {});
 
 }  // namespace bicameral::sim

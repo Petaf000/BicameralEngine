@@ -514,6 +514,31 @@ namespace {
         EXPECT(a->size() == SAVE_POINT_TICK + 30 && std::ranges::equal(*a, std::span(*samples).first(a->size())));
         EXPECT(FirstGaugeDifference(*a, *b) == SAVE_POINT_TICK);
 
+        // --- 間の空いた計器の値(新しい世界の実験室の読み戻し。T-1543): 速さは間の刻みの数で割る ---
+        std::vector<LabGaugeSample> sparse;
+        for (size_t i = 0; i < samples->size(); i += 4)
+            sparse.push_back((*samples)[i]);
+
+        EXPECT(sparse.size() >= 2);
+        if (sparse.size() >= 2) {
+            const auto before = static_cast<int64_t>(sparse[0].boxAmounts[carbonMonoxide]);
+            const auto after = static_cast<int64_t>(sparse[1].boxAmounts[carbonMonoxide]);
+            EXPECT(LabGaugeRate(sparse, 1, carbonMonoxide, true) == (after - before) / 4);
+        }
+
+        // --- 許容の比べ(D-709): 同じ列は許容の内・量か温度を許容より大きくずらすとその刻み・許容の内のずれは見ない ---
+        EXPECT(!FirstGaugeOutside(*a, *a).has_value());
+        std::vector<LabGaugeSample> shifted = *a;
+        shifted[7].cellTemperatureMilliKelvin += 500;  // 1 K の内
+        EXPECT(!FirstGaugeOutside(shifted, *a).has_value());
+        shifted[9].cellTemperatureMilliKelvin += 5000;
+        EXPECT(FirstGaugeOutside(shifted, *a) == (*a)[9].tick);
+        shifted = *a;
+        shifted[11].boxAmounts[cellulose] += shifted[11].boxAmounts[cellulose] / 100 + 2000;
+        EXPECT(FirstGaugeOutside(shifted, *a) == (*a)[11].tick);
+        const std::optional<uint64_t> branched = FirstGaugeOutside(*b, *a);
+        EXPECT(branched.has_value() && *branched >= SAVE_POINT_TICK);
+
         // --- 表を替えた記録は CPU の計器で流さない ---
         LabRecording marked = recording;
         marked.commands.push_back(MakeLabTableCommand(5, 100, 7));

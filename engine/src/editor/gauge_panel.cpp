@@ -1,10 +1,12 @@
 // gauge_panel.cpp — エディタの「計器と比べる」パネル(gauge_panel.h)。値は sim の整数のまま受け取り、描く時だけ浮動小数点に直す。
+// 仮の世界の実験室(sim::LabSession)と新しい世界の実験室(sim::LabWorldSession。T-1543)の両方を同じ描き方で見る。
 #include "editor/gauge_panel.h"
 
 #include <algorithm>
 #include <cmath>
 #include <format>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
 #include <imgui.h>
@@ -79,10 +81,20 @@ namespace bicameral::editor {
             return values;
         }
 
-        // 1 本か 2 本の線を同じ縦軸で重ねて描く。markIndex は縦の線(保存点)。firstTick は左端の刻み
+        std::vector<uint64_t> TicksOf(std::span<const sim::LabGaugeSample> samples) {
+            std::vector<uint64_t> ticks;
+            ticks.reserve(samples.size());
+            for (const sim::LabGaugeSample& sample : samples)
+                ticks.push_back(sample.tick);
+
+            return ticks;
+        }
+
+        // 1 本か 2 本の線を同じ縦軸で重ねて描く。横軸は刻み(ticks = a・b の i 番目の値の刻み。昇順・間が空いてもよい。
+        // 新しい世界の実験室の計器は読めたティックだけ。T-1543)。markTick は縦の線(保存点)
         void DrawSeries(const char* id, std::span<const float> a, std::span<const float> b,
-                        std::optional<size_t> markIndex, uint64_t firstTick) {
-            const size_t count = std::max(a.size(), b.size());
+                        std::optional<uint64_t> markTick, std::span<const uint64_t> ticks) {
+            const size_t count = std::min(std::max(a.size(), b.size()), ticks.size());
             float low = std::numeric_limits<float>::max();
             float high = std::numeric_limits<float>::lowest();
             for (const std::span<const float> series : {a, b}) {
@@ -92,7 +104,7 @@ namespace bicameral::editor {
                 }
             }
 
-            if (count < 2 || low > high) {
+            if (count < 2 || low > high || ticks[count - 1] <= ticks[0]) {
                 ImGui::TextDisabled("(2 刻み以上流すと線が出る)");
                 return;
             }
@@ -105,19 +117,24 @@ namespace bicameral::editor {
             ImDrawList* draw = ImGui::GetWindowDrawList();
             draw->AddRectFilled(origin, {origin.x + GRAPH_SIZE.x, origin.y + GRAPH_SIZE.y}, IM_COL32(20, 20, 24, 255));
 
+            const uint64_t firstTick = ticks[0];
+            const uint64_t lastTick = ticks[count - 1];
+            const auto tickSpan = static_cast<float>(lastTick - firstTick);
+            const auto xOf = [&](uint64_t tick) {
+                return origin.x + (GRAPH_SIZE.x * static_cast<float>(tick - firstTick) / tickSpan);
+            };
             const auto pointOf = [&](size_t index, float value) {
-                const float x = origin.x + (GRAPH_SIZE.x * static_cast<float>(index) / static_cast<float>(count - 1));
                 const float y = origin.y + (GRAPH_SIZE.y * (1.0f - ((value - low) / (high - low))));
-                return ImVec2{x, y};
+                return ImVec2{xOf(ticks[index]), y};
             };
             const auto drawLine = [&](std::span<const float> series, ImU32 color) {
-                for (size_t i = 1; i < series.size(); ++i)
+                for (size_t i = 1; i < std::min(series.size(), count); ++i)
                     draw->AddLine(pointOf(i - 1, series[i - 1]), pointOf(i, series[i]), color, 1.5f);
             };
 
-            if (markIndex && *markIndex < count) {
-                const ImVec2 top = pointOf(*markIndex, high);
-                draw->AddLine(top, {top.x, origin.y + GRAPH_SIZE.y}, COLOR_MARK);
+            if (markTick && *markTick >= firstTick && *markTick <= lastTick) {
+                const float x = xOf(*markTick);
+                draw->AddLine({x, origin.y}, {x, origin.y + GRAPH_SIZE.y}, COLOR_MARK);
             }
 
             drawLine(a, COLOR_A);
@@ -128,9 +145,16 @@ namespace bicameral::editor {
             if (!ImGui::IsItemHovered() && !ImGui::IsItemActive())
                 return;
 
+            // 指した刻みにいちばん近い値
             const float ratio = std::clamp((ImGui::GetIO().MousePos.x - origin.x) / GRAPH_SIZE.x, 0.0f, 1.0f);
-            const auto index = static_cast<size_t>(std::lround(ratio * static_cast<float>(count - 1)));
-            std::string text = std::format("刻み {}", firstTick + index);
+            const uint64_t pointed = firstTick + static_cast<uint64_t>(std::lround(ratio * tickSpan));
+            const auto shown = ticks.first(count);
+            auto index = static_cast<size_t>(std::ranges::lower_bound(shown, pointed) - shown.begin());
+            index = std::min(index, count - 1);
+            if (index > 0 && pointed - ticks[index - 1] < ticks[index] - pointed)
+                index -= 1;
+
+            std::string text = std::format("刻み {}", ticks[index]);
             if (index < a.size())
                 text += std::format("\nA {:.6g}", a[index]);
 
@@ -142,9 +166,11 @@ namespace bicameral::editor {
 
         // --auto-lab-compare の比べた結果を確かめる: A は元の実験と同じ・B は保存点の刻みから違う(足した木の分だけ箱の
         // セルロースが多い)・B のグラフの値も CPU リファレンスだけで B の記録を流した値と同じ
+        // (tolerant = 新しい世界の実験室: CPU とは許容誤差つき。D-709・T-1543)
         std::expected<std::string, std::string> CheckAutoComparison(const sim::LabComparison& comparison,
                                                                     std::span<const sim::LabGaugeSample> original,
-                                                                    const sim::BakedReactionTable& table) {
+                                                                    const sim::BakedReactionTable& table,
+                                                                    bool tolerant) {
             if (!std::ranges::equal(comparison.a, original))
                 return std::unexpected("保存点から流した A が元の実験と違う");
 
@@ -154,8 +180,14 @@ namespace bicameral::editor {
                                                    comparison.firstDifference.value_or(UINT64_MAX)));
 
             const auto cpu = sim::RunLabGaugeOnCpu(comparison.recordingB, table, comparison.gaugeCell);
-            if (!cpu || *cpu != comparison.b)
-                return std::unexpected("B のグラフの値が CPU リファレンスと違う");
+            if (!cpu || cpu->size() != comparison.b.size())
+                return std::unexpected("B を CPU リファレンスで流せない");
+
+            const std::optional<uint64_t> outside = tolerant ? sim::FirstGaugeOutside(comparison.b, *cpu)
+                                                             : sim::FirstGaugeDifference(comparison.b, *cpu);
+            if (outside)
+                return std::unexpected(std::format("B のグラフの値が CPU リファレンスと{}(刻み {})",
+                                                   tolerant ? "許容の外" : "違う", *outside));
 
             const uint32_t cellulose = table.SpeciesId("cellulose");
             const auto savePoint = static_cast<size_t>(AUTO_SAVE_POINT_TICK);
@@ -184,6 +216,20 @@ namespace bicameral::editor {
         ImGui::SetNextWindowPos({500.0f, 420.0f}, ImGuiCond_FirstUseEver);
         ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
         if (!ImGui::Begin("計器と比べる", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            ImGui::End();
+            return;
+        }
+
+        if (lab.UsesNewWorld()) {
+            sim::LabWorldSession* world = lab.WorldSession();
+            if (world == nullptr) {
+                ImGui::TextUnformatted(
+                    "実験室の箱(新しい世界)の値を時間のグラフで見る・2 つの実験を並べて比べる(「実験室」で箱を作る)");
+            } else {
+                BuildWorldGauge(*world);
+                BuildCompare(lab, *world);
+            }
+
             ImGui::End();
             return;
         }
@@ -226,8 +272,23 @@ namespace bicameral::editor {
 
     void GaugePanel::BuildGauge(sim::LabSession& session) {
         ImGui::SeparatorText("計器(GPU から読み戻した箱の値。刻みごと)");
+        session.SetGaugeCell(BuildCellControls(session.Shape()));
+        BuildQuantityControls(session.Table());
+        BuildGaugeGraph(session.Gauge());
+    }
+
+    // 新しい世界の側(T-1543): 値は実験室の断面と同じ読み戻しから取る(待たない既定では読めたティックだけ)
+    void GaugePanel::BuildWorldGauge(sim::LabWorldSession& session) {
+        ImGui::SeparatorText("計器(GPU から読み戻した箱の値。読めたティックごと)");
+        ImGui::Checkbox("ティックごとに読む(GPU に 1 ティックずつ投げる。遅い)", &m_everyTick);
+        session.SetGaugeEveryTick(m_everyTick);
+        session.SetGaugeCell(BuildCellControls(session.Shape()));
+        BuildQuantityControls(session.Table());
+        BuildGaugeGraph(session.Gauge());
+    }
+
+    uint32_t GaugePanel::BuildCellControls(lab::LabBoxShape shape) {
         // 箱の形(根を並べた数。T-0173)の中に収める。スライダーの上限はいちばん長い辺
-        const lab::LabBoxShape shape = session.Shape();
         // 細かくできる箱は見るセルを細かいセルにもできる(T-0350。座標はそのレベルのセルの座標 = 箱の座標 × 2^段)
         const std::array<uint32_t, 3> roots = {shape.rootsX, shape.rootsY, shape.rootsZ};
         const int maxLevel = shape.refineBlocks == 0 ? 0 : static_cast<int>(lab::LAB_MAX_REFINE_LEVELS);
@@ -244,23 +305,29 @@ namespace bicameral::editor {
             m_cell.at(axis) = std::clamp(m_cell.at(axis), 0, edge - 1);
         }
 
-        session.SetGaugeCell(lab::LabFineCellWord(static_cast<uint32_t>(m_level), static_cast<uint32_t>(m_cell[0]),
-                                                  static_cast<uint32_t>(m_cell[1]), static_cast<uint32_t>(m_cell[2])));
-        BuildQuantityControls(session.Table());
+        return lab::LabFineCellWord(static_cast<uint32_t>(m_level), static_cast<uint32_t>(m_cell[0]),
+                                    static_cast<uint32_t>(m_cell[1]), static_cast<uint32_t>(m_cell[2]));
+    }
+
+    void GaugePanel::BuildGaugeGraph(std::span<const sim::LabGaugeSample> gauge) {
         ImGui::SetNextItemWidth(220.0f);
         ImGui::SliderInt("直近の刻み", &m_windowTicks, 10, static_cast<int>(sim::LAB_GAUGE_MAX_SAMPLES));
 
-        const std::vector<sim::LabGaugeSample>& gauge = session.Gauge();
-        const size_t shown = std::min(gauge.size(), static_cast<size_t>(m_windowTicks));
-        const std::span<const sim::LabGaugeSample> recent = std::span(gauge).last(shown);
+        // 直近 m_windowTicks 刻みの値(読めたティックだけの列も、刻みで切る)
+        const uint64_t lastTick = gauge.empty() ? 0 : gauge.back().tick;
+        const uint64_t window = static_cast<uint64_t>(m_windowTicks);
+        const auto firstShown = std::ranges::find_if(
+            gauge, [&](const sim::LabGaugeSample& sample) { return sample.tick + window > lastTick; });
+        const std::span<const sim::LabGaugeSample> recent(firstShown, gauge.end());
         const std::vector<float> values = ValuesOf(recent, m_quantity, static_cast<uint32_t>(m_species));
-        DrawSeries("##gauge", values, {}, std::nullopt, recent.empty() ? 0 : recent.front().tick);
+        DrawSeries("##gauge", values, {}, std::nullopt, TicksOf(recent));
         if (!values.empty())
             ImGui::Text("刻み %llu: %.6g", static_cast<unsigned long long>(recent.back().tick),
                         static_cast<double>(values.back()));
     }
 
-    void GaugePanel::BuildCompare(LabPanel& lab, sim::LabSession& session) {
+    template <class Session>
+    void GaugePanel::BuildCompare(LabPanel& lab, Session& session) {
         ImGui::SeparatorText("比べる(同じ保存点から A = 元の実験の続き・B = 条件を 1 つ足す)");
         const auto nextTick = static_cast<int>(
             std::min<uint64_t>(session.NextTick(), uint64_t{MAX_COMPARE_TICKS} * 10));
@@ -286,6 +353,8 @@ namespace bicameral::editor {
             const auto replayed = session.Replay(*m_original);
             m_message = replayed ? "比べる前の実験を流し直した" : "";
             m_error = replayed ? "" : replayed.error();
+            if constexpr (std::is_same_v<Session, sim::LabWorldSession>)
+                lab.ForgetWorldComparison();
         }
 
         ImGui::EndDisabled();
@@ -298,11 +367,21 @@ namespace bicameral::editor {
         BuildComparisonGraph();
     }
 
-    void GaugePanel::RunComparison(LabPanel& lab, sim::LabSession& session) {
+    template <class Session>
+    void GaugePanel::RunComparison(LabPanel& lab, Session& session) {
         const std::optional<sim::Command> change = lab.ComposedCommand(m_changeTemperatureOnly);
         if (!change) {
             m_error = "B に足す条件が無い(「実験室」で材料を組む)";
             return;
+        }
+
+        // 新しい世界: 投げたティックを全部読んでから記録を取る(記録は読んだティックまで)。比べた後の箱は B = CPU と比べた結果は古い
+        if constexpr (std::is_same_v<Session, sim::LabWorldSession>) {
+            lab.ForgetWorldComparison();
+            if (auto finished = session.Finish(); !finished) {
+                m_error = finished.error();
+                return;
+            }
         }
 
         // 比べる前の実験(置いてまだ刻んでいない操作は入らない)
@@ -325,6 +404,9 @@ namespace bicameral::editor {
                         : std::string("A と B の計器の値は同じ(箱は B の状態)");
     }
 
+    template void GaugePanel::BuildCompare(LabPanel& lab, sim::LabSession& session);
+    template void GaugePanel::BuildCompare(LabPanel& lab, sim::LabWorldSession& session);
+
     void GaugePanel::BuildComparisonGraph() {
         if (!m_comparison)
             return;
@@ -338,7 +420,7 @@ namespace bicameral::editor {
         ImGui::SameLine();
         ImGui::Text("(%s・保存点 刻み %llu・見るセル %u)", QUANTITY_NAMES[static_cast<size_t>(m_quantity)],
                     static_cast<unsigned long long>(m_comparison->savePointTick), m_comparison->gaugeCell);
-        DrawSeries("##compare", a, b, static_cast<size_t>(m_comparison->savePointTick), 0);
+        DrawSeries("##compare", a, b, m_comparison->savePointTick, TicksOf(m_comparison->a));
         if (!a.empty() && !b.empty())
             ImGui::Text("最後の刻み: A %.6g / B %.6g", static_cast<double>(a.back()), static_cast<double>(b.back()));
     }
@@ -346,7 +428,7 @@ namespace bicameral::editor {
     // --- 人がいない確認(--auto-lab-compare)---
 
     void GaugePanel::RunAuto(LabPanel& lab) {
-        const auto result = AutoCompare(lab);
+        const auto result = lab.UsesNewWorld() ? AutoCompareWorld(lab) : AutoCompare(lab);
         m_autoPassed = result.has_value();
         m_autoSummary = result ? *result : result.error();
         if (result)
@@ -402,7 +484,70 @@ namespace bicameral::editor {
         if (!comparison)
             return std::unexpected(comparison.error());
 
-        return CheckAutoComparison(*comparison, original, table);
+        return CheckAutoComparison(*comparison, original, table, false);
+    }
+
+    // 新しい世界(--auto-lab-compare --new-world。T-1543): 仮の世界と同じ実験を、計器をティックごとに読んで流す。
+    // CPU とは許容誤差つき(D-709)。A は元の実験と同じ値(同じ機械で同じ)
+    std::expected<std::string, std::string> GaugePanel::AutoCompareWorld(LabPanel& lab) {
+        if (!lab.EnsureWorldSession())
+            return std::unexpected("実験室の箱(新しい世界)を作れない");
+
+        sim::LabWorldSession& session = *lab.WorldSession();
+        const sim::LabMaterial* wood = sim::FindLabMaterial(lab.Materials(), "wood");
+        if (wood == nullptr)
+            return std::unexpected("木の材料が無い");
+
+        // --- A: 木を置いて火を付ける(グラフの値 = ティックごとに読み戻した GPU の箱)---
+        if (auto reset = session.Reset(); !reset)
+            return std::unexpected(reset.error());
+
+        session.SetGaugeCell(AUTO_CELL.Index());
+        session.SetGaugeEveryTick(true);
+        static_cast<void>(session.Place(AUTO_CELL, wood->contents, AUTO_ROOM_MILLIKELVIN));
+        auto stepped = session.Step(AUTO_IGNITE_TICK);
+        static_cast<void>(session.SetTemperature(AUTO_CELL, AUTO_IGNITE_MILLIKELVIN));
+        if (stepped)
+            stepped = session.Step(AUTO_TICKS - AUTO_IGNITE_TICK);
+
+        if (stepped)
+            stepped = session.Finish();
+
+        session.SetGaugeEveryTick(m_everyTick);
+        if (!stepped)
+            return std::unexpected(stepped.error());
+
+        const sim::LabRecording experiment = session.Recording();
+        const std::vector<sim::LabGaugeSample> original = session.Gauge();
+        const sim::BakedReactionTable& table = session.Table();
+        const auto cpu = sim::RunLabGaugeOnCpu(experiment, table, AUTO_CELL.Index());
+        if (!cpu)
+            return std::unexpected(cpu.error());
+
+        if (original.size() != AUTO_TICKS || cpu->size() != AUTO_TICKS)
+            return std::unexpected(
+                std::format("計器の値が {} 個・CPU {} 個(期待 {})", original.size(), cpu->size(), AUTO_TICKS));
+
+        if (const auto outside = sim::FirstGaugeOutside(original, *cpu); outside)
+            return std::unexpected(std::format("グラフの値が CPU リファレンスと許容の外(刻み {})", *outside));
+
+        const bool exact = *cpu == original;
+
+        // --- 刻み 20 を保存点に、隣のセルへ冷たい木を足した B と比べる ---
+        const sim::Command change = sim::MakeLabFillCommand(0, 0, AUTO_ADDED_CELL, wood->contents,
+                                                            AUTO_ROOM_MILLIKELVIN);
+        const sim::LabComparisonPlan plan = sim::MakeLabComparisonPlan(experiment, AUTO_SAVE_POINT_TICK,
+                                                                       AUTO_TICKS - AUTO_SAVE_POINT_TICK, change);
+        const auto comparison = sim::RunLabComparison(session, plan);
+        lab.ForgetWorldComparison();
+        if (!comparison)
+            return std::unexpected(comparison.error());
+
+        auto checked = CheckAutoComparison(*comparison, original, table, true);
+        if (!checked)
+            return checked;
+
+        return std::format("新しい世界: {}(A のグラフと CPU の値は{})", *checked, exact ? "ビットも同じ" : "許容の内");
     }
 
 }  // namespace bicameral::editor

@@ -2,6 +2,7 @@
 #include "sim/lab_world_session.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <format>
 #include <iterator>
@@ -158,10 +159,12 @@ namespace bicameral::sim {
         return SubmitFrames();
     }
 
+    bool LabWorldSession::StateReadInFlight() const {
+        return std::ranges::any_of(m_slots, [](const Slot& slot) { return slot.busy && slot.readsState; });
+    }
+
     void LabWorldSession::RequestState() {
-        const bool inFlight = std::ranges::any_of(m_slots,
-                                                  [](const Slot& slot) { return slot.busy && slot.readsState; });
-        if (inFlight || m_slots[m_nextSlot].busy)
+        if (StateReadInFlight() || m_slots[m_nextSlot].busy)
             return;
 
         // 置いて未だの操作は次の Step まで残す(単位の無い枠にコマンドを載せない)
@@ -192,11 +195,16 @@ namespace bicameral::sim {
     }
 
     std::expected<void, std::string> LabWorldSession::SubmitFrames() {
-        const uint32_t ticksPerFrame = m_world->MaxUnitsPerFrame() / m_world->UnitsPerTick();
+        // 計器をティックごとに読むなら 1 ティックの枠に読み戻しを付ける(置き場は 1 つなので、前の読み戻しを読むまで待つ)
+        const bool everyTick = m_gaugeEveryTick;
+        const uint32_t ticksPerFrame = everyTick ? 1u : m_world->MaxUnitsPerFrame() / m_world->UnitsPerTick();
         while (m_recordedTicks < m_scheduledTicks && !m_slots[m_nextSlot].busy) {
+            if (everyTick && StateReadInFlight())
+                break;
+
             const uint64_t remaining = m_scheduledTicks - m_recordedTicks;
             if (auto submitted = SubmitFrame(static_cast<uint32_t>(std::min<uint64_t>(remaining, ticksPerFrame)),
-                                             false);
+                                             everyTick);
                 !submitted)
                 return submitted;
         }
@@ -264,6 +272,7 @@ namespace bicameral::sim {
 
             m_stateTick = slot.stateTick;
             m_hasState = true;
+            RecordGauge();
         }
 
         m_oldestSlot = (m_oldestSlot + 1) % GpuWorld::FRAME_SLOT_COUNT;
@@ -361,6 +370,7 @@ namespace bicameral::sim {
         m_replayEnd = 0;
         m_replayDivergence.reset();
         m_hasState = false;
+        m_gauge.clear();
 
         return {};
     }
@@ -438,6 +448,45 @@ namespace bicameral::sim {
         m_latestVersion = tableVersion;
 
         return {};
+    }
+
+    const BakedReactionTable& LabWorldSession::TableAt(uint64_t tick) const {
+        uint64_t version = m_initialVersion;
+        for (const TableMark& mark : m_marks) {
+            if (mark.tick < tick)
+                version = mark.version;
+        }
+
+        return m_tables.at(version);
+    }
+
+    // --- 計器(T-1543)---
+
+    void LabWorldSession::SetGaugeCell(uint32_t cellWord) {
+        if (!lab::LabCellWordInBox(m_shape, cellWord) || cellWord == m_gaugeCell)
+            return;
+
+        m_gaugeCell = cellWord;
+        m_gauge.clear();
+    }
+
+    void LabWorldSession::RecordGauge() {
+        // S(0) は刻みを終えていない。同じ状態(単位の無い読み戻し)は 1 回だけ
+        if (m_stateTick == 0 || (!m_gauge.empty() && m_gauge.back().tick + 1 >= m_stateTick))
+            return;
+
+        // 物質の一覧が変わった表の後は、それまでの値を捨てる(添字は前の表の物質 ID で、意味が変わる。仮の世界の実験室と同じ)
+        const BakedReactionTable& table = TableAt(m_stateTick);
+        if (table.speciesNames != m_gaugeSpecies) {
+            m_gauge.clear();
+            m_gaugeSpecies = table.speciesNames;
+        }
+
+        // 上限を超えたら古い方の 4 分の 1 を捨てる(毎回詰め直さない)
+        if (m_gauge.size() >= LAB_GAUGE_MAX_SAMPLES)
+            m_gauge.erase(m_gauge.begin(), m_gauge.begin() + static_cast<std::ptrdiff_t>(LAB_GAUGE_MAX_SAMPLES / 4));
+
+        m_gauge.push_back(SampleLabGauge(m_state, table, m_stateTick - 1, m_gaugeCell, m_shape));
     }
 
     // --- 再生 ---

@@ -185,7 +185,9 @@ namespace bicameral::sim {
         if (species >= nowAmounts.size() || species >= beforeAmounts.size())
             return 0;
 
-        return SignedDifference(nowAmounts[species], beforeAmounts[species]);
+        const uint64_t gap = now.tick > before.tick ? now.tick - before.tick : 1;
+
+        return SignedDifference(nowAmounts[species], beforeAmounts[species]) / static_cast<int64_t>(gap);
     }
 
     std::expected<std::vector<LabGaugeSample>, std::string> RunLabGaugeOnCpu(const LabRecording& recording,
@@ -268,6 +270,42 @@ namespace bicameral::sim {
         for (size_t i = 0; i < count; ++i) {
             if (a[i] != b[i])
                 return a[i].tick;
+        }
+
+        return std::nullopt;
+    }
+
+    std::optional<uint64_t> FirstGaugeOutside(std::span<const LabGaugeSample> a, std::span<const LabGaugeSample> b,
+                                              const LabGaugeTolerance& tolerance) {
+        const uint64_t divisor = std::max<uint64_t>(tolerance.relativeDivisor, 1);
+        const auto amountsInside = [&](const std::vector<uint64_t>& x, const std::vector<uint64_t>& y) {
+            const size_t count = std::max(x.size(), y.size());
+            for (size_t species = 0; species < count; ++species) {
+                const uint64_t valueX = species < x.size() ? x[species] : 0;
+                const uint64_t valueY = species < y.size() ? y[species] : 0;
+                const uint64_t difference = valueX > valueY ? valueX - valueY : valueY - valueX;
+                if (difference > std::max(tolerance.amountMicromoles, valueY / divisor))
+                    return false;
+            }
+
+            return true;
+        };
+        const auto temperatureInside = [&](int32_t x, int32_t y) {
+            const int64_t difference = static_cast<int64_t>(x) - static_cast<int64_t>(y);
+            return (difference < 0 ? -difference : difference) <= tolerance.temperatureMilliKelvin;
+        };
+
+        const size_t count = std::min(a.size(), b.size());
+        for (size_t i = 0; i < count; ++i) {
+            const LabGaugeSample& x = a[i];
+            const LabGaugeSample& y = b[i];
+            const bool inside = x.tick == y.tick && x.cell == y.cell &&
+                                temperatureInside(x.cellTemperatureMilliKelvin, y.cellTemperatureMilliKelvin) &&
+                                temperatureInside(x.maxTemperatureMilliKelvin, y.maxTemperatureMilliKelvin) &&
+                                amountsInside(x.cellAmounts, y.cellAmounts) &&
+                                amountsInside(x.boxAmounts, y.boxAmounts);
+            if (!inside)
+                return std::min(x.tick, y.tick);
         }
 
         return std::nullopt;
