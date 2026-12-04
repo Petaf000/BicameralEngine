@@ -17,7 +17,7 @@ struct ManifoldHeader {
     uint32_t bodyA;
     uint32_t bodyB;
     uint32_t count;
-    uint32_t unused;
+    uint32_t rollingQ16;  // PxManifold::rollingQ16(T-1555)
     PxVec3 normal;
     int64_t frictionQ16;
     int64_t beta;
@@ -298,7 +298,8 @@ void MatchByProximityInBuffer(uint32_t index, uint32_t count, PxQuat rotationA, 
 
         usedOld |= 1u << (uint32_t)nearestIndex;
         const PxContactPoint nearestPoint = old.Point((uint32_t)nearestIndex);
-        for (uint32_t r = 0; r < 3; ++r) {
+        FX_UNROLL
+        for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
             current.rows[r].lambda = nearestPoint.rows[r].lambda;
             current.rows[r].penalty = nearestPoint.rows[r].penalty;
         }
@@ -329,7 +330,7 @@ void BuildSlot(uint32_t slot, uint32_t other, PxContactGeometry geometry) {
     header.bodyA = a;
     header.bodyB = b;
     header.count = geometry.count;
-    header.unused = 0;
+    header.rollingQ16 = PxPairRolling(bodyA, bodyB);
     header.normal = geometry.normal;
     header.frictionQ16 = (int64_t)g_frictionQ16;
     header.beta = 0;
@@ -387,8 +388,9 @@ PxBodySystem PointContribution(uint32_t i, PxBody body, uint32_t e, uint32_t k, 
     const PxVec3 linearB = PxSelect(isA, partnerLinear, body.deltaLinear);
     const PxVec3 angularB = PxSelect(isA, partnerAngular, body.deltaAngular);
 
-    return PxAddPointRows(contribution, g_points[PointIndex(index, k)], g_manifolds[index].frictionQ16, isA, alphaQ16,
-                          p.gapSlop, linearA, angularA, linearB, angularB);
+    return PxAddPointRows(contribution, g_points[PointIndex(index, k)], g_manifolds[index].frictionQ16,
+                          (int64_t)g_manifolds[index].rollingQ16, isA, alphaQ16, p.gapSlop, linearA, angularA, linearB,
+                          angularB);
 }
 
 // 1 つの値をグループの和に足す: ウェーブで足して代表が足す(グループは 64 スレッドなので、ウェーブが 2 つのグループにまたがることはない)
@@ -543,12 +545,13 @@ void UpdateDualsSlot(uint32_t slot, int64_t alphaQ16) {
     const PxVec3 linearB = g_bodies[b].deltaLinear;
     const PxVec3 angularB = g_bodies[b].deltaAngular;
     const int64_t frictionQ16 = g_manifolds[index].frictionQ16;
+    const int64_t rollingQ16 = (int64_t)g_manifolds[index].rollingQ16;
     const int64_t beta = g_manifolds[index].beta;
     const int64_t maxPenalty = g_manifolds[index].maxPenalty;
     const uint32_t count = g_manifolds[index].count;
     for (uint32_t k = 0; k < count; ++k) {
-        g_points[PointIndex(index, k)] = PxUpdatePointDuals(g_points[PointIndex(index, k)], frictionQ16, beta,
-                                                            maxPenalty, alphaQ16, p, linearA, angularA, linearB,
+        g_points[PointIndex(index, k)] = PxUpdatePointDuals(g_points[PointIndex(index, k)], frictionQ16, rollingQ16,
+                                                            beta, maxPenalty, alphaQ16, p, linearA, angularA, linearB,
                                                             angularB);
     }
 }

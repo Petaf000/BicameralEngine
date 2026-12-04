@@ -24,9 +24,9 @@ namespace bicameral::sim {
     using PhysicsManifold = physics::PxManifold;
 
     // HLSL の構造化バッファと同じ並び(physics_step.hlsli の約束。変えたら GPU のテストも確かめる)
-    static_assert(sizeof(PhysicsBody) == 464);
-    static_assert(sizeof(PhysicsContactPoint) == 368);
-    static_assert(sizeof(PhysicsManifold) == 3016);
+    static_assert(sizeof(PhysicsBody) == 472);
+    static_assert(sizeof(PhysicsContactPoint) == 560);  // 行 5 本(転がり 2 本。T-1555)
+    static_assert(sizeof(PhysicsManifold) == 4552);
     static_assert(sizeof(physics::PxParameters) == 104);
     static_assert(sizeof(physics::PxHeatEntry) == 40);
     static_assert(sizeof(physics::PxHeatLedger) == 32);

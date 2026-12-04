@@ -55,7 +55,8 @@ FX_FN int64_t PxRowSpeed(PxRow row, PxBody a, PxBody b) {
 // 当たった瞬間は近づく速さ × 法線の力、滑る間は滑る速さ × 摩擦の力、静止は 0 に近い
 FX_FN uint64_t PxContactPointWork(PxContactPoint contactPoint, PxBody a, PxBody b) {
     uint64_t work = 0;
-    for (uint32_t r = 0; r < 3; ++r) {
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
         const PxRow row = contactPoint.rows[r];
         const uint64_t force = FxAbsU64(row.lambda);
         const uint64_t speed = FxAbsU64(PxRowSpeed(row, a, b));

@@ -27,6 +27,9 @@ namespace bicameral::sim {
         // --- 現れる・消える刻み(0 = 初めから / UINT64_MAX = 消えない)---
         uint64_t spawnTick = 0;
         uint64_t removeTick = UINT64_MAX;
+
+        // --- 材料の値(T-1555・D-740)---
+        uint32_t rollingResistanceQ16 = 0;  // 転がりの抵抗の係数(Q16.16。0 = 抵抗しない)
     };
 
     struct PhysicsScene {

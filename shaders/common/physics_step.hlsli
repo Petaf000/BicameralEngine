@@ -14,6 +14,9 @@
 PX_NAMESPACE_BEGIN
 
 FX_CONST uint32_t PX_MANIFOLD_POINTS = 8;  // 接触の生成で 4 点まで + 途中の探し直しで 4 点まで
+// 接触点 1 つの行: 法線・接線 2 本・転がり 2 本(接線の軸の回り。T-1555・D-740。転がりの抵抗が 0 の組は転がりの行を足さない)
+FX_CONST uint32_t PX_POINT_ROWS = 5;
+FX_CONST uint32_t PX_FIRST_ROLLING_ROW = 3;
 FX_CONST int64_t PX_ALPHA_ONE_Q16 = 65536;
 FX_CONST int64_t PX_NORMAL_SIMILARITY = 1020054733;  // 0.95(Q1.30)
 FX_CONST int32_t PX_NO_COLOR = -1;
@@ -57,6 +60,11 @@ struct PxBody {
     // --- 32bit ---
     int32_t color;    // PX_NO_COLOR = 塗っていない
     uint32_t active;  // 1 = 世界にいる(spawnTick ≤ 刻み < removeTick)
+
+    // --- 材料の値(T-1555・D-740。塊の材料の表〔ADR-0605〕が入るまでの置き場)---
+    uint32_t
+        rollingResistanceQ16;  // 転がりの抵抗の係数(Q16.16。抵抗の力 = これ × 法線の力。0 = 抵抗しない = 前の版と同じ)
+    uint32_t unusedMaterial;
 };
 
 // --- 接触 -------------------------------------------------------------------------------------
@@ -66,15 +74,15 @@ struct PxContactPoint {
     PxVec3 normal;   // A → B(Q1.30。点ごと。途中で探し直した点は、その姿勢の法線)
     PxVec3 localA;   // A の局所座標での接触点(2^-20 m)
     PxVec3 localB;
-    PxRow rows[3];  // 法線・接線 2 本
+    PxRow rows[PX_POINT_ROWS];  // 法線・接線 2 本・転がり 2 本
 };
 
 struct PxManifold {
     uint32_t bodyA;  // bodyA < bodyB
     uint32_t bodyB;
-    uint32_t count;  // 0 = 組が無い(GPU の空いた枠)
-    uint32_t unused;
-    PxVec3 normal;  // A → B(Q1.30)
+    uint32_t count;       // 0 = 組が無い(GPU の空いた枠)
+    uint32_t rollingQ16;  // 転がりの抵抗の係数(Q16.16。両方の物の大きい方。PxPairRolling)
+    PxVec3 normal;        // A → B(Q1.30)
     int64_t frictionQ16;
     int64_t beta;        // 硬さの増え方(N/m²。組の両方に触れている物の中で一番重い質量 × β)
     int64_t minPenalty;  // 組の硬さの下限(2^-8 N/m)
@@ -297,6 +305,12 @@ FX_FN PxPenaltyRange PxPairPenaltyRange(PxBody bodyA, PxBody bodyB, PxParameters
     return range;
 }
 
+// 組の転がりの抵抗の係数: 両方の物の大きい方(柔らかい方の材料が転がりを止める。T-1555)
+FX_FN uint32_t PxPairRolling(PxBody bodyA, PxBody bodyB) {
+    return bodyA.rollingResistanceQ16 > bodyB.rollingResistanceQ16 ? bodyA.rollingResistanceQ16
+                                                                   : bodyB.rollingResistanceQ16;
+}
+
 FX_FN PxManifold PxBeginManifold(uint32_t a, uint32_t b, PxBody bodyA, PxBody bodyB, PxVec3 normal, int64_t frictionQ16,
                                  PxParameters p, int64_t rate) {
     PxManifold manifold = PX_ZERO(PxManifold);
@@ -304,6 +318,7 @@ FX_FN PxManifold PxBeginManifold(uint32_t a, uint32_t b, PxBody bodyA, PxBody bo
     manifold.bodyB = b;
     manifold.normal = normal;
     manifold.frictionQ16 = frictionQ16;
+    manifold.rollingQ16 = PxPairRolling(bodyA, bodyB);
 
     const PxPenaltyRange range = PxPairPenaltyRange(bodyA, bodyB, p, rate);
     manifold.minPenalty = range.low;
@@ -320,9 +335,9 @@ FX_FN PxContactPoint PxMakeContactPoint(PxContactPointGeometry source, PxVec3 no
     contactPoint.normal = normal;
     contactPoint.localA = PxMulMatTransposed(shapeA.rotation, PxSub(source.pointA, shapeA.center), PX_UNIT_SHIFT);
     contactPoint.localB = PxMulMatTransposed(shapeB.rotation, PxSub(source.pointB, shapeB.center), PX_UNIT_SHIFT);
-    contactPoint.rows[0].penalty = minPenalty;
-    contactPoint.rows[1].penalty = minPenalty;
-    contactPoint.rows[2].penalty = minPenalty;
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_POINT_ROWS; ++r)
+        contactPoint.rows[r].penalty = minPenalty;
 
     return contactPoint;
 }
@@ -347,7 +362,8 @@ FX_FN PxContactPoint PxInheritFromPrevious(PxContactPoint contactPoint, Previous
         if (oldPoint.feature != contactPoint.feature)
             continue;
 
-        for (uint32_t r = 0; r < 3; ++r)
+        FX_UNROLL
+        for (uint32_t r = 0; r < PX_POINT_ROWS; ++r)
             contactPoint.rows[r] = oldPoint.rows[r];
 
         contactPoint.stick = oldPoint.stick;
@@ -405,7 +421,8 @@ FX_FN PxManifold PxMatchByProximity(PxQuat rotationA, Previous old, PxManifold m
 
         usedOld |= 1u << (uint32_t)nearestIndex;
         const PxContactPoint nearestPoint = old.Point((uint32_t)nearestIndex);
-        for (uint32_t r = 0; r < 3; ++r) {
+        FX_UNROLL
+        for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
             manifold.points[k].rows[r].lambda = nearestPoint.rows[r].lambda;
             manifold.points[k].rows[r].penalty = nearestPoint.rows[r].penalty;
         }
@@ -465,15 +482,43 @@ FX_FN PxManifold PxWarmStartManifold(PxManifold manifold, int64_t gammaQ16) {
     const int64_t low = manifold.minPenalty;
     const int64_t high = manifold.maxPenalty;
     for (uint32_t k = 0; k < manifold.count; ++k) {
-        manifold.points[k].rows[0] = PxDecayPenalty(manifold.points[k].rows[0], gammaQ16, low, high);
-        manifold.points[k].rows[1] = PxDecayPenalty(manifold.points[k].rows[1], gammaQ16, low, high);
-        manifold.points[k].rows[2] = PxDecayPenalty(manifold.points[k].rows[2], gammaQ16, low, high);
+        FX_UNROLL
+        for (uint32_t r = 0; r < PX_POINT_ROWS; ++r)
+            manifold.points[k].rows[r] = PxDecayPenalty(manifold.points[k].rows[r], gammaQ16, low, high);
     }
 
     return manifold;
 }
 
 // --- 線形化と、反復の途中の探し直し ---------------------------------------------------------------
+// 転がりの腕(2^-20 m): 動く物の、重心から接触点までの法線の向きの長さ(球なら半径)。両方動くなら短い方。
+// 抵抗の回る力 = 係数 × 法線の力 × 腕(転がりの抵抗の一般の形 τ = c N r。T-1555)
+FX_FN int64_t PxRollingArm(PxVec3 normal, PxVec3 armA, PxVec3 armB, PxBody a, PxBody b) {
+    const int64_t armLengthA = PxAbs(PxDot(armA, normal, PX_UNIT_SHIFT));
+    const int64_t armLengthB = PxAbs(PxDot(armB, normal, PX_UNIT_SHIFT));
+    if (!PxIsDynamic(a))
+        return PxIsDynamic(b) ? armLengthB : 0;
+
+    if (!PxIsDynamic(b))
+        return armLengthA;
+
+    return PxMin(armLengthA, armLengthB);
+}
+
+// 転がりの行: 軸 axis(Q1.30)の回りの相対の回り(B − A)× 腕。C(2^-32 m)= 腕 × 回りの角。刻みの初めの値は 0
+// (刻みの中で回る分だけに逆らう。∂C/∂θ = ±腕 × 軸〔2^-30 m〕・向きの行は 0)
+FX_FN PxRow PxLinearizeRollingRow(PxRow row, PxVec3 axis, int64_t arm) {
+    const PxVec3 jacobian = PxMakeVec3(FxMulShiftS64(axis.x, arm, PX_ARM_TO_JACOBIAN_SHIFT),
+                                       FxMulShiftS64(axis.y, arm, PX_ARM_TO_JACOBIAN_SHIFT),
+                                       FxMulShiftS64(axis.z, arm, PX_ARM_TO_JACOBIAN_SHIFT));
+    row.direction = PxMakeVec3(0, 0, 0);
+    row.angularA = PxNegate(jacobian);
+    row.angularB = jacobian;
+    row.c0 = 0;
+
+    return row;
+}
+
 // 刻みの初めの姿勢で 1 点を線形化する(法線は点ごと)
 FX_FN PxContactPoint PxLinearizePoint(PxContactPoint contactPoint, PxBody a, PxBody b) {
     const PxVec3 first = PxFirstTangent(contactPoint.normal);
@@ -484,6 +529,10 @@ FX_FN PxContactPoint PxLinearizePoint(PxContactPoint contactPoint, PxBody a, PxB
     contactPoint.rows[0] = PxLinearizeRow(contactPoint.rows[0], contactPoint.normal, armA, armB, gap);
     contactPoint.rows[1] = PxLinearizeRow(contactPoint.rows[1], first, armA, armB, gap);
     contactPoint.rows[2] = PxLinearizeRow(contactPoint.rows[2], second, armA, armB, gap);
+
+    const int64_t rollingArm = PxRollingArm(contactPoint.normal, armA, armB, a, b);
+    contactPoint.rows[3] = PxLinearizeRollingRow(contactPoint.rows[3], first, rollingArm);
+    contactPoint.rows[4] = PxLinearizeRollingRow(contactPoint.rows[4], second, rollingArm);
 
     return contactPoint;
 }
@@ -528,15 +577,41 @@ FX_FN int64_t PxFrictionBound(PxContactPoint contactPoint, int64_t frictionQ16) 
     return FxMulShiftS64(frictionQ16, PxAbs(contactPoint.rows[0].lambda), 16);
 }
 
-// 1 つの接触点の 3 行を、物の 6×6 に足す(物が A なら法線の向きを逆に)
-FX_FN PxBodySystem PxAddPointRows(PxBodySystem system, PxContactPoint contactPoint, int64_t frictionQ16, bool isA,
-                                  int64_t alphaQ16, int64_t gapSlop, PxVec3 deltaLinearA, PxVec3 deltaAngularA,
-                                  PxVec3 deltaLinearB, PxVec3 deltaAngularB) {
+// 行 r の力の上下限(2^-16 N): 法線は押すだけ・接線は μ|λn|・転がりは 係数 × |λn|(T-1555)
+struct PxRowBounds {
+    int64_t lower;
+    int64_t upper;
+};
+
+FX_FN PxRowBounds PxRowBoundsOf(uint32_t r, int64_t frictionBound, int64_t rollingBound) {
+    const int64_t bound = r < PX_FIRST_ROLLING_ROW ? frictionBound : rollingBound;
+    PxRowBounds bounds;
+    bounds.lower = r == 0 ? PX_MOST_NEGATIVE : -bound;
+    bounds.upper = r == 0 ? 0 : bound;
+
+    return bounds;
+}
+
+// 行 r を解きに入れるか(転がりの抵抗が 0 の組は転がりの行を足さない = 前の版と同じ 6×6)
+FX_FN bool PxUsesRow(uint32_t r, int64_t rollingQ16) {
+    return r < PX_FIRST_ROLLING_ROW || rollingQ16 != 0;
+}
+
+// 1 つの接触点の行を、物の 6×6 に足す(物が A なら法線の向きを逆に)
+FX_FN PxBodySystem PxAddPointRows(PxBodySystem system, PxContactPoint contactPoint, int64_t frictionQ16,
+                                  int64_t rollingQ16, bool isA, int64_t alphaQ16, int64_t gapSlop, PxVec3 deltaLinearA,
+                                  PxVec3 deltaAngularA, PxVec3 deltaLinearB, PxVec3 deltaAngularB) {
     const int64_t frictionBound = PxFrictionBound(contactPoint, frictionQ16);
-    for (uint32_t r = 0; r < 3; ++r) {
+    const int64_t rollingBound = PxFrictionBound(contactPoint, rollingQ16);
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
+        if (!PxUsesRow(r, rollingQ16))
+            continue;
+
         const PxRow row = contactPoint.rows[r];
-        const int64_t lower = r == 0 ? PX_MOST_NEGATIVE : -frictionBound;
-        const int64_t upper = r == 0 ? 0 : frictionBound;
+        const PxRowBounds bounds = PxRowBoundsOf(r, frictionBound, rollingBound);
+        const int64_t lower = bounds.lower;
+        const int64_t upper = bounds.upper;
         const int64_t constraint = PxConstraintValue(row, r == 0, alphaQ16, gapSlop, deltaLinearA, deltaAngularA,
                                                      deltaLinearB, deltaAngularB);
         const int64_t force = PxRowForce(row, constraint, lower, upper);
@@ -562,14 +637,22 @@ FX_FN PxBody PxApplySolution(PxBody body, PxVec6 solution) {
 }
 
 // λ = clamp(k C + λ)。上下限に張り付いていなければ硬さを β|C| だけ上げる。静止摩擦の判定も
-FX_FN PxContactPoint PxUpdatePointDuals(PxContactPoint contactPoint, int64_t frictionQ16, int64_t beta,
-                                        int64_t maxPenalty, int64_t alphaQ16, PxParameters p, PxVec3 deltaLinearA,
-                                        PxVec3 deltaAngularA, PxVec3 deltaLinearB, PxVec3 deltaAngularB) {
+FX_FN PxContactPoint PxUpdatePointDuals(PxContactPoint contactPoint, int64_t frictionQ16, int64_t rollingQ16,
+                                        int64_t beta, int64_t maxPenalty, int64_t alphaQ16, PxParameters p,
+                                        PxVec3 deltaLinearA, PxVec3 deltaAngularA, PxVec3 deltaLinearB,
+                                        PxVec3 deltaAngularB) {
+    // 上下限は反復の初めの法線の λ から(法線の行を先に更新しても、この点の接線・転がりの上限は変えない。前の版と同じ)
     const int64_t frictionBound = PxFrictionBound(contactPoint, frictionQ16);
-    for (uint32_t r = 0; r < 3; ++r) {
+    const int64_t rollingBound = PxFrictionBound(contactPoint, rollingQ16);
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
+        if (!PxUsesRow(r, rollingQ16))
+            continue;
+
         PxRow row = contactPoint.rows[r];
-        const int64_t lower = r == 0 ? PX_MOST_NEGATIVE : -frictionBound;
-        const int64_t upper = r == 0 ? 0 : frictionBound;
+        const PxRowBounds bounds = PxRowBoundsOf(r, frictionBound, rollingBound);
+        const int64_t lower = bounds.lower;
+        const int64_t upper = bounds.upper;
         const int64_t constraint = PxConstraintValue(row, r == 0, alphaQ16, p.gapSlop, deltaLinearA, deltaAngularA,
                                                      deltaLinearB, deltaAngularB);
         row.lambda = PxRowForce(row, constraint, lower, upper);
