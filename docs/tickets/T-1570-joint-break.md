@@ -40,7 +40,15 @@
 - 今夜のユーザーの決定(本体が DECISIONS へ): 1 ティックの目安 4 ms・欠片の当たりは丸めた凸・当たりの式だけ浮動小数点。本 3 はどれにも触れない(当たりの式は変えていない。傷みは整数)。
 
 ## 結果
-(下に書く)
+(2026-12-04 wt4・RTX 3070 Ti。release)
+- 傷みの式(決めた力): 力の比 0.4 で傷まない・**0.75 で 44 刻み目(0.73 s)に切れた**(力の比 0.750 → 0.996 と上がってから。dd/dt = 0.75/(1 − d) − 0.5 の積分 ≈ 0.7 s と合う)・
+  強さ以上でその刻みに切れる・曲げ 50 N·m / 100 N·m で比 0.5 ちょうど・傷み 0.5 で有限の硬さ 1/4。
+- 切れる橋(CPU): 箱の前の力の比の最大 0.343(静かな値 0.25 + 初めの揺れ)・**84 刻み目(箱が当たった刻み)に切れた**・つながっている間の板どうしの接触なし・切れた後にできた・
+  速さの最大 6.24 m/s(板が蝶番で振れ下がる・箱が落ちる)・2 回の実行で一致。
+- GPU = CPU(ビット一致): gpu_physics_bridge_break・pendulum・chain・bridge・stack・pile・mass_ratio・wall・stack_alternative・stack_zero_gravity・pile_moon・pile_rolling・
+  pile_gravity_change・stack_max_gravity・gpu_world・gpu_world_reference(強さの無い場面は前と同じハッシュ = 試験の基準のまま通った)。
+- CPU: physics_*(checked 含む 16 本)・physics_lab_impact(_convex)・physics_joint_break。dxil_alloca_check(表は変えず通った)・float_check 5 本・archmap --check。release 警告 0。
+- 費用: パスは刻みに 1 つ(ジョイントのある場面だけ・ジョイント 1 つに 1 スレッド)。UpdateDuals の後ろのスレッドが有限の行の C を 1 回多く数える。測りは本 7 で。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
 - 2026-12-04(wt4・t-1570-joint-break): 起票と実装。PxJoint の強さ・傷み・最後の力、PxJointRowLastForce・PxJointLoadRatio(Of)・PxJointDamageStep・PxJointDamagedStiffness、

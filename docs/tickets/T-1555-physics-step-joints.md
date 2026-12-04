@@ -14,7 +14,8 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
 ## 完了条件(チェックできる形で)
 - [x] 本 1: 転がりの抵抗を材料の値で(係数 0 = 前の版とビット一致・係数 > 0 で CPU と GPU がビット一致・傾けた柱の試験)
 - [x] 本 2(T-1556 = docs/tickets/T-1556-joint-rows.md・ADR-0609。ブランチ t-1556-joint-rows)
-- [ ] 本 3〜7(下の表)
+- [x] 本 3(T-1570 = docs/tickets/T-1570-joint-break.md。ブランチ t-1570-joint-break)
+- [ ] 本 4〜7(下の表)
 - [ ] どの本も: 既定の値で前の版と同じハッシュ(gpu_physics_*・physics_*・gpu_probe_physics*)・CPU と GPU がビット一致(D-709 の後も、この票の間は保つ)・release で警告 0・dxil_alloca_check・float_check
 
 ## 本の分け方(1 本 2 時間まで。順に)
@@ -22,7 +23,7 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
 |---|---|---|---|
 | **1(済)** | 転がりの抵抗(D-740・gaps D-5): 塊の材料の値 + 接触点ごとに転がりの行 2 本 | 係数 0 でハッシュが変わらない・pile + 係数 0.1 で GPU = CPU・傾けた柱が係数 0 で倒れ 0.5 で立つ | PxBody.rollingResistanceQ16(材料の表まで)・PxManifold.rollingQ16 |
 | **2(T-1556)** | ジョイント(gaps D-1 の半分): 池・塊ごとの一覧・6 行(留める点 3 + 回り 3。AVBD の有限の硬さ)を物ごとの 6×6 に足す・λ と硬さの更新・彩色の隣・D-739(直接つながった組の接触を作らない) | 振り子・鎖 10 個・板 2 枚の橋で GPU = CPU・2 回の実行で一致・ジョイント 0 の場面のハッシュが変わらない | ジョイントの池(96 B 目安)+ 塊ごとの一覧(incident と同じ形)|
-| 3 | ジョイントの強さと切れ: 傷み u16・最後の力と回る力・強さを超えたら切る(切れた組は次のティックから接触を作る) | 橋に重りで切れる・切れた後に当たる | ジョイントの池の中 |
+| **3(T-1570)** | ジョイントの強さと切れ: 傷み u16・最後の力と回る力・強さを超えたら切る(切れた組は次のティックから接触を作る) | 橋に重りで切れる・切れた後に当たる | ジョイントの池の中 |
 | 4 | 物の表(gaps D-3)と物の連立の CPU の手本: 物の見出しに 3 つ・作業の語の一時の池・(B2)(分解 1 回 + 反復ごとの代入・増えは小刻みの終わり)を PhysicsWorld に | physics_lab の `--refactor-every 0 --defer-penalty 1` と同じ止まり方(許容誤差つき。D-709)・物 0 の場面のハッシュが変わらない | 物の見出し 64 B・作業の語の池 |
 | 5 | 物の連立の GPU: 右辺 + 代入の 1 パス・lanes96・色の解きと Jacobi で重ねる(ADR-0594) | GPU = CPU(本 4)・1 ティックの ms(物の数 10/30/100) | — |
 | 6 | スリープ(gaps D-2): 島の印・静かなティック・全部スリープでパスを述語で飛ばす・起きる条件(触れた・衝撃・押す) | stack が止まった後の 1 ティックが 0.05 ms 以下(仮)・起きて GPU = CPU | 塊のスリープの欄 8 B・眠った接触は持ち主の枠に印 |
@@ -56,3 +57,5 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
   本 3 の引き継ぎ: PxJoint に flags(PX_JOINT_BROKEN)と damage(u32。今は 0)の欄・IsJoined / IsJoinedPair / IsJointLive / NeighborOf が切れたジョイントを飛ばす所までは入れてある。
   残り = 最後の力(硬い行は λ、有限の行は k C を UpdateVelocity の前の反復の値で)を池に足す・傷みと切れを刻みの終わりに(試作 avbd_joints.cpp の LoadRatio・UpdateJointDamage を整数に)・
   強さ(断面積・断面係数・強さ)の欄・切れた組が次のティックから接触を作る試験(橋に重り)。池が 800 B を超えるので static_assert と GPU の u16 の大きさを直す。
+- 2026-12-04(wt4・t-1570-joint-break): 本 3 = T-1570(強さ 3 つ・θ・傷みの速さ・最後の力。刻みの終わりの PxJointDamageStep・GPU のパス UpdateJointDamage・切れる橋)。
+  強さは力の単位の 3 つの値で持つ(仮。断面と材料の表から書き直すのは O-6)。本 4 以降へ: 今夜の決定(欠片は丸めた凸・転がりの抵抗は丸めた凸の接触だけ・当たりの式だけ浮動小数点・1 ティック 4 ms)は本 3 では触れていない。
