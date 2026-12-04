@@ -10,7 +10,9 @@
 //       燃え広がりの場面は T-1156)
 //   4. fire_prefix の値・量の道のり・刻みごとのセルのハッシュが CPU リファレンス(MeasurePlayMetricReference)とビット一致。
 //      sealed_fire_out も CPU_FULL_LIMIT 刻み以内に止まれば CPU で測って同じ値か確かめる(長ければ飛ばしてログに書く)
-//   5. 新しい世界(窓の --new-world と同じ形。場面は世界の mm なのでそのまま)でも測れ、2 回で同じ値(T-1537。CPU の参照は T-1538)
+//   5. 新しい世界(窓の --new-world と同じ形。場面は世界の mm なのでそのまま)でも測れ、2 回で同じ値(T-1537)。
+//      fire_prefix・fire_peak が新しい世界の CPU リファレンス(MeasurePlayMetricNewWorldReference)と許容誤差の内(T-1538・D-709。
+//      ビット一致は求めず、合ったかはログに出す)。許容の検査が外れた値を外と言うこと(わざとずらした値)
 //   6. シェーダーの assert と debug layer のエラーが 0 件
 // 測る世界は物理なし(セルの結果は物と独立。指標の量はセルだけから測る)。1 刻みの GPU の時間をログに出す(docs/perf.md)。
 // 引数: gpu_test_options.h(--warp・--no-gbv)
@@ -172,11 +174,14 @@ namespace {
         return Collect(*measurer);
     }
 
-    // 新しい世界(窓の --new-world と同じ形: 箱 32³ を世界のセル 16〜47 に。T-1537)で測る
+    // 新しい世界の形(窓の --new-world と同じ: 箱 32³ を世界のセル 16〜47 に。T-1537)
+    GpuWorldOptions NewWorldShape() {
+        return {.shape = {.rootsX = 4, .rootsY = 4, .rootsZ = 4, .refineBlocks = 0}, .boxOriginCells = {16, 16, 16}};
+    }
+
+    // 新しい世界で測る
     std::optional<Measured> MeasureNewWorld(ID3D12Device5* device, gpu::Queue& queue, const BakedReactionTable& table) {
-        const GpuWorldOptions options{.shape = {.rootsX = 4, .rootsY = 4, .rootsZ = 4, .refineBlocks = 0},
-                                      .boxOriginCells = {16, 16, 16}};
-        auto measurer = PlayMetricMeasurer::CreateNewWorld(device, table, options);
+        auto measurer = PlayMetricMeasurer::CreateNewWorld(device, table, NewWorldShape());
         if (!measurer) {
             Log(Channel::Sim, Level::Error, "{}", measurer.error());
             return std::nullopt;
@@ -286,6 +291,40 @@ namespace {
                        "刻みごとのセルのハッシュが CPU リファレンスと一致");
     }
 
+    // 新しい世界の CPU リファレンスと許容誤差で比べる(T-1538・D-709)。状態のハッシュが合った刻みの数はログだけ
+    void CheckNewWorldReference(Failures& failures, const BakedReactionTable& table, const Measured& gpu,
+                                std::string_view key) {
+        const auto metric = rng::find(table.playMetrics, key, &PlayMetric::key);
+        const PlayMetricValue* value = Find(gpu.values, key);
+        if (metric == table.playMetrics.end() || value == nullptr) {
+            failures.Check(false, "新しい世界で CPU と比べる指標がある");
+            return;
+        }
+
+        std::vector<uint64_t> cpuHashes;
+        const PlayMetricValue cpu = MeasurePlayMetricNewWorldReference(table, *metric, NewWorldShape(), &cpuHashes);
+        LogValue("新しい世界の CPU", &cpu);
+        const std::optional<std::string> outside = CheckPlayMetricTolerance(*metric, cpu, *value);
+        if (outside)
+            Log(Channel::Sim, Level::Error, "新しい世界の {}: {}", key, *outside);
+
+        failures.Check(cpu.measured && !outside, "新しい世界の指標が CPU リファレンスと許容誤差の内");
+
+        // --- わざとずらした値は外(許容の検査が素通りしない)---
+        PlayMetricValue shifted = *value;
+        shifted.quantity = (shifted.quantity * 2) + 1000000000;
+        failures.Check(CheckPlayMetricTolerance(*metric, cpu, shifted).has_value(), "量をずらした値は許容誤差の外");
+
+        // --- ビット一致は求めない(D-709)。合ったかを記録する ---
+        const std::vector<uint64_t>& gpuHashes = gpu.cellHashes.at(std::string(key));
+        size_t same = 0;
+        for (size_t index = 0; index < std::min(cpuHashes.size(), gpuHashes.size()); ++index)
+            same += cpuHashes[index] == gpuHashes[index] ? 1 : 0;
+
+        Log(Channel::Sim, Level::Info, "新しい世界の {}: 値は CPU と{}・状態のハッシュは {}/{} 刻みで同じ", key,
+            cpu == *value ? "ビット一致" : "許容の内で違う", same, std::max(cpuHashes.size(), gpuHashes.size()));
+    }
+
     int RunTest(ID3D12Device5* device, const BakedReactionTable& table, const BakedReactionTable& changedTable) {
         Failures failures;
         auto queue = gpu::Queue::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, L"PlayMetricTest");
@@ -354,7 +393,7 @@ namespace {
                 CPU_FULL_LIMIT);
         }
 
-        // --- 5. 新しい世界(T-1537): 同じ場面(世界の mm)を測れ、2 回で同じ値。CPU の参照(許容誤差)は T-1538 ---
+        // --- 5. 新しい世界(T-1537): 同じ場面(世界の mm)を測れ、2 回で同じ値。CPU の参照と許容誤差(T-1538)---
         const std::optional<Measured> newWorld = MeasureNewWorld(device, *queue, table);
         const std::optional<Measured> newWorldAgain = MeasureNewWorld(device, *queue, table);
         failures.Check(newWorld && newWorld->ok && newWorldAgain && newWorldAgain->values == newWorld->values &&
@@ -368,6 +407,8 @@ namespace {
             failures.Check(peak != nullptr && peak->measured && peak->quantity > 1000000,
                            "新しい世界の fire_peak: つついた所が 1000 K を超える(つつきが mm の場所に当たった)");
             failures.Check(newWorld->debugAssertCount == 0, "新しい世界: シェーダーの assert が 0 件");
+            CheckNewWorldReference(failures, table, *newWorld, PREFIX_KEY);
+            CheckNewWorldReference(failures, table, *newWorld, PEAK_KEY);
         }
 
         // --- 重さ・assert ---

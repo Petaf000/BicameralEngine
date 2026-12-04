@@ -104,6 +104,23 @@ namespace bicameral::sim {
     [[nodiscard]] std::expected<GpuWorldNestSummary, std::string> SummarizeGpuWorldNest(
         const MultiresNest& nest, const BakedReactionTable& table);
 
+    // --- CPU の参照(D-709: GPU とは許容誤差で比べる。T-1538。当てる段と問い合わせは GpuWorld と同じ関数)---
+
+    // 世界の長さのコマンド(つつく・置く)を箱のセルの形へ直す(GW_COMMAND_TYPE_*。T-1500)。箱の外・押すは無し(当てない)。
+    // ほかの型(実験室の箱のセルのコマンド)はそのまま。GpuWorld がリングへ足す前に通すものと同じ
+    [[nodiscard]] std::optional<Command> ToGpuWorldBoxCommand(const Command& command, const GpuWorldOptions& options);
+
+    // CPU の参照の 1 刻み(GpuWorld の単位 0 + 単位 1 と同じ順): 世界の長さのコマンドを箱のセルへ直し、並びの順に当てる
+    // (つつく・置くは gpu_world.hlsl の GwApplyBoxCellCommand・ほかは ApplyLabCommands)→ 当てた根をつつく → StepNest。
+    // commands は刻み tick のコマンド((targetTick, sequence) の昇順)。表の差し替え・細かくする印は扱わない(GpuWorld も当てない)
+    void StepGpuWorldReference(MultiresNest& nest, const BakedReactionTable& table, uint64_t tick,
+                               std::span<const Command> commands, const GpuWorldOptions& options);
+
+    // 箱のセル(レベル 0)を世界の mm で足した問い合わせの答え(GpuWorld が ReadFrame で返す答えと同じ関数。T-1529)
+    [[nodiscard]] std::vector<uint64_t> AnswerGpuWorldQueries(const MultiresNest& nest, const BakedReactionTable& table,
+                                                              const GpuWorldOptions& options,
+                                                              std::span<const WorldQuery> queries);
+
     class GpuWorld final : public World {
     public:
         static constexpr uint32_t FRAME_SLOT_COUNT = 4;
@@ -257,8 +274,6 @@ namespace bicameral::sim {
         [[nodiscard]] uint32_t BoxCellsPerSide() const;
         // 箱の最小の角の、見る体積のセル(見る体積が箱と同じなら 0)
         [[nodiscard]] std::array<uint32_t, 3> BoxOffsetInView() const;
-        // 世界の長さのコマンド(つつく・置く)を箱のセルの形へ直す(GW_COMMAND_TYPE_*。箱の外・押すは無し。ほかの型はそのまま)
-        [[nodiscard]] std::optional<Command> ToBoxCommand(const Command& command) const;
 
         // --- スナップショットの早送り(gpu_world_adopt.cpp)---
         [[nodiscard]] bool CreateAdoptPipeline(ID3D12Device5* device);

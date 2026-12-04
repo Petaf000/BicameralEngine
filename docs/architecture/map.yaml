@@ -138,7 +138,7 @@ views:
       - { id: playmetric, group: simlib, label: "PlayMetricMeasurer<br/>遊びの指標: 表の初めの世界を写して指標ごとに早送りして測る",
           code: "engine/src/sim/play_metric_measure.cpp::PlayMetricMeasurer::RecordNext", ticket: T-0432,
           doc: docs/decisions/ADR-0206-play-metrics.md,
-          note: "指標はパッケージの分類 play_metrics(script/play_metrics_package)。CPU リファレンス MeasurePlayMetricReference とビット一致。前の版との差 ComparePlayMetrics。gpu_play_metric・bicameral --measure-metrics" }
+          note: "指標はパッケージの分類 play_metrics(script/play_metrics_package)。CPU リファレンス: 仮の世界は MeasurePlayMetricReference とビット一致・新しい世界は MeasurePlayMetricNewWorldReference(StepGpuWorldReference)と許容誤差(CheckPlayMetricTolerance。T-1538・ADR-0599)。前の版との差 ComparePlayMetrics。gpu_play_metric・bicameral --measure-metrics" }
       - { id: playmetricrunner, group: framelib, label: "PlayMetricRunner<br/>遊びの指標を表を変えるたびに本物の刻みの合間で測る",
           code: "engine/src/frame/play_metric_runner.cpp::PlayMetricRunner::Update", ticket: T-0432,
           doc: docs/decisions/ADR-0206-play-metrics.md,

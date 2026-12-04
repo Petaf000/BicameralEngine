@@ -154,6 +154,7 @@ add_library(bicameral_sim STATIC
   src/sim/gpu_world.cpp  # 新しい世界の骨組み GpuWorld(世界の口の実装。R-6・T-1434)
   src/sim/gpu_world_save_point.cpp  # GpuWorld の保存点(変わったチャンクだけ写す。R-8a・T-1512)
   src/sim/gpu_world_adopt.cpp  # GpuWorld のスナップショットの早送り(adoptFrom。R-8b・T-1528)
+  src/sim/gpu_world_reference.cpp  # GpuWorld の CPU の参照の 1 刻み(許容誤差で比べる。T-1538)
   src/sim/gpu_sun_column.cpp  # 太陽の影の柱の GPU(T-0910)
   src/sim/gpu_sky_port.cpp  # 空との交換の口の GPU(T-1147)
   src/sim/gpu_cascade_light.cpp  # 世界の中の光: 距離ごとの段の GPU(T-0959・ADR-0432)
