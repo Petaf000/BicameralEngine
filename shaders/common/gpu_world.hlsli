@@ -4,12 +4,15 @@
 // 刻みの要約(1 刻み GW_SUMMARY_WORDS 語。フレームの i 番目の刻みは i × GW_SUMMARY_WORDS 語から。段は整数の原子的な足し算だけで書く。T-1435):
 //   [0..1] エネルギーの合計の下位・上位(mJ の和の mod 2^64。下位の桁上がりは段が上位へ足す)
 //   [2..3] 液体の量の合計の下位・上位(表の相が液体の物質の µmol の和。D-709 の帳簿の量)
+//          どちらもレベル 0 の単位の整数部。細かいレベルのセル(単位 8^-k)の余りは [32..35](T-1582・ADR-0619。GwSplitLevelAmount)
 //   [4] 本物のブロックの数(今は全部を刻むので = 計算したブロックの数)
 //   [5..7] C-6 の計器(T-1565・ADR-0607。セルのページの器を持つ世界だけ。持たなければ 0): 粗くした段の数・このティックに断った要求の数・
 //          制御がしたこと(common/cell_coarsen.hlsli の CC_CHANGE_*)。書くのは gpu_world_cell_pages.hlsl の GwCellCoarsenControl(足し算でなく書く)
 //   [8..] 状態の区画ごとの要約(区画 r は GW_SUMMARY_REGION_BASE + 2r から 2 語 = 2 つの道)。区画の並びは CPU の状態の区画の一覧
 //         (sim/multires_state.h の VisitNestState)のうちハッシュに入るもの。区画の値は語(セルの区画はセル)ごとの混ぜた値の和
 //         (足す順に依らない = 同じ機械で同じ値。D-709)。CPU が区画の一覧の順に混ぜて 1 つの状態のハッシュにする(GpuWorld::ReadFrame)
+//   [32..33] エネルギーの余りの下位・上位・[34..35] 液体の量の余りの下位・上位(8^-GW_SUMMARY_REMAINDER_LEVEL の単位。細かくしない世界は 0。
+//         CPU が GwJoinLevelAmount で整数部に足す = 本当の和の切り捨て。T-1582・ADR-0619)
 // コマンドのリング(T-1436。GpuWorld が持つ UAV。仮の世界の commandQueue と同じ形。段は gpu_world.hlsl の EnqueueWorldCommands・ApplyWorldCommands):
 //   見出し GW_RING_HEADER_WORDS 語([0] 先頭 = 次に当てるコマンドの通し番号・[1] 末尾 = 次に足す通し番号。通し番号は 2^32 で一周)
 //   + GW_RING_CAPACITY 個 × GW_COMMAND_WORDS 語(sim::Command の 64 バイト。場所は通し番号 & (容量 - 1))。
@@ -47,7 +50,7 @@ namespace bicameral::gpuworld {
 #endif
 
     // --- 刻みの要約 ---
-    FX_CONST uint32_t GW_SUMMARY_WORDS = 32;
+    FX_CONST uint32_t GW_SUMMARY_WORDS = 36;
     FX_CONST uint32_t GW_SUMMARY_ENERGY_LOW = 0;
     FX_CONST uint32_t GW_SUMMARY_ENERGY_HIGH = 1;
     FX_CONST uint32_t GW_SUMMARY_LIQUID_LOW = 2;
@@ -57,7 +60,12 @@ namespace bicameral::gpuworld {
     FX_CONST uint32_t GW_SUMMARY_PAGE_SHORTAGE = 6;
     FX_CONST uint32_t GW_SUMMARY_COARSEN_CHANGE = 7;
     FX_CONST uint32_t GW_SUMMARY_REGION_BASE = 8;
-    FX_CONST uint32_t GW_SUMMARY_MAX_REGIONS = (GW_SUMMARY_WORDS - GW_SUMMARY_REGION_BASE) / 2;
+    FX_CONST uint32_t GW_SUMMARY_REGION_END = 32;
+    FX_CONST uint32_t GW_SUMMARY_MAX_REGIONS = (GW_SUMMARY_REGION_END - GW_SUMMARY_REGION_BASE) / 2;
+    FX_CONST uint32_t GW_SUMMARY_ENERGY_REMAINDER_LOW = 32;  // 細かいレベルの余り(T-1582・ADR-0619)
+    FX_CONST uint32_t GW_SUMMARY_ENERGY_REMAINDER_HIGH = 33;
+    FX_CONST uint32_t GW_SUMMARY_LIQUID_REMAINDER_LOW = 34;
+    FX_CONST uint32_t GW_SUMMARY_LIQUID_REMAINDER_HIGH = 35;
 
     // 区画の要約の段(SummarizeWorldRegion)の読み方: 語の並び(u5)か、セルの密な並び(u1。GPU と同じ並びの列 DenseCellImage)
     FX_CONST uint32_t GW_REGION_WORDS = 0;
@@ -180,6 +188,41 @@ namespace bicameral::gpuworld {
         }
 
         return total;
+    }
+
+    // --- 帳簿の量をレベル 0 の単位で数える(T-1582・ADR-0619)---
+    // レベル k のセルの量は 8^-k µmol・エネルギーは 8^-k mJ(multires.hlsli)。セルの和を、レベル 0 の単位の整数部(whole)と
+    // 8^-GW_SUMMARY_REMAINDER_LEVEL の単位の余り(remainder)に分けて足す。k ≤ GW_SUMMARY_REMAINDER_LEVEL なら、どの塊に分けて
+    // 足しても GwJoinLevelAmount(整数部の和, 余りの和)が本当の和の切り捨てと同じ(塊の分け方・足す順に依らない)。
+    // それより深いレベル(今の実験室は 2 段まで)は余りの下の桁を切り捨てる(足す塊 1 つで 8^-GW_SUMMARY_REMAINDER_LEVEL 未満)。
+    // レベル 0 は余り 0 = 細かくしない世界は前と同じ値。レベルは GW_SUMMARY_MAX_LEVEL まで(3 · 21 = 63 bit のずらし)
+    FX_CONST uint32_t GW_SUMMARY_LEVEL_SHIFT = 3;  // 1 レベルで単位が 1/8(multires.hlsli の MR_LEVEL_SHIFT と同じ)
+    FX_CONST uint32_t GW_SUMMARY_REMAINDER_LEVEL = 7;
+    FX_CONST uint32_t GW_SUMMARY_MAX_LEVEL = 21;
+
+    struct GwLevelAmount {
+        uint64_t whole;      // レベル 0 の単位(µmol・mJ)の整数部
+        uint64_t remainder;  // 8^-GW_SUMMARY_REMAINDER_LEVEL の単位の余り
+    };
+
+    // 64bit の引き算・比べを使わない(CLAUDE.md §4。下の桁は排他的論理和で取り出す)
+    FX_FN GwLevelAmount GwSplitLevelAmount(uint64_t amount, uint32_t level) {
+        const uint32_t shift = GW_SUMMARY_LEVEL_SHIFT * level;
+        GwLevelAmount result;
+        result.whole = amount >> shift;
+
+        const uint64_t lowBits = amount ^ (result.whole << shift);
+        if (level <= GW_SUMMARY_REMAINDER_LEVEL)
+            result.remainder = lowBits << (GW_SUMMARY_LEVEL_SHIFT * (GW_SUMMARY_REMAINDER_LEVEL - level));
+        else
+            result.remainder = lowBits >> (GW_SUMMARY_LEVEL_SHIFT * (level - GW_SUMMARY_REMAINDER_LEVEL));
+
+        return result;
+    }
+
+    // 整数部の和と余りの和から、レベル 0 の単位の帳簿の量(切り捨て)
+    FX_FN uint64_t GwJoinLevelAmount(uint64_t whole, uint64_t remainder) {
+        return whole + (remainder >> (GW_SUMMARY_LEVEL_SHIFT * GW_SUMMARY_REMAINDER_LEVEL));
     }
 
     // --- 保存点の置き場(T-1512・ADR-0583。上の説明)---

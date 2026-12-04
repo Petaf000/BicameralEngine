@@ -66,7 +66,8 @@ struct GwLiquidMask {
 // clang-format off
 // g_external0 = 要約する枠の数(GpuMultires::BlockCapacity)・g_external1 = 表の物質の数(液体の印の範囲)。
 // 1 グループ = 枠 1 つ(64 スレッドが 8 セルずつ)。本物のブロックだけ(影・写しは世界の真実ではない)。一様なブロックは一様の値を
-// 512 セルに広げて数える(LoadBlockCell)。グループの中は同じ枠なので、本物でなければグループごと戻る(波の和の前に揃って戻る)
+// 512 セルに広げて数える(LoadBlockCell)。グループの中は同じ枠なので、本物でなければグループごと戻る(波の和の前に揃って戻る)。
+// 細かいレベルのブロックはスレッドの和をレベル 0 の単位の整数部と余りに分けて足す(GwSplitLevelAmount。T-1582・ADR-0619)
 [numthreads(64, 1, 1)] void SummarizeWorld(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
     const uint32_t slot = groupId.x;
     if (slot >= g_external0)
@@ -86,8 +87,12 @@ struct GwLiquidMask {
         liquid += GwLiquidAmount(mask, cell);
     }
 
-    GwWaveAddWide(GW_SUMMARY_ENERGY_LOW, energy);
-    GwWaveAddWide(GW_SUMMARY_LIQUID_LOW, liquid);
+    const GwLevelAmount energyParts = GwSplitLevelAmount(energy, (uint32_t)block.level);
+    const GwLevelAmount liquidParts = GwSplitLevelAmount(liquid, (uint32_t)block.level);
+    GwWaveAddWide(GW_SUMMARY_ENERGY_LOW, energyParts.whole);
+    GwWaveAddWide(GW_SUMMARY_LIQUID_LOW, liquidParts.whole);
+    GwWaveAddWide(GW_SUMMARY_ENERGY_REMAINDER_LOW, energyParts.remainder);
+    GwWaveAddWide(GW_SUMMARY_LIQUID_REMAINDER_LOW, liquidParts.remainder);
     if (groupThreadId.x == 0)
         InterlockedAdd(g_worldOut[GW_SUMMARY_BLOCKS], 1u);
 }

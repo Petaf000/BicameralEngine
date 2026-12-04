@@ -88,6 +88,13 @@ namespace bicameral::sim {
             return uint64_t{low} | (uint64_t{high} << 32);
         }
 
+        // 要約の帳簿の量: 整数部の 2 語と余りの 2 語(GwJoinLevelAmount。T-1582・ADR-0619)
+        [[nodiscard]] uint64_t JoinLevelWords(std::span<const uint32_t> summary, uint32_t wholeLow,
+                                              uint32_t remainderLow) {
+            return gpuworld::GwJoinLevelAmount(JoinWords(summary[wholeLow], summary[wholeLow + 1]),
+                                               JoinWords(summary[remainderLow], summary[remainderLow + 1]));
+        }
+
         void GlobalUavBarrier(ID3D12GraphicsCommandList10* list) {
             const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
             list->ResourceBarrier(1, &barrier);
@@ -216,20 +223,39 @@ namespace bicameral::sim {
 
         summary.stateHash = CombineRegionHashes(summary.regionHashes);
 
-        // --- 帳簿の量(本物のブロックのセル。一様なブロックは 512 セルに広げて数える = GPU の LoadBlockCell と同じ)---
+        // --- 帳簿の量(本物のブロックのセル。一様なブロックは 512 セルに広げて数える = GPU の LoadBlockCell と同じ)。
+        //     GPU の段と同じくスレッド GW_GROUP_THREADS 個ぶんの塊ごとにレベル 0 の単位の整数部と余りに分けて足す
+        //     (GwSplitLevelAmount。細かいレベルを 8^レベル 倍に数えない。T-1582・ADR-0619)---
         const std::vector<uint32_t> mask = MakeLiquidMask(table);
         const LiquidMaskView view{.words = mask};
+        gpuworld::GwLevelAmount energy{.whole = 0, .remainder = 0};
+        gpuworld::GwLevelAmount liquid{.whole = 0, .remainder = 0};
         for (uint32_t slot = 0; slot < nest.blocks.size(); ++slot) {
             if (nest.blocks[slot].kind != multires::MR_BLOCK_REAL)
                 continue;
 
             ++summary.realBlocks;
-            for (uint32_t index = 0; index < multires::MR_BLOCK_CELLS; ++index) {
-                const reaction::RxCell cell = LoadNestCell(nest, slot, index);
-                summary.energy += static_cast<uint64_t>(cell.energy);
-                summary.liquidAmount += gpuworld::GwLiquidAmount(view, cell);
+            const auto level = static_cast<uint32_t>(nest.blocks[slot].level);
+            for (uint32_t thread = 0; thread < gpuworld::GW_GROUP_THREADS; ++thread) {
+                uint64_t threadEnergy = 0;
+                uint64_t threadLiquid = 0;
+                for (uint32_t index = thread; index < multires::MR_BLOCK_CELLS; index += gpuworld::GW_GROUP_THREADS) {
+                    const reaction::RxCell cell = LoadNestCell(nest, slot, index);
+                    threadEnergy += static_cast<uint64_t>(cell.energy);
+                    threadLiquid += gpuworld::GwLiquidAmount(view, cell);
+                }
+
+                const gpuworld::GwLevelAmount energyParts = gpuworld::GwSplitLevelAmount(threadEnergy, level);
+                const gpuworld::GwLevelAmount liquidParts = gpuworld::GwSplitLevelAmount(threadLiquid, level);
+                energy.whole += energyParts.whole;
+                energy.remainder += energyParts.remainder;
+                liquid.whole += liquidParts.whole;
+                liquid.remainder += liquidParts.remainder;
             }
         }
+
+        summary.energy = gpuworld::GwJoinLevelAmount(energy.whole, energy.remainder);
+        summary.liquidAmount = gpuworld::GwJoinLevelAmount(liquid.whole, liquid.remainder);
 
         return summary;
     }
@@ -1240,10 +1266,10 @@ namespace bicameral::sim {
 
                 result.summaries.push_back({.tick = frame.firstTick + index + 1,
                                             .cellHash = CombineRegionHashes(m_lastRegionHashes),
-                                            .energy = JoinWords(summary[gpuworld::GW_SUMMARY_ENERGY_LOW],
-                                                                summary[gpuworld::GW_SUMMARY_ENERGY_HIGH]),
-                                            .liquidAmount = JoinWords(summary[gpuworld::GW_SUMMARY_LIQUID_LOW],
-                                                                      summary[gpuworld::GW_SUMMARY_LIQUID_HIGH]),
+                                            .energy = JoinLevelWords(summary, gpuworld::GW_SUMMARY_ENERGY_LOW,
+                                                                     gpuworld::GW_SUMMARY_ENERGY_REMAINDER_LOW),
+                                            .liquidAmount = JoinLevelWords(summary, gpuworld::GW_SUMMARY_LIQUID_LOW,
+                                                                           gpuworld::GW_SUMMARY_LIQUID_REMAINDER_LOW),
                                             .scheduledBlocks = summary[gpuworld::GW_SUMMARY_BLOCKS],
                                             .coarsenSteps = summary[gpuworld::GW_SUMMARY_COARSEN_STEPS],
                                             .pageShortage = summary[gpuworld::GW_SUMMARY_PAGE_SHORTAGE],

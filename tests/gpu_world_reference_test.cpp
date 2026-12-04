@@ -10,6 +10,9 @@
 // 刻みの要約(T-1435)が CPU の状態の区画の一覧(VisitNestState)と同じ区画から作られ、読み戻した木を同じ関数で要約した値と同じ
 // (SummarizeGpuWorldNest。要約の段そのものの答え合わせ)・帳簿の量(エネルギー・液体)が CPU の参照と許容の内。
 // 許容の値はこの試験の一旦の決定(今の段は CPU と同じ関数なので差は 0 の見込み。新しいセルの法則が入ると差が出うる)。引数は gpu_test_options.h。
+// 立方体でない箱を細かくする場面(T-1582・T-1583・ADR-0619): 根 2 × 1 × 1 の細かくできる箱で、細かくする印・世界の長さのコマンド
+// (根の境をまたいで置く = CPU の参照 ApplyBoxCellCommand の立方体でない形)を CPU の参照(StepGpuWorldReference)と比べ、
+// 帳簿の量(エネルギー・液体)が細かくする前と後で同じ(細かいセルを 8^レベル 倍に数えない。CPU は液体を入れた表でも)かを見る。
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -25,6 +28,7 @@
 #include "sim/gpu_world.h"
 #include "sim/lab_box.h"
 #include "sim/multires_nest.h"
+#include "sim/world_command.h"
 
 using namespace bicameral;
 
@@ -59,6 +63,8 @@ namespace {
         uint32_t oxygen = 0;
         uint32_t cellulose = 0;
         uint32_t nitrogen = 0;
+        lab::LabBoxShape shape = SHAPE;
+        std::array<uint32_t, 3> boxOrigin{};  // 箱の最小の角(組み立ての格子のセル)
     };
 
     struct RunResult {
@@ -142,9 +148,10 @@ namespace {
 
     sim::GpuWorldOptions WorldOptions(const test::GpuTestOptions& options, const Scene& scene) {
         return {.listType = options.queueType,
-                .shape = SHAPE,
+                .shape = scene.shape,
                 .viewSpecies = {scene.oxygen, scene.cellulose, scene.nitrogen},
-                .start = sim::GpuWorldStart::Layout};
+                .start = sim::GpuWorldStart::Layout,
+                .boxOriginCells = scene.boxOrigin};
     }
 
     void WaitFence(ID3D12Fence* fence, uint64_t value) {
@@ -250,9 +257,9 @@ namespace {
     Comparison Compare(const sim::MultiresNest& gpu, const sim::MultiresNest& cpu, const Scene& scene) {
         Comparison result;
         const auto speciesCount = static_cast<uint32_t>(scene.table.species.size());
-        for (uint32_t index = 0; index < sim::LabBoxCellCount(SHAPE); ++index) {
-            const reaction::RxCell a = sim::LabBoxCell(gpu, index, SHAPE);
-            const reaction::RxCell b = sim::LabBoxCell(cpu, index, SHAPE);
+        for (uint32_t index = 0; index < sim::LabBoxCellCount(scene.shape); ++index) {
+            const reaction::RxCell a = sim::LabBoxCell(gpu, index, scene.shape);
+            const reaction::RxCell b = sim::LabBoxCell(cpu, index, scene.shape);
             const int64_t energyDifference = std::abs(a.energy - b.energy);
             const int64_t energyLimit = std::max(ENERGY_TOLERANCE_MILLIJOULES,
                                                  std::abs(b.energy) / static_cast<int64_t>(RELATIVE_TOLERANCE_DIVISOR));
@@ -377,6 +384,195 @@ namespace {
         return {};
     }
 
+    // --- 立方体でない箱を細かくする場面(T-1582・T-1583・ADR-0619)---
+    // 根 2 × 1 × 1(16 × 8 × 8 セル)・細かくする枠つき。箱の角は組み立ての格子の (0, 4, 4) = 木の塊は箱のセル x 9〜12・y 5〜7・z 5〜7(根 1)。
+    //   刻み 1: 木の角を含む範囲を 2 段細かくする(印だけ = 帳簿の量は細かくする前と同じはず)
+    //   刻み 3: 世界の mm で、細かくした所の隣の木をつつく(世界のセル (12, 11, 11) = 箱のセル (12, 7, 7)。熱が細かい所へ伝わる)
+    //   刻み 5: 世界の mm で、根 0 と根 1 の境をまたぐ直方体に木を置く(箱のセル x 7・8, y 2, z 2 の 2 セル)
+    //   刻み 9: 箱の下 2 層の温度(実験室の範囲のコマンド)
+    constexpr lab::LabBoxShape REFINE_SHAPE = {
+        .rootsX = 2, .rootsY = 1, .rootsZ = 1, .refineBlocks = sim::LAB_DEFAULT_REFINE_BLOCKS};
+    constexpr std::array<uint32_t, 3> REFINE_BOX_ORIGIN = {0, 4, 4};
+    constexpr uint64_t REFINE_TICK = 1;
+    constexpr sim::LabCellRange REFINE_RANGE = {.low = {.x = 9, .y = 5, .z = 5}, .high = {.x = 10, .y = 6, .z = 6}};
+    constexpr uint32_t CELL_MM = 500;
+    constexpr uint32_t ACROSS_Y = 2;  // 根の境をまたいで置く行(箱のセル)
+    constexpr uint32_t ACROSS_Z = 2;
+    constexpr uint64_t LEDGER_WATER_MICROMOLES = 1000000000;  // CPU の帳簿の試験の液体の水(セルあたり)
+    constexpr uint64_t LEDGER_NITROGEN_MICROMOLES = 4000000;
+
+    [[nodiscard]] constexpr int64_t CellCenterMm(uint32_t worldCell) {
+        return (int64_t{worldCell} * CELL_MM) + (CELL_MM / 2);
+    }
+
+    std::expected<Scene, std::string> MakeRefineScene() {
+        auto scene = MakeScene();
+        if (!scene)
+            return scene;
+
+        scene->shape = REFINE_SHAPE;
+        scene->boxOrigin = REFINE_BOX_ORIGIN;
+        const std::vector<sim::LabMaterial> materials = sim::MakeLabMaterials(scene->table);
+        const auto wood = std::ranges::find_if(materials, [](const sim::LabMaterial& m) { return m.name == "木"; });
+        if (wood == materials.end())
+            return std::unexpected("木の材料が無い");
+
+        std::vector<sim::WorldPlaceAmount> woodDensity;
+        for (const sim::SpeciesAmount& entry : wood->contents) {
+            woodDensity.push_back({.species = entry.species,
+                                   .micromolesPerCubicMeter = sim::DensityFromCellAmount(entry.amount, CELL_MM)});
+        }
+
+        // 根の境(箱のセル x 7 と 8 の間 = 世界の x 4000 mm)をまたぐ 2 × 1 × 1 セル
+        const sim::WorldPlace across{.center = {.x = int64_t{sim::LAB_BOX_EDGE} * CELL_MM,
+                                                .y = CellCenterMm(REFINE_BOX_ORIGIN[1] + ACROSS_Y),
+                                                .z = CellCenterMm(REFINE_BOX_ORIGIN[2] + ACROSS_Z)},
+                                     .size1Mm = CELL_MM,
+                                     .size2Mm = CELL_MM / 2,
+                                     .size3Mm = CELL_MM / 2,
+                                     .kind = sim::WorldPlaceKind::Box,
+                                     .temperatureMilliKelvin = ROOM_MILLIKELVIN};
+        const sim::WorldPointMm poke{.x = CellCenterMm(12), .y = CellCenterMm(11), .z = CellCenterMm(11)};
+
+        scene->frameCommands.assign(FRAME_COUNT, {});
+        uint32_t sequence = 0;
+        scene->frameCommands[0].push_back(
+            sim::MakeLabRefineCommand(REFINE_TICK, sequence++, REFINE_RANGE, lab::LAB_MAX_REFINE_LEVELS));
+        scene->frameCommands[0].push_back(sim::MakeWorldPokeCommand(3, sequence++, poke));
+        scene->frameCommands[1].push_back(sim::MakeWorldPlaceCommand(5, sequence++, across, woodDensity));
+        scene->frameCommands[2].push_back(sim::MakeLabTemperatureRegionCommand(
+            9, sequence++,
+            {.low = {.x = 0, .y = 0, .z = 0}, .high = {.x = (2 * sim::LAB_BOX_EDGE) - 1, .y = 1, .z = 7}},
+            WARM_MILLIKELVIN));
+        scene->all.clear();
+        for (const std::vector<sim::Command>& commands : scene->frameCommands)
+            scene->all.insert(scene->all.end(), commands.begin(), commands.end());
+
+        return scene;
+    }
+
+    // CPU の参照(世界の長さのコマンドと細かくする印も当てる = GpuWorld と同じ順。StepGpuWorldReference)
+    sim::MultiresNest RunWorldReference(const test::GpuTestOptions& options, const Scene& scene) {
+        const sim::GpuWorldOptions worldOptions = WorldOptions(options, scene);
+        sim::MultiresNest nest = sim::MakeGpuWorldNest(scene.table, worldOptions);
+        for (uint64_t tick = 0; tick < TICK_COUNT; ++tick) {
+            std::vector<sim::Command> now;
+            for (const sim::Command& command : scene.all) {
+                if (command.targetTick == tick)
+                    now.push_back(command);
+            }
+
+            sim::StepGpuWorldReference(nest, scene.table, tick, now, worldOptions);
+        }
+
+        return nest;
+    }
+
+    // 帳簿の量(液体・エネルギー)が細かくする前と後で同じ(CPU。要約の段と同じ関数 SummarizeGpuWorldNest。T-1582)。
+    // 液体の物質を足した表で、立方体でない箱を液体の水と窒素で満たし、2 段細かくする(刻まない = 細かくする段だけを見る)
+    std::expected<std::string, std::string> CheckLedgerCpu() {
+        sim::ReactionTableDefinition definition = sim::MakeCombustionTestTable();
+        definition.species.push_back({.name = "liquid_water",
+                                      .composition = {{.element = "H", .count = 2}, {.element = "O", .count = 1}},
+                                      .formationEnthalpy = -285830,
+                                      .heatCapacity = 75300,
+                                      .thermalConductivity = 600,
+                                      .phase = sim::SpeciesPhase::Liquid,
+                                      .density = 1000});
+        const auto table = sim::BakeReactionTable(definition);
+        if (!table)
+            return std::unexpected("液体を足した表を作れない");
+
+        const sim::GpuWorldOptions options{.shape = REFINE_SHAPE};
+        sim::MultiresNest nest = sim::MakeGpuWorldNest(*table, options);
+        const std::array<sim::SpeciesAmount, 2> contents = {
+            sim::SpeciesAmount{.species = table->SpeciesId("liquid_water"), .amount = LEDGER_WATER_MICROMOLES},
+            sim::SpeciesAmount{.species = table->SpeciesId("nitrogen"), .amount = LEDGER_NITROGEN_MICROMOLES}};
+        const std::array<sim::Command, 1> fill = {
+            sim::MakeLabFillRegionCommand(0, 0, sim::LabWholeBox(REFINE_SHAPE), contents, ROOM_MILLIKELVIN)};
+        static_cast<void>(sim::ApplyLabCommands(nest, *table, fill, REFINE_SHAPE));
+        const auto before = sim::SummarizeGpuWorldNest(nest, *table);
+
+        const std::array<sim::Command, 1> refine = {
+            sim::MakeLabRefineCommand(0, 1, REFINE_RANGE, lab::LAB_MAX_REFINE_LEVELS)};
+        static_cast<void>(sim::ApplyLabRefines(nest, refine, REFINE_SHAPE));
+        const auto after = sim::SummarizeGpuWorldNest(nest, *table);
+        if (!before || !after)
+            return std::unexpected("要約できない");
+
+        if (after->realBlocks <= before->realBlocks || before->liquidAmount == 0)
+            return std::unexpected(std::format("CPU の帳簿の場面が細かくならない(ブロック {} → {}・液体 {})",
+                                               before->realBlocks, after->realBlocks, before->liquidAmount));
+
+        if (after->energy != before->energy || after->liquidAmount != before->liquidAmount)
+            return std::unexpected(
+                std::format("細かくする前と後で帳簿が違う(CPU。エネルギー {} → {} mJ・液体 {} → {} µmol)",
+                            before->energy, after->energy, before->liquidAmount, after->liquidAmount));
+
+        return std::format("ブロック {} → {}・液体 {} µmol・エネルギー {} mJ が同じ", before->realBlocks,
+                           after->realBlocks, after->liquidAmount, after->energy);
+    }
+
+    [[nodiscard]] uint64_t CelluloseAt(const sim::MultiresNest& nest, const Scene& scene, uint32_t x) {
+        const sim::LabCellPosition position{.x = x, .y = ACROSS_Y, .z = ACROSS_Z};
+        return AmountOf(sim::LabBoxCell(nest, position.Index(), scene.shape), scene.cellulose);
+    }
+
+    // 立方体でない箱を細かくする場面の合格: 要約が欠けない・細かくした刻みで本物のブロックが増え、帳簿の量(エネルギー・液体)は
+    // 細かくする前と同じ(D-709 の帳簿。細かいセルを 8^レベル 倍に数えない)・細かくしたブロックの数が CPU の参照と同じ・
+    // 根の境をまたいで置いた木が GPU にも CPU の参照にも 2 セルだけ(x 7 と 8)・箱のセルが CPU の参照と許容の内・
+    // 最後の要約が読み戻した木の要約と同じ・帳簿の量が CPU の参照と許容の内(CheckSummary)
+    std::expected<std::string, std::string> CheckRefineRun(const test::GpuTestOptions& options, const RunResult& run,
+                                                           const sim::MultiresNest& reference, const Scene& scene) {
+        if (run.assertCount != 0 || run.summaries.size() != TICK_COUNT)
+            return std::unexpected(std::format("assert {} 件・要約 {} 個", run.assertCount, run.summaries.size()));
+
+        if (run.freeSlotsAtEnd != sim::GpuWorld::COMMAND_CAPACITY)
+            return std::unexpected(std::format("リングの空きが戻らない({})", run.freeSlotsAtEnd));
+
+        // S(REFINE_TICK) は細かくする前・S(REFINE_TICK + 1) は細かくした刻みの後(ほかのコマンドなし)
+        const uint32_t roots = lab::LabRootCount(scene.shape);
+        const sim::WorldTickSummary& before = run.summaries[REFINE_TICK - 1];
+        const sim::WorldTickSummary& after = run.summaries[REFINE_TICK];
+        if (before.scheduledBlocks != roots || after.scheduledBlocks <= roots)
+            return std::unexpected(
+                std::format("細かくならない(ブロック {} → {})", before.scheduledBlocks, after.scheduledBlocks));
+
+        if (after.energy != before.energy || after.liquidAmount != before.liquidAmount)
+            return std::unexpected(std::format("細かくする前と後で帳簿が違う(GPU。エネルギー {} → {} mJ・液体 {} → {})",
+                                               before.energy, after.energy, before.liquidAmount, after.liquidAmount));
+
+        const uint32_t gpuRefined = sim::LabRefinedBlockCount(run.nest);
+        const uint32_t cpuRefined = sim::LabRefinedBlockCount(reference);
+        if (gpuRefined == 0 || gpuRefined != cpuRefined)
+            return std::unexpected(std::format("細かくしたブロック GPU {}・CPU {}", gpuRefined, cpuRefined));
+
+        // --- 根の境をまたいで置いた木(世界の長さのコマンド。CPU の参照 ApplyBoxCellCommand の立方体でない形)---
+        for (const sim::MultiresNest* nest : {&run.nest, &reference}) {
+            const bool placed = CelluloseAt(*nest, scene, sim::LAB_BOX_EDGE - 1) != 0 &&
+                                CelluloseAt(*nest, scene, sim::LAB_BOX_EDGE) != 0;
+            const bool outside = CelluloseAt(*nest, scene, sim::LAB_BOX_EDGE - 2) != 0 ||
+                                 CelluloseAt(*nest, scene, sim::LAB_BOX_EDGE + 1) != 0;
+            if (!placed || outside)
+                return std::unexpected(
+                    std::format("根の境をまたいで置いた木が{}で違う", nest == &run.nest ? "GPU" : "CPU"));
+        }
+
+        const Comparison comparison = Compare(run.nest, reference, scene);
+        if (comparison.outside != 0)
+            return std::unexpected(
+                std::format("CPU の参照と許容の外のセルが {} 個。最初 {}", comparison.outside, comparison.first));
+
+        const sim::MultiresNest initial = sim::MakeGpuWorldNest(scene.table, WorldOptions(options, scene));
+        if (auto summary = CheckSummary(run, initial, reference, scene); !summary)
+            return std::unexpected(summary.error());
+
+        return std::format(
+            "細かくしたブロック {} 個・帳簿は細かくする前と同じ(エネルギー {} mJ)・CPU の参照との差 "
+            "エネルギー最大 {} mJ・量の最大 {} µmol",
+            gpuRefined, after.energy, comparison.maxEnergyDifference, comparison.maxAmountDifference);
+    }
+
     int Run(std::span<char*> arguments) {
         const auto options = test::ParseGpuTestOptions(arguments);
         if (!options) {
@@ -437,8 +633,32 @@ namespace {
             return 1;
         }
 
+        // --- 帳簿の量の数え方(CPU)と、立方体でない箱を細かくする場面(T-1582・T-1583)---
+        const auto ledger = CheckLedgerCpu();
+        if (!ledger) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_reference_test: FAILED({})", ledger.error());
+            return 1;
+        }
+
+        const auto refineScene = MakeRefineScene();
+        auto refineRun = refineScene ? RunWorld(device->Get(), *options, *refineScene)
+                                     : std::expected<RunResult, std::string>(std::unexpected(refineScene.error()));
+        const auto refineChecked = refineRun
+                                       ? CheckRefineRun(*options, *refineRun, RunWorldReference(*options, *refineScene),
+                                                        *refineScene)
+                                       : std::expected<std::string, std::string>(std::unexpected(refineRun.error()));
+        if (!refineChecked) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_reference_test: FAILED(立方体でない箱を細かくする: {})",
+                refineChecked.error());
+            return 1;
+        }
+
         if (!test::PassesValidation(*device, "gpu_world_reference_test"))
             return 1;
+
+        Log(Channel::Gpu, Level::Info, "gpu_world_reference_test: 帳簿の数え方(CPU): {}", *ledger);
+        Log(Channel::Gpu, Level::Info, "gpu_world_reference_test: 立方体でない箱 2 × 1 × 1 を細かくする: {}",
+            *refineChecked);
 
         const sim::WorldTickSummary& last = runs[0].summaries.back();
         Log(Channel::Gpu, Level::Info,
