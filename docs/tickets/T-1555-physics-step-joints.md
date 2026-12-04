@@ -52,3 +52,7 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
 - 2026-12-04(wt4・t-1555-physics-step-joints): 起票。置き場と順を ADR-0605(Proposed)に。本 1 = 転がりの抵抗(PxBody.rollingResistanceQ16・PxManifold.rollingQ16・接触点の行 5 本・PxRollingArm・PxLinearizeRollingRow・PxRowBoundsOf)。
   試験 physics_rolling(CPU)・gpu_physics_pile_rolling(GPU = CPU)を足した。
 - 2026-12-04(同): FX_UNROLL(alloca が減った)・結果(pile 係数 0.1 で +0.49 ms)を perf.md に。rebase main の後に release 警告 0・dxil_alloca_check・float_check_*・physics_lab_impact(_convex)・physics_*・gpu_physics_*(12 本)・gpu_world(_copy・_reference)・gpu_probe_physics(_compute)が通った。次は本 2(ジョイント)。
+- 2026-12-04(wt4・t-1556-joint-rows): 本 2 = T-1556(ジョイント。ADR-0609)。2 時間を超えたので本 3 は次の作業役へ。
+  本 3 の引き継ぎ: PxJoint に flags(PX_JOINT_BROKEN)と damage(u32。今は 0)の欄・IsJoined / IsJoinedPair / IsJointLive / NeighborOf が切れたジョイントを飛ばす所までは入れてある。
+  残り = 最後の力(硬い行は λ、有限の行は k C を UpdateVelocity の前の反復の値で)を池に足す・傷みと切れを刻みの終わりに(試作 avbd_joints.cpp の LoadRatio・UpdateJointDamage を整数に)・
+  強さ(断面積・断面係数・強さ)の欄・切れた組が次のティックから接触を作る試験(橋に重り)。池が 800 B を超えるので static_assert と GPU の u16 の大きさを直す。
