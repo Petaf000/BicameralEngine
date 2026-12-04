@@ -35,3 +35,14 @@
 - 仮の世界(GpuLabBox・プローブ)の要約は触っていない(古い世界を退かせる時に消える)。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
+- 2026-12-04 wt2(t-1582-refine-ledger。t-1557-lab-refine の先頭から・後に main へ rebase): 要約の段と CPU の参照をレベル 0 の単位の
+  整数部 + 8^-7 の余りで数える形に(ADR-0619 仮)。要約は 36 語。最初は符号なしでずらしてエネルギーの負の和がずれた → 算術シフトに直し、
+  試験に正と負が混ざる場面を足した。gpu_world_reference(RTX 3070 Ti): CPU の帳簿「ブロック 2 → 11・液体 1020000000000 µmol・
+  エネルギー -291413794240000 mJ が細かくする前と後で同じで、別に数えた厳密な値とも同じ」・GPU「細かくしたブロック 9 個・帳簿は細かくする
+  前と同じ・CPU の参照との差 0」。既定の世界のハッシュは変わらない(window_newworld_play_strict ほか)。release 警告 0・archmap --check OK。
+  rebase の前に通した: dxil_alloca_check・float_check 系 5 本・world_port・lab_box・gpu_lab_box・gpu_world・gpu_world_reference・gpu_lab_world・
+  gpu_world_copy・gpu_play_metric・window_lab* 6 本・window_newworld_* 9 本。
+- 同日 rebase(main = t-1557・t-1587 R-13a-3 ほかを入れた後。衝突なし): release 警告 0。dxil_alloca_check・float_check 系 5 本・world_port・
+  lab_box・gpu_lab_box・gpu_world・gpu_world_reference・gpu_lab_world・gpu_world_copy・gpu_play_metric・window_lab* 6 本・window_newworld_* が通った
+  (GPU の組 23 本)。dxil_alloca_check は 1 回目に、main で消えた覗き窓の古いシェーダー(multires_peek_extract・mirror の .asm・.cso)が
+  ビルドの出力に残って落ちた → 最上階層の _to_delete/from_wt2_release_stale_peek/ へ移して通した(コードの問題ではない)。
