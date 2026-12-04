@@ -379,12 +379,21 @@ bicameral_add_shader(bench/f16_pack_check.hlsl PROFILE cs_6_8 ENTRY Main)
 
 # 温度・気体・液体を同じパスに の捨てる試作(T-1519 = C-3。design-cells §2.2・§2.3。呼ぶ順は tests/gpu_cell_same_pass_bench.cpp)。
 # 液体の式は sim/liquid_pressure.hlsl を include して呼ぶだけ(bench は浮動小数点の検査の外なので float_check の例外は広げない)
-foreach(_entry IN ITEMS GasFace:gas_face GasLimit:gas_limit GasApply:gas_apply Face:face Limit:limit Apply:apply
-                        Settle:settle)
+foreach(_entry IN ITEMS GasFace:gas_face GasLimit:gas_limit GasApply:gas_apply Limit:limit Settle:settle)
   string(REPLACE ":" ";" _pair "${_entry}")
   list(GET _pair 0 _function)
   list(GET _pair 1 _name)
   bicameral_add_shader(bench/cell_same_pass.hlsl PROFILE cs_6_8 ENTRY Cs${_function} NAME cell_same_pass_${_name})
+endforeach()
+# 液体の境のコードを持つ ② ④ は 内側と境の 2 つの版(liquid_pressure.hlsli の LQ_LIST。T-1535 2 本目・ADR-0613)
+foreach(_entry IN ITEMS Face:face Apply:apply)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  bicameral_add_shader(bench/cell_same_pass.hlsl PROFILE cs_6_8 ENTRY Cs${_function} NAME cell_same_pass_${_name}_interior
+                       DEFINES LQ_LIST=1)
+  bicameral_add_shader(bench/cell_same_pass.hlsl PROFILE cs_6_8 ENTRY Cs${_function} NAME cell_same_pass_${_name}_border
+                       DEFINES LQ_LIST=2)
 endforeach()
 
 # 器が尽きたら粗く の GPU の捨てる試作(T-1489 = C-6。design-cells §5.4。呼ぶ順は tests/gpu_cell_coarsen_bench.cpp)
@@ -472,15 +481,30 @@ bicameral_add_shader(sim/placement_refine_check.hlsl PROFILE cs_6_8 ENTRY Main)
 
 # 液体の陰解法の圧力(C3)をページの上で(T-1476・T-1477 局所の水面と運動量の移流・float_check の例外 = BICAMERAL_FLOAT_ALLOWED)。呼ぶ順は tests/gpu_liquid_pages_test.cpp。
 # liquid_pages_* = liquid_pressure.hlsli の LIQUID_SOLVE_INT64 の既定(Q215 仮 = (c) 32bit)・liquid_pages_int_* = 比べのための (b) 64bit の整数
-foreach(_entry IN ITEMS Capture:capture Height:height Resolve:resolve Predict:predict Assemble:assemble Residual:residual
-                       Direction:direction Update:update Reduce:reduce Velocity:velocity Outflow:outflow Apply:apply
-                       Settle:settle)
+foreach(_entry IN ITEMS Split:split Capture:capture Height:height Resolve:resolve Residual:residual Direction:direction
+                       Update:update Reduce:reduce Outflow:outflow Settle:settle)
   string(REPLACE ":" ";" _pair "${_entry}")
   list(GET _pair 0 _function)
   list(GET _pair 1 _name)
   bicameral_add_shader(sim/liquid_pressure.hlsl PROFILE cs_6_8 ENTRY Lq${_function} NAME liquid_pages_${_name})
   bicameral_add_shader(sim/liquid_pressure.hlsl PROFILE cs_6_8 ENTRY Lq${_function} NAME liquid_pages_int_${_name}
                        DEFINES LIQUID_SOLVE_INT64=1)
+endforeach()
+# スリープした隣との境のコードを持つパスは 内側(_interior。境のコードが無い)と 境(_border)の 2 つの版。LqSplit が分けた一覧を
+# 間接の Dispatch で回す(liquid_pressure.hlsli の LQ_LIST。T-1535 2 本目・ADR-0613)
+foreach(_entry IN ITEMS Predict:predict Assemble:assemble Velocity:velocity Apply:apply)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  foreach(_list IN ITEMS 1:interior 2:border)
+    string(REPLACE ":" ";" _listPair "${_list}")
+    list(GET _listPair 0 _listValue)
+    list(GET _listPair 1 _listName)
+    bicameral_add_shader(sim/liquid_pressure.hlsl PROFILE cs_6_8 ENTRY Lq${_function}
+                         NAME liquid_pages_${_name}_${_listName} DEFINES LQ_LIST=${_listValue})
+    bicameral_add_shader(sim/liquid_pressure.hlsl PROFILE cs_6_8 ENTRY Lq${_function}
+                         NAME liquid_pages_int_${_name}_${_listName} DEFINES LIQUID_SOLVE_INT64=1 LQ_LIST=${_listValue})
+  endforeach()
 endforeach()
 
 get_property(BICAMERAL_SHADER_OUTPUTS GLOBAL PROPERTY BICAMERAL_SHADER_OUTPUTS)

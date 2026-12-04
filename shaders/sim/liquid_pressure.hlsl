@@ -4,6 +4,8 @@
 //             → Velocity(L4: 面 E の f16・面 C の P の暖めた始まり・面 D の写し)→ Outflow(③)→ Apply(④ + 運動量の移流 3 軸。ADR-0587)
 //             → Settle(オーバーフロー・A・B)。
 // 初め: Capture → Settle → 読みと書きを入れ替える。float_check の例外のファイル(ADR-0567・liquid_pressure.hlsli の頭)。
+// スリープ(T-1535): ティックの初めに Split が一覧を「内側」と「境」に分け、Predict・Assemble・Velocity・Apply は 2 つの版
+// (LQ_LIST。内側は境のコードが無い)を間接の Dispatch で回す(ADR-0613)。
 #include "sim/liquid_pressure.hlsli"
 
 // 細かいセルの − 側の境目の面(粗い隣 = k 0)が使えるか(T-1544。持ち主 = 細かい側 = このセル)
@@ -158,8 +160,55 @@ float SurfaceBelow(LqThread self, uint localY) {
         runTops[RunFinalIndex(self.slot, column)] = eta;
 }
 
-// --- ② 予測: 摩擦・圧の外の縦の面は重さで落ちる・閉じた面は 0 ---
-[numthreads(LQ_PAGE_CELLS, 1, 1)] void LqPredict(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
+// --- 一覧を分ける(T-1535 2 本目・ADR-0613): 全部の一覧 → 内側(awakeList[poolPages …] を前から)と境(awakeList[2 × poolPages − 1 …] を
+// 後ろから)・間接の Dispatch の引数。1 グループで、一覧の順を保つ(ウェーブの数えの前置和 = 置く位置が実行の順に依らない)---
+groupshared uint g_splitWaveCounts[LQ_REDUCE_GROUP / 4u];  // ウェーブごとの 内側の数(下 16 bit)・境の数(上 16 bit)
+
+[numthreads(LQ_REDUCE_GROUP, 1, 1)] void LqSplit(uint3 thread : SV_GroupThreadID) {
+    const uint laneCount = WaveGetLaneCount();
+    const uint wave = thread.x / laneCount;
+    uint interiorBase = 0;
+    uint borderBase = 0;
+
+    for (uint start = 0; start < listCount; start += LQ_REDUCE_GROUP) {
+        const uint index = start + thread.x;
+        const bool valid = index < listCount;
+        const uint entry = valid ? awakeList[index] : 0u;
+        const bool interior = valid && PageInterior(entry);
+        const bool border = valid && !interior;
+        const uint interiorBefore = WavePrefixCountBits(interior);
+        const uint borderBefore = WavePrefixCountBits(border);
+        const uint counts = WaveActiveCountBits(interior) | (WaveActiveCountBits(border) << 16u);
+        if (WaveIsFirstLane())
+            g_splitWaveCounts[wave] = counts;
+        GroupMemoryBarrierWithGroupSync();
+
+        // 前のウェーブの数を足して置く位置に
+        uint interiorAt = interiorBase + interiorBefore;
+        uint borderAt = borderBase + borderBefore;
+        for (uint other = 0; other < LQ_REDUCE_GROUP / laneCount; ++other) {
+            const uint waveCounts = g_splitWaveCounts[other];
+            interiorAt += other < wave ? waveCounts & 0xFFFFu : 0u;
+            borderAt += other < wave ? waveCounts >> 16u : 0u;
+            interiorBase += waveCounts & 0xFFFFu;
+            borderBase += waveCounts >> 16u;
+        }
+
+        if (interior)
+            awakeList[poolPages + interiorAt] = entry;
+        if (border)
+            awakeList[2u * poolPages - 1u - borderAt] = entry;
+        GroupMemoryBarrierWithGroupSync();  // 次の回しが数えを書き換える前に
+    }
+
+    if (thread.x == 0u) {
+        listArgs.Store3(0u, uint3(interiorBase, 1u, 1u));
+        listArgs.Store3(16u, uint3(borderBase, 1u, 1u));
+    }
+}
+
+    // --- ② 予測: 摩擦・圧の外の縦の面は重さで落ちる・閉じた面は 0 ---
+    [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqPredict(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     const LqThread self = ThreadOf(group.x, thread.x);
     const bool unknownSelf = IsUnknown(self.cell, self.p, self.level);
     float speeds[3];
@@ -184,8 +233,9 @@ float SurfaceBelow(LqThread self, uint localY) {
     }
 
     // − 側の隣がスリープした面(隣の + 側の面。T-1535): 起きたこのセルが隣の凍った面 E から予測し、隣のスクラッチへ(この面を書くのはこのセルだけ)
+    // 内側の版(LQ_NEAR_ASLEEP = false)はコンパイルで消える
     [unroll] for (uint minusAxis = 0; minusAxis < 3u; ++minusAxis) {
-        if (!OnMinusPageEdge(self.p, minusAxis))
+        if (!LQ_NEAR_ASLEEP || !OnMinusPageEdge(self.p, minusAxis))
             continue;  // − 側の隣が同じページ = 起きている(T-1535 2 本目: 縁のセルだけ隣を探す)
 
         const LqPair minus = PairMinus(self.cell, self.p, self.level, minusAxis);
@@ -449,23 +499,23 @@ LqSum RowOf(uint cell, int3 p, uint level, uint4 coef, LqVec self, bool useDirec
 }
 
 // --- L4 面の速さ: 圧の面は P の差・圧の外の横の面は水面の傾き(濡れていれば)・圧の外の縦の面は上が濡れていず下が満ちていなければ 0 ---
-// awake = この面を計算する起きたセル(同じページのセルは見出しを読まない。T-1535 2 本目)
-float PressureAt(uint cell, bool unknown, LqFace face, uint awake) {
+// frozen = cell がスリープしたページ(呼ぶ側が同じレベルなら AsleepFrom・レベルをまたぐなら AsleepAcross で。T-1535 2 本目)
+float PressureAt(uint cell, bool unknown, LqFace face, bool frozen) {
     if (!unknown)
         return face.surface;
 
-    return AsleepFrom(awake, cell) ? FrozenPressure(cell) : FromVec(pressure[cell]);
+    return frozen ? FrozenPressure(cell) : FromVec(pressure[cell]);
 }
 
 // 境目の面の新しい速さ(L4。中心の間 d = distance × cellEdge =(dx細 + dx粗)/ 2。式は同じレベルの面と同じ)
-float BoundaryNewSpeed(LqFaceRef face, float speed, uint awake) {
+float BoundaryNewSpeed(LqFaceRef face, float speed) {
     const bool unknownA = IsUnknown(face.cellA, face.pointA, face.levelA);
     const bool unknownB = IsUnknown(face.cellB, face.pointB, face.levelB);
     const LqFace shape = BoundaryShape(face);
     const float distance = face.distance * cellEdge;
     if (shape.pressure) {
-        const float difference = PressureAt(face.cellB, unknownB, shape, awake) -
-                                 PressureAt(face.cellA, unknownA, shape, awake);
+        const float difference = PressureAt(face.cellB, unknownB, shape, unknownB && AsleepAcross(face.cellB)) -
+                                 PressureAt(face.cellA, unknownA, shape, unknownA && AsleepAcross(face.cellA));
         return speed - LQ_DT * difference * shape.coef / distance;
     }
 
@@ -485,7 +535,7 @@ void MinusBoundaryVelocity(LqThread self, bool keepF32) {
         if (!face.found)
             continue;
 
-        const float speed = BoundaryNewSpeed(face, LoadMinusVelocity(self.cell, axis), LQ_NONE);
+        const float speed = BoundaryNewSpeed(face, LoadMinusVelocity(self.cell, axis));
         const uint bits = ToHalfNearest(speed);
         const uint address = MinusFaceAddress(self.cell, self.p, axis);
         pageStore[address] = (pageStore[address] & 0xFFFFu) | (bits << 16u);
@@ -506,8 +556,8 @@ float NewFaceSpeed(LqPair pair, uint axis, float speed, float edge, uint awake) 
     const bool unknownB = IsUnknown(pair.cellB, pair.pointB, pair.level);
     const LqFace face = FaceOf(pair, axis);
     if (face.pressure) {
-        const float difference = PressureAt(pair.cellB, unknownB, face, awake) -
-                                 PressureAt(pair.cellA, unknownA, face, awake);
+        const float difference = PressureAt(pair.cellB, unknownB, face, unknownB && AsleepFrom(awake, pair.cellB)) -
+                                 PressureAt(pair.cellA, unknownA, face, unknownA && AsleepFrom(awake, pair.cellA));
         return speed - LQ_DT * difference * face.coef / edge;
     }
     if (axis != 1u) {
@@ -523,7 +573,7 @@ float NewFaceSpeed(LqPair pair, uint axis, float speed, float edge, uint awake) 
 // 凍った値から LQ_WAKE_SPEED を超えて変わったら隣にウェイクの要求
 void MinusFrozenVelocity(LqThread self, bool keepF32) {
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
-        if (!OnMinusPageEdge(self.p, axis))
+        if (!LQ_NEAR_ASLEEP || !OnMinusPageEdge(self.p, axis))
             continue;  // − 側の隣が同じページ = 起きている
 
         const LqPair minus = PairMinus(self.cell, self.p, self.level, axis);
@@ -540,7 +590,6 @@ void MinusFrozenVelocity(LqThread self, bool keepF32) {
 
 [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqVelocity(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     const LqThread self = ThreadOf(group.x, thread.x);
-    LoadNearAsleep(self);  // 隣のページがどれも起きていれば境の面の見出しを読まない(T-1535 2 本目)
     float speeds[3];
 
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
@@ -555,7 +604,7 @@ void MinusFrozenVelocity(LqThread self, bool keepF32) {
 
         const LqFaceRef face = BoundaryAt(self.cell, self.p, self.level, boundaryAxis, true, 0u);
         if (face.found)
-            speeds[boundaryAxis] = BoundaryNewSpeed(face, LoadVelocity(self.cell, boundaryAxis), LQ_NONE);
+            speeds[boundaryAxis] = BoundaryNewSpeed(face, LoadVelocity(self.cell, boundaryAxis));
     }
 
     // 状態は f16(面 E)。移しはスクラッチを読むので、f16 の時は丸めた値をスクラッチにも置く(面の両側が同じ値)
@@ -712,7 +761,6 @@ void CarryMomentum(LqThread self) {
 // --- ④ 当てる(移す前の量 u32 へ)---
 [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqApply(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     const LqThread self = ThreadOf(group.x, thread.x);
-    LoadNearAsleep(self);  // 隣のページがどれも起きていれば境の面の見出しを読まない(T-1535 2 本目)
     const LqCell data = LoadCell(self.cell);
     if (data.solid) {
         amountNext[self.cell] = 0;

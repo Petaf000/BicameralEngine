@@ -47,7 +47,9 @@ namespace {
     constexpr uint32_t LIQUID_ID = 3;
     constexpr uint32_t SMOKE_ID = 6;
     constexpr uint32_t COLUMN_GROUP = 64;
-    constexpr uint32_t UAV_COUNT = 23;
+    constexpr uint32_t UAV_COUNT = 24;
+    constexpr uint32_t DISPATCH_ARGS_BYTES = 12;  // 間接の Dispatch の引数(x・y・z)
+    constexpr uint64_t BORDER_ARGS_OFFSET = 16;   // listArgs の境の引数(liquid_pressure.hlsli。T-1535 2 本目)
     constexpr uint32_t SIDE_WORDS_PER_PAGE = cell_page::CP_SIDE_WORDS;  // ページの見出し + 密な並び(T-1535)
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t NO_LEVEL = 0xFFFFFFFFu;
@@ -64,32 +66,65 @@ namespace {
     constexpr uint16_t WATER_TEMPERATURE = 4608;  // 288 K
     constexpr uint16_t SMOKE_TEMPERATURE = 6400;  // 400 K
 
-    // 液体の本物のパス(liquid_pages_*)
+    // 液体の本物のパス(liquid_pages_*)。境のコードを持つパスは 内側(*Interior)と 境(*Border)の 2 つの版を並べる
+    // (Split が分けた一覧を間接の Dispatch で回す。T-1535 2 本目・ADR-0613)
     enum class Liquid : uint8_t {
+        Split,
         Capture,
         Height,
         Resolve,
-        Predict,
-        Assemble,
+        PredictInterior,
+        PredictBorder,
+        AssembleInterior,
+        AssembleBorder,
         Residual,
         Direction,
         Update,
         Reduce,
-        Velocity,
+        VelocityInterior,
+        VelocityBorder,
         Outflow,
-        Apply,
+        ApplyInterior,
+        ApplyBorder,
         Settle,
         Count
     };
 
-    constexpr const char* LIQUID_NAMES[] = {"capture",  "height",    "resolve", "predict", "assemble",
-                                            "residual", "direction", "update",  "reduce",  "velocity",
-                                            "outflow",  "apply",     "settle"};
+    constexpr const char* LIQUID_NAMES[] = {"split",
+                                            "capture",
+                                            "height",
+                                            "resolve",
+                                            "predict_interior",
+                                            "predict_border",
+                                            "assemble_interior",
+                                            "assemble_border",
+                                            "residual",
+                                            "direction",
+                                            "update",
+                                            "reduce",
+                                            "velocity_interior",
+                                            "velocity_border",
+                                            "outflow",
+                                            "apply_interior",
+                                            "apply_border",
+                                            "settle"};
 
-    // cell_same_pass の入口
-    enum class Same : uint8_t { GasFace, GasLimit, GasApply, Face, Limit, Apply, Settle, Count };
+    // cell_same_pass の入口(液体の ② ④ を含む Face・Apply は内側と境の 2 つの版)
+    enum class Same : uint8_t {
+        GasFace,
+        GasLimit,
+        GasApply,
+        FaceInterior,
+        FaceBorder,
+        Limit,
+        ApplyInterior,
+        ApplyBorder,
+        Settle,
+        Count
+    };
 
-    constexpr const char* SAME_NAMES[] = {"gas_face", "gas_limit", "gas_apply", "face", "limit", "apply", "settle"};
+    constexpr const char* SAME_NAMES[] = {"gas_face", "gas_limit",      "gas_apply",    "face_interior", "face_border",
+                                          "limit",    "apply_interior", "apply_border", "settle"};
 
     enum class Mode : uint8_t { Separate, Merged };
 
@@ -211,6 +246,10 @@ namespace {
         gpu::RootSignatureLayout layout;
         std::vector<ComPtr<ID3D12PipelineState>> liquid;
         std::vector<ComPtr<ID3D12PipelineState>> same;
+        ComPtr<ID3D12CommandSignature> dispatchSignature;  // 内側・境の間接の Dispatch(T-1535 2 本目)
+        // 比べ(--unsplit): 内側の版を全部のページで直接 Dispatch(この場面は全部が起きているので正しい。Split は一覧を書くので回す)。
+        // 間接の Dispatch と状態の移しの費用だけを測る
+        bool unsplit = false;
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> timestampReadback;
         double ticksPerMillisecond = 0;
@@ -251,6 +290,12 @@ namespace {
             context.same.push_back(*pipeline);
         }
 
+        const D3D12_INDIRECT_ARGUMENT_DESC argument{.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH};
+        const D3D12_COMMAND_SIGNATURE_DESC signature{
+            .ByteStride = DISPATCH_ARGS_BYTES, .NumArgumentDescs = 1, .pArgumentDescs = &argument, .NodeMask = 0};
+        if (FAILED(device->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&context.dispatchSignature))))
+            return std::unexpected("間接の Dispatch の署名を作れない");
+
         context.timestampReadback = gpu::CreateBuffer(device, uint64_t{MAX_QUERIES} * 8, gpu::BufferKind::Readback);
         const D3D12_QUERY_HEAP_DESC heapDesc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = MAX_QUERIES};
         if (!context.timestampReadback || FAILED(device->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&context.queryHeap))))
@@ -287,6 +332,7 @@ namespace {
         RunTops,
         PageStore,  // 器の疎なフィールドの置き場の束(液体の u19。T-1544。レベルが 1 つの輪では読まない)
         PageSide,   // ページの見出しと密な並び(液体の u20。T-1535。全部 0 = 全部起きている)
+        ListArgs,   // 内側・境の間接の Dispatch の引数(液体の u21。T-1535 2 本目)
         GasLimits,
         GasState,
         BufferCount
@@ -314,7 +360,7 @@ namespace {
         return {pages * PAGE_BYTES,
                 pages * PAGE_BYTES,
                 (pages + LEVEL_HEADER) * 4,
-                pages * 4,
+                pages * 2 * 4,  // 全部の一覧 + Split が分けた内側・境
                 cells * 4,
                 cells * 12,
                 cells * 16,
@@ -332,6 +378,7 @@ namespace {
                 pages * RUN_COLUMNS * 2 * 4,
                 256,
                 pages * SIDE_WORDS_PER_PAGE * 4,
+                256,
                 cells * 4,
                 256};
     }
@@ -373,6 +420,7 @@ namespace {
         ID3D12GraphicsCommandList* list = nullptr;
         uint32_t queries = 0;
         uint32_t dispatches = 0;
+        uint32_t pages = 0;  // 全部の一覧のページの数(--unsplit の直接の Dispatch)
         bool timing = false;
 
         void Stamp() {
@@ -391,6 +439,33 @@ namespace {
 
         void Run(Liquid entry, uint32_t groups) { Run(context->liquid[static_cast<uint32_t>(entry)].Get(), groups); }
         void Run(Same entry, uint32_t groups) { Run(context->same[static_cast<uint32_t>(entry)].Get(), groups); }
+
+        // 内側の版と境の版を Split が書いた引数で回す。同じパスの 2 つの半分なので間にバリアは要らない
+        void Split(ID3D12PipelineState* interior, ID3D12PipelineState* border, ID3D12Resource* listArgs) {
+            if (context->unsplit) {
+                Run(interior, pages);
+                return;
+            }
+
+            list->SetPipelineState(interior);
+            list->ExecuteIndirect(context->dispatchSignature.Get(), 1, listArgs, 0, nullptr, 0);
+            list->SetPipelineState(border);
+            list->ExecuteIndirect(context->dispatchSignature.Get(), 1, listArgs, BORDER_ARGS_OFFSET, nullptr, 0);
+
+            const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
+            list->ResourceBarrier(1, &barrier);
+            dispatches += 2;
+        }
+
+        void Split(Liquid interior, ID3D12Resource* listArgs) {
+            const auto index = static_cast<uint32_t>(interior);
+            Split(context->liquid[index].Get(), context->liquid[index + 1].Get(), listArgs);
+        }
+
+        void Split(Same interior, ID3D12Resource* listArgs) {
+            const auto index = static_cast<uint32_t>(interior);
+            Split(context->same[index].Get(), context->same[index + 1].Get(), listArgs);
+        }
 
         void Constant(uint32_t value, uint32_t index) {
             list->SetComputeRoot32BitConstant(context->layout.RootConstantIndex(), value, index);
@@ -438,6 +513,18 @@ namespace {
         return (scene.ColumnCount() + COLUMN_GROUP - 1) / COLUMN_GROUP;
     }
 
+    // 一覧の引数を間接の引数の状態へ / UAV へ(Split が書く間だけ UAV)
+    void TransitionArgs(const Recorder& recorder, const World& world, bool toIndirect) {
+        if (recorder.context->unsplit)
+            return;
+
+        const D3D12_RESOURCE_STATES uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const D3D12_RESOURCE_STATES indirect = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        const D3D12_RESOURCE_BARRIER barrier = gpu::Transition(
+            world.buffers[ListArgs].Get(), toIndirect ? uav : indirect, toIndirect ? indirect : uav);
+        recorder.list->ResourceBarrier(1, &barrier);
+    }
+
     void Reduce(Recorder& recorder, uint32_t mode) {
         recorder.Constant(mode, REDUCE_MODE_CONSTANT);
         recorder.Run(Liquid::Reduce, 1);
@@ -446,10 +533,15 @@ namespace {
     // 液体の Height … 解き(gpu_liquid_pages_test の RecordTick と同じ並び)
     void RecordLiquidSolve(Recorder& recorder, const World& world) {
         const uint32_t groups = world.scene.PageCount();
+        ID3D12Resource* listArgs = world.buffers[ListArgs].Get();
+        // 一覧を内側と境に分ける(T-1535 2 本目。引数を UAV へ戻すのは ④ の後 = RecordTick)
+        recorder.Run(Liquid::Split, 1);
+        TransitionArgs(recorder, world, true);
+
         recorder.Run(Liquid::Height, groups);
         recorder.Run(Liquid::Resolve, groups);
-        recorder.Run(Liquid::Predict, groups);
-        recorder.Run(Liquid::Assemble, groups);
+        recorder.Split(Liquid::PredictInterior, listArgs);
+        recorder.Split(Liquid::AssembleInterior, listArgs);
         BindDirections(recorder, world, 0);
         recorder.Run(Liquid::Residual, groups);
         Reduce(recorder, 0);
@@ -469,6 +561,7 @@ namespace {
 
     void RecordTick(Recorder& recorder, World& world, Mode mode) {
         const uint32_t groups = world.scene.PageCount();
+        recorder.pages = groups;
         Bind(recorder, world);
         recorder.Stamp();
         if (mode == Mode::Separate) {
@@ -484,14 +577,16 @@ namespace {
         recorder.Stamp();
 
         if (mode == Mode::Separate) {
-            recorder.Run(Liquid::Velocity, groups);
+            recorder.Split(Liquid::VelocityInterior, world.buffers[ListArgs].Get());
             recorder.Run(Liquid::Outflow, groups);
-            recorder.Run(Liquid::Apply, groups);
+            recorder.Split(Liquid::ApplyInterior, world.buffers[ListArgs].Get());
+            TransitionArgs(recorder, world, false);
             recorder.Run(Liquid::Settle, ColumnGroups(world.scene));
         } else {
-            recorder.Run(Same::Face, groups);
+            recorder.Split(Same::FaceInterior, world.buffers[ListArgs].Get());
             recorder.Run(Same::Limit, groups);
-            recorder.Run(Same::Apply, groups);
+            recorder.Split(Same::ApplyInterior, world.buffers[ListArgs].Get());
+            TransitionArgs(recorder, world, false);
             recorder.Run(Same::Settle, ColumnGroups(world.scene));
         }
         recorder.Stamp();
@@ -886,7 +981,8 @@ namespace {
     struct Arguments {
         uint32_t ticks = 120;
         std::vector<uint32_t> sides = {1, 11, 22};
-        bool lists = false;  // T-1547 (b)
+        bool lists = false;    // T-1547 (b)
+        bool unsplit = false;  // 比べ: 一覧を分けない(Context::unsplit)
         uint32_t warm = 3;
         uint32_t rounds = 7;
         D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;  // gpu_test_options の --queue
@@ -916,6 +1012,8 @@ namespace {
                 taken.sides = ParseList(arguments[++index]);
             else if (name == "--lists")
                 taken.lists = true;
+            else if (name == "--unsplit")
+                taken.unsplit = true;
             else if (name == "--warm" && hasValue)
                 taken.warm = static_cast<uint32_t>(std::stoul(arguments[++index]));
             else if (name == "--rounds" && hasValue)
@@ -969,7 +1067,7 @@ namespace {
         if (!options) {
             Log(Channel::Gpu, Level::Error,
                 "使い方: gpu_cell_same_pass_bench [--warp] [--queue direct|compute] [--no-gbv] [--ticks N] [--sides "
-                "1,11,22] [--lists] [--warm 3] [--rounds 7]");
+                "1,11,22] [--lists] [--warm 3] [--rounds 7] [--unsplit]");
             return 2;
         }
 
@@ -989,6 +1087,8 @@ namespace {
             Log(Channel::Gpu, Level::Error, "gpu_cell_same_pass_bench: {}", context.error());
             return 1;
         }
+
+        context->unsplit = taken.unsplit;
 
         if (auto all = RunAll(*context, taken); !all) {
             Log(Channel::Gpu, Level::Error, "gpu_cell_same_pass_bench: {}", all.error());
