@@ -5,6 +5,8 @@
 //   joints: ジョイント(T-1556)。振り子・鎖 10 本・板 2 枚の橋で、留める点が離れない・振れる・橋が箱を支えて止まる・2 回の実行で一致
 //   joint_break: ジョイントの傷みと切れ(T-1570)。力の比が θ を超えると傷みが進んで後から切れる・強さ以上ですぐ切れる・
 //         切れる橋(100 kg の箱)で板どうしのジョイントが箱で切れ、切れる前は板どうしの接触が無く、切れた後にできる
+//   objects: 物の連立(T-1555 本 4・(B2))。整数のブロックの LDLᵀ が double の解と合う・物の無い場面はハッシュが変わらない・
+//         鎖と橋を物にまとめて解いても離れない・止まる・2 回の実行で一致
 //   scene <名前>: 場面(stack・mass_ratio・pile)を整数で走らせ、チケットの基準を判定する。
 //         同じ場面をもう 1 回(最初の 600 刻み)走らせて、60 刻みごとの状態のハッシュが一致する(決定性)
 // 判定のための量(エネルギー・速さ・傾き)は double で計算する(テストだけ。シミュは整数)。
@@ -21,6 +23,7 @@
 #include "common/physics_math.hlsli"
 #include "core/log.h"
 #include "core/singleton.h"
+#include "sim/physics_object.h"
 #include "sim/physics_scene.h"
 #include "sim/physics_world.h"
 #include "sim/world_physics.h"
@@ -840,6 +843,151 @@ namespace {
         Expect(run() == run(), "切れる橋: 2 回目の実行が食い違った");
     }
 
+    // --- 物の連立(T-1555 本 4・ADR-0591 の (B2))---
+
+    // 3 塊の列(18 × 18)の連立を、整数のブロックの LDLᵀ と double の密な消去で解いて比べる(1e-6 以内)
+    void TestObjectLdlt() {
+        TestRandom random;
+        constexpr int32_t n = 3;
+        constexpr int32_t size = n * 6;
+        std::vector<std::vector<double>> dense(size, std::vector<double>(size, 0.0));
+        sim::PhysicsObjectMatrix matrix;
+        matrix.diagonal.assign(n, PxMat6{});
+        for (int32_t k = 0; k < n; ++k) {
+            for (int32_t i = 0; i < 6; ++i)
+                matrix.diagonal[k].m[i * 6 + i] = (int64_t)1 << (20 + 3 * k + (i % 3));
+        }
+
+        // 塊 k と k + 1 をつなぐ行 4 本ずつ(k J Jᵀ。硬さは対角の 2^4〜2^16 倍)
+        for (int32_t k = 0; k + 1 < n; ++k) {
+            PxMat6 between{};
+            for (int32_t row = 0; row < 4; ++row) {
+                int64_t ja[6], jb[6];
+                for (int32_t i = 0; i < 6; ++i) {
+                    ja[i] = (int64_t)((random.Unit() * 2 - 1) * (double)(1 << 30));
+                    jb[i] = (int64_t)((random.Unit() * 2 - 1) * (double)(1 << 30));
+                }
+
+                const int64_t penalty = (int64_t)1 << (24 + 3 * row);
+                for (int32_t i = 0; i < 6; ++i) {
+                    const int64_t sa = FxMulShiftS64(penalty, ja[i], PX_UNIT_SHIFT);
+                    const int64_t sb = FxMulShiftS64(penalty, jb[i], PX_UNIT_SHIFT);
+                    for (int32_t j = 0; j < 6; ++j) {
+                        matrix.diagonal[k].m[i * 6 + j] += FxMulShiftS64(sa, ja[j], PX_UNIT_SHIFT);
+                        matrix.diagonal[k + 1].m[i * 6 + j] += FxMulShiftS64(sb, jb[j], PX_UNIT_SHIFT);
+                        between.m[i * 6 + j] += FxMulShiftS64(sb, ja[j], PX_UNIT_SHIFT);
+                    }
+                }
+            }
+
+            matrix.offDiagonal.push_back({.row = k + 1, .column = k, .block = between});
+            for (int32_t i = 0; i < 6; ++i) {
+                for (int32_t j = 0; j < 6; ++j) {
+                    dense[(k + 1) * 6 + i][k * 6 + j] = (double)between.m[i * 6 + j];
+                    dense[k * 6 + j][(k + 1) * 6 + i] = (double)between.m[i * 6 + j];
+                }
+            }
+        }
+
+        std::vector<PxVec6> rhs(n);
+        std::vector<double> g(size);
+        for (int32_t k = 0; k < n; ++k) {
+            for (int32_t i = 0; i < 6; ++i) {
+                for (int32_t j = 0; j < 6; ++j)
+                    dense[k * 6 + i][k * 6 + j] = (double)matrix.diagonal[k].m[i * 6 + j];
+
+                rhs[k].v[i] = (int64_t)((random.Unit() * 2 - 1) * (double)((int64_t)1 << 40));
+                g[k * 6 + i] = (double)rhs[k].v[i];
+            }
+        }
+
+        const sim::PhysicsObjectPlan plan = sim::BuildPhysicsObjectPlan(n, {{0, 1}, {1, 2}});
+        std::vector<int64_t> words(plan.Words());
+        sim::LoadPhysicsObjectMatrix(plan, matrix, words);
+        sim::FactorPhysicsObject(plan, words);
+        const int32_t exponent = sim::LoadPhysicsObjectRhs(plan, rhs, words);
+        sim::SolvePhysicsObject(plan, words);
+        const std::vector<PxVec6> solution = sim::ReadPhysicsObjectSolution(plan, exponent, words);
+
+        // double の Gauss の消去(部分ピボットなし。対称正定値)
+        for (int32_t c = 0; c < size; ++c) {
+            for (int32_t r = c + 1; r < size; ++r) {
+                const double factor = dense[r][c] / dense[c][c];
+                for (int32_t j = c; j < size; ++j)
+                    dense[r][j] -= factor * dense[c][j];
+
+                g[r] -= factor * g[c];
+            }
+        }
+
+        std::vector<double> x(size);
+        for (int32_t r = size - 1; r >= 0; --r) {
+            double sum = g[r];
+            for (int32_t j = r + 1; j < size; ++j)
+                sum -= dense[r][j] * x[j];
+
+            x[r] = sum / dense[r][r];
+        }
+
+        double largest = 0;
+        double error = 0;
+        for (int32_t k = 0; k < n; ++k) {
+            for (int32_t i = 0; i < 6; ++i) {
+                const double expected = x[k * 6 + i] * (double)(1 << 24);  // Δ の解は H X = g × 2^24
+                largest = std::max(largest, std::abs(expected));
+                error = std::max(error, std::abs(expected - (double)solution[k].v[i]));
+            }
+        }
+
+        Log(Channel::Physics, Level::Info, "物の連立の解: 段 {}・ブロック {}・最大の解 {:.3e}・誤差 {:.3e}(比 {:.2e})",
+            plan.levelCount, plan.blockCount, largest, error, error / largest);
+        Expect(error <= largest * 1e-6, "物の連立の解が double の解と 1e-6 を超えて違う");
+    }
+
+    sim::PhysicsScene WithObjects(sim::PhysicsScene scene) {
+        scene.objectDirectSolve = true;
+        scene.name += "(物の連立)";
+        return scene;
+    }
+
+    void TestObjects() {
+        TestObjectLdlt();
+
+        // 物の無い場面(積み木)は、物の連立を入れても前の版とビット一致
+        const sim::PhysicsScene stack = sim::MakeStackScene();
+        const auto hashOf = [](const sim::PhysicsScene& scene, uint64_t ticks) {
+            sim::PhysicsWorld world(scene, sim::PhysicsParametersFor(sim::StandardWorldPhysics()));
+            for (uint64_t tick = 0; tick < ticks; ++tick)
+                world.Step();
+
+            return world.StateHash();
+        };
+        Expect(hashOf(WithObjects(stack), 300) == hashOf(stack, 300), "積み木: 物の連立を入れるとハッシュが変わった");
+
+        // 鎖 10 本(物 1 つ・10 塊): 留める点が 2 cm 以内・発散しない・2 回の実行で一致・物の解きの前より離れない
+        const sim::PhysicsScene chain = sim::MakeChainScene();
+        const JointRun before = RunJointScene(chain);
+        const JointRun hang = RunJointScene(WithObjects(chain));
+        Expect(hang.maxGap < 0.02, "鎖(物の連立): 留める点が 2 cm 以上離れた");
+        Expect(hang.maxSpeed < 20, "鎖(物の連立): 速さが 20 m/s を超えた(発散)");
+        Expect(hang.lateGap <= before.lateGap + 0.0005, "鎖(物の連立): 最後の 2 s の離れが色の解きより大きい");
+        Expect(RunJointScene(WithObjects(chain)).hash == hang.hash, "鎖(物の連立): 2 回目の実行が食い違った");
+
+        // 橋(板 2 枚が物): 留める点が 5 mm 以内・箱が板の上で止まる
+        const JointRun hold = RunJointScene(WithObjects(sim::MakeBridgeScene()));
+        Expect(hold.maxGap < 0.005, "橋(物の連立): 留める点が 5 mm 以上離れた");
+        Expect(hold.lateSpeed < 0.01, "橋(物の連立): 最後の 2 s に 1 cm/s 以上で動いている");
+        Expect(hold.lastY > 1.15 && hold.lastY < 1.25, "橋(物の連立): 箱が板の上に載っていない");
+
+        sim::PhysicsWorld world(WithObjects(chain), sim::PhysicsParametersFor(sim::StandardWorldPhysics()));
+        world.Step();
+        Expect(world.Objects().size() == 1 && world.Objects()[0].bodyCount >= 2,
+               "鎖(物の連立): 物が 1 つにまとまらない");
+        Log(Channel::Physics, Level::Info, "鎖の物: 塊 {}・段 {}・分解 {} 回・代入 {} 回(1 刻み)",
+            world.Stats().largestObject, world.Stats().objectLevels, world.Stats().objectFactors,
+            world.Stats().objectSolves);
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -857,12 +1005,14 @@ int main(int argc, char** argv) {
         TestRolling();
     else if (mode == "joints")
         TestJoints();
+    else if (mode == "objects")
+        TestObjects();
     else if (mode == "joint_break") {
         TestJointDamageStep();
         TestBridgeBreak();
     } else {
         Log(Channel::Physics, Level::Error,
-            "使い方: physics_test math | gravity | energy | rolling | joints | joint_break | scene "
+            "使い方: physics_test math | gravity | energy | rolling | joints | joint_break | objects | scene "
             "stack|mass_ratio|pile [--full]");
         failureCount = 1;
     }

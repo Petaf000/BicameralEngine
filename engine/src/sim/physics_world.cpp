@@ -100,6 +100,7 @@ namespace bicameral::sim {
 
     void PhysicsWorld::Substep() {
         UpdateContacts();
+        BuildObjects();
         WarmStart();
         InitializeBodies();
         Linearize();
@@ -112,6 +113,7 @@ namespace bicameral::sim {
                 RecollideMidStep();
 
             const int64_t alphaQ16 = iteration < iterations ? PX_ALPHA_ONE_Q16 : 0;
+            SolveObjects(alphaQ16, iteration == 0);  // (B2): 左辺は小刻みの初めの反復で 1 回だけ分解する
             for (int32_t color = 0; color < m_colorCount; ++color)
                 SolveColor(color, alphaQ16);
 
@@ -124,6 +126,7 @@ namespace bicameral::sim {
             }
         }
 
+        ApplyDeferredPenalty();
         Finish();
     }
 
@@ -350,14 +353,26 @@ namespace bicameral::sim {
     // 同じ色の物は拘束を共有しないので、どの順に解いても結果は同じ(GPU では並列に解く)
     void PhysicsWorld::SolveColor(int32_t color, int64_t alphaQ16) {
         for (uint32_t i = 0; i < m_bodies.size(); ++i) {
-            if (m_bodies[i].color == color)
+            if (m_bodies[i].color == color && !InObject(i))
                 SolveBody(i, alphaQ16);
         }
     }
 
     void PhysicsWorld::SolveBody(uint32_t index, int64_t alphaQ16) {
+        const PxBodySystem system = BuildBodySystem(index, alphaQ16);
+        RecordSystemBits(system);
+        const PxSolveResult solved = PxSolveSymmetric6(system.lhs, system.rhs, PX_SOLVE_GAIN_SHIFT);
+        m_stats.solveBits = std::max(m_stats.solveBits, solved.maxBits);
+        m_stats.solveFailures += solved.ok ? 0 : 1;
+
         PhysicsBody& body = m_bodies[index];
-        PxBodySystem system = PxBeginSystemOf(body);
+        body = PxApplySolution(body, solved.x);
+        RecordDeltaBits(body);
+    }
+
+    // 物ごとの 6×6(慣性・接触・ジョイント。相手は今の推定のまま)
+    PxBodySystem PhysicsWorld::BuildBodySystem(uint32_t index, int64_t alphaQ16) const {
+        PxBodySystem system = PxBeginSystemOf(m_bodies[index]);
         for (const auto& [manifold, isA] : m_bodyManifolds[index]) {
             const PhysicsBody& a = m_bodies[manifold->bodyA];
             const PhysicsBody& b = m_bodies[manifold->bodyB];
@@ -379,16 +394,308 @@ namespace bicameral::sim {
                                     b.deltaAngular);
         }
 
-        RecordSystemBits(system);
-        const PxSolveResult solved = PxSolveSymmetric6(system.lhs, system.rhs, PX_SOLVE_GAIN_SHIFT);
-        m_stats.solveBits = std::max(m_stats.solveBits, solved.maxBits);
-        m_stats.solveFailures += solved.ok ? 0 : 1;
+        return system;
+    }
 
-        body = PxApplySolution(body, solved.x);
+    void PhysicsWorld::RecordDeltaBits(const PhysicsBody& body) {
         for (uint32_t i = 0; i < 3; ++i) {
             m_stats.deltaBits = std::max(m_stats.deltaBits, BitsOf(PxGet(body.deltaLinear, i)));
             m_stats.deltaBits = std::max(m_stats.deltaBits, BitsOf(PxGet(body.deltaAngular, i)));
         }
+    }
+
+    // --- 物の連立(T-1555 本 4・ADR-0591 の (B2)・ADR-0605 決定 4。試作 tools/physics_lab/avbd_objects.cpp の BuildObjects・SolveObject)---
+
+    bool PhysicsWorld::IsMoving(uint32_t index) const {
+        return PxIsDynamic(m_bodies[index]) && m_bodies[index].active != 0;
+    }
+
+    bool PhysicsWorld::InObject(uint32_t index) const {
+        return index < m_bodyObject.size() && m_bodyObject[index] >= 0;
+    }
+
+    // 物を作り直す(物の連立の印・ジョイントの切れ・動く塊が変わった時だけ)。物 = 切れていないジョイントでつながった動く塊のまとまり(2 塊以上)
+    void PhysicsWorld::BuildObjects() {
+        const auto count = (uint32_t)m_bodies.size();
+        std::vector<uint8_t> key;
+        key.reserve(m_joints.size() + count + 1);
+        key.push_back(m_scene.objectDirectSolve ? 1 : 0);
+        for (const PhysicsJoint& joint : m_joints)
+            key.push_back((joint.flags & PX_JOINT_BROKEN) != 0 ? 1 : 0);
+
+        for (uint32_t i = 0; i < count; ++i)
+            key.push_back(IsMoving(i) ? 1 : 0);
+
+        if (key == m_objectsKey)
+            return;
+
+        m_objectsKey = std::move(key);
+        m_objectHeaders.clear();
+        m_objectPlans.clear();
+        m_objectBodies.clear();
+        m_objectJoints.clear();
+        m_objectOuterJoints.clear();
+        m_objectSchedule.clear();
+        m_objectWords.clear();
+        m_bodyObject.assign(count, -1);
+        m_bodyLocal.assign(count, -1);
+        if (!m_scene.objectDirectSolve)
+            return;
+
+        // つなぎ目でつながった動く塊をまとめる(小さい番号を根に)
+        std::vector<uint32_t> parent(count);
+        for (uint32_t i = 0; i < count; ++i)
+            parent[i] = i;
+
+        const auto find = [&](uint32_t index) {
+            while (parent[index] != index) {
+                parent[index] = parent[parent[index]];
+                index = parent[index];
+            }
+
+            return index;
+        };
+        for (const PhysicsJoint& joint : m_joints) {
+            if ((joint.flags & PX_JOINT_BROKEN) != 0 || !IsMoving(joint.bodyA) || !IsMoving(joint.bodyB))
+                continue;
+
+            const uint32_t rootA = find(joint.bodyA);
+            const uint32_t rootB = find(joint.bodyB);
+            parent[std::max(rootA, rootB)] = std::min(rootA, rootB);
+        }
+
+        std::vector<std::vector<uint32_t>> members(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (IsMoving(i))
+                members[find(i)].push_back(i);
+        }
+
+        for (const std::vector<uint32_t>& group : members) {
+            if (group.size() >= 2)
+                AddObject(group);
+        }
+
+        m_objectWords.assign(m_objectWords.size(), 0);
+    }
+
+    // 物を 1 つ表に足す: 見出し・塊・中と外のジョイント・段取り・作業の語の場所
+    void PhysicsWorld::AddObject(const std::vector<uint32_t>& members) {
+        const auto objectIndex = (int32_t)m_objectHeaders.size();
+        PhysicsObjectHeader header{};
+        header.firstBody = (uint32_t)m_objectBodies.size();
+        header.bodyCount = (uint32_t)members.size();
+        for (uint32_t k = 0; k < members.size(); ++k) {
+            m_bodyObject[members[k]] = objectIndex;
+            m_bodyLocal[members[k]] = (int32_t)k;
+            m_objectBodies.push_back(members[k]);
+        }
+
+        // 中のジョイント(両端がこの物)と外のジョイント(片側だけ)。番号の順
+        header.firstJoint = (uint32_t)m_objectJoints.size();
+        header.firstOuterJoint = (uint32_t)m_objectOuterJoints.size();
+        std::vector<std::pair<int32_t, int32_t>> edges;
+        for (uint32_t index = 0; index < m_joints.size(); ++index) {
+            const PhysicsJoint& joint = m_joints[index];
+            if ((joint.flags & PX_JOINT_BROKEN) != 0)
+                continue;
+
+            const bool inA = m_bodyObject[joint.bodyA] == objectIndex;
+            const bool inB = m_bodyObject[joint.bodyB] == objectIndex;
+            if (inA && inB) {
+                m_objectJoints.push_back(index);
+                edges.emplace_back(m_bodyLocal[joint.bodyA], m_bodyLocal[joint.bodyB]);
+            } else if (inA || inB) {
+                m_objectOuterJoints.push_back(index);
+            }
+        }
+
+        header.jointCount = (uint32_t)m_objectJoints.size() - header.firstJoint;
+        header.outerJointCount = (uint32_t)m_objectOuterJoints.size() - header.firstOuterJoint;
+
+        PhysicsObjectPlan plan = BuildPhysicsObjectPlan((int32_t)members.size(), edges);
+        const std::vector<uint32_t> schedule = plan.Schedule();
+        header.scheduleStart = (uint32_t)m_objectSchedule.size();
+        header.wordStart = (uint32_t)m_objectWords.size();
+        header.levelCount = (uint32_t)plan.levelCount;
+        header.blockCount = (uint32_t)plan.blockCount;
+        header.fillBlocks = (uint32_t)plan.fillBlocks;
+        m_objectSchedule.insert(m_objectSchedule.end(), schedule.begin(), schedule.end());
+        m_objectWords.resize(m_objectWords.size() + plan.Words());
+        m_objectHeaders.push_back(header);
+        m_objectPlans.push_back(std::move(plan));
+    }
+
+    void PhysicsWorld::SolveObjects(int64_t alphaQ16, bool refactor) {
+        for (uint32_t i = 0; i < m_objectHeaders.size(); ++i)
+            SolveObject(i, alphaQ16, refactor);
+    }
+
+    // 物の中のジョイントの間のブロック Σ k J_後 J_先ᵀ(後 = 物の中の番号の大きい方。物ごとの 6×6 と同じ 2^-8)
+    PhysicsObjectMatrix::OffDiagonal PhysicsWorld::JointBlock(const PhysicsJoint& joint, int32_t localA,
+                                                              int32_t localB) const {
+        const bool aLater = localA > localB;
+        PhysicsObjectMatrix::OffDiagonal entry{.row = aLater ? localA : localB, .column = aLater ? localB : localA};
+        for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
+            if (!PxJointRowUsed(joint.stiffness[r]))
+                continue;
+
+            const PxRow& row = joint.rows[r];
+            const PxVec3 negated = PxNegate(row.direction);
+            const int64_t jacobianA[6] = {negated.x,      negated.y,      negated.z,
+                                          row.angularA.x, row.angularA.y, row.angularA.z};
+            const int64_t jacobianB[6] = {row.direction.x, row.direction.y, row.direction.z,
+                                          row.angularB.x,  row.angularB.y,  row.angularB.z};
+            const int64_t* later = aLater ? jacobianA : jacobianB;
+            const int64_t* earlier = aLater ? jacobianB : jacobianA;
+            for (uint32_t i = 0; i < 6; ++i) {
+                const int64_t scaled = FxMulShiftS64(row.penalty, later[i], PX_UNIT_SHIFT);
+                for (uint32_t j = 0; j < 6; ++j)
+                    entry.block.m[i * 6 + j] += FxMulShiftS64(scaled, earlier[j], PX_UNIT_SHIFT);
+            }
+        }
+
+        return entry;
+    }
+
+    // 物の連立を組み立てて解き、全部の塊を一度に直す。refactor なら左辺も組み立てて分解する((B2) は小刻みの初めの反復だけ)
+    void PhysicsWorld::SolveObject(uint32_t objectIndex, int64_t alphaQ16, bool refactor) {
+        PhysicsObjectHeader& header = m_objectHeaders[objectIndex];
+        const PhysicsObjectPlan& plan = m_objectPlans[objectIndex];
+        const std::span<int64_t> words(m_objectWords.data() + header.wordStart, plan.Words());
+        const auto n = header.bodyCount;
+        refactor = refactor || (header.flags & PHYSICS_OBJECT_FACTORED) == 0;
+
+        // 塊ごとの 6×6(接触とジョイントの全部の行。勾配は相手の今の推定で)が、対角のブロックと右辺になる
+        PhysicsObjectMatrix matrix;
+        std::vector<PxVec6> rhs(n);
+        for (uint32_t k = 0; k < n; ++k) {
+            const PxBodySystem system = BuildBodySystem(m_objectBodies[header.firstBody + k], alphaQ16);
+            RecordSystemBits(system);
+            rhs[k] = system.rhs;
+            if (refactor)
+                matrix.diagonal.push_back(system.lhs);
+        }
+
+        if (refactor) {
+            // 物の中のジョイントの間のブロック(同じ 2 塊の間に複数あれば足し合わせる)
+            std::map<std::pair<int32_t, int32_t>, PxMat6> blocks;
+            for (uint32_t j = 0; j < header.jointCount; ++j) {
+                const PhysicsJoint& joint = m_joints[m_objectJoints[header.firstJoint + j]];
+                const PhysicsObjectMatrix::OffDiagonal entry = JointBlock(joint, m_bodyLocal[joint.bodyA],
+                                                                          m_bodyLocal[joint.bodyB]);
+                PxMat6& block = blocks[{entry.row, entry.column}];
+                for (uint32_t e = 0; e < 36; ++e)
+                    block.m[e] += entry.block.m[e];
+            }
+
+            for (const auto& [rowColumn, block] : blocks)
+                matrix.offDiagonal.push_back({.row = rowColumn.first, .column = rowColumn.second, .block = block});
+
+            LoadPhysicsObjectMatrix(plan, matrix, words);
+            FactorPhysicsObject(plan, words);
+            header.flags |= PHYSICS_OBJECT_FACTORED;
+            ++m_stats.objectFactors;
+        }
+
+        header.rhsExponent = LoadPhysicsObjectRhs(plan, rhs, words);
+        SolvePhysicsObject(plan, words);
+        const std::vector<PxVec6> solution = ReadPhysicsObjectSolution(plan, header.rhsExponent, words);
+        for (uint32_t k = 0; k < n; ++k) {
+            PhysicsBody& body = m_bodies[m_objectBodies[header.firstBody + k]];
+            body = PxApplySolution(body, solution[k]);
+            RecordDeltaBits(body);
+        }
+
+        ++m_stats.objectSolves;
+        m_stats.objectCount = (uint32_t)m_objectHeaders.size();
+        m_stats.largestObject = std::max(m_stats.largestObject, n);
+        m_stats.objectLevels = std::max(m_stats.objectLevels, header.levelCount);
+    }
+
+    // (B2) の硬さの止め方(試作の objectFreezePenalty + objectDeferPenalty): 物の左辺に入る行(物の塊の接触・物の塊のジョイント)の
+    // 硬さは反復の間に変えず(λ は今の硬さで進める)、増え(β|C|)を小刻みの終わりにまとめて入れる。固めた左辺がいつも今の硬さと合う
+    void PhysicsWorld::FreezeObjectPenalties() {
+        m_frozenContactPenalty.clear();
+        m_frozenJointPenalty.clear();
+        if (m_objectHeaders.empty())
+            return;
+
+        for (const auto& [key, manifold] : m_manifolds) {
+            if (!InObject(manifold.bodyA) && !InObject(manifold.bodyB))
+                continue;
+
+            auto& saved = m_frozenContactPenalty[key];
+            for (uint32_t k = 0; k < PX_MANIFOLD_POINTS; ++k) {
+                for (uint32_t r = 0; r < PX_POINT_ROWS; ++r)
+                    saved[k * PX_POINT_ROWS + r] = manifold.points[k].rows[r].penalty;
+            }
+        }
+
+        m_frozenJointPenalty.resize(m_joints.size());
+        for (uint32_t index = 0; index < m_joints.size(); ++index) {
+            for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r)
+                m_frozenJointPenalty[index][r] = m_joints[index].rows[r].penalty;
+        }
+    }
+
+    void PhysicsWorld::DeferObjectPenalties() {
+        if (m_objectHeaders.empty())
+            return;
+
+        for (const auto& [key, saved] : m_frozenContactPenalty) {
+            PhysicsManifold& manifold = m_manifolds.at(key);
+            auto& deferred = m_deferredContactPenalty[key];
+            for (uint32_t k = 0; k < PX_MANIFOLD_POINTS; ++k) {
+                for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
+                    PxRow& row = manifold.points[k].rows[r];
+                    deferred[k * PX_POINT_ROWS + r] += row.penalty - saved[k * PX_POINT_ROWS + r];
+                    row.penalty = saved[k * PX_POINT_ROWS + r];
+                }
+            }
+        }
+
+        m_deferredJointPenalty.resize(m_joints.size());
+        for (uint32_t index = 0; index < m_joints.size(); ++index) {
+            PhysicsJoint& joint = m_joints[index];
+            if (!InObject(joint.bodyA) && !InObject(joint.bodyB))
+                continue;
+
+            for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
+                m_deferredJointPenalty[index][r] += joint.rows[r].penalty - m_frozenJointPenalty[index][r];
+                joint.rows[r].penalty = m_frozenJointPenalty[index][r];
+            }
+        }
+    }
+
+    // 小刻みの終わり: 止めていた硬さの増えを入れる(上限まで)。次の小刻みの分解は増えた硬さで
+    void PhysicsWorld::ApplyDeferredPenalty() {
+        for (auto& [key, deferred] : m_deferredContactPenalty) {
+            const auto found = m_manifolds.find(key);
+            if (found == m_manifolds.end())
+                continue;
+
+            PhysicsManifold& manifold = found->second;
+            for (uint32_t k = 0; k < PX_MANIFOLD_POINTS; ++k) {
+                for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
+                    PxRow& row = manifold.points[k].rows[r];
+                    row.penalty = std::min(row.penalty + deferred[k * PX_POINT_ROWS + r], manifold.maxPenalty);
+                }
+            }
+        }
+
+        for (uint32_t index = 0; index < m_deferredJointPenalty.size(); ++index) {
+            PhysicsJoint& joint = m_joints[index];
+            for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r) {
+                const int64_t deferred = m_deferredJointPenalty[index][r];
+                if (deferred != 0)
+                    joint.rows[r].penalty = std::min(joint.rows[r].penalty + deferred, joint.maxPenalty);
+            }
+        }
+
+        m_deferredContactPenalty.clear();
+        m_deferredJointPenalty.clear();
+        for (PhysicsObjectHeader& header : m_objectHeaders)
+            header.flags &= ~PHYSICS_OBJECT_FACTORED;
     }
 
     void PhysicsWorld::RecordSystemBits(const PxBodySystem& system) {
@@ -400,6 +707,7 @@ namespace bicameral::sim {
     }
 
     void PhysicsWorld::UpdateDuals(int64_t alphaQ16) {
+        FreezeObjectPenalties();  // (B2): 物の左辺に入る行の今の硬さを預ける(物が無ければ何もしない)
         for (auto& [key, manifold] : m_manifolds) {
             const PhysicsBody& a = m_bodies[manifold.bodyA];
             const PhysicsBody& b = m_bodies[manifold.bodyB];
@@ -422,6 +730,8 @@ namespace bicameral::sim {
             for (const PxRow& row : joint.rows)
                 RecordRowBits(row);
         }
+
+        DeferObjectPenalties();  // 増えを小刻みの終わりへ回し、硬さを預けた値に戻す
     }
 
     void PhysicsWorld::RecordPointBits(const PhysicsContactPoint& contactPoint) {

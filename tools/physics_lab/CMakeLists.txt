@@ -56,7 +56,7 @@ foreach(variant IN LISTS OBJECT_DIRECT_VARIANTS)
       COMMAND ${CMAKE_COMMAND} -E make_directory ${OBJECT_DIRECT_OUT}
       COMMAND ${DIRECTX_DXC_TOOL} -HV 2021 -T cs_6_6 -E ${entry} -O3 -WX ${OBJECT_DIRECT_DEFINES_${variant}}
               -I ${PROJECT_SOURCE_DIR}/shaders -I ${CMAKE_CURRENT_SOURCE_DIR} -Fo ${cso} ${OBJECT_DIRECT_SOURCE}
-      DEPENDS ${OBJECT_DIRECT_SOURCE} ${CMAKE_CURRENT_SOURCE_DIR}/object_ldlt.hlsli
+      DEPENDS ${OBJECT_DIRECT_SOURCE} ${PROJECT_SOURCE_DIR}/shaders/common/physics_object_ldlt.hlsli
               ${PROJECT_SOURCE_DIR}/shaders/common/fixed.hlsli
       COMMENT "object_direct_gpu: ${entry}_${variant}"
       VERBATIM)

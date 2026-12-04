@@ -1,11 +1,12 @@
-// object_ldlt.hlsli — 物ごとの直接の解き(T-1425・O-2c の捨てる試作)の整数の式。HLSL と C++ の両方でコンパイルする(fixed.hlsli の約束)。
+// physics_object_ldlt.hlsli — 物の連立(物ごとの直接の解き。ADR-0549・ADR-0591 の (B2))の整数の式。HLSL と C++ の両方でコンパイルする(fixed.hlsli の約束)。
+// 試作(T-1425・O-2c。tools/physics_lab の object_fixed・object_direct_gpu)から、エンジンの物の物理の CPU の手本(engine/src/sim/physics_object.cpp。
+// T-1555 本 4)に使うために shaders/common へ移した。GPU の物の連立(本 5)もここの式を使う。
 // 物の連立(6×6 のブロックの疎な対称正定値)を、ブロックの LDLᵀ(L の対角のブロックは単位の下三角 L̃・D は 6 つずつの対角)で解く。
-//   値の尺度: 左辺は各自由度を 2 の冪でずらして対角を [2^40, 2^42) に揃えた整数(object_fixed.cpp)。L・L̃ は Q30。W = L D は値の尺度。
+//   値の尺度: 左辺は各自由度を 2 の冪でずらして対角を [2^40, 2^42) に揃えた整数(physics_object.cpp・object_fixed.cpp)。L・L̃ は Q30。W = L D は値の尺度。
 //   D で割る所は、対角の分解で D ごとに 1 回だけ逆数 R = floor(2^(62 + msb D) / D) を作り、掛け算とずらしにする
 //   (割り算は GPU で重い。丸めは割り算と少し違うが、CPU と GPU で同じ式なのでビット単位で同じ)。
 //   和はいつも 128bit のまま足して(厳密なので足す順は結果に効かない)、最後に 1 回だけ 0 方向へ切り捨てて 30 ずらす。
-// CPU(object_fixed.cpp)と GPU(object_direct_gpu.hlsl)は、ここの関数と同じ並びの和を使うので、同じ入力からビット単位で同じ値になる。
-// 捨てる試作なので tools の中に置く(shaders/common に足さない)。浮動小数点は使わない。
+// 浮動小数点は使わない。
 #ifndef BICAMERAL_OBJECT_LDLT_HLSLI
 #define BICAMERAL_OBJECT_LDLT_HLSLI
 
@@ -24,8 +25,8 @@
 
 OBJ_NAMESPACE_BEGIN
 
-FX_CONST uint32_t OBJ_FACTOR_SHIFT = 30;      // L・L̃ の Q
-FX_CONST uint32_t OBJ_SOLUTION_SHIFT = 32;    // 解(D⁻¹ の後)の Q
+FX_CONST uint32_t OBJ_FACTOR_SHIFT = 30;       // L・L̃ の Q
+FX_CONST uint32_t OBJ_SOLUTION_SHIFT = 32;     // 解(D⁻¹ の後)の Q
 FX_CONST uint32_t OBJ_PIVOT_FLOOR_SHIFT = 24;  // 消去の後の対角が元の対角のこの分の 1 より小さい向きは解かない
 
 #ifdef __cplusplus

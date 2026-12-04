@@ -1,5 +1,5 @@
 // object_direct_gpu.hlsl — 物ごとの直接の解き(T-1425・O-2c の捨てる試作)を GPU の Compute で。1 物 = 1 スレッドグループ。
-// 式は object_ldlt.hlsli(CPU の手本 object_fixed.cpp と共通。同じ入力からビット単位で同じ値になる)。
+// 式は shaders/common/physics_object_ldlt.hlsli(CPU の手本 object_fixed.cpp と共通。同じ入力からビット単位で同じ値になる)。
 // 段取り(消す順・ブロック・寄与・段)は CPU が作って g_schedule に置く(object_fixed.cpp の ObjectPlan::Schedule)。
 // 段ごとに: ① 目標のブロックを A − Σ L W ᵀ で引き寄せる(36 語をスレッドに分ける)→ ② 対角の 6×6 を分解(列ごと)
 //           → ③ 下のブロックの行を W・L に(行ごと)。段の間はグループの同期。
@@ -8,7 +8,7 @@
 // tools の中なので shaders/common に足さない(fixed.hlsli は読むだけ)。
 // T-1444: 物ごとにスケジュールが違ってよい。物の表 g_objects(スケジュールの始まり・語の始まり・グループのレベル数)から引く。
 // 1 グループに物を詰める時は、同期の回数をグループの中で揃える(グループのレベル数 = 詰めた物の最大。CPU が並べて入れる)。
-#include "object_ldlt.hlsli"
+#include "common/physics_object_ldlt.hlsli"
 
 RWStructuredBuffer<int64_t> g_words : register(u0);  // 1 物ぶんの語 × 物の数(object_fixed.h の並び)
 RWStructuredBuffer<uint> g_schedule : register(u1);  // スケジュール(物ごとに続けて置く。同じ形の物は同じ所を指す)

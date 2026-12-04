@@ -6,6 +6,7 @@
 // データの流れ: PhysicsScene(整数の場面)→ PhysicsWorld → Step() を繰り返す → Bodies()・Stats()・StateHash()
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <span>
@@ -15,6 +16,7 @@
 #include "common/physics_heat.hlsli"
 #include "common/physics_push.hlsli"
 #include "common/physics_step.hlsli"
+#include "sim/physics_object.h"
 #include "sim/physics_scene.h"
 
 namespace bicameral::sim {
@@ -50,6 +52,13 @@ namespace bicameral::sim {
         uint32_t colorCount = 0;
         uint32_t colorRounds = 0;    // 彩色の回数(GPU の回数の上限を決める材料)
         uint32_t solveFailures = 0;  // 6×6 の分解で対角が 0 以下になった回数
+
+        // --- 物の連立(T-1555 本 4)---
+        uint32_t objectCount = 0;    // 物(2 塊以上)の数
+        uint32_t largestObject = 0;  // 一番大きい物の塊の数
+        uint32_t objectLevels = 0;   // 段の数の最大(GPU の代入の段の鎖)
+        uint32_t objectFactors = 0;  // 分解の回数((B2) は物ごとに小刻みに 1 回)
+        uint32_t objectSolves = 0;   // 代入の回数
 
         // --- 最大のビット数(符号を除く)---
         uint32_t solveBits = 0;    // 6×6 の途中の解(Q62)
@@ -90,6 +99,7 @@ namespace bicameral::sim {
             return m_manifolds;
         }
         [[nodiscard]] const std::vector<PhysicsJoint>& Joints() const { return m_joints; }
+        [[nodiscard]] const std::vector<PhysicsObjectHeader>& Objects() const { return m_objectHeaders; }
         [[nodiscard]] uint64_t Tick() const { return m_tick; }
 
         // 直近の Step の熱の入口(接触点ごと・小刻みごと。milliJoules が世界へ返す熱。T-0542・common/physics_heat.hlsli)。
@@ -122,6 +132,21 @@ namespace bicameral::sim {
         void RecollideMidStep();
         void SolveColor(int32_t color, int64_t alphaQ16);
         void SolveBody(uint32_t index, int64_t alphaQ16);
+        [[nodiscard]] physics::PxBodySystem BuildBodySystem(uint32_t index, int64_t alphaQ16) const;
+        void RecordDeltaBits(const PhysicsBody& body);
+
+        // --- 物の連立(T-1555 本 4・ADR-0591 の (B2)・ADR-0605 決定 4)---
+        [[nodiscard]] bool IsMoving(uint32_t index) const;
+        [[nodiscard]] bool InObject(uint32_t index) const;
+        void BuildObjects();
+        void AddObject(const std::vector<uint32_t>& members);
+        void SolveObjects(int64_t alphaQ16, bool refactor);
+        void SolveObject(uint32_t objectIndex, int64_t alphaQ16, bool refactor);
+        [[nodiscard]] PhysicsObjectMatrix::OffDiagonal JointBlock(const PhysicsJoint& joint, int32_t localA,
+                                                                  int32_t localB) const;
+        void FreezeObjectPenalties();
+        void DeferObjectPenalties();
+        void ApplyDeferredPenalty();
         void RecordSystemBits(const physics::PxBodySystem& system);
         void UpdateDuals(int64_t alphaQ16);
         void RecordPointBits(const PhysicsContactPoint& point);
@@ -142,6 +167,27 @@ namespace bicameral::sim {
         std::vector<PhysicsJoint> m_joints;  // T-1556
         std::vector<std::vector<std::pair<uint32_t, bool>>>
             m_bodyJoints;  // 物ごとのジョイント(番号, true = 物が A)。切れたジョイントも残し、読む側が飛ばす
+
+        // --- 物の表(gaps D-3)と作業の語の一時の池。物は塊・ジョイントの印が変わった時だけ作り直す ---
+        std::vector<PhysicsObjectHeader> m_objectHeaders;
+        std::vector<PhysicsObjectPlan> m_objectPlans;
+        std::vector<uint32_t> m_objectBodies;       // 物ごとの塊(番号の順。header.firstBody から)
+        std::vector<uint32_t> m_objectJoints;       // 物の中のジョイント
+        std::vector<uint32_t> m_objectOuterJoints;  // 外のジョイント(片側だけ物)
+        std::vector<uint32_t> m_objectSchedule;     // 段取りの池(GPU の本 5 が読む並び)
+        std::vector<int64_t> m_objectWords;         // 作業の語の池(ウェイク中の物だけ)
+        std::vector<int32_t> m_bodyObject;          // 塊 → 物(-1 = 物に入っていない)
+        std::vector<int32_t> m_bodyLocal;           // 塊 → 物の中の番号
+        std::vector<uint8_t> m_objectsKey;          // 物を作った時の印(切れ・動く塊)
+        // (B2): 物の左辺に入る行の硬さは反復の間に増やさず、増えを小刻みの終わりにまとめて入れる
+        std::map<std::pair<uint32_t, uint32_t>,
+                 std::array<int64_t, physics::PX_MANIFOLD_POINTS * physics::PX_POINT_ROWS>>
+            m_deferredContactPenalty;
+        std::vector<std::array<int64_t, physics::PX_JOINT_ROWS>> m_deferredJointPenalty;
+        std::map<std::pair<uint32_t, uint32_t>,
+                 std::array<int64_t, physics::PX_MANIFOLD_POINTS * physics::PX_POINT_ROWS>>
+            m_frozenContactPenalty;  // UpdateDuals の間だけ預ける今の硬さ
+        std::vector<std::array<int64_t, physics::PX_JOINT_ROWS>> m_frozenJointPenalty;
         int32_t m_colorCount = 0;
         uint64_t m_tick = 0;
         PhysicsStepStats m_stats;
