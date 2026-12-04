@@ -31,3 +31,8 @@
   実験室の箱の CPU の参照は gpu_lab_world の CPU との比べ、GPU の段は gpu_world で見ている)。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
+- 2026-12-04 wt2: GpuWorld の箱を軸ごとに(Create・GpuWorldBoxCells・gpu_world.hlsl の見る体積の段・つつく・置く・出来事・CPU の参照・問い合わせ)。
+  見る体積を決めない時は箱を囲む立方体。実験室の箱の形に 2×1×1・4×1×2・4×4×1。release 警告 0(rebase の後も)。RTX 3070 Ti でマージの試験:
+  dxil_alloca_check・float_check 系 5 本・world_port・lab_box・gpu_lab_box・gpu_world(2×1×2 の場面)・gpu_world_reference・gpu_lab_world(4×1×2)・
+  gpu_world_copy・gpu_play_metric・window_lab* 5 本・window_newworld_* 9 本・archmap --check が通った
+  (1 回目の GPU の組は他の作業ツリーのビルドと重なり gpu_world 202 s・gpu_play_metric 118 s。重ならない回は 4.8 s・56 s)。
