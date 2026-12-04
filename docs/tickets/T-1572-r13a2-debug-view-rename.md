@@ -36,3 +36,6 @@ common/view_volume.hlsli の 1 か所にまとめる。動きと結果は変え�
   - 残したもの(R-13b): sim の側の ProbeViewSpecies・ProbeViewAmount・ProbeViewVolume・PROBE_VIEW_Z(仮の世界の関数)・PROBE_GRID_SIZE。docs の古いチケット・inventory の probe_view の名前は記録として残した(14-editor-tools だけ直した)。
   - 確かめ(rebase の前): release 警告 0・archmap --check OK(236)・dxil_alloca_check・float_check_*(5)・debug_camera・world_port・gpu_world・gpu_world_reference・gpu_world_copy・
     image_*(image_probe_volume/slice の基準の絵との比べ・image_newworld_*_capture・image_compare_selftest)・window_replay_record/play・window_newworld_*(9)が通った。
+  - rebase: main 3cbbde51(t-1564・t-1558 を入れた後)へ。gpu_world.cpp・gpu_world.hlsl・gpu_world_test.cpp がぶつかった(t-1558 の箱の形 boxCells・WC_ABOVE_BOX_CELL と同じ行)ので、
+    main の側を取ってから同じ置き換え(GW_VIEW_* / GwView* → VIEW_VOLUME_* / ViewVolume*)を当て直した。rebase の後: release 警告 0・archmap --check OK(236)・
+    dxil_alloca_check・float_check_*・debug_camera・world_port・gpu_world・gpu_world_reference・gpu_world_copy・image_*(7)・window_replay_record/play・window_newworld_*(9)がすべて通った。
