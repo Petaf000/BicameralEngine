@@ -47,7 +47,7 @@ multires_tree_wide_resolve 2
 multires_tree_wide_settle 6
 multires_wide_conduct_apply 3
 multires_wide_conduct_end 1
-multires_wide_conduct_flows 15
+multires_wide_conduct_flows 14
 multires_wide_conduct_mark 16
 multires_wide_conduct_prepare 1
 object_heat_react 15
@@ -61,7 +61,7 @@ physics_prepare_manifolds 0
 physics_recollide 62
 physics_solve_color 11
 physics_update_duals 0
-probe_conduct 5
+probe_conduct 4
 probe_surface_mask 1
 probe_tick_apply 1
 probe_tick_extract 1
