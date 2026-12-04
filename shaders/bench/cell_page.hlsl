@@ -13,6 +13,12 @@
 // 計測専用なので浮動小数点を使ってよい(shaders/bench/。シミュのコードではない = tools/float_check の外)。
 // 簡単にした所(試作): 液体の密度の違いは柱の重みだけ(面の加速は水の密度で割る)・枠の並べ替え(ID の昇順)と溢れの入れない印は無い
 // (場面は 3 種まで)・頁の変化の最大(眠り)は計算しない。
+#include "common/f16_pack.hlsli"
+
+// f16 に詰める共通の決まり(最も近い値。T-1560・ADR-0604。前は f32tof16 のまま = この機械では 0 へ向かう丸めと同じ減り方)
+uint ToHalfNearest(float value) {
+    return F16NearestFromF32Bits(asuint(value));
+}
 
 #ifndef CP_COLUMN_SCAN
 #define CP_COLUMN_SCAN 0
@@ -147,7 +153,7 @@ uint HalfBitsAt(uint2 e, uint axis) {
 }
 
 uint2 PackFaces(float3 v, uint marks) {
-    return uint2(f32tof16(v.x) | (f32tof16(v.y) << 16u), f32tof16(v.z) | (marks << 16u));
+    return uint2(ToHalfNearest(v.x) | (ToHalfNearest(v.y) << 16u), ToHalfNearest(v.z) | (marks << 16u));
 }
 
 // 面の Courant 数(Q16)。両側が同じビットから同じ整数を出す(掛け算 2 回と変換だけ = 縮約の余地が無い)

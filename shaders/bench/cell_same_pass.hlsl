@@ -272,8 +272,9 @@ void GasFaceCell(LqThread self) {
         next[axis] = CsAdvanceFace(u, accelerationDt, upwind);
     }
 
-    pagesWrite.Store2(PlaneAddress(self.cell, LQ_PLANE_D, 8u),
-                      uint2(f32tof16(next[0]) | (f32tof16(next[1]) << 16u), f32tof16(next[2]) | (d.y & 0xFFFF0000u)));
+    pagesWrite.Store2(
+        PlaneAddress(self.cell, LQ_PLANE_D, 8u),
+        uint2(ToHalfNearest(next[0]) | (ToHalfNearest(next[1]) << 16u), ToHalfNearest(next[2]) | (d.y & 0xFFFF0000u)));
 }
 
 // 面の新しい速さのビット(+ 側は自分の欄・− 側は − 側の隣の欄)
@@ -417,13 +418,13 @@ void GasApplyCell(LqThread self, bool merged) {
     if (CsIsOpen(me))
         nextPressure = pressure - CS_SOUND_SPEED * CS_SOUND_SPEED * CsDtOverDx() * divergence -
                        CS_OSCILLATION_PER_SECOND * LQ_DT * oscillation;
-    const uint pressureBits = f32tof16(nextPressure);
+    const uint pressureBits = ToHalfNearest(nextPressure);
     const float change = f16tof32(pressureBits) - pressure;
-    const uint deltaBits = f32tof16(change);
+    const uint deltaBits = ToHalfNearest(change);
     float nextOscillation = 0.0f;
     if (CsIsOpen(me))
         nextOscillation = (oscillation + change) * (1.0f - LQ_DT / CS_MEMORY_SECONDS);
-    const uint oscillationBits = f32tof16(nextOscillation);
+    const uint oscillationBits = ToHalfNearest(nextOscillation);
 
     const uint warmHigh = (merged ? pagesWrite.Load(PlaneAddress(cell, LQ_PLANE_C, 8u)) : c.x) & 0xFFFF0000u;
     pagesWrite.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), newIds);

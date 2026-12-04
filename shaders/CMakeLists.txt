@@ -14,8 +14,8 @@ set(BICAMERAL_FLOAT_CHECK_DIR ${PROJECT_SOURCE_DIR}/tools/float_check)
 # 依存の取りこぼしを避けるため、どのシェーダーも shaders/ 以下のすべてのヘッダに依存させる(数が少ないうちはこれで十分)
 file(GLOB_RECURSE BICAMERAL_SHADER_HEADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.hlsli)
 
-# float_check の例外(ADR-0567 案 A・Proposed・D-728): 液体の圧の解きの 2 ファイルだけ浮動小数点を書ける(量は整数のまま)。
-# 足す時は ADR を書く(液体の圧の解きより広げない。気体の面のパスの扱いは C-3 で決める)
+# float_check の例外(ADR-0567・D-735 Accepted): 液体の圧の解きの 2 ファイルだけ浮動小数点を書ける(量は整数のまま)。
+# 足す時は ADR を書く(液体の圧の解きより広げない)。f16 に詰める決まりは整数のビットで common/f16_pack.hlsli に置いた(T-1560・ADR-0604 = 例外を広げない)
 set(BICAMERAL_FLOAT_ALLOWED sim/liquid_pressure.hlsl sim/liquid_pressure.hlsli)
 
 # Debug では最適化を切り、デバッグ情報を埋め込む(PIX でソースを見るため)。整数の結果は最適化で変わらない(04「未確認」、T-0013 で確かめる)
@@ -372,6 +372,9 @@ foreach(_entry IN ITEMS Init:init ListBuild:list_build Wake:wake Events:events F
   list(GET _pair 1 _name)
   bicameral_add_shader(bench/cell_sleep.hlsl PROFILE cs_6_8 ENTRY Sl${_function} NAME cell_sleep_${_name})
 endforeach()
+
+# f16 に詰める決まり(common/f16_pack.hlsli・ADR-0604)を GPU で確かめる(T-1560。前の形と f32tof16 のままも並べるので bench。tests/gpu_f16_pack_test.cpp)
+bicameral_add_shader(bench/f16_pack_check.hlsl PROFILE cs_6_8 ENTRY Main)
 
 # 温度・気体・液体を同じパスに の捨てる試作(T-1519 = C-3。design-cells §2.2・§2.3。呼ぶ順は tests/gpu_cell_same_pass_bench.cpp)。
 # 液体の式は sim/liquid_pressure.hlsl を include して呼ぶだけ(bench は浮動小数点の検査の外なので float_check の例外は広げない)

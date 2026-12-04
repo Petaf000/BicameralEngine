@@ -15,6 +15,12 @@
 //   ⑥  SlTickEnd:  起きているページの数を記録し、間接の引数を戻す
 // スリープ中のページは読みも書きもしない(コストはヘッダーを読む ⓪ の 1 スレッドだけ)。
 // 計測専用なので浮動小数点を使ってよい(shaders/bench/。tools/float_check の外)。
+#include "common/f16_pack.hlsli"
+
+// f16 に詰める共通の決まり(最も近い値。T-1560・ADR-0604。前は f32tof16 のまま = この機械では 0 へ向かう丸めと同じ減り方)
+uint ToHalfNearest(float value) {
+    return F16NearestFromF32Bits(asuint(value));
+}
 
 RWByteAddressBuffer pagesRead : register(u0);
 RWByteAddressBuffer pagesWrite : register(u1);
@@ -474,8 +480,8 @@ void StoreInitCell(RWByteAddressBuffer pages, uint slot, SlInitCell init, uint2 
         init.temperature += perturbation;
     const uint slot = CellSlot(cell);
     const uint2 c = uint2(init.temperature, 0);
-    const uint2 d = uint2(f32tof16(init.velocity.x) | (f32tof16(init.velocity.y) << 16u),
-                          f32tof16(init.velocity.z) | (f32tof16(init.pressure) << 16u));
+    const uint2 d = uint2(ToHalfNearest(init.velocity.x) | (ToHalfNearest(init.velocity.y) << 16u),
+                          ToHalfNearest(init.velocity.z) | (ToHalfNearest(init.pressure) << 16u));
     const uint2 e = uint2(0, init.marks << 16u);
 
     StoreInitCell(pagesRead, slot, init, c, d, e);
@@ -867,7 +873,8 @@ void Blast(uint3 cell, uint slot) {
     }
 
     if (changed)
-        pagesRead.Store2(address, uint2(f32tof16(u.x) | (f32tof16(u.y) << 16u), f32tof16(u.z) | (d.y & 0xFFFF0000u)));
+        pagesRead.Store2(
+            address, uint2(ToHalfNearest(u.x) | (ToHalfNearest(u.y) << 16u), ToHalfNearest(u.z) | (d.y & 0xFFFF0000u)));
 }
 
 [numthreads(8, 8, 8)] void SlEvents(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
@@ -930,8 +937,9 @@ float AdvanceFace(float u, float accelerationDt, float upwind) {
         next[axis] = AdvanceFace(u, accelerationDt, upwind);
     }
 
-    pagesWrite.Store2(PlaneAddress(slot, SL_PLANE_D, 8u),
-                      uint2(f32tof16(next[0]) | (f32tof16(next[1]) << 16u), f32tof16(next[2]) | (d.y & 0xFFFF0000u)));
+    pagesWrite.Store2(
+        PlaneAddress(slot, SL_PLANE_D, 8u),
+        uint2(ToHalfNearest(next[0]) | (ToHalfNearest(next[1]) << 16u), ToHalfNearest(next[2]) | (d.y & 0xFFFF0000u)));
 }
 
 // 面の新しい速さのビット(+ 側は自分の欄・− 側は − 側の隣の欄)
@@ -1107,13 +1115,13 @@ uint ApplyCell(uint3 cell, uint myPage) {
     float nextPressure = 0.0f;
     if (IsOpen(me))
         nextPressure = pressure - soundSquaredDtOverDx * divergence - oscillationRelax * oscillation;
-    const uint pressureBits = f32tof16(nextPressure);
+    const uint pressureBits = ToHalfNearest(nextPressure);
     const float change = f16tof32(pressureBits) - pressure;
-    const uint deltaBits = f32tof16(change);
+    const uint deltaBits = ToHalfNearest(change);
     float nextOscillation = 0.0f;
     if (IsOpen(me))
         nextOscillation = (oscillation + change) * (1.0f - memoryRate);
-    const uint oscillationBits = f32tof16(nextOscillation);
+    const uint oscillationBits = ToHalfNearest(nextOscillation);
 
     pagesWrite.Store2(PlaneAddress(slot, SL_PLANE_A, 8u), newIds);
     pagesWrite.Store4(PlaneAddress(slot, SL_PLANE_B, 16u), newAmounts);
