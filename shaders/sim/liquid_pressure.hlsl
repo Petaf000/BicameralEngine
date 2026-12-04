@@ -290,13 +290,9 @@ LqSum RowOf(uint cell, int3 p, uint level, uint4 coef, LqVec self, bool useDirec
             const LqVec other = useDirection ? preconditioned[plus] + Scale(BetaOf(), directionOld[plus])
                                              : pressure[plus];
             sum -= CoefOf(coef[axis]) * other;
-        } else if (plus == LQ_NONE) {
-            sum -= BoundaryRow(cell, p, level, axis, true, useDirection);
         }
 
         const uint minus = CellAt(p - AxisStep(axis), level);
-        if (minus == LQ_NONE)
-            sum -= BoundaryRow(cell, p, level, axis, false, useDirection);
         if (minus != LQ_NONE) {
             const uint bits = coefficients[minus][axis];
             if (bits != 0u) {
@@ -304,6 +300,14 @@ LqSum RowOf(uint cell, int3 p, uint level, uint4 coef, LqVec self, bool useDirec
                                                  : pressure[minus];
                 sum -= CoefOf(bits) * other;
             }
+        }
+    }
+
+    // 境目の面は軸の回しの外で(中に置くと回しが展開されず coef[axis] が局所の配列になった = dxil_alloca_check)
+    [unroll] for (uint boundaryAxis = 0; boundaryAxis < 3u; boundaryAxis += 2u) {
+        [unroll] for (uint side = 0; side < 2u; ++side) {
+            if (NeedsBoundary(p, level, boundaryAxis, side == 0u))
+                sum -= BoundaryRow(cell, p, level, boundaryAxis, side == 0u, useDirection);
         }
     }
 
