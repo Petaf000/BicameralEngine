@@ -9,6 +9,7 @@
 
 #include "core/aliases.h"
 #include "core/log.h"
+#include "sim/species_remap.h"
 
 namespace bicameral::sim {
     namespace {
@@ -304,8 +305,17 @@ namespace bicameral::sim {
         size_t next = 0;
         for (uint64_t tick = 0; tick < m_recordedTicks; ++tick) {
             for (const TableMark& mark : m_marks) {
-                if (mark.tick == tick)
-                    table = &m_tables.at(mark.version);
+                if (mark.tick != tick)
+                    continue;
+
+                // 物質の一覧が変わる表: 箱の全部のセルを名前で付け替える(GpuWorld と同じ RxRemapCell。T-1542)
+                const BakedReactionTable& nextTable = m_tables.at(mark.version);
+                const auto remap = BuildSpeciesRemap(*table, nextTable);
+                if (!remap)
+                    return std::unexpected("実験室: CPU の参照で物質を付け替えられない: " + remap.error());
+
+                static_cast<void>(RemapLabBox(cpu, *remap, nextTable));
+                table = &nextTable;
             }
 
             std::vector<Command> now;
@@ -401,8 +411,16 @@ namespace bicameral::sim {
         if (tableVersion == 0)
             return std::unexpected("表の版が 0(印が表を指せない)");
 
-        if (auto swappable = m_world->CheckTableSwap(table); !swappable)
-            return std::unexpected(swappable.error() + "(物質の付け替えは T-1542)");
+        // --- 最新の表(前の印)から替えられるか・まだ投げていない置く操作の材料を新しい表の ID へ(T-1542)---
+        if (auto changeable = GpuWorld::CheckTableChange(Table(), table); !changeable)
+            return changeable;
+
+        const auto remap = BuildSpeciesRemap(Table(), table);
+        if (!remap)
+            return std::unexpected(remap.error());
+
+        for (Command& command : m_pending)
+            command = RemapLabCommand(command, *remap);
 
         AddTable(table, tableVersion, std::move(tableBytes));
 
@@ -450,9 +468,14 @@ namespace bicameral::sim {
         if (auto reset = ResetTo(initial); !reset)
             return reset;
 
+        // 印は 1 つ前の表から替えられること(物質の一覧が続けて変わる記録。T-1542)
+        const BakedReactionTable* before = &m_tables.at(initial);
         for (const TableMark& mark : marks) {
-            if (auto swappable = m_world->CheckTableSwap(m_tables.at(mark.version)); !swappable)
-                return std::unexpected(swappable.error());
+            const BakedReactionTable& next = m_tables.at(mark.version);
+            if (auto changeable = GpuWorld::CheckTableChange(*before, next); !changeable)
+                return std::unexpected(changeable.error());
+
+            before = &next;
         }
 
         m_latestVersion = marks.empty() ? initial : marks.back().version;

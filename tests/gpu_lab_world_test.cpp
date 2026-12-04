@@ -1,0 +1,211 @@
+// gpu_lab_world_test.cpp — 新しい世界の実験室(sim/lab_world_session = GpuWorld の箱の形)の物質の付け替え(T-1542・ADR-0603)。
+// 試験の表の箱で木を燃やし、燃えている途中で物質の一覧が変わる表(水素・オゾンを足してセルロースを消した表)に替える。
+// 印のティックに GPU(GpuWorld の RemapLabSpecies)と CPU の参照(RemapLabBox)が箱の全部のセルを名前で付け替え、
+//   - CPU の参照と許容の内(D-709)・GPU の箱にセルロースが無く(表に無い)水素がある・表の外の ID が無い
+//   - 印の前に置いた木の材料は新しい表の ID になる(セルロースは落ちる。RemapLabCommand)
+//   - 元の表へ戻す(物質の一覧がもう一度変わる)と続けて CPU と許容の内
+//   - 記録(BLAB)を読み直し、最初の表だけを持つ別の実験室で記録の表を足して再生すると同じハッシュの列
+// 引数は gpu_test_options.h。
+#include <algorithm>
+#include <array>
+#include <expected>
+#include <format>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/log.h"
+#include "core/singleton.h"
+#include "gpu/device.h"
+#include "gpu_test_options.h"
+#include "reaction_test_table.h"
+#include "sim/lab_world_session.h"
+
+using namespace bicameral;
+
+namespace {
+
+    constexpr uint64_t FIRST_TABLE_VERSION = 0x1111;  // 試験の中だけの版(違えばよい)
+    constexpr uint64_t SPECIES_TABLE_VERSION = 0x4444;
+    constexpr uint32_t ROOM_MILLIKELVIN = 300000;
+    constexpr uint32_t IGNITE_TICK = 3;
+    constexpr uint32_t IGNITE_MILLIKELVIN = 1500000;
+    constexpr uint32_t FIRE_TICKS = 30;      // 物質の一覧を替える前に燃やすティック
+    constexpr uint32_t CHANGED_TICKS = 40;   // 替えた表で流すティック
+    constexpr uint32_t RESTORED_TICKS = 20;  // 元の表へ戻して流すティック
+    constexpr uint64_t HYDROGEN_MICROMOLES = 100000;
+    constexpr sim::LabCellPosition HYDROGEN_CELL = {.x = 1, .y = 1, .z = 1};
+
+    // 読み戻した箱の物質 species の合計と、表の外の ID のセルの数
+    struct BoxCount {
+        uint64_t amount = 0;
+        uint32_t outsideIds = 0;
+    };
+
+    BoxCount CountBox(const sim::LabWorldSession& session, uint32_t species) {
+        BoxCount count;
+        const auto speciesCount = static_cast<uint32_t>(session.Table().species.size());
+        for (uint32_t index = 0; index < sim::LabBoxCellCount(session.Shape()); ++index) {
+            const reaction::RxCell cell = sim::LabBoxCell(session.State(), index, session.Shape());
+            for (uint32_t i = 0; i < cell.speciesCount; ++i) {
+                count.amount += cell.species[i] == species ? cell.amounts[i] : 0;
+                count.outsideIds += cell.species[i] >= speciesCount ? 1 : 0;
+            }
+        }
+
+        return count;
+    }
+
+    std::expected<void, std::string> CompareInside(sim::LabWorldSession& session, std::string_view when) {
+        const auto comparison = session.CompareWithCpu();
+        if (!comparison)
+            return std::unexpected(comparison.error());
+
+        Log(Channel::Gpu, Level::Info,
+            "gpu_lab_world_test: {}: S({}) の CPU との差 エネルギー {} mJ・量 {} µmol・外 {} セル", when,
+            comparison->tick, comparison->maxEnergyDifference, comparison->maxAmountDifference, comparison->outside);
+        if (!comparison->Inside())
+            return std::unexpected(std::format("{}: CPU の参照と許容の外({})", when, comparison->first));
+
+        if (session.AssertCount() != 0)
+            return std::unexpected(std::format("{}: シェーダーの assert が {} 件", when, session.AssertCount()));
+
+        return {};
+    }
+
+    // 空気の箱に木を 8 セル置いて火を付け、燃やす
+    std::expected<void, std::string> Burn(sim::LabWorldSession& session, const sim::LabMaterial& wood) {
+        const sim::BakedReactionTable& table = session.Table();
+        const std::array<sim::SpeciesAmount, 2> air = {
+            sim::SpeciesAmount{.species = table.SpeciesId("oxygen"),
+                               .amount = sim::LabGasMicromoles(40000, ROOM_MILLIKELVIN)},
+            sim::SpeciesAmount{.species = table.SpeciesId("nitrogen"),
+                               .amount = sim::LabGasMicromoles(160000, ROOM_MILLIKELVIN)}};
+        static_cast<void>(session.PlaceRegion(sim::LabWholeBox(session.Shape()), air, ROOM_MILLIKELVIN));
+        for (uint32_t i = 0; i < 8; ++i) {
+            static_cast<void>(session.Place({.x = 3 + (i & 1u), .y = 3 + ((i >> 1) & 1u), .z = 3 + (i >> 2)},
+                                            wood.contents, ROOM_MILLIKELVIN));
+        }
+
+        if (auto stepped = session.Step(IGNITE_TICK); !stepped)
+            return stepped;
+
+        static_cast<void>(session.SetTemperature({.x = 3, .y = 3, .z = 3}, IGNITE_MILLIKELVIN));
+
+        return session.Step(FIRE_TICKS);
+    }
+
+    std::expected<void, std::string> RunSpeciesChange(ID3D12Device5* device, const sim::BakedReactionTable& first,
+                                                      const sim::BakedReactionTable& changed) {
+        auto session = sim::LabWorldSession::Create(device, first, FIRST_TABLE_VERSION);
+        if (!session)
+            return std::unexpected(session.error());
+
+        const std::vector<sim::LabMaterial> materials = sim::MakeLabMaterials(first);
+        const auto wood = std::ranges::find_if(materials, [](const sim::LabMaterial& m) { return m.name == "木"; });
+        if (wood == materials.end())
+            return std::unexpected("木の材料が無い");
+
+        if (auto burned = Burn(*session, *wood); !burned)
+            return burned;
+
+        // --- 印の前に置いた木(セルロースは新しい表に無いので落ちる)→ 表を替える → 新しい表の水素を置く ---
+        static_cast<void>(session->Place({.x = 0, .y = 0, .z = 0}, wood->contents, ROOM_MILLIKELVIN));
+        if (auto change = session->ChangeTable(changed, SPECIES_TABLE_VERSION, "species"); !change)
+            return change;
+
+        const std::array<sim::SpeciesAmount, 1> hydrogen = {
+            sim::SpeciesAmount{.species = changed.SpeciesId("hydrogen"), .amount = HYDROGEN_MICROMOLES}};
+        if (hydrogen[0].species == 0 || changed.SpeciesId("cellulose") != 0)
+            return std::unexpected("付け替えの表に水素が無いかセルロースがある");
+
+        static_cast<void>(session->Place(HYDROGEN_CELL, hydrogen, ROOM_MILLIKELVIN));
+        if (auto stepped = session->Step(1); !stepped)
+            return stepped;
+
+        if (auto inside = CompareInside(*session, "物質の一覧を替えたティック"); !inside)
+            return inside;
+
+        const BoxCount hydrogenCount = CountBox(*session, hydrogen[0].species);
+        if (hydrogenCount.outsideIds != 0 || hydrogenCount.amount <= HYDROGEN_MICROMOLES)
+            return std::unexpected(std::format("付け替えた箱の水素 {} µmol(置いた {} より多いはず)・表の外の ID {} 個",
+                                               hydrogenCount.amount, HYDROGEN_MICROMOLES, hydrogenCount.outsideIds));
+
+        if (auto stepped = session->Step(CHANGED_TICKS); !stepped)
+            return stepped;
+
+        if (auto inside = CompareInside(*session, "替えた表で流した"); !inside)
+            return inside;
+
+        // --- 元の表へ戻す(物質の一覧がもう一度変わる。水素・オゾンは元素に分かれる)---
+        if (auto change = session->ChangeTable(first, FIRST_TABLE_VERSION, "first"); !change)
+            return change;
+
+        if (auto stepped = session->Step(RESTORED_TICKS); !stepped)
+            return stepped;
+
+        if (auto inside = CompareInside(*session, "元の表へ戻して流した"); !inside)
+            return inside;
+
+        if (CountBox(*session, first.SpeciesId("oxygen")).outsideIds != 0)
+            return std::unexpected("元の表へ戻した箱に表の外の ID がある");
+
+        // --- 記録をファイルの形にして読み直し、最初の表だけを持つ別の実験室で表を足して再生する ---
+        const sim::LabRecording recorded = session->Recording();
+        const auto parsed = sim::ParseLabRecording(sim::SerializeLabRecording(recorded));
+        if (!parsed)
+            return std::unexpected(parsed.error());
+
+        auto other = sim::LabWorldSession::Create(device, first, FIRST_TABLE_VERSION);
+        if (!other)
+            return std::unexpected(other.error());
+
+        other->AddTable(changed, SPECIES_TABLE_VERSION, "species");
+        if (auto replayed = other->Replay(*parsed); !replayed)
+            return replayed;
+
+        if (auto finished = other->Finish(); !finished)
+            return finished;
+
+        if (other->ReplayDivergence() || other->CompletedTicks() != recorded.tickCount)
+            return std::unexpected(std::format("物質の一覧を替えた記録の再生が元と違う(ティック {}・流した {} / {})",
+                                               other->ReplayDivergence().value_or(0), other->CompletedTicks(),
+                                               recorded.tickCount));
+
+        return {};
+    }
+
+    int Run(std::span<char*> arguments) {
+        const auto options = test::ParseGpuTestOptions(arguments);
+        if (!options) {
+            Log(Channel::Gpu, Level::Error, "使い方: gpu_lab_world_test [--warp]");
+            return 2;
+        }
+
+        const auto first = sim::BakeReactionTable(sim::MakeCombustionTestTable());
+        const auto changed = sim::BakeReactionTable(sim::MakeSpeciesChangedTestTable());
+        const auto device = gpu::Device::Create(options->adapter, test::TestDeviceOptions(*options));
+        if (!first || !changed || !device) {
+            Log(Channel::Gpu, Level::Error, "gpu_lab_world_test: FAILED(表かデバイスを作れない)");
+            return 1;
+        }
+
+        if (auto result = RunSpeciesChange(device->Get(), *first, *changed); !result) {
+            Log(Channel::Gpu, Level::Error, "gpu_lab_world_test: FAILED(物質を足す・消す表: {})", result.error());
+            return 1;
+        }
+
+        Log(Channel::Gpu, Level::Info, "gpu_lab_world_test: PASSED");
+
+        return 0;
+    }
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const int exitCode = Run(std::span(argv, static_cast<size_t>(argc)));
+    SingletonFinalizer::Finalize();
+
+    return exitCode;
+}

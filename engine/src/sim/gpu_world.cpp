@@ -15,6 +15,7 @@
 #include "sim/multires_state.h"
 #include "sim/probe_sim.h"
 #include "sim/probe_world.h"
+#include "sim/species_remap.h"
 #include "sim/world_command.h"
 #include "sim/world_layout.h"
 #include "sim/world_query.h"
@@ -154,6 +155,14 @@ namespace bicameral::sim {
             return words;
         }
 
+        // 見る物質 species(表 from の ID)の、表 to の ID(名前で追う。0・消えた物質は 0 = 無し。T-1542)
+        uint32_t FollowSpecies(const BakedReactionTable& from, const BakedReactionTable& to, uint32_t species) {
+            if (species == 0 || species >= from.speciesNames.size())
+                return 0;
+
+            return to.SpeciesId(from.speciesNames[species]);
+        }
+
         // GwLiquidAmount の印の約束(CPU)
         struct LiquidMaskView {
             std::span<const uint32_t> words;
@@ -283,6 +292,7 @@ namespace bicameral::sim {
                        const GpuWorldOptions& options)
         : m_table(std::move(table)),
           m_box(std::move(box)),
+          m_viewSpecies(options.viewSpecies),
           m_ring(std::move(ring)),
           m_options(options),
           m_initial(std::move(initial)) {}
@@ -419,13 +429,17 @@ namespace bicameral::sim {
 
     // --- 保存点・表・見る体積 ---
 
-    std::expected<void, std::string> GpuWorld::CheckTableSwap(const BakedReactionTable& table) const {
-        if (table.speciesNames != m_table.speciesNames)
-            return std::unexpected("GpuWorld は物質の一覧が変わる表へまだ差し替えられない(付け替えは R-8)");
-
-        if (MakeLiquidMask(table) != MakeLiquidMask(m_table))
+    std::expected<void, std::string> GpuWorld::CheckTableChange(const BakedReactionTable& from,
+                                                                const BakedReactionTable& to) {
+        if (to.species.size() > size_t{gpuworld::GW_LIQUID_MASK_WORDS} * 32 || to.species.size() > 0xFFFFu)
             return std::unexpected(
-                "GpuWorld は物質の相(液体か)が変わる表へまだ差し替えられない(要約の液体の印。T-1435)");
+                std::format("GpuWorld の要約の液体の印・見る物質の欄に表の物質 {} 個が入らない", to.species.size()));
+
+        // 物質の一覧が変わる表は、差し替えのティックに世界のセルを名前で付け替える(T-1542)
+        if (to.speciesNames != from.speciesNames) {
+            if (auto remap = BuildSpeciesRemap(from, to); !remap)
+                return std::unexpected("物質を名前で付け替えられない: " + remap.error());
+        }
 
         return {};
     }
@@ -540,17 +554,27 @@ namespace bicameral::sim {
         }
 
         // 差し替えはこのフレームに当てる単位がある刻みのものだけ(その刻みの当てる単位の前に当てる)
+        // (続く差し替えは 1 つ前の表から替えられるか。当てる順 = ティックの順・同じティックは並びの順)
         const uint64_t firstApplyTick = NextApplyTick(input.firstTick, input.firstUnit);
         const UnitPosition end = AdvanceUnits(input.firstTick, input.firstUnit, input.unitCount);
+        std::vector<const WorldTableSwap*> swaps;
         for (const WorldTableSwap& swap : input.tableSwaps) {
-            const bool inFrame = swap.tick >= firstApplyTick && swap.tick < NextApplyTick(end.tick, end.unit);
-            if (swap.table == nullptr)
-                continue;
+            if (swap.table != nullptr)
+                swaps.push_back(&swap);
+        }
 
-            if (!inFrame || !CheckTableSwap(*swap.table)) {
-                Log(Channel::Sim, Level::Error, "GpuWorld の表の差し替え(刻み {})を当てられない", swap.tick);
+        std::ranges::stable_sort(swaps, {}, &WorldTableSwap::tick);
+        const BakedReactionTable* before = &m_table;
+        for (const WorldTableSwap* swap : swaps) {
+            const bool inFrame = swap->tick >= firstApplyTick && swap->tick < NextApplyTick(end.tick, end.unit);
+            auto changeable = CheckTableChange(*before, *swap->table);
+            if (!inFrame || !changeable) {
+                Log(Channel::Sim, Level::Error, "GpuWorld の表の差し替え(刻み {})を当てられない: {}", swap->tick,
+                    changeable ? std::string("フレームの外") : changeable.error());
                 return false;
             }
+
+            before = swap->table;
         }
 
         return true;
@@ -867,20 +891,83 @@ namespace bicameral::sim {
                 if (swap.table == nullptr || swap.tick != tick)
                     continue;
 
-                auto retired = m_box.ReplaceTable(*swap.table);
-                if (!retired) {
-                    Log(Channel::Sim, Level::Error, "GpuWorld の表を差し替えられない: {}", retired.error());
+                if (!RecordTableChange(list, frame, *swap.table, true))
                     return false;
-                }
 
-                frame.keepAlive.insert(frame.keepAlive.end(), retired->begin(), retired->end());
-                m_table = *swap.table;
                 m_tableSnapshot.reset();  // 次の保存点は新しい表の写しを持つ
             }
 
             RecordApply(list, frame, tick);
             list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (slot * TIMESTAMPS_PER_SLOT) + index + 1);
         }
+
+        return true;
+    }
+
+    // 表を替える(T-1542・ADR-0603): GPU の表 → (物質の一覧が変われば)世界の全部のセルを名前で付け替える → 見る物質を名前で追う
+    // → 要約の液体の印を写し直す。帳簿の列の数は作った時の表のまま(新しい物質の ID が列の外なら、改造の帳簿は帳簿の外の数に入る。
+    // CPU の AddWorldLedgerBits も同じ)
+    bool GpuWorld::RecordTableChange(ID3D12GraphicsCommandList10* list, FrameSlot& frame,
+                                     const BakedReactionTable& table, bool remapCells) {
+        std::optional<SpeciesRemap> remap;
+        if (remapCells && table.speciesNames != m_table.speciesNames) {
+            auto built = BuildSpeciesRemap(m_table, table);
+            if (!built) {
+                Log(Channel::Sim, Level::Error, "GpuWorld の物質を付け替えられない: {}", built.error());
+                return false;
+            }
+
+            if (!built->identity)
+                remap = std::move(*built);
+        }
+
+        auto retired = m_box.ReplaceTable(table);
+        if (!retired) {
+            Log(Channel::Sim, Level::Error, "GpuWorld の表を替えられない: {}", retired.error());
+            return false;
+        }
+
+        frame.keepAlive.insert(frame.keepAlive.end(), retired->begin(), retired->end());
+
+        // --- 世界のセル(一様の値と頁 = MultiresNest::cells の並び)を新しい表の ID へ(CPU の参照は RemapLabBox)---
+        if (remap) {
+            GlobalUavBarrier(list);  // 前の段が書いたセルを読む
+            if (!m_box.RecordSpeciesRemap(list, m_ring.GpuAddress(), PackSpeciesRemap(*remap),
+                                          static_cast<uint32_t>(DenseCellCount(m_initial)))) {
+                Log(Channel::Sim, Level::Error, "GpuWorld の物質の付け替えを記録できない");
+                return false;
+            }
+
+            const auto buffers = m_box.RemapBuffers();
+            frame.keepAlive.insert(frame.keepAlive.end(), buffers.begin(), buffers.end());
+        }
+
+        for (uint32_t& species : m_viewSpecies)
+            species = FollowSpecies(m_table, table, species);
+
+        // --- 要約の液体の印(相が変わった時だけ写し直す。前の段の読みは状態の遷移が待つ)---
+        std::vector<uint32_t> mask = MakeLiquidMask(table);
+        if (mask != m_liquidMaskWords) {
+            ComPtr<ID3D12Device> device;
+            if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
+                return false;
+
+            std::vector<std::byte> bytes(LIQUID_MASK_BYTES);
+            std::memcpy(bytes.data(), mask.data(), mask.size() * 4);
+            ComPtr<ID3D12Resource> upload = gpu::CreateFilledUpload(device.Get(), bytes);
+            if (!upload)
+                return false;
+
+            const D3D12_RESOURCE_BARRIER toCopy = gpu::Transition(
+                m_liquidMask.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->ResourceBarrier(1, &toCopy);
+            list->CopyBufferRegion(m_liquidMask.Get(), 0, upload.Get(), 0, LIQUID_MASK_BYTES);
+            CopiedToUav(list, m_liquidMask.Get());
+            frame.keepAlive.push_back(std::move(upload));
+            m_liquidMaskWords = std::move(mask);
+        }
+
+        m_table = table;
 
         return true;
     }
@@ -929,7 +1016,7 @@ namespace bicameral::sim {
         ID3D12Resource* view = m_views[input.extractionTarget].Get();
         const uint32_t side = ViewCellsPerSide();
         const std::array<uint32_t, 3> offset = BoxOffsetInView();
-        const std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT>& species = m_options.viewSpecies;
+        const std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT>& species = m_viewSpecies;
         const std::array<uint32_t, 4> external = {side | (offset[0] << 8) | (offset[1] << 16) | (offset[2] << 24),
                                                   lab::LabPackShape(m_options.shape), species[0] | (species[1] << 16),
                                                   species[2]};

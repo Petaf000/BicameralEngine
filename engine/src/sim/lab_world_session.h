@@ -7,9 +7,11 @@
 //     (StepLabBox)で同じコマンドを流し直して、セルごとのエネルギーと物質の量の差が許容の内かを見る
 //   - 記録と再生: コマンドの列 + ティックごとの GpuWorld の要約のハッシュ(同じ機械で同じ列。LabRecording の hashes に入れる)
 // データの流れ: パネルの置く・温度 → Place 等(次のティックのコマンド。CPU は箱に触れない = D-107)→ Step(n) → Poll → ハッシュの列。
-// 表の差し替え(T-1533・ADR-0595): 物質の一覧が同じ表だけ(GpuWorld::CheckTableSwap)。差し替えの印(ティック・表の版)はコマンドとは別に持ち、
-//   GPU には WorldFrameInput::tableSwaps で、CPU の参照はそのティックで表を替えて流す。記録では仮の世界と同じ印のコマンド(MakeLabTableCommand)にする。
-// まだの所(T-1542・T-1543): 物質の付け替え・細かくする・根が立方体に並ばない箱・断面・計器(lab_gauge)。浮動小数点は使わない。
+// 表の差し替え(T-1533・ADR-0595): 差し替えの印(ティック・表の版)はコマンドとは別に持ち、GPU には WorldFrameInput::tableSwaps で、
+//   CPU の参照はそのティックで表を替えて流す。記録では仮の世界と同じ印のコマンド(MakeLabTableCommand)にする。
+//   物質の一覧が変わる表(T-1542・ADR-0603)は、印のティックのコマンドの前に GPU(GpuWorld)と CPU の参照(RemapLabBox)が箱の全部のセルを
+//   名前で付け替える。まだ投げていない置く操作の材料も新しい表の ID にする(RemapLabCommand。消えた物質の材料は落ちる)。
+// まだの所(T-1542・T-1543): 細かくする・根が立方体に並ばない箱・計器(lab_gauge)。浮動小数点は使わない。
 #pragma once
 
 #include <array>
@@ -81,7 +83,8 @@ namespace bicameral::sim {
         [[nodiscard]] std::expected<void, std::string> Finish();
 
         // 反応表を替える(T-1533): 次のティック NextTick() から table で続ける(印を置く。同じティックにもう一度替えたら最後の表だけ)。
-        // 物質の一覧・相が変わる表は断る(GpuWorld が付け替えを持つまで。T-1542)。tableBytes は記録に残す中身(空 = 分からない)
+        // 物質の一覧が変わる表は、印のティックに箱のセルを名前で付け替える(T-1542)。替えられない表(GpuWorld::CheckTableChange)は
+        // 理由つきで断る。tableBytes は記録に残す中身(空 = 分からない)
         [[nodiscard]] std::expected<void, std::string> ChangeTable(const BakedReactionTable& table,
                                                                    uint64_t tableVersion, std::string tableBytes = {});
         // 記録を再生するための表を足す(記録の中身から作り直した表。最新の表は変えない)

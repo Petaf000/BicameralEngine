@@ -8,6 +8,7 @@
 //   box->RecordTick(list, ring, tick, この刻みのコマンド);  box->RecordReadback(list);  → 投げて待つ → box->Read(nest)
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <span>
@@ -65,6 +66,9 @@ namespace bicameral::sim {
         // 新しい表は ReplaceTable で先に結んでおく。写しのバッファはこのリストが終わるまで持つ(次の付け替えで捨てる)
         [[nodiscard]] bool RecordSpeciesRemap(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                               std::span<const uint32_t> remapWords, uint32_t cellCount);
+
+        // 最後の RecordSpeciesRemap の写しのバッファ(数フレームを GPU に置く呼ぶ側〔GpuWorld〕が、そのリストが終わるまで持つ)
+        [[nodiscard]] std::array<ComPtr<ID3D12Resource>, 2> RemapBuffers() const { return {m_remap, m_remapUpload}; }
 
         void RecordReadback(ID3D12GraphicsCommandList10* list) { m_nest.RecordReadback(list); }
         [[nodiscard]] bool Read(MultiresNest& nest) const { return m_nest.Read(nest); }

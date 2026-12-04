@@ -1,7 +1,7 @@
 // lab_world_panel.cpp — 実験室のパネル(editor/lab_panel.h)の新しい世界の側(--new-world。R-12・T-1532・ADR-0589)。
 // 箱は世界と同じ sim::GpuWorld の箱の形(sim::LabWorldSession)。刻むのは待たずに投げ、毎フレーム Poll で読む。
 // CPU とはボタン「CPU と比べる」で許容誤差つき(D-709)。表の差し替え(物質の一覧が同じ表)と記録のファイル(BLAB 版 7 =
-// GpuWorld のハッシュ + 機械の指紋)と断面(待たずに頼む読み戻し)は T-1533。物質の付け替え・細かくする・計器はまだ(T-1542・T-1543)。
+// GpuWorld のハッシュ + 機械の指紋)と断面(待たずに頼む読み戻し)は T-1533。物質の付け替えは T-1542。細かくする・計器はまだ(T-1542・T-1543)。
 #include <algorithm>
 #include <array>
 #include <format>

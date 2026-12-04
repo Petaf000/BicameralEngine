@@ -199,7 +199,7 @@ namespace bicameral::editor {
         m_table = std::shared_ptr<const sim::BakedReactionTable>(m_loaded, &m_loaded->table);
         m_tableVersion = m_loaded->tableVersion;
         if (m_worldSession) {
-            // 新しい世界の実験室(T-1533): 次のティックから新しい表で続ける。物質の一覧が変わる表は断る(箱は前の表のまま。T-1542)
+            // 新しい世界の実験室(T-1533): 次のティックから新しい表で続ける。物質の一覧が変わる表はそのティックに箱を名前で付け替える(T-1542)
             const auto changed = m_worldSession->ChangeTable(*m_table, m_tableVersion, m_loaded->tableBytes);
             m_tableChanges += changed ? 1 : 0;
             m_message = changed ? std::format("反応表が版 {:016x} に替わった。次のティック {} から新しい表で続ける",

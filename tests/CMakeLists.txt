@@ -815,6 +815,11 @@ target_link_libraries(gpu_world_reference_test PRIVATE bicameral_sim bicameral_t
 bicameral_add_gpu_test_case(gpu_world_reference gpu_world_reference_test gpu --queue compute --no-gbv)
 set_tests_properties(gpu_world_reference PROPERTIES TIMEOUT 900)  # debug のパイプラインの作成に数分
 
+bicameral_add_gpu_test(gpu_lab_world_test)  # 新しい世界の実験室の物質の付け替え(T-1542)
+target_link_libraries(gpu_lab_world_test PRIVATE bicameral_sim)
+bicameral_add_gpu_test_case(gpu_lab_world gpu_lab_world_test gpu --no-gbv)
+set_tests_properties(gpu_lab_world PROPERTIES TIMEOUT 900)
+
 bicameral_add_gpu_test(gpu_gas_test)  # 気体の流れの GPU と CPU の毎刻みのビット一致・G1・G2 の合格の条件(T-0185)
 target_link_libraries(gpu_gas_test PRIVATE bicameral_sim)
 # GPU の順番待ち(D-460)に合わせて場面を 3 組に分ける(T-0426。1 本 10 分以内。比べ方は同じ)。release の WARP の目安(2026-10-12):
@@ -1531,7 +1536,7 @@ foreach(_name IN ITEMS
     multires_conduction_test multires_edge_test multires_subcycle_test multires_implicit_test multires_implicit_tree_test lab_box_test
     gpu_reaction_test gpu_sun_column_test gpu_cascade_light_test gpu_cascade_tree_grid_test gpu_object_heat_test gpu_object_heat_nest_test gpu_object_shell_flow_test gpu_multires_test gpu_multires_activity_test gpu_multires_quiet_test gpu_multires_uniform_test gpu_multires_layers_test
     gpu_multires_conduction_test gpu_multires_implicit_test gpu_multires_implicit_build_test gpu_multires_implicit_tree_test
-    gpu_multires_implicit_conduction_test gpu_lab_box_test gpu_probe_sim_test gpu_probe_peek_test gpu_probe_place_test
+    gpu_multires_implicit_conduction_test gpu_lab_box_test gpu_lab_world_test gpu_probe_sim_test gpu_probe_peek_test gpu_probe_place_test
     gpu_probe_trace_test gpu_probe_rewind_test gpu_world_copy_test gpu_probe_physics_test gpu_probe_fire_test
     gpu_conduct_bench gpu_implicit_box_bench gpu_place_bench blank_world_test gpu_probe_blank_test gpu_probe_gas_test
     gpu_probe_liquid_test world_layout_test play_metric_test
