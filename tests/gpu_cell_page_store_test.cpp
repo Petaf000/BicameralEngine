@@ -6,6 +6,8 @@
 //   - 見出し + 密な並びと疎なフィールドの置き場の束が、10 段ごとに CPU とビット単位で同じ
 //   - スリープしたページ(初めに 8 枚)の見出し・密な並び・フィールドのページが最後まで変わらない
 //   - GPU から読み戻した像のセーブポイントを新しい器に戻して GPU に写し、元と同じ要求を 20 段当てて元と同じ
+//   - 押す物質の流れ(T-1561・D-741): 段の前に CpsPushFlowQuiet(GPU)/ AddPushFlowReleases(CPU)で止まったページに返す要求を足す。
+//     CpsFill が止まる / 動くページを混ぜて書くので、返す要求の違いは像の違いとして上の比べに出る。返した数が 0 でないことも確かめる
 // 走らせ方: `job.py test -Filter gpu_cell_page_store` / `job.py run -Preset release -Exe gpu_cell_page_store_test`
 #include <algorithm>
 #include <cstring>
@@ -56,6 +58,7 @@ namespace {
         scene.sizes.poolPages = 64;
         scene.sizes.fieldCapacity[CPS_FIELD_BOUNDARY_FRACTION] = 20;
         scene.sizes.fieldCapacity[CPS_FIELD_MINUS_FACE_SPEED] = 36;
+        scene.sizes.fieldCapacity[CPS_FIELD_PUSH_FLOW] = 24;
         return scene;
     }
 
@@ -64,6 +67,7 @@ namespace {
         scene.sizes.poolPages = 3000;
         scene.sizes.fieldCapacity[CPS_FIELD_BOUNDARY_FRACTION] = 700;
         scene.sizes.fieldCapacity[CPS_FIELD_MINUS_FACE_SPEED] = 1600;
+        scene.sizes.fieldCapacity[CPS_FIELD_PUSH_FLOW] = 900;
         return scene;
     }
 
@@ -78,7 +82,7 @@ namespace {
                 store.SetSideWord(page, word, CpsFillValue(seed, page, word, 0xFFu));
             for (uint32_t field = 0; field < CPS_FIELD_COUNT; ++field) {
                 for (uint32_t word = 0; word < CpsFieldPageWords(field); ++word)
-                    store.SetFieldWord(field, page, word, CpsFillValue(seed, page, word, field));
+                    store.SetFieldWord(field, page, word, CpsFillFieldValue(seed, page, word, field));
             }
         }
     }
@@ -125,6 +129,7 @@ namespace {
         ComPtr<ID3D12PipelineState> takeApply;
         ComPtr<ID3D12PipelineState> takeClear;
         ComPtr<ID3D12PipelineState> fill;
+        ComPtr<ID3D12PipelineState> pushFlowQuiet;  // 押す物質の流れが止まったページに返す要求を足す(段の前)
     };
 
     struct World {
@@ -166,6 +171,7 @@ namespace {
             {"sim/cell_page_store_take_apply.cso", &context.takeApply},
             {"sim/cell_page_store_take_clear.cso", &context.takeClear},
             {"sim/cell_page_store_fill.cso", &context.fill},
+            {"sim/cell_page_store_push_flow_quiet.cso", &context.pushFlowQuiet},
         };
         for (const auto& [name, target] : pipelines) {
             auto pipeline = load(name);
@@ -255,8 +261,11 @@ namespace {
         const uint32_t constants[ROOT_CONSTANTS] = {pool, seed};
         list->SetComputeRoot32BitConstants(context.layout.RootConstantIndex(), ROOT_CONSTANTS, constants, 0);
 
-        RecordStep(context, list, pool);
         const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
+        list->SetPipelineState(context.pushFlowQuiet.Get());
+        list->Dispatch(pool, 1, 1);
+        list->ResourceBarrier(1, &barrier);
+        RecordStep(context, list, pool);
         list->SetPipelineState(context.fill.Get());
         list->Dispatch(pool, 1, 1);
         list->ResourceBarrier(1, &barrier);
@@ -314,8 +323,8 @@ namespace {
 
         // 初め(CPU): 全部のページを使い始めて両方のフィールドを取り、書いてから 0〜7 番をスリープに
         CellPageStore cpu(sizes);
-        cpu.Step(std::vector<uint32_t>(
-            pool, CPS_REQUEST_USE_PAGE | (1u << CPS_FIELD_BOUNDARY_FRACTION) | (1u << CPS_FIELD_MINUS_FACE_SPEED)));
+        cpu.Step(std::vector<uint32_t>(pool, CPS_REQUEST_USE_PAGE | (1u << CPS_FIELD_BOUNDARY_FRACTION) |
+                                                 (1u << CPS_FIELD_MINUS_FACE_SPEED) | (1u << CPS_FIELD_PUSH_FLOW)));
         FillCpu(cpu, 0);
         for (uint32_t page = 0; page < ASLEEP_PAGES; ++page)
             cpu.SetSideWord(page, CP_H_FLAGS, CP_FLAG_IN_USE | CP_FLAG_ASLEEP);
@@ -331,7 +340,9 @@ namespace {
         bool same = true;
         for (uint32_t step = 1; step <= 60; ++step) {
             const std::vector<uint32_t> requests = RandomRequests(random, pool);
-            cpu.Step(requests);
+            std::vector<uint32_t> withQuiet = requests;  // GPU は CpsPushFlowQuiet が要求のバッファに足す
+            cpu.AddPushFlowReleases(withQuiet);
+            cpu.Step(withQuiet);
             FillCpu(cpu, step);
             if (!RunStep(context, *world, requests, step))
                 return std::unexpected("GPU での実行に失敗");
@@ -350,6 +361,11 @@ namespace {
         }
 
         Expect(same, "60 段: 見出し + 密な並びと置き場の束が 10 段ごとに CPU とビット単位で同じ");
+        Expect(cpu.HeaderWord(CPS_FIELD_PUSH_FLOW, CPS_H_RELEASED) > 0,
+               std::format("押す物質の流れ: 止まったページを返した(取った {}・返した {}・断った {})",
+                           cpu.HeaderWord(CPS_FIELD_PUSH_FLOW, CPS_H_TAKEN),
+                           cpu.HeaderWord(CPS_FIELD_PUSH_FLOW, CPS_H_RELEASED),
+                           cpu.HeaderWord(CPS_FIELD_PUSH_FLOW, CPS_H_SHORTAGE)));
         Expect(cpu.HeaderWord(CPS_FIELD_BOUNDARY_FRACTION, CPS_H_TAKEN) > fractionCapacity &&
                    cpu.HeaderWord(CPS_FIELD_BOUNDARY_FRACTION, CPS_H_RELEASED) > 0,
                std::format("取る・返すが回った(端数: 取った {}・返した {}・断った {})",

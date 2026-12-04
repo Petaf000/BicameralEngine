@@ -463,6 +463,8 @@ foreach(_entry IN ITEMS ReleaseScan:release_scan ReleaseGrant:release_grant Rele
   bicameral_add_shader(sim/cell_page_store.hlsl PROFILE cs_6_8 ENTRY Cps${_function} NAME cell_page_store_${_name})
 endforeach()
 bicameral_add_shader(sim/cell_page_store.hlsl PROFILE cs_6_8 ENTRY CpsFill NAME cell_page_store_fill)
+# 押す物質の流れが止まったページに返す要求を足す(T-1561・D-741。器の段の前に 1 回)
+bicameral_add_shader(sim/cell_page_store.hlsl PROFILE cs_6_8 ENTRY CpsPushFlowQuiet NAME cell_page_store_push_flow_quiet)
 
 # 細かくする時の「置かれ方で配る」(T-1159。D-664・20 §10.5)。state_field.hlsli と placement_refine.hlsli を DXC で通す入口を兼ねる
 bicameral_add_shader(sim/placement_refine_check.hlsl PROFILE cs_6_8 ENTRY Main)

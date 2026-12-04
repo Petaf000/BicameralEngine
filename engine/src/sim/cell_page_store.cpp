@@ -164,6 +164,31 @@ namespace bicameral::sim {
     }
 
     // --- セーブポイント: [密な並び][フィールドごと: 頭 + pageOf + 空きのスタック + 使った高さまでのページ] ---
+    // --- 押す物質の流れ(D-741・T-1561。GPU は cell_page_store.hlsl の CpsPushFlowQuiet)---
+    bool CellPageStore::PushFlowMoving(uint32_t cellPage) const {
+        if (FieldPage(CPS_FIELD_PUSH_FLOW, cellPage) == CPS_NO_PAGE)
+            return false;
+
+        for (uint32_t cell = 0; cell < CP_PAGE_CELLS; ++cell) {
+            const uint32_t first = FieldWord(CPS_FIELD_PUSH_FLOW, cellPage, CpsPushFlowWord(cell, 0));
+            const uint32_t second = FieldWord(CPS_FIELD_PUSH_FLOW, cellPage, CpsPushFlowWord(cell, 1));
+            if (CpsPushFlowSpeedBits(first, second) != 0)
+                return true;
+        }
+
+        return false;
+    }
+
+    void CellPageStore::AddPushFlowReleases(std::span<uint32_t> requests) const {
+        for (uint32_t cellPage = 0; cellPage < m_poolPages; ++cellPage) {
+            const bool asleep = (SideWord(cellPage, CP_H_FLAGS) & CP_FLAG_ASLEEP) != 0;
+            if (asleep || FieldPage(CPS_FIELD_PUSH_FLOW, cellPage) == CPS_NO_PAGE || PushFlowMoving(cellPage))
+                continue;
+
+            requests[cellPage] |= 1u << (CPS_REQUEST_RELEASE_SHIFT + CPS_FIELD_PUSH_FLOW);
+        }
+    }
+
     std::vector<uint32_t> CellPageStore::SavePoint() const {
         std::vector<uint32_t> saved = m_side;
         for (uint32_t field = 0; field < CPS_FIELD_COUNT; ++field) {
