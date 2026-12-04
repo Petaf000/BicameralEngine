@@ -1,17 +1,19 @@
-// probe_surface.hlsl — 筆の「面に沿って置く」(T-0332・docs/design/14 §2「実装(T-0332)」)のための、物のセルの印(1 セル 1 ビット)を作る Compute。
+// probe_surface.hlsl — 筆の「面に沿って置く」(T-0332・docs/design/14 §2「実装(T-0332)」)のための、物のセルの印(1 セル 1 ビット)を
+// 仮の世界の見る体積(抽出)の固い物の印の区画へ書く Compute(T-1441・D-733。エディタの時だけ区画を持つ)。
 //
-// データの流れ(sim/probe_surface.cpp が、シミュのフレームのリストの抽出の後ろに記録する。覗き窓と同じフック):
+// データの流れ(sim/probe_sim の抽出の段の直後。WorldFrameInput::writeSolidMark のフレームだけ):
 //   世界のセル S(t)(u0。2 世代のうち t & 1 の世代。読むだけ)→ セルの物質量の合計がしきい値以上なら 1
-//   → 印の語(u1。PROBE_CELL_COUNT / 32 語。セルの番号 x + 64y + 4096z の 32 個ずつ。下位ビットが若い番号)
-//   → 読み戻して CPU の editor/surface_pick が光線を格子に通して最初に当たる物のセルを探す。
+//   → 抽出の区画(u1 の g_outputOffset から PROBE_CELL_COUNT / 32 語。セルの番号 x + 64y + 4096z の 32 個ずつ。下位ビットが若い番号)
+//   → 口のフック(afterExtract)で sim/view_solid_mark が読み戻し、CPU の editor/surface_pick が光線を格子に通して最初に当たる物のセルを探す。
 // View のためだけ(世界の結果にも再生ファイルにも入らない。D-107・D-403)。1 スレッド = 1 語(32 セル)。
 #include "common/probe_surface.hlsli"
 
 RWStructuredBuffer<RxCell> g_world : register(u0);      // 世界のセル(2 世代 × PROBE_CELL_COUNT)。読むだけ
-RWStructuredBuffer<uint32_t> g_surface : register(u1);  // 物のセルの印(PROBE_CELL_COUNT / 32 語)
+RWStructuredBuffer<uint32_t> g_surface : register(u1);  // 抽出(印の区画だけに書く)
 
 cbuffer SurfaceConstants : register(b0) {
     uint32_t g_generationBase;  // 読む世代の先頭(0 か PROBE_CELL_COUNT)
+    uint32_t g_outputOffset;    // 印の区画の先頭の語(probe_sim.hlsli の ProbeViewSolidMarkOffset)
 };
 
 static const uint32_t SURFACE_GROUP_THREADS = 64;
@@ -28,6 +30,6 @@ static const uint32_t SURFACE_GROUP_THREADS = 64;
             bits |= 1u << bit;
     }
 
-    g_surface[word] = bits;
+    g_surface[g_outputOffset + word] = bits;
 }
 // clang-format on

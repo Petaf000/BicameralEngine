@@ -137,6 +137,9 @@ namespace bicameral::sim {
         uint32_t cellSizeMm = 0;    // セル 1 辺(mm)
         uint32_t cellsPerSide = 0;  // N(N³ のセル)
         uint32_t targetCount = 0;   // 書き先の数(描画と書く側が別の書き先を使う)
+        // 書き先が固い物の印の区画(1 セル 1 ビット。並びは probe_sim.hlsli の ProbeViewSolidMarkOffset)を持つか。
+        // エディタの時だけ持つ(筆の「面に沿って置く」。ゲームの実行では持たない = VRAM も段も増えない。T-1441・D-733)
+        bool solidMark = false;
 
         // 世界の点が入るセル(体積の外なら無し)
         [[nodiscard]] std::optional<std::array<uint32_t, 3>> CellOf(const WorldPointMm& point) const;

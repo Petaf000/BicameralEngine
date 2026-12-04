@@ -66,6 +66,7 @@ namespace {
         std::vector<sim::WorldTickSummary> summaries;
         std::vector<sim::WorldEvent> events;
         std::vector<uint32_t> view;
+        uint64_t viewBytes = 0;  // 見る体積の書き先の大きさ(固い物の印の区画を持つかを見る。T-1441)
         uint32_t assertCount = 0;
         uint32_t droppedEvents = 0;
         uint64_t summaryGpuTicks = 0;  // 要約の段の GPU の時間の和(計測。T-1435)
@@ -118,6 +119,7 @@ namespace {
         scene->worldOptions.shape = WC_SHAPE;
         scene->worldOptions.boxOriginCells = {WC_BOX_ORIGIN, WC_BOX_ORIGIN, WC_BOX_ORIGIN};
         scene->worldOptions.viewCellsPerSide = WC_VIEW_SIDE;
+        scene->worldOptions.viewSolidMark = true;  // エディタの形(固い物の印の区画を持つ。T-1441・D-733)
 
         const std::vector<sim::LabMaterial> materials = sim::MakeLabMaterials(table);
         const auto wood = std::ranges::find_if(materials, [](const sim::LabMaterial& m) { return m.name == "木"; });
@@ -173,7 +175,8 @@ namespace {
     std::expected<std::vector<uint32_t>, std::string> ReadView(ID3D12Device5* device, gpu::ImmediateQueue& queue,
                                                                const sim::World& world, uint32_t target) {
         const sim::WorldViewVolume volume = world.ViewVolume();
-        std::vector<uint32_t> words(gpuworld::GwViewWords(volume.cellsPerSide));
+        const uint32_t solidMarkWords = volume.solidMark ? gpuworld::GwViewSolidMarkWords(volume.cellsPerSide) : 0;
+        std::vector<uint32_t> words(gpuworld::GwViewWords(volume.cellsPerSide) + solidMarkWords);
         const auto readback = gpu::CreateBuffer(device, words.size() * 4, gpu::BufferKind::Readback);
         ID3D12GraphicsCommandList10* list = queue.Begin();
         if (!readback || list == nullptr)
@@ -231,6 +234,7 @@ namespace {
                                              .unitCount = TICKS_PER_FRAME * world.UnitsPerTick(),
                                              .extract = frame == FRAME_COUNT - 1,
                                              .extractionTarget = viewTarget,
+                                             .writeSolidMark = world.ViewVolume().solidMark,
                                              .commands = FrameCommands(scene, frame)};
             ID3D12CommandList* list = world.RecordFrame(slot, input);
             if (list == nullptr)
@@ -251,6 +255,7 @@ namespace {
             return std::unexpected(view.error());
 
         result.view = std::move(*view);
+        result.viewBytes = world.ViewTarget(viewTarget)->GetDesc().Width;
 
         return result;
     }
@@ -322,6 +327,11 @@ namespace {
 
     // 見る体積: 火のセルは熱く、セルロースが減った・空気のセルに酸素と窒素・セルロースは木の所だけ
     std::expected<void, std::string> CheckView(const RunResult& run, const Scene& scene, uint32_t side) {
+        // エディタでない形(ゲームの実行)は固い物の印の区画を持たない = 書き先は前と同じ大きさ(T-1441・D-733)
+        if (run.viewBytes != uint64_t{gpuworld::GwViewWords(side)} * 4)
+            return std::unexpected(
+                std::format("見る体積の書き先 {} バイト(区画を持たない形の大きさでない)", run.viewBytes));
+
         const auto cell = [&](uint32_t x, uint32_t y, uint32_t z) {
             return std::span(run.view).subspan(size_t{x + (side * (y + (side * z)))} * gpuworld::GW_VIEW_CELL_WORDS,
                                                gpuworld::GW_VIEW_CELL_WORDS);
@@ -343,6 +353,46 @@ namespace {
     }
 
     // 世界の長さのコマンドの場面の合格(T-1500)
+    // 固い物の印の区画(T-1441・D-733。エディタの形の世界だけ持つ): 箱の外と空気のセルは 0・置いた木(燃え残り)は 1
+    std::expected<void, std::string> CheckSolidMark(const RunResult& run, uint32_t side) {
+        const uint32_t offset = gpuworld::GwViewSolidMarkOffset(side);
+        if (run.view.size() != offset + gpuworld::GwViewSolidMarkWords(side) ||
+            run.viewBytes != uint64_t{run.view.size()} * 4) {
+            return std::unexpected(std::format("固い物の印の区画が無い(書き先 {} バイト)", run.viewBytes));
+        }
+
+        const auto solid = [&](uint32_t x, uint32_t y, uint32_t z) {
+            const uint32_t index = x + (side * (y + (side * z)));
+            return ((run.view[offset + (index / 32)] >> (index % 32)) & 1u) != 0;
+        };
+        const auto inBox = [](uint32_t axis) {
+            return axis >= WC_BOX_ORIGIN && axis < WC_BOX_ORIGIN + (sim::LAB_BOX_EDGE * WC_SHAPE.rootsX);
+        };
+        uint32_t solidCells = 0;
+        for (uint32_t z = 0; z < side; ++z) {
+            for (uint32_t y = 0; y < side; ++y) {
+                for (uint32_t x = 0; x < side; ++x) {
+                    if (!solid(x, y, z))
+                        continue;
+
+                    if (!inBox(x) || !inBox(y) || !inBox(z))
+                        return std::unexpected(std::format("箱の外のセル ({}, {}, {}) に固い物の印", x, y, z));
+
+                    ++solidCells;
+                }
+            }
+        }
+
+        const bool air = solid(WC_BOX_ORIGIN, WC_BOX_ORIGIN, WC_BOX_ORIGIN);
+        const bool wood = solid(WC_CENTER_CELL + 1, WC_CENTER_CELL - 1, WC_CENTER_CELL);
+        if (air || !wood || solidCells > 27) {
+            return std::unexpected(
+                std::format("固い物の印: 空気の角 {}・木 {}・印のセル {}(木の直方体は 27)", air, wood, solidCells));
+        }
+
+        return {};
+    }
+
     std::expected<void, std::string> CheckWorldCommands(const RunResult& run, const Scene& scene) {
         if (run.assertCount != 0 || run.summaries.size() != TICK_COUNT)
             return std::unexpected(std::format("assert {} 件・要約 {} 個", run.assertCount, run.summaries.size()));
@@ -389,7 +439,7 @@ namespace {
             return std::unexpected("見る体積の活性の印・覗き・物の欄が描画の並びでない");
         }
 
-        return {};
+        return CheckSolidMark(run, side);
     }
 
     // --- 保存点と戻す(R-8a・T-1512)---

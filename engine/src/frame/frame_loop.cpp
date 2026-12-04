@@ -56,11 +56,11 @@
 #include "sim/physics_world.h"
 #include "sim/probe_peek.h"
 #include "sim/probe_sim.h"
-#include "sim/probe_surface.h"
 #include "sim/probe_trace.h"
 #include "sim/probe_world.h"
 #include "sim/reaction_table.h"
 #include "sim/tick_cost.h"
+#include "sim/view_solid_mark.h"
 #include "sim/world.h"
 #include "sim/world_command.h"
 #include "sim/world_physics.h"
@@ -334,8 +334,8 @@ namespace bicameral::frame {
             // 新しい世界(--new-world。T-1500)なら probe は nullptr で、仮の世界だけの道具は止まる
             std::unique_ptr<sim::World> world;
             sim::ProbeWorld* probe = nullptr;
-            sim::ProbePeek peek;        // 覗き窓(T-0096)
-            sim::ProbeSurface surface;  // 筆の面に沿って置く物の印(T-0332)
+            sim::ProbePeek peek;                 // 覗き窓(T-0096)
+            sim::ViewSolidMarkReadback surface;  // 筆の面に沿って置く物の印(見る体積の区画の読み戻し。T-0332・T-1441)
             render::ProbeView view;
 
             // --replay のときだけ 1 つ(std::optional は tidy の警告が多いので使わない)
@@ -422,19 +422,14 @@ namespace bicameral::frame {
                 m_tickCosts = sim::TickCostAccumulator(m_world->UnitsPerTick());
                 m_simSlotCount = m_world->FrameSlotCount();
 
-                // 覗き窓と面に沿っての印は仮の世界のセルを読む(口の外の道具。見る体積を書いた後の同じリストへ記録する)。
-                // 新しい世界では止まる(R-7・T-1500。面に沿っての印は見る体積から作る形へ = T-1441)
+                // 覗き窓は仮の世界のセルを読む(口の外の道具。見る体積を書いた後の同じリストへ記録する)。新しい世界では止まる(R-7・T-1500)。
+                // 面に沿っての印は見る体積の区画(エディタの時だけ持つ)を口のフックで読み戻すので、どの世界でも動く(T-1441・D-733)
                 if (m_probe != nullptr) {
-                    m_probe->SetProbeExtractHook([this](auto* simList, const auto& context) {
-                        m_peek.RecordAfterExtract(simList, context);
-                        m_surface.RecordAfterExtract(simList, context);
-                    });
+                    m_probe->SetProbeExtractHook(
+                        [this](auto* simList, const auto& context) { m_peek.RecordAfterExtract(simList, context); });
                 } else {
                     Log(Channel::Sim, Level::Info,
-                        "新しい世界: "
-                        "覗き窓・面に沿っての印・トレース・伝導のグラフのカウンタは仮"
-                        "の世界だけ("
-                        "止めた。R-8 以降)");
+                        "新しい世界: 覗き窓・トレース・伝導のグラフのカウンタは仮の世界だけ(止めた。R-8 以降)");
                 }
                 if (options.autoCopy)
                     m_worldCopy.StartAuto();
@@ -579,7 +574,7 @@ namespace bicameral::frame {
             sim::ProbeWorld* m_probe = nullptr;  // 仮の世界なら m_world と同じもの(持たない)。新しい世界なら nullptr
             std::unique_ptr<sim::World> m_world;
             sim::ProbePeek m_peek;
-            sim::ProbeSurface m_surface;
+            sim::ViewSolidMarkReadback m_surface;
             render::ProbeView m_view;
             render::DebugViewController m_viewController;
             // 筆の「面に沿って」(T-0332): 最後に読み戻した物の印と、光線を通す印(運びの途中は押した時のまま)
@@ -751,6 +746,8 @@ namespace bicameral::frame {
                 // 世界の環境の値(表の分類 environment。ブランクは重力 0。ADR-0171・ADR-0176)
                 .physicsParameters = sim::PhysicsParametersFor(reactionTable.environment),
                 .initialWorld = initialWorld};
+            // 見る体積の固い物の印の区画はエディタの時だけ持つ(筆の面に沿って。ゲームの実行では VRAM も段も 0。T-1441・D-733)
+            simOptions.viewSolidMark = options.editor;
             // 流れる所(世界いっぱい。基準の大気があれば気体・重力があれば液体。D-510・T-0724)
             sim::SetLayoutRegions(reactionTable.worldLayout, simOptions);
             LogLayoutRegions(reactionTable.worldLayout);
@@ -789,7 +786,9 @@ namespace bicameral::frame {
                 return CreatedWorld{.world = std::move(probe), .probe = raw};
             }
 
-            auto world = sim::GpuWorld::Create(device, reactionTable, NewWorldOptions(reactionTable));
+            sim::GpuWorldOptions worldOptions = NewWorldOptions(reactionTable);
+            worldOptions.viewSolidMark = options.editor;  // 固い物の印はエディタの時だけ(T-1441・D-733)
+            auto world = sim::GpuWorld::Create(device, reactionTable, worldOptions);
             if (!world)
                 return std::unexpected(std::format("新しい世界: {}", world.error()));
 
@@ -962,7 +961,7 @@ namespace bicameral::frame {
             if (!peek)
                 return std::unexpected(peek.error());
 
-            auto surface = sim::ProbeSurface::Create(native);
+            auto surface = sim::ViewSolidMarkReadback::Create(native, world->ViewVolume(), world->FrameSlotCount());
             if (!surface)
                 return std::unexpected(surface.error());
 
@@ -1729,14 +1728,24 @@ namespace bicameral::frame {
             // 物の印は筆が「面に沿って」の時と --auto-place の時だけ読み戻す(T-0332。View)
             const bool brushOnSurface = m_editor && m_editor->Brush().Holding() && m_editor->Brush().OnSurface();
             m_surface.SetEnabled(brushOnSurface || (m_editor && m_options.autoPlace));
-            // 覗き窓と面に沿っての印は、見る体積を書いた後に仮の世界のフックが記録する(作る時に付けた。口の外)
+            // 覗き窓は、見る体積を書いた後に仮の世界のフックが記録する(作る時に付けた。口の外)。
+            // 物の印は世界が見る体積の区画へ書き、口のフックで読み戻す(T-1441。区画を持たない世界では Enabled() が偽)
+            const bool solidMark = extract && m_surface.Enabled();
+            std::function<void(ID3D12GraphicsCommandList10*, const sim::WorldExtractContext&)> afterExtract;
+            if (solidMark) {
+                afterExtract = [this](ID3D12GraphicsCommandList10* simList, const sim::WorldExtractContext& context) {
+                    m_surface.RecordCopy(simList, context.view, context.slot, context.tick);
+                };
+            }
 
             ID3D12CommandList* list = m_world->RecordFrame(slot, {.firstTick = start.tick,
                                                                   .firstUnit = start.unit,
                                                                   .unitCount = unitCount,
                                                                   .extract = extract,
                                                                   .extractionTarget = extractionTarget,
+                                                                  .writeSolidMark = solidMark,
                                                                   .commands = commands,
+                                                                  .afterExtract = std::move(afterExtract),
                                                                   .saveTo = SaveSlotFor(start, unitCount, restoreFrom),
                                                                   .restoreFrom = restoreFrom,
                                                                   .tableSwaps = m_frameTableSwaps});

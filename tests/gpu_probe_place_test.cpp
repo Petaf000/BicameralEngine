@@ -10,8 +10,9 @@
 //     CPU と一致する。イベントは当たった置くコマンドとつつきの分だけ
 //   - (CPU)球以外の形(直方体・円柱。T-0245)のセルの数・格子の端・当てられない大きさ・T-0222 の記録は球のまま
 //   - (GPU)直方体・円柱を置く・足す・はみ出す、ドラッグで塗る(同じ刻みに重なる球 12 個・間を空けた足す 6 個)も CPU と一致
-//   - (GPU)筆の「面に沿って」の物の印(sim/probe_surface。T-0332): 抽出の後ろで作って読み戻した S(t) の印が、CPU リファレンス
-//     (BuildProbeSurfaceMask)と毎回ビット一致(木箱の壁と置いた木が物になる)
+//   - (GPU)筆の「面に沿って」の物の印(T-0332・T-1441): 抽出(見る体積)の固い物の印の区画へ書いて口のフックで読み戻した
+//     S(t) の印(sim/view_solid_mark)が、CPU リファレンス(BuildProbeSurfaceMask)と毎回ビット一致(木箱の壁と置いた木が物になる)。
+//     区画はエディタの時だけ持つ(D-733): 持たない仮の世界の抽出は前と同じ大きさ
 //   - debug layer のエラーが 0 件
 // 引数: gpu_test_options.h(--warp)。キューは compute だけ。
 #include <algorithm>
@@ -31,6 +32,8 @@
 #include "sim/lab_box.h"
 #include "sim/probe_sim.h"
 #include "sim/probe_surface.h"
+#include "sim/probe_world.h"
+#include "sim/view_solid_mark.h"
 
 using namespace bicameral;
 using namespace bicameral::sim;  // probe_sim.hlsli・probe_place.hlsli の定数
@@ -381,8 +384,9 @@ namespace {
         uint32_t droppedEventCount = 0;
         // 抽出の後ろで読み戻した物の印(T-0332)。刻みの境界で終わったフレームの分だけ(刻みの途中で終わると、抽出の
         // S(t) にはその刻みの適用の単位が当てた置くコマンドが入っていて、CPU リファレンスの S(t) と違う)
-        std::vector<ProbeSurfaceMask> surfaces;
+        std::vector<ViewSolidMark> surfaces;
         size_t boundaryFrames = 0;
+        uint64_t extractionBytes = 0;  // 抽出の書き先の大きさ(固い物の印の区画を持つ)
     };
 
     // unitsPerFrame の列でフレームにして走らせる(コマンドは再生と同じく ReplayPlayer が数刻み先まで先に足す)
@@ -390,8 +394,10 @@ namespace {
                      std::span<const uint32_t> unitsPerFrame) {
         RunResult result;
         auto queue = gpu::Queue::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, L"TestPlace");
-        auto simulation = ProbeSim::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, table, {});
-        auto surface = ProbeSurface::Create(device);
+        auto simulation = ProbeSim::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, table, {.viewSolidMark = true});
+        WorldViewVolume volume = ProbeViewVolume();
+        volume.solidMark = true;
+        auto surface = ViewSolidMarkReadback::Create(device, volume, ProbeSim::FRAME_SLOT_COUNT);
         if (!queue || !simulation || !surface) {
             Log(Channel::Sim, Level::Error, "作れない: {}{}{}", queue ? "" : queue.error(),
                 simulation ? "" : simulation.error(), surface ? "" : surface.error());
@@ -403,6 +409,7 @@ namespace {
         save::ReplayPlayer player(std::move(replay));
 
         surface->SetEnabled(true);
+        result.extractionBytes = simulation->Extraction(0)->GetDesc().Width;
         const uint32_t unitsPerTick = simulation->UnitsPerTick();
         uint64_t unitPosition = 0;
         for (size_t frame = 0; frame < unitsPerFrame.size(); ++frame) {
@@ -413,15 +420,16 @@ namespace {
                 ProbeSim::NextApplyTick(firstTick, firstUnit),
                 std::min(simulation->FreeCommandSlots(), PROBE_MAX_COMMANDS));
 
-            ID3D12CommandList* list = simulation->RecordFrame(slot,
-                                                              {.firstTick = firstTick,
-                                                               .firstUnit = firstUnit,
-                                                               .unitCount = unitsPerFrame[frame],
-                                                               .extract = true,
-                                                               .commands = frameCommands,
-                                                               .afterExtract = [&](auto* simList, const auto& context) {
-                                                                   surface->RecordAfterExtract(simList, context);
-                                                               }});
+            ID3D12CommandList* list = simulation->RecordFrame(
+                slot, {.firstTick = firstTick,
+                       .firstUnit = firstUnit,
+                       .unitCount = unitsPerFrame[frame],
+                       .extract = true,
+                       .writeSolidMark = true,
+                       .commands = frameCommands,
+                       .afterExtract = [&](auto* simList, const auto& context) {
+                           surface->RecordCopy(simList, context.extraction, context.slot, context.tick);
+                       }});
             if (list == nullptr || !queue->WaitCpu(queue->Submit(list)))
                 return result;
 
@@ -468,11 +476,11 @@ namespace {
     }
 
     // 物の印(T-0332): 刻みの境界で終わったフレームごとに 1 つ・S(t) の CPU リファレンスと同じ・物のセルがある
-    bool SurfacesMatch(std::span<const ProbeSurfaceMask> surfaces, const Reference& expected, size_t frames) {
+    bool SurfacesMatch(std::span<const ViewSolidMark> surfaces, const Reference& expected, size_t frames) {
         if (surfaces.size() != frames)
             return false;
 
-        for (const ProbeSurfaceMask& mask : surfaces) {
+        for (const ViewSolidMark& mask : surfaces) {
             if (mask.tick >= expected.surfaces.size() || mask.words != expected.surfaces[mask.tick] ||
                 std::ranges::all_of(mask.words, [](uint32_t word) { return word == 0; })) {
                 Log(Channel::Sim, Level::Error, "  物の印 S({}) が CPU と違う(か空)", mask.tick);
@@ -522,7 +530,17 @@ namespace {
                            std::format("{}: イベントは当たる置くコマンドとつつきの分だけ", name));
             failures.Check(result.boundaryFrames > 0 && SurfacesMatch(result.surfaces, expected, result.boundaryFrames),
                            std::format("{}: 物の印(T-0332)が毎回 CPU リファレンスとビット一致", name));
+            failures.Check(result.extractionBytes == uint64_t{PROBE_EXTRACTION_WORDS + PROBE_SURFACE_WORDS} * 4,
+                           std::format("{}: 抽出は固い物の印の区画(32 KiB)を後ろに持つ(T-1441)", name));
         }
+
+        // --- エディタでない時(ゲームの実行)は区画を持たない = 抽出は前と同じ大きさ・口の見る体積も持たないと言う(D-733)---
+        auto plain = ProbeSim::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, table, {});
+        const bool plainSize = plain && !plain->ViewSolidMark() &&
+                               plain->Extraction(0)->GetDesc().Width == uint64_t{PROBE_EXTRACTION_WORDS} * 4;
+        const bool plainVolume = plain && !ProbeWorld(std::move(*plain)).ViewVolume().solidMark;
+        failures.Check(plainSize && plainVolume,
+                       "エディタでない仮の世界の抽出は前と同じ大きさで印の区画を持たない(T-1441)");
     }
 
 }  // namespace

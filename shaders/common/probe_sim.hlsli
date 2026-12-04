@@ -309,10 +309,21 @@ PROBE_FN uint32_t ProbeViewBodyOffset(uint32_t n) {
     return ProbeViewPeekOffset(n) + PROBE_EXTRACTION_PEEK_WORDS;
 }
 
+// 固い物の印の区画(T-1441・D-733): エディタの時だけ書き先の最後(物の欄の後ろ)に持つ。ゲームの実行では持たない(VRAM も段も 0)。
+// 1 セル 1 ビット: 語 w のビット b = セルの番号 32w + b(番号は x + n(y + nz))。n は PROBE_BLOCK_SIZE の倍数なので n³ は 32 で割り切れる
+PROBE_FN uint32_t ProbeViewSolidMarkOffset(uint32_t n) {
+    return ProbeViewBodyOffset(n) + PROBE_BODY_VIEW_HEADER_WORDS + (PROBE_MAX_VIEW_BODIES * PROBE_BODY_VIEW_WORDS);
+}
+
+PROBE_FN uint32_t ProbeViewSolidMarkWords(uint32_t n) {
+    return (n * n * n) / 32;
+}
+
 #ifdef __cplusplus
 static_assert(ProbeViewBlockFlagsOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BLOCK_OFFSET);
 static_assert(ProbeViewPeekOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_PEEK_OFFSET);
 static_assert(ProbeViewBodyOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BODY_OFFSET);
+static_assert(ProbeViewSolidMarkOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_WORDS);
 #endif
 
 // 物理の座標(2^-20 m)の 1 軸を格子の座標へ(格子の外は端のセルに寄せる。物理の熱を必ず世界のどこかへ返すため。T-0542)

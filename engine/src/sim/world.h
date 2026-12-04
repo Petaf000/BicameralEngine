@@ -45,6 +45,9 @@ namespace bicameral::sim {
 
         bool extract = false;           // 単位の後ろで、刻みの境界の状態を見る体積へ書くか
         uint32_t extractionTarget = 0;  // 見る体積の書き先(0〜ViewVolume().targetCount-1)
+        // 固い物の印の区画も書くか(extract のフレームだけ。区画を持たない世界〔ViewVolume().solidMark が偽〕は何もしない。
+        // 筆が「面に沿って」の時だけ頼む = エディタでも使わない時は費用 0。T-1441・D-733)
+        bool writeSolidMark = false;
 
         // GPU のキューへ足す新しいコマンド。(targetTick, sequence) の昇順・targetTick は NextApplyTick 以上・数は FreeCommandSlots() 以下
         std::span<const Command> commands;

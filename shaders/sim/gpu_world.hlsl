@@ -4,6 +4,7 @@
 //   SummarizeWorld:       刻みの要約の帳簿の量(エネルギー・液体の量の合計・本物のブロックの数)を u4 の要約の欄へ(T-1435)
 //   SummarizeWorldRegion: 状態の区画 1 つ(の置き場 1 つ)の要約を u4 の要約の欄へ(区画の一覧は GpuWorld が VisitNestState から作る。T-1435)
 //   ExtractWorldView: 見る体積(N³ の密なセル。温度 + 見る物質 3 つの量)を u4 の書き先へ書く(描画は読むだけ)
+//   ExtractWorldSolidMark: 見る体積の固い物の印の区画(1 セル 1 ビット)を u4 の書き先へ書く(エディタの時だけ。T-1441・D-733)
 // ルート署名は多重解像度のもの(multires_bindings.hlsli。sim/gpu_multires.cpp)に、外のバッファ u4・u5 を足して使う(lab_box.hlsl と同じ形)。
 // 並びは common/gpu_world.hlsli。
 //
@@ -161,6 +162,41 @@ bool GwViewBlockInBox(uint32_t block, uint32_t offset, uint32_t boxSide) {
     return low + GW_VIEW_BLOCK_EDGE > offset && low < offset + boxSide;
 }
 
+// 見る体積のセル cellIndex(x + N(y + Nz))が箱に入るか(inside)と、入るならそのセル(箱のレベル 0。外なら 0)。
+// g_external0・g_external1 は下の段と同じ
+struct GwViewCell {
+    bool inside;
+    RxCell cell;
+};
+
+GwViewCell GwLoadViewCell(uint32_t cellIndex) {
+    const uint32_t side = g_external0 & 0xFFu;
+    const uint32_t x = cellIndex % side;
+    const uint32_t y = (cellIndex / side) % side;
+    const uint32_t z = cellIndex / (side * side);
+    const uint32_t offsetX = (g_external0 >> 8) & 0xFFu;
+    const uint32_t offsetY = (g_external0 >> 16) & 0xFFu;
+    const uint32_t offsetZ = g_external0 >> 24;
+    const LabBoxShape shape = LabUnpackShape(g_external1);
+    const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;  // 箱は立方体(GpuWorld::Create が確かめる)
+    const bool inside = x >= offsetX && y >= offsetY && z >= offsetZ && x - offsetX < boxSide &&
+                        y - offsetY < boxSide && z - offsetZ < boxSide;
+    GwViewCell result = (GwViewCell)0;
+    if (!inside)
+        return result;
+
+    const uint32_t boxX = x - offsetX;
+    const uint32_t boxY = y - offsetY;
+    const uint32_t boxZ = z - offsetZ;
+    const uint32_t slot = LabRootSlot(shape, boxX / MR_BLOCK_EDGE, boxY / MR_BLOCK_EDGE, boxZ / MR_BLOCK_EDGE);
+    result.inside = true;
+    result.cell = LoadCell(slot, MrCellIndex(boxX % MR_BLOCK_EDGE, boxY % MR_BLOCK_EDGE, boxZ % MR_BLOCK_EDGE));
+
+    return result;
+}
+
+// 入口が続くので整形を止める(上の SummarizeWorld と同じ)
+// clang-format off
 // g_external0 = N(見る体積の 1 辺)| 箱の最小の角の見る体積のセル x << 8 | y << 16 | z << 24・g_external1 = 箱の形(LabPackShape)・
 // g_external2 = 見る物質 0 | 見る物質 1 << 16・g_external3 = 見る物質 2。1 スレッド = 見る体積の 1 セル。見る体積のセル = 箱のレベル 0 のセル
 // (細かくした所は覆われて空 = R-11)。箱の外のセルは 0。並びは common/gpu_world.hlsli(描画の抽出の並び。T-1500)
@@ -173,9 +209,6 @@ bool GwViewBlockInBox(uint32_t block, uint32_t offset, uint32_t boxSide) {
     if (cellIndex >= side * side * side)
         return;
 
-    const uint32_t x = cellIndex % side;
-    const uint32_t y = (cellIndex / side) % side;
-    const uint32_t z = cellIndex / (side * side);
     const LabBoxShape shape = LabUnpackShape(g_external1);
     const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;  // 箱は立方体(GpuWorld::Create が確かめる)
 
@@ -197,9 +230,9 @@ bool GwViewBlockInBox(uint32_t block, uint32_t offset, uint32_t boxSide) {
 
     // --- セル ---
     const uint32_t base = cellIndex * GW_VIEW_CELL_WORDS;
-    const bool inside = x >= offsetX && y >= offsetY && z >= offsetZ && x - offsetX < boxSide &&
-                        y - offsetY < boxSide && z - offsetZ < boxSide;
-    if (!inside) {
+    const GwViewCell view = GwLoadViewCell(cellIndex);
+    const RxCell cell = view.cell;
+    if (!view.inside) {
         g_worldOut[base] = 0;
         g_worldOut[base + 1] = 0;
         g_worldOut[base + 2] = 0;
@@ -207,17 +240,30 @@ bool GwViewBlockInBox(uint32_t block, uint32_t offset, uint32_t boxSide) {
         return;
     }
 
-    const uint32_t boxX = x - offsetX;
-    const uint32_t boxY = y - offsetY;
-    const uint32_t boxZ = z - offsetZ;
-    const uint32_t slot = LabRootSlot(shape, boxX / MR_BLOCK_EDGE, boxY / MR_BLOCK_EDGE, boxZ / MR_BLOCK_EDGE);
-    const RxCell cell = LoadCell(slot, MrCellIndex(boxX % MR_BLOCK_EDGE, boxY % MR_BLOCK_EDGE, boxZ % MR_BLOCK_EDGE));
-
     g_worldOut[base] = GwTemperature(cell);
     g_worldOut[base + 1] = GwAmountOf(cell, g_external2 & 0xFFFFu);
     g_worldOut[base + 2] = GwAmountOf(cell, g_external2 >> 16);
     g_worldOut[base + 3] = GwAmountOf(cell, g_external3);
 }
+
+// 固い物の印の区画(T-1441・D-733。GpuWorld が WorldFrameInput::writeSolidMark のフレームだけ ExtractWorldView の後ろに起動する)。
+// g_external0・g_external1 は ExtractWorldView と同じ。1 スレッド = 印の 1 語(見る体積のセル 32 個。下位ビットが若い番号)。箱の外は 0
+[numthreads(64, 1, 1)] void ExtractWorldSolidMark(uint3 dispatchThreadId : SV_DispatchThreadID) {
+    const uint32_t side = g_external0 & 0xFFu;
+    const uint32_t word = dispatchThreadId.x;
+    if (word >= GwViewSolidMarkWords(side))
+        return;
+
+    uint32_t bits = 0;
+    for (uint32_t bit = 0; bit < 32; ++bit) {
+        const GwViewCell view = GwLoadViewCell((word * 32) + bit);
+        if (view.inside && GwIsSolidCell(view.cell))
+            bits |= 1u << bit;
+    }
+
+    g_worldOut[GwViewSolidMarkOffset(side) + word] = bits;
+}
+// clang-format on
 
 // --- コマンドのリング(T-1436。並びは common/gpu_world.hlsli)---
 

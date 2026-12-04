@@ -28,6 +28,8 @@
 // 見る体積(描画の抽出の並び = common/probe_sim.hlsli の抽出の並びを 1 辺 N で書いたもの。N = 64 なら PROBE_EXTRACTION_WORDS と同じ = 今の描画がそのまま読む。T-1500):
 //   [0, N³ × 4) セルごと GW_VIEW_CELL_WORDS 語(セルの番号 = x + N × (y + N × z)): [0] 温度(mK)[1..3] 見る物質 3 つの量(µmol。uint32 で飽和)。箱の外のセルは 0
 //   → (N / 4)³ 語 ブロック(4³ セル)ごとの活性の印(箱に掛かるブロックは 1)→ 覗きの欄(段の数 0 だけ書く)→ 物の欄(物の数 0 だけ書く)
+//   → 固い物の印(N³ / 32 語。GpuWorldOptions::viewSolidMark = エディタの時だけ持ち、WorldFrameInput::writeSolidMark のフレームだけ書く。
+//     1 セル 1 ビット。物とみなすのは GwIsSolidCell。T-1441・D-733)
 // 世界の長さのコマンド(sim/world_command.h)は、GpuWorld が CPU で箱のセルの形へ直してリングへ足す(T-1500。中身は仮の世界と同じ形 = 同じ筆の運びで同じセル):
 //   GW_COMMAND_TYPE_POKE_CELL: payload [0..2] 箱のセル x・y・z(つつき = 約 2700 K 温める熱を足す。probe_world.hlsli の ProbePokeEnergy)
 //   GW_COMMAND_TYPE_PLACE_CELLS: payload = common/probe_place.hlsli の置く形(中心は箱のセル。量は 1 セルあたり)
@@ -118,6 +120,37 @@ namespace bicameral::gpuworld {
 
     FX_FN uint32_t GwViewWords(uint32_t side) {
         return GwViewBodyOffset(side) + GW_VIEW_BODY_WORDS;
+    }
+
+    // 固い物の印の区画(持つ時だけ。上の並びの後ろ)
+    FX_FN uint32_t GwViewSolidMarkOffset(uint32_t side) {
+        return GwViewWords(side);
+    }
+
+    FX_FN uint32_t GwViewSolidMarkWords(uint32_t side) {
+        return (side * side * side) / 32;
+    }
+
+    // 筆の「面に沿って置く」が物とみなすセル(T-1441・D-733): 物質量の合計がしきい値以上。仮の世界と同じ見分け方・同じしきい値
+    // (common/probe_surface.hlsli の ProbeIsSolidCell。空気のセル 0.125 m³ は約 5 mol なので空気の約 4 倍の 20 mol。仮)。
+    // 1 つで超える量は足す前に見るので、足すのはしきい値未満の量だけ(64bit の和は溢れない・引き算を使わない)。
+    // 決まった数の回し(書き換えた構造体の配列を動的な添字で読まない。T-0397)
+    FX_CONST uint64_t GW_SOLID_THRESHOLD_MICROMOLES = 20000000;
+
+    FX_FN bool GwIsSolidCell(RxCell cell) {
+        uint64_t total = 0;
+        bool solid = false;
+
+        FX_UNROLL
+        for (uint32_t i = 0; i < RX_MAX_CELL_SPECIES; ++i) {
+            const bool present = i < cell.speciesCount;
+            if (present && cell.amounts[i] >= GW_SOLID_THRESHOLD_MICROMOLES)
+                solid = true;
+            else if (present)
+                total += cell.amounts[i];
+        }
+
+        return solid || total >= GW_SOLID_THRESHOLD_MICROMOLES;
     }
 
     // --- 区画の要約の混ぜ方(GPU の段と CPU の参照 sim::SummarizeGpuWorldNest が同じ関数を呼ぶ)---
