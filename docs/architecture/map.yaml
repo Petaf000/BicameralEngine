@@ -57,7 +57,7 @@ views:
           doc: docs/design/14-editor-tools.md, note: "カメラと表示は View の状態で、世界には入らない(D-107)。つつきだけがコマンドになる" }
       - { id: debugcamera, group: framelib, label: "OrbitCamera・PickSliceCell<br/>格子を回るカメラ・光線が断面に当たるセル",
           code: "engine/src/render/debug_camera.cpp::PickSliceCell", ticket: T-0015,
-          note: "描画(probe_view.hlsl)と同じ式で光線を作る。debug_camera_test で画素 → セルの往復を確かめる" }
+          note: "描画(debug_view.hlsl)と同じ式で光線を作る。debug_camera_test で画素 → セルの往復を確かめる" }
       - { id: screenshot, group: framelib, label: "ScreenshotCapture<br/>最後のフレームか刻み t の画面を BMP に(--screenshot)",
           code: "engine/src/render/screenshot.cpp::ScreenshotCapture::Record", ticket: T-0015,
           note: "--screenshot-tick t: 刻み t の始めで止め、S(t) を描いたフレームを写す(T-0025。16 §5)" }
@@ -143,8 +143,8 @@ views:
           code: "engine/src/frame/play_metric_runner.cpp::PlayMetricRunner::Update", ticket: T-0432,
           doc: docs/decisions/ADR-0206-play-metrics.md,
           note: "写しの早送りが走っている間は譲る。測り終えたら写しを捨てる。パネル editor/play_metric_panel。window_metrics(--auto-metrics)" }
-      - { id: probeview, group: framelib, label: "ProbeView<br/>抽出の格子を光線で辿る(ボリューム・最大値・断面)",
-          code: "engine/src/render/probe_view.cpp::ProbeView::Record", ticket: T-0015, doc: docs/design/14-editor-tools.md,
+      - { id: debugview, group: framelib, label: "DebugView<br/>見る体積の格子を光線で辿る(ボリューム・最大値・断面)",
+          code: "engine/src/render/debug_view.cpp::DebugView::Record", ticket: T-0015, doc: docs/design/14-editor-tools.md,
           note: "画面いっぱいの三角形 1 枚。重ね書き: 格子の枠・断面の枠・活性なブロック・色の凡例" }
       - { id: queue, group: gpulib, label: "Queue<br/>キュー + フェンス(Submit・GpuWait・待たずに見る)",
           code: "engine/src/gpu/queue.cpp::Queue::Submit", ticket: T-0004 }
@@ -911,7 +911,7 @@ views:
       - [probesim, probeconduct, "DispatchGraph(GPU の入力)"]
       - [conductbench, probesim]
       - [placebench, probesim]
-      - [frameloop, probeview, "記録済みのリスト(direct キュー)"]
+      - [frameloop, debugview, "記録済みのリスト(direct キュー)"]
       - [frameloop, queue, "Submit・GpuWait"]
       - [frameloop, swapchain, "WaitForFrame・Present"]
       - [probesim, probetick, ".cso"]

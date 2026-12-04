@@ -213,7 +213,7 @@ namespace {
         // 100 px × 0.3°(離した後の動きは効かない)
         EXPECT(std::abs(front.Camera().State().yawDegrees - -30.0f) < 1e-3f);
 
-        const ProbeViewConstants constants = front.Constants(2, WIDTH, HEIGHT);
+        const DebugViewConstants constants = front.Constants(2, WIDTH, HEIGHT);
         EXPECT(constants.extractionIndex == 2 && constants.width == WIDTH && constants.sliceAxis == 2);
         EXPECT(constants.flags == (VIEW_FLAG_ACTIVE_BLOCKS | VIEW_FLAG_LOGARITHMIC));
 

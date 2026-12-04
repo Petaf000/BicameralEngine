@@ -305,7 +305,7 @@ add_executable(bicameral
   src/platform/agility_sdk.cpp
   src/platform/caps.cpp
   src/platform/window.cpp
-  src/render/probe_view.cpp
+  src/render/debug_view.cpp
   src/render/screenshot.cpp
 )
 target_include_directories(bicameral PRIVATE src)

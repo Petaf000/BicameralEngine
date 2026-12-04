@@ -1,7 +1,7 @@
 // debug_camera.h — デバッグ表示のカメラ(格子の周りを回るカメラ)と、画面の点からの光線・断面のセルの拾い方(T-0015)。
 //
 // データの流れ: 入力(render/debug_view_controller)→ OrbitCamera の状態を変える → Basis() が描画の定数へ
-//   (render/probe_view.hlsl が同じ式で画素ごとの光線を作る)。クリックは RayThroughPixel → PickSliceCell でセルにして、つつきのコマンドへ。
+//   (render/debug_view.hlsl が同じ式で画素ごとの光線を作る)。クリックは RayThroughPixel → PickSliceCell でセルにして、つつきのコマンドへ。
 // カメラは View の状態(D-107)。世界には入らない。浮動小数点を使ってよい(描画側。04 §4 の検査の外)。
 // 座標: 世界 = セルの番号の空間(格子は [0, 1 辺)³)。回る軸は +y(既定の向きで画面の右 = +x・上 = +y・奥 = +z。
 //   格子の y は上〔world_cells・物理と同じ。T-0619〕)。
@@ -33,7 +33,7 @@ namespace bicameral::render {
         Vector3 direction;  // 長さは 1 とは限らない
     };
 
-    // 描画に渡すカメラ(probe_view.hlsl と同じ意味)。画面の点 (u, v) ∈ [−1, 1]²(v は上が +)の光線は
+    // 描画に渡すカメラ(debug_view.hlsl と同じ意味)。画面の点 (u, v) ∈ [−1, 1]²(v は上が +)の光線は
     //   透視: 始点 = position、向き = forward + u × right + v × up
     //   平行: 始点 = position + u × right + v × up、向き = forward
     struct CameraBasis {

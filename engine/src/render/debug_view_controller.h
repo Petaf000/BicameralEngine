@@ -1,7 +1,7 @@
 // debug_view_controller.h — デバッグ表示の操作: 窓の入力を、カメラ・表示の切り替え・つつくセルに振り分ける(T-0015)。
 //
 // データの流れ: platform/window の入力のイベント → HandleInput → カメラと表示の設定(View の状態。世界には入らない)
-//   + つつくセル(フレームのループがコマンドにする。06 §3)→ Constants() が描画の定数(render/probe_view_constants.h)を作る。
+//   + つつくセル(フレームのループがコマンドにする。06 §3)→ Constants() が描画の定数(render/debug_view_constants.h)を作る。
 // 操作: 左クリック = つつく / Shift + 左クリック = 光線の先の物を押す(T-0098)/ 右ドラッグ = 回る / 中ドラッグ = 平行移動 / ホイール = 寄る / 1・2・3 = 表示 / X・Y・Z = 断面の軸 /
 //   Q・E = 断面を動かす(Shift で 8) / B = 活性なブロック / L = 対数・線形 / C = 色分けする量(温度・抽出の物質の枠 1〜3。パッケージの view_quantities)/
 //   O = 透視・平行 / R = カメラを戻す /
@@ -22,7 +22,7 @@
 
 #include "platform/input.h"
 #include "render/debug_camera.h"
-#include "render/probe_view_constants.h"
+#include "render/debug_view_constants.h"
 
 namespace bicameral::render {
 
@@ -68,7 +68,7 @@ namespace bicameral::render {
         [[nodiscard]] std::vector<CellCoordinate> HandleInput(std::span<const InputEvent> events, uint32_t width,
                                                               uint32_t height);
 
-        [[nodiscard]] ProbeViewConstants Constants(uint32_t extractionIndex, uint32_t width, uint32_t height) const;
+        [[nodiscard]] DebugViewConstants Constants(uint32_t extractionIndex, uint32_t width, uint32_t height) const;
         [[nodiscard]] const DebugViewSettings& Settings() const { return m_settings; }
         [[nodiscard]] const OrbitCamera& Camera() const { return m_camera; }
         [[nodiscard]] std::string Describe() const;  // 今の設定を 1 行で(ログ用)

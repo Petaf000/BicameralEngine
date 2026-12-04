@@ -34,20 +34,10 @@ namespace bicameral::sim {
         constexpr uint64_t EVENT_HEADER_BYTES = uint64_t{gpuworld::GW_EVENT_HEADER_WORDS} * 4;
         constexpr uint64_t LIQUID_MASK_BYTES = uint64_t{gpuworld::GW_LIQUID_MASK_WORDS} * 4;
 
-        // 見る体積は描画の抽出の並び(common/view_volume.hlsli。T-1500・T-1564): 1 辺 N の区画の先頭が同じ = 窓の描画がそのまま読む。
-        // 箱 1 つ〜4³ 根の大きさ・仮の世界の 1 辺 64 で確かめる
-        consteval bool SameViewLayout(uint32_t side) {
-            return gpuworld::GwViewBlockOffset(side) == ViewVolumeBlockFlagsOffset(side) &&
-                   gpuworld::GwViewPeekOffset(side) == ViewVolumePeekOffset(side) &&
-                   gpuworld::GwViewBodyOffset(side) == ViewVolumeBodyOffset(side) &&
-                   gpuworld::GwViewSolidMarkOffset(side) == ViewVolumeSolidMarkOffset(side) &&
-                   gpuworld::GwViewSolidMarkWords(side) == ViewVolumeSolidMarkWords(side);
-        }
-
-        static_assert(gpuworld::GW_VIEW_CELL_WORDS == VIEW_VOLUME_CELL_WORDS);
-        static_assert(gpuworld::GW_VIEW_SPECIES_COUNT == VIEW_VOLUME_SPECIES_COUNT);
-        static_assert(gpuworld::GW_VIEW_BLOCK_EDGE == VIEW_VOLUME_BLOCK_EDGE);
-        static_assert(SameViewLayout(64) && SameViewLayout(32) && SameViewLayout(8));
+        // 見る体積は描画の抽出の並び(common/view_volume.hlsli の ViewVolume*。T-1500・T-1564・T-1572): 1 辺 N の区画の先頭が同じ = 窓の描画がそのまま読む。
+        // 1 つにした前の GW_VIEW_* の並び(セル 4 語・4³ のブロックの印・覗きの欄・物の欄)と同じ語の数か(1 辺 64)
+        static_assert(ViewVolumeWords(64) ==
+                      (64 * 64 * 64 * 4) + (16 * 16 * 16) + (64 + (9 * 512 * 4)) + (16 + (64 * 16)));
         constexpr uint32_t REGION_ITEMS_PER_GROUP = gpuworld::GW_GROUP_THREADS * gpuworld::GW_REGION_ITEMS_PER_THREAD;
         constexpr uint32_t MAX_REGION_ITEMS = 65535 * REGION_ITEMS_PER_GROUP;  // 1 回の起動のグループの数の上限
         constexpr uint32_t MAX_LOGGED_DEBUG_MESSAGES = 32;
@@ -313,8 +303,7 @@ namespace bicameral::sim {
         for (size_t axis = 0; axis < boxCells.size(); ++axis)
             boxInView = boxInView && options.boxOriginCells.at(axis) + boxCells.at(axis) <= view;
 
-        if (view != 0 &&
-            (view > gpuworld::GW_VIEW_MAX_SIDE || view % gpuworld::GW_VIEW_BLOCK_EDGE != 0 || !boxInView)) {
+        if (view != 0 && (view > gpuworld::GW_VIEW_MAX_SIDE || view % VIEW_VOLUME_BLOCK_EDGE != 0 || !boxInView)) {
             return std::unexpected(std::format("GpuWorld の見る体積 {}³ に箱(角 {}・{}・{}・{}×{}×{})が入らない", view,
                                                options.boxOriginCells[0], options.boxOriginCells[1],
                                                options.boxOriginCells[2], boxCells[0], boxCells[1], boxCells[2]));
@@ -400,8 +389,8 @@ namespace bicameral::sim {
 
         // --- 見る体積の書き先・要約を 0 にする元・タイムスタンプ ---
         const uint32_t side = ViewCellsPerSide();
-        const uint32_t solidMarkWords = m_options.viewSolidMark ? gpuworld::GwViewSolidMarkWords(side) : 0;
-        const uint64_t viewBytes = uint64_t{gpuworld::GwViewWords(side) + solidMarkWords} * 4;
+        const uint32_t solidMarkWords = m_options.viewSolidMark ? ViewVolumeSolidMarkWords(side) : 0;
+        const uint64_t viewBytes = uint64_t{ViewVolumeWords(side) + solidMarkWords} * 4;
         for (ComPtr<ID3D12Resource>& view : m_views) {
             view = gpu::CreateBuffer(device, viewBytes, gpu::BufferKind::UnorderedAccess);
             if (!view)
@@ -1028,7 +1017,7 @@ namespace bicameral::sim {
         ID3D12Resource* view = m_views[input.extractionTarget].Get();
         const uint32_t side = ViewCellsPerSide();
         const std::array<uint32_t, 3> offset = BoxOffsetInView();
-        const std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT>& species = m_viewSpecies;
+        const std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT>& species = m_viewSpecies;
         const std::array<uint32_t, 4> external = {side | (offset[0] << 8) | (offset[1] << 16) | (offset[2] << 24),
                                                   lab::LabPackShape(m_options.shape), species[0] | (species[1] << 16),
                                                   species[2]};
@@ -1039,8 +1028,7 @@ namespace bicameral::sim {
         // 固い物の印(頼まれたフレームだけ。区画は別の語なので見る体積の段と並んでよい。T-1441・D-733)
         if (input.writeSolidMark && m_extractSolidPipeline) {
             nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_extractSolidPipeline.Get(),
-                                        DivideUp(gpuworld::GwViewSolidMarkWords(side), gpuworld::GW_GROUP_THREADS),
-                                        external);
+                                        DivideUp(ViewVolumeSolidMarkWords(side), gpuworld::GW_GROUP_THREADS), external);
         }
 
         if (!input.afterExtract)

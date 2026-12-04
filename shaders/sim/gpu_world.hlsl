@@ -162,9 +162,9 @@ uint3 GwBoxCells(LabBoxShape shape) {
 
 // 見る体積のブロック block(活性の印の 4³ セル)が箱 [offset, offset + boxSide) に掛かるか(軸ごと)
 bool GwViewBlockInBox(uint32_t block, uint32_t offset, uint32_t boxSide) {
-    const uint32_t low = block * GW_VIEW_BLOCK_EDGE;
+    const uint32_t low = block * VIEW_VOLUME_BLOCK_EDGE;
 
-    return low + GW_VIEW_BLOCK_EDGE > offset && low < offset + boxSide;
+    return low + VIEW_VOLUME_BLOCK_EDGE > offset && low < offset + boxSide;
 }
 
 // 見る体積のセル cellIndex(x + N(y + Nz))が箱に入るか(inside)と、入るならそのセル(箱のレベル 0。外なら 0)。
@@ -218,23 +218,23 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
     const uint3 boxCells = GwBoxCells(shape);  // 見る体積は箱を囲む立方体でもよい(箱の外は印 0。T-1558)
 
     // --- 活性の印・覗きの欄・物の欄(先頭のスレッドが受け持つ)---
-    const uint32_t blocksPerSide = GwViewBlocksPerSide(side);
+    const uint32_t blocksPerSide = ViewVolumeBlocksPerSide(side);
     if (cellIndex < blocksPerSide * blocksPerSide * blocksPerSide) {
         const uint32_t blockX = cellIndex % blocksPerSide;
         const uint32_t blockY = (cellIndex / blocksPerSide) % blocksPerSide;
         const uint32_t blockZ = cellIndex / (blocksPerSide * blocksPerSide);
         const bool inBox = GwViewBlockInBox(blockX, offsetX, boxCells.x) &&
                            GwViewBlockInBox(blockY, offsetY, boxCells.y) && GwViewBlockInBox(blockZ, offsetZ, boxCells.z);
-        g_worldOut[GwViewBlockOffset(side) + cellIndex] = inBox ? 1u : 0u;
+        g_worldOut[ViewVolumeBlockFlagsOffset(side) + cellIndex] = inBox ? 1u : 0u;
     }
 
     if (cellIndex == 0) {
-        g_worldOut[GwViewPeekOffset(side)] = 0;  // 覗きの段の数(覗き窓は仮の世界だけの道具)
-        g_worldOut[GwViewBodyOffset(side)] = 0;  // 物の数(新しい世界はまだ物を持たない)
+        g_worldOut[ViewVolumePeekOffset(side)] = 0;  // 覗きの段の数(覗き窓は仮の世界だけの道具)
+        g_worldOut[ViewVolumeBodyOffset(side)] = 0;  // 物の数(新しい世界はまだ物を持たない)
     }
 
     // --- セル ---
-    const uint32_t base = cellIndex * GW_VIEW_CELL_WORDS;
+    const uint32_t base = cellIndex * VIEW_VOLUME_CELL_WORDS;
     const GwViewCell view = GwLoadViewCell(cellIndex);
     const RxCell cell = view.cell;
     if (!view.inside) {
@@ -256,7 +256,7 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
 [numthreads(64, 1, 1)] void ExtractWorldSolidMark(uint3 dispatchThreadId : SV_DispatchThreadID) {
     const uint32_t side = g_external0 & 0xFFu;
     const uint32_t word = dispatchThreadId.x;
-    if (word >= GwViewSolidMarkWords(side))
+    if (word >= ViewVolumeSolidMarkWords(side))
         return;
 
     uint32_t bits = 0;
@@ -266,7 +266,7 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
             bits |= 1u << bit;
     }
 
-    g_worldOut[GwViewSolidMarkOffset(side) + word] = bits;
+    g_worldOut[ViewVolumeSolidMarkOffset(side) + word] = bits;
 }
 // clang-format on
 

@@ -178,8 +178,8 @@ namespace {
     std::expected<std::vector<uint32_t>, std::string> ReadView(ID3D12Device5* device, gpu::ImmediateQueue& queue,
                                                                const sim::World& world, uint32_t target) {
         const sim::WorldViewVolume volume = world.ViewVolume();
-        const uint32_t solidMarkWords = volume.solidMark ? gpuworld::GwViewSolidMarkWords(volume.cellsPerSide) : 0;
-        std::vector<uint32_t> words(gpuworld::GwViewWords(volume.cellsPerSide) + solidMarkWords);
+        const uint32_t solidMarkWords = volume.solidMark ? sim::ViewVolumeSolidMarkWords(volume.cellsPerSide) : 0;
+        std::vector<uint32_t> words(sim::ViewVolumeWords(volume.cellsPerSide) + solidMarkWords);
         const auto readback = gpu::CreateBuffer(device, words.size() * 4, gpu::BufferKind::Readback);
         ID3D12GraphicsCommandList10* list = queue.Begin();
         if (!readback || list == nullptr)
@@ -331,13 +331,13 @@ namespace {
     // 見る体積: 火のセルは熱く、セルロースが減った・空気のセルに酸素と窒素・セルロースは木の所だけ
     std::expected<void, std::string> CheckView(const RunResult& run, const Scene& scene, uint32_t side) {
         // エディタでない形(ゲームの実行)は固い物の印の区画を持たない = 書き先は前と同じ大きさ(T-1441・D-733)
-        if (run.viewBytes != uint64_t{gpuworld::GwViewWords(side)} * 4)
+        if (run.viewBytes != uint64_t{sim::ViewVolumeWords(side)} * 4)
             return std::unexpected(
                 std::format("見る体積の書き先 {} バイト(区画を持たない形の大きさでない)", run.viewBytes));
 
         const auto cell = [&](uint32_t x, uint32_t y, uint32_t z) {
-            return std::span(run.view).subspan(size_t{x + (side * (y + (side * z)))} * gpuworld::GW_VIEW_CELL_WORDS,
-                                               gpuworld::GW_VIEW_CELL_WORDS);
+            return std::span(run.view).subspan(size_t{x + (side * (y + (side * z)))} * sim::VIEW_VOLUME_CELL_WORDS,
+                                               sim::VIEW_VOLUME_CELL_WORDS);
         };
 
         const auto fire = cell(IGNITE_CELL.x, IGNITE_CELL.y, IGNITE_CELL.z);
@@ -358,8 +358,8 @@ namespace {
     // 世界の長さのコマンドの場面の合格(T-1500)
     // 固い物の印の区画(T-1441・D-733。エディタの形の世界だけ持つ): 箱の外と空気のセルは 0・置いた木(燃え残り)は 1
     std::expected<void, std::string> CheckSolidMark(const RunResult& run, uint32_t side) {
-        const uint32_t offset = gpuworld::GwViewSolidMarkOffset(side);
-        if (run.view.size() != offset + gpuworld::GwViewSolidMarkWords(side) ||
+        const uint32_t offset = sim::ViewVolumeSolidMarkOffset(side);
+        if (run.view.size() != offset + sim::ViewVolumeSolidMarkWords(side) ||
             run.viewBytes != uint64_t{run.view.size()} * 4) {
             return std::unexpected(std::format("固い物の印の区画が無い(書き先 {} バイト)", run.viewBytes));
         }
@@ -417,8 +417,8 @@ namespace {
         // --- 見る体積(32³・世界の原点から): 木の中心は燃えた・箱の外は空・箱の中は空気 ---
         const uint32_t side = WC_VIEW_SIDE;
         const auto cell = [&](uint32_t x, uint32_t y, uint32_t z) {
-            return std::span(run.view).subspan(size_t{x + (side * (y + (side * z)))} * gpuworld::GW_VIEW_CELL_WORDS,
-                                               gpuworld::GW_VIEW_CELL_WORDS);
+            return std::span(run.view).subspan(size_t{x + (side * (y + (side * z)))} * sim::VIEW_VOLUME_CELL_WORDS,
+                                               sim::VIEW_VOLUME_CELL_WORDS);
         };
         const auto fire = cell(WC_CENTER_CELL, WC_CENTER_CELL, WC_CENTER_CELL);
         const auto wood = cell(WC_CENTER_CELL + 1, WC_CENTER_CELL - 1, WC_CENTER_CELL);
@@ -438,14 +438,14 @@ namespace {
         }
 
         // --- 描画の抽出の並びの残り: 活性の印(箱に掛かるブロックだけ)・覗きの段の数 0・物の数 0 ---
-        const uint32_t blocks = gpuworld::GwViewBlocksPerSide(side);
+        const uint32_t blocks = sim::ViewVolumeBlocksPerSide(side);
         const auto block = [&](uint32_t x, uint32_t y, uint32_t z) {
-            return run.view[gpuworld::GwViewBlockOffset(side) + x + (blocks * (y + (blocks * z)))];
+            return run.view[sim::ViewVolumeBlockFlagsOffset(side) + x + (blocks * (y + (blocks * z)))];
         };
-        const uint32_t inBox = WC_CENTER_CELL / gpuworld::GW_VIEW_BLOCK_EDGE;
-        const uint32_t aboveBox = WC_ABOVE_BOX_CELL / gpuworld::GW_VIEW_BLOCK_EDGE;
+        const uint32_t inBox = WC_CENTER_CELL / sim::VIEW_VOLUME_BLOCK_EDGE;
+        const uint32_t aboveBox = WC_ABOVE_BOX_CELL / sim::VIEW_VOLUME_BLOCK_EDGE;
         if (block(0, 0, 0) != 0 || block(inBox, inBox, inBox) != 1 || block(inBox, aboveBox, inBox) != 0 ||
-            run.view[gpuworld::GwViewPeekOffset(side)] != 0 || run.view[gpuworld::GwViewBodyOffset(side)] != 0) {
+            run.view[sim::ViewVolumePeekOffset(side)] != 0 || run.view[sim::ViewVolumeBodyOffset(side)] != 0) {
             return std::unexpected("見る体積の活性の印・覗き・物の欄が描画の並びでない");
         }
 

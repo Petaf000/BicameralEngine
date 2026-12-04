@@ -1,5 +1,5 @@
-// probe_view_constants.h — デバッグ表示(render/probe_view)のフレームの定数。CPU がフレームごとにアップロードのバッファへ書き、
-// shaders/render/probe_view.hlsl が ByteAddressBuffer で読む(並びと値の意味は両方で同じにする)。D3D12 に依存しない(単体テストから使う)。
+// debug_view_constants.h — デバッグ表示(render/debug_view)のフレームの定数。CPU がフレームごとにアップロードのバッファへ書き、
+// shaders/render/debug_view.hlsl が ByteAddressBuffer で読む(並びと値の意味は両方で同じにする)。D3D12 に依存しない(単体テストから使う)。
 #pragma once
 
 #include <array>
@@ -7,14 +7,14 @@
 
 namespace bicameral::render {
 
-    // 表示の仕方(probe_view.hlsl の VIEW_MODE_*)
+    // 表示の仕方(debug_view.hlsl の VIEW_MODE_*)
     enum class DebugViewMode : uint8_t {
         Volume = 0,             // 吸収と発光(熱い所ほど明るく、濃い)
         MaximumProjection = 1,  // 光線の上の最大値(どこに熱があるか)
         Slice = 2,              // 断面だけ
     };
 
-    // 色分けする量(probe_view.hlsl の VIEW_QUANTITY_*。T-0089)。物質の枠は抽出に写す物質(パッケージの view_quantities。T-0399)
+    // 色分けする量(debug_view.hlsl の VIEW_QUANTITY_*。T-0089)。物質の枠は抽出に写す物質(パッケージの view_quantities。T-0399)
     enum class DebugViewQuantity : uint8_t {
         Temperature = 0,  // 300 K より上の分
         Species1 = 1,     // 抽出の物質の枠 1(view_quantities.slot_1)
@@ -24,7 +24,7 @@ namespace bicameral::render {
 
     inline constexpr uint32_t DEBUG_VIEW_QUANTITY_COUNT = 4;
 
-    // flags のビット(probe_view.hlsl の VIEW_FLAG_*)。ビット 8〜9 は色分けする量、12〜14 は減りを塗る枠、16〜19 は潜っている段
+    // flags のビット(debug_view.hlsl の VIEW_FLAG_*)。ビット 8〜9 は色分けする量、12〜14 は減りを塗る枠、16〜19 は潜っている段
     inline constexpr uint32_t VIEW_FLAG_ACTIVE_BLOCKS = 1u << 0;  // 活性なブロックを重ねる
     inline constexpr uint32_t VIEW_FLAG_LOGARITHMIC = 1u << 1;    // 色は対数(無ければ線形)
     inline constexpr uint32_t VIEW_QUANTITY_SHIFT = 8;
@@ -33,8 +33,8 @@ namespace bicameral::render {
     inline constexpr uint32_t
         VIEW_PEEK_DEPTH_SHIFT = 16;  // ビット 16〜19 = 覗き窓で潜っている段(0 = 潜っていない。T-0096)
 
-    // 並びは probe_view.hlsl の LoadConstants と同じにする(16 バイトずつ読む)
-    struct ProbeViewConstants {
+    // 並びは debug_view.hlsl の LoadConstants と同じにする(16 バイトずつ読む)
+    struct DebugViewConstants {
         // --- 何をどこに描くか ---
         uint32_t extractionIndex = 0;  // 読む抽出(0〜2)
         uint32_t width = 0;            // 描く大きさ(画素)
@@ -66,6 +66,6 @@ namespace bicameral::render {
         float cellsPerPhysicsUnit = 0.0f;
     };
 
-    static_assert(sizeof(ProbeViewConstants) == 144, "probe_view.hlsl の読み方と合わせる");
+    static_assert(sizeof(DebugViewConstants) == 144, "debug_view.hlsl の読み方と合わせる");
 
 }  // namespace bicameral::render
