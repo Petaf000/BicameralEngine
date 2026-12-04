@@ -638,6 +638,7 @@ namespace bicameral::lab {
                           const std::vector<uint32_t>& pieceOfBody, ImpactResult& result) {
             const auto start = chr::steady_clock::now();
             for (int tick = 0; tick < RUN_TICKS; ++tick) {
+                SetConvexRecorderTick(tick);  // T-1546 の測りの記録用(記録の受け手が無ければ何もしない)
                 solver.Step();
                 const StepStats& stats = solver.Stats();
                 if (tick < POP_WINDOW) {

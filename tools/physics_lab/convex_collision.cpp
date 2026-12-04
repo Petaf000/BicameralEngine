@@ -476,6 +476,43 @@ namespace bicameral::lab {
             return candidates;
         }
 
+        // --- 測り用の記録(T-1546)---
+        ConvexPairRecorder& Recorder() {
+            static ConvexPairRecorder recorder;
+            return recorder;
+        }
+
+        int& RecorderTick() {
+            static int tick = 0;
+            return tick;
+        }
+
+        void Record(const ConvexHull& a, const Vec3& positionA, const Mat3& rotationA, const ConvexHull& b,
+                    const Vec3& positionB, const Mat3& rotationB, double margin,
+                    const std::vector<Candidate>& candidates) {
+            if (!Recorder())
+                return;
+
+            ConvexPairQuery query{.a = &a,
+                                  .positionA = positionA,
+                                  .rotationA = rotationA,
+                                  .b = &b,
+                                  .positionB = positionB,
+                                  .rotationB = rotationB,
+                                  .margin = margin,
+                                  .tick = RecorderTick(),
+                                  .pointCount = (int)candidates.size()};
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                const Candidate& candidate = candidates[i];
+                if (i == 0 || candidate.geometry.separation < query.separation) {
+                    query.normal = candidate.normal;
+                    query.separation = candidate.geometry.separation;
+                }
+            }
+
+            Recorder()(query);
+        }
+
         bool ToGeometry(const std::vector<Candidate>& candidates, ContactGeometry& contact) {
             const std::vector<Candidate> reduced = ReducePoints(candidates);
             if (reduced.empty())
@@ -607,7 +644,17 @@ namespace bicameral::lab {
                        const Vec3& positionB, const Mat3& rotationB, double margin, ContactGeometry& contact) {
         const PlacedHull placedA = Place(a, positionA, rotationA);
         const PlacedHull placedB = Place(b, positionB, rotationB);
-        return ToGeometry(CollidePlaced(placedA, placedB, margin), contact);
+        const std::vector<Candidate> candidates = CollidePlaced(placedA, placedB, margin);
+        Record(a, positionA, rotationA, b, positionB, rotationB, margin, candidates);
+        return ToGeometry(candidates, contact);
+    }
+
+    void SetConvexPairRecorder(ConvexPairRecorder recorder) {
+        Recorder() = std::move(recorder);
+    }
+
+    void SetConvexRecorderTick(int tick) {
+        RecorderTick() = tick;
     }
 
     bool CollideCompounds(const ConvexCompound& a, const Vec3& positionA, const Mat3& rotationA,
@@ -628,7 +675,9 @@ namespace bicameral::lab {
 
                 // 凸の組ごとに特徴の番号を混ぜる(刻みをまたいだ力の引き継ぎ用)
                 const uint32_t pairMix = (uint32_t)(i * 0x9E37u + j * 0x85EBu);
-                for (Candidate candidate : CollidePlaced(placedA, placedB[j], margin)) {
+                const std::vector<Candidate> pairCandidates = CollidePlaced(placedA, placedB[j], margin);
+                Record(a[i], positionA, rotationA, b[j], positionB, rotationB, margin, pairCandidates);
+                for (Candidate candidate : pairCandidates) {
                     candidate.geometry.feature ^= pairMix * 0x01000193u;
                     candidates.push_back(candidate);
                 }
