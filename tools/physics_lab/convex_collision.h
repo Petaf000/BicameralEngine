@@ -53,6 +53,30 @@ namespace bicameral::lab {
     bool CollideConvex(const ConvexHull& a, const Vec3& positionA, const Mat3& rotationA, const ConvexHull& b,
                        const Vec3& positionB, const Mat3& rotationB, double margin, ContactGeometry& contact);
 
+    // --- 測り用の記録(T-1546。丸めた凸の当たりの GPU の費用を、CPU の手本が実際に当てた凸の組で測る)---
+    // 凸の組を 1 つ当てるたび(CollideConvex・CollideCompounds の外接球を通った組)に呼ぶ。既定は無し(結果は変えない)
+    struct ConvexPairQuery {
+        const ConvexHull* a = nullptr;
+        Vec3 positionA;
+        Mat3 rotationA;
+        const ConvexHull* b = nullptr;
+        Vec3 positionB;
+        Mat3 rotationB;
+        double margin = 0;  // 丸めを足す前の余裕(m)
+        int tick = 0;       // SetConvexRecorderTick で渡された今のティック
+
+        // --- CPU の結果(GPU と比べる用)---
+        int pointCount = 0;     // 丸めの後・4 点に減らす前の点の数(0 = 当たり無し)
+        Vec3 normal;            // 一番深い点の法線(A → B)
+        double separation = 0;  // 一番深い点の離れ(丸めの後)
+    };
+
+    using ConvexPairRecorder = std::function<void(const ConvexPairQuery&)>;
+
+    // 記録の受け手を付ける(空の関数で外す)。1 スレッドの手本の測り専用
+    void SetConvexPairRecorder(ConvexPairRecorder recorder);
+    void SetConvexRecorderTick(int tick);  // 記録に付けるティック(impact_lab の欠片のティックの頭で呼ぶ)
+
     // 凸のまとまりどうし: 凸の組ごとに接触を作り、点を 4 つまでに減らす(点ごとに法線を持つ)
     bool CollideCompounds(const ConvexCompound& a, const Vec3& positionA, const Mat3& rotationA,
                           const ConvexCompound& b, const Vec3& positionB, const Mat3& rotationB, double margin,

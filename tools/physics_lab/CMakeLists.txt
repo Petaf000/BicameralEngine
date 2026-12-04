@@ -69,3 +69,23 @@ add_executable(object_direct_gpu object_direct_gpu.cpp ${PROJECT_SOURCE_DIR}/eng
 target_precompile_headers(object_direct_gpu PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/pch.h)
 target_link_libraries(object_direct_gpu PRIVATE physics_lab_core bicameral_gpu Microsoft::DirectX12-Agility)
 add_dependencies(object_direct_gpu bicameral object_direct_gpu_shaders)  # bin/D3D12 とシェーダーを先に作る
+
+# convex_contact_gpu: 丸めた凸の当たり(T-1503 の roundedpc)の GPU の費用の測り(T-1546。捨てる試作)。
+# physics_lab --impact --fix roundedpc の場面を CPU の手本で走らせ、手本が当てた凸の組を記録して、同じ組を GPU の Compute
+# (1 組 = 1 ウェーブ・float)で当てる。時間と CPU との合い方を出す。シェーダーはここで DXC にかける(shaders/ の共通部分に足さない)。
+# 走らせ方: job.py run -Preset release -Exe convex_contact_gpu [-- --scenes 0,1 --counts 1000,4000]
+set(CONVEX_CONTACT_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/convex_contact_gpu.hlsl)
+set(CONVEX_CONTACT_CSO ${CMAKE_BINARY_DIR}/bin/shaders/convex_contact/CollidePass.cso)
+add_custom_command(
+  OUTPUT ${CONVEX_CONTACT_CSO}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/bin/shaders/convex_contact
+  COMMAND ${DIRECTX_DXC_TOOL} -HV 2021 -T cs_6_6 -E CollidePass -O3 -WX -Fo ${CONVEX_CONTACT_CSO} ${CONVEX_CONTACT_SOURCE}
+  DEPENDS ${CONVEX_CONTACT_SOURCE}
+  COMMENT "convex_contact_gpu: CollidePass"
+  VERBATIM)
+add_custom_target(convex_contact_gpu_shaders DEPENDS ${CONVEX_CONTACT_CSO})
+
+add_executable(convex_contact_gpu convex_contact_gpu.cpp ${PROJECT_SOURCE_DIR}/engine/src/platform/agility_sdk.cpp)
+target_precompile_headers(convex_contact_gpu PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/pch.h)
+target_link_libraries(convex_contact_gpu PRIVATE physics_lab_core bicameral_gpu Microsoft::DirectX12-Agility)
+add_dependencies(convex_contact_gpu bicameral convex_contact_gpu_shaders)  # bin/D3D12 とシェーダーを先に作る
