@@ -601,6 +601,7 @@ add_test(NAME physics_gravity COMMAND physics_test gravity)  # 重力を変え�
 add_test(NAME physics_energy COMMAND physics_test energy)  # 物理で失った運動エネルギーの帳簿(T-0519)
 add_test(NAME physics_rolling COMMAND physics_test rolling)  # 転がりの抵抗(T-1555・D-740): 傾けた柱が倒れる / 立ったまま
 add_test(NAME physics_joints COMMAND physics_test joints)  # ジョイント(T-1556): 振り子・鎖・橋が離れない・2 回の実行で一致
+add_test(NAME physics_objects COMMAND physics_test objects)  # 物の連立(T-1555 本 4・(B2)): LDLᵀ の解・物の無い場面のハッシュ・鎖と橋
 add_test(NAME physics_joint_break COMMAND physics_test joint_break)  # ジョイントの傷みと切れ(T-1570): 傷みの進み・橋が箱で切れて板どうしが当たる
 foreach(_scene IN ITEMS stack mass_ratio pile wall)
   add_test(NAME physics_${_scene} COMMAND physics_test scene ${_scene})
@@ -610,6 +611,7 @@ endforeach()
 # debug は約 20 倍遅く場面の全部を回せないので、release のときだけ足す
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   add_executable(physics_checked_test physics_test.cpp
+    ${PROJECT_SOURCE_DIR}/engine/src/sim/physics_object.cpp
     ${PROJECT_SOURCE_DIR}/engine/src/sim/physics_scene.cpp
     ${PROJECT_SOURCE_DIR}/engine/src/sim/physics_world.cpp)
   target_include_directories(physics_checked_test PRIVATE ${PROJECT_SOURCE_DIR}/engine/src)

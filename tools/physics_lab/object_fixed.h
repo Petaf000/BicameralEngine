@@ -1,5 +1,5 @@
 // object_fixed.h — 物ごとの直接の解きを整数(int64 の固定小数点)で解く CPU の手本と、GPU の段取り(T-1425・O-2c の捨てる試作)。
-// 式は object_ldlt.hlsli(HLSL と共通)。語の並び(1 物ぶん)と段取りは object_direct_gpu.hlsl と同じ。
+// 式は shaders/common/physics_object_ldlt.hlsli(HLSL と共通)。語の並び(1 物ぶん)と段取りは object_direct_gpu.hlsl と同じ。
 // ツールなので double を使ってよい(尺度の変換だけ。分解と代入は整数)。main の土台には足さない。
 #pragma once
 

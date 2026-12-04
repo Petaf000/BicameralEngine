@@ -60,6 +60,10 @@ namespace bicameral::sim {
 
         uint64_t tickCount = 0;
         uint32_t frictionQ16 = 1u << 15;  // 摩擦係数(Q16.16。全部の組で同じ)
+
+        // 物の連立(T-1555 本 4・ADR-0591 の (B2)): 切れていないジョイントでつながった動く塊を物にまとめ、物ごとの直接の解きで解く。
+        // 今は CPU の手本だけ(GPU は本 5)なので既定は false(= 前の版と同じ)
+        bool objectDirectSolve = false;
     };
 
     // 場面 A: 1 m の立方体 10 段(各 500 kg)を地面に積む。60 s

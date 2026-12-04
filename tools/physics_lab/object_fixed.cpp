@@ -7,7 +7,7 @@
 #include <map>
 #include <set>
 
-#include "object_ldlt.hlsli"
+#include "common/physics_object_ldlt.hlsli"
 
 namespace bicameral::lab {
 
