@@ -10,14 +10,17 @@
 //
 // 今の範囲(T-1476・T-1477): 一様な輪 1 つ・スリープなし・液体は 1 種(liquidId)・壁は枠 0 が wallId のセル。
 // レベル(T-1536): ページの表はレベルごと(pageOf の頭の 4 語)・セルの辺はレベル 0 の cellEdge × 2^L。柱はいつも 1 つのレベルの中
-// (輪は横の距離だけで決まる)。レベルをまたぐ面は隣の探し方と面の形(LqFaceRef)まで = まだ閉じた面(数えるだけ。式は T-1544)。
+// (輪は横の距離だけで決まる)。レベルをまたぐ面(横だけ・細かい側が持ち主)は T-1544 で式に入れた: 行は圧の式を cellEdge で割った形
+// (LevelScale)・境目の面の係数と速さは両側が同じ関数(BoundaryAt)で計算し直す・量は細かい単位の最も近い整数で、粗い側は端数(B-1)で受ける・
+// 細かい側が + 側の境目の面の速さは B-2(器の疎なフィールド。pageStore)。
 // 未知数と θ は局所の高さの関数 η_run(セルから上へ満ちたセルを辿った連なりの上端の水面。T-1454 §3)で決める = 宙の塊・
 // 滝の幕・張り出しの天井が柱の和に混ざらない(LqHeight → LqResolve)。運動量は横の面だけ移した量と一緒に運ぶ(保存形・LqApply)。
 // オーバーフローは 1 スレッド 1 柱の段(LqSettle)。
 #ifndef LIQUID_PRESSURE_HLSLI
 #define LIQUID_PRESSURE_HLSLI
 
-#include "common/f16_pack.hlsli"  // f16 に詰める共通の決まり(整数だけ。読む向きは sim → common だけ)
+#include "common/cell_page_store.hlsli"  // 器の疎なフィールドの置き場(B-1・B-2。T-1544)
+#include "common/f16_pack.hlsli"         // f16 に詰める共通の決まり(整数だけ。読む向きは sim → common だけ)
 
 // ★ 解きの数の形をここ 1 か所で選ぶ(Q215。仮 = (c) 32bit の浮動小数点。(b) 64bit の整数に戻す時は 1 にする)。
 // liquid_pages_int_* は比べのために常に 1 で作る(shaders/CMakeLists.txt)
@@ -40,7 +43,7 @@
 #define LQ_LEVELS 4u                  // ページの表のレベルの数(0 = 一番細かい。pageOf の頭の 4 語)
 #define LQ_LEVEL_SHIFT 30u            // awakeList の値 = レベルの中のページの位置 | レベル << 30
 #define LQ_COORD_MASK 0x3FFFFFFFu
-#define LQ_STATS 6u  // stats の語の数(LqCapture が 0 にする)
+#define LQ_STATS 7u  // stats の語の数(LqCapture が 0 にする)
 
 static const uint LQ_FULL = 60000u;      // 量の 1.0(design-cells §1 の注)
 static const uint LQ_HOLD_MAX = 65535u;  // 天井(壁)の下のセルが持てる量(u16 の上限 = 9 % まで溢れて持つ。T-1526)
@@ -103,10 +106,14 @@ RWStructuredBuffer<uint> amountNext : register(u16);  // 移した後・オー�
 RWStructuredBuffer<uint> stats
     : register(
           u17);  // [0] 柱の上から失った量・[1] 枠が無く入れられなかった回数・[2] |v| dt / dx > 1 の面・[3] 壁を飛び越えたオーバーフロー
-                 // [4] / [5] 開き得るレベルをまたぐ面を細かい側 / 粗い側から見つけた数(T-1544 まで閉じる。LqOutflow)
+                 // [4] / [5] 開き得るレベルをまたぐ面を細かい側 / 粗い側から見つけた数(LqOutflow)
+                 // [6] 開き得るが器のフィールド(B-1・B-2)が無く閉じたレベルをまたぐ面(細かい側から。T-1544)
 // ページの柱ごとの η_run の要約(ページのプールの番号 × 64 + 柱)。前半 = ページの中だけで辿った下端のセルの値(続くなら LQ_RUN_CONTINUES)・
 // 後半 = 辿り終えた下端のセルの値(LQ_FLAG_HEIGHT_LAGGED の時に次のティックの下のページが読む)
 RWStructuredBuffer<float> runTops : register(u18);
+// 器の疎なフィールドの置き場の束(cell_page_store.hlsli。B-1 境目の端数・B-2 − 側の境目の面の速さ。T-1544)。
+// レベルが 1 つの輪では読まない
+RWStructuredBuffer<uint> pageStore : register(u19);
 
 // --- 番地(T-1536: レベル L のページの数 = レベル 0 の数を 2^L で割って切り上げ・セルの辺 = cellEdge × 2^L)---
 bool LevelPresent(uint level) {
@@ -160,6 +167,13 @@ uint CellAt(int3 p, uint level) {
 
 uint PlaneAddress(uint cell, uint plane, uint stride) {
     return (cell >> 9u) * LQ_PAGE_BYTES + plane + (cell & 511u) * stride;
+}
+
+// 行列の行の倍率(T-1544): 圧の式(Σ A /(d θ)(P_i − P_j)= … − Σ A u / dt)を cellEdge で割った形にそろえる。
+// レベル L の同じレベルの面の係数は 2^L / θ・発散の面積は 4^L(= A / cellEdge²)。レベル 0 は 1 を掛けるだけ = 値は変わらない。
+// 境目の面の両側の行が同じ係数を持つ(行列が対称)ため。一様なレベル L の輪では行全体が 2^L 倍(2 の冪 = 解は変わらない)
+float LevelScale(uint level) {
+    return (float)(1u << level);
 }
 
 // グループ(= 1 ページ)のスレッドのセル
@@ -230,20 +244,22 @@ void SortPair(inout uint first, inout uint second) {
     first = low;
 }
 
-void SetLiquid(inout uint2 ids, inout uint4 amounts, uint value) {
+// hold = 量が 0 でも枠を残す(粗いセルが端数だけを持つ時。端数は液体の枠の番号で引く = T-1544)
+void SetLiquid(inout uint2 ids, inout uint4 amounts, uint value, bool hold) {
     uint keys[8];
     bool found = false;
+    const bool keep = value > 0u || hold;
 
     [unroll] for (uint k = 0; k < 8u; ++k) {
         const uint id = IdAt(ids, k);
         keys[k] = id == 0u ? 0xFFFFFFFFu : ((id << 16u) | AmountAt(amounts, k));
         if (id == liquidId) {
-            keys[k] = value > 0u ? ((liquidId << 16u) | value) : 0xFFFFFFFFu;
+            keys[k] = keep ? ((liquidId << 16u) | value) : 0xFFFFFFFFu;
             found = true;
         }
     }
 
-    if (!found && value > 0u) {
+    if (!found && keep) {
         if (keys[7] == 0xFFFFFFFFu)
             keys[7] = (liquidId << 16u) | value;
         else
@@ -464,9 +480,10 @@ struct LqFaceRef {
     int3 pointB;
     uint levelA;
     uint levelB;
+    uint axis;
     uint sub;        // 粗い面の中の細かい面(0〜3)
-    float weight;    // A / dx細²(面は細かい面 = 1)
-    float distance;  // d / dx細 = (dx細 + dx粗) / 2 / dx細 = 1.5
+    float weight;    // A / cellEdge²(面は細かい面 = 4^細かいレベル)
+    float distance;  // d / cellEdge =(dx細 + dx粗)/ 2 / cellEdge = 1.5 × 2^細かいレベル
     float offsetA;   // 横の面の下端 − a の下端(m。縦の面は 0)
     float offsetB;
     float height;  // 横の面の高さ(m。縦の面は 0)
@@ -510,9 +527,10 @@ LqFaceRef BoundaryFace(uint fineCell, int3 fine, uint fineLevel, uint coarseCell
     face.pointB = fineIsA ? coarse : fine;
     face.levelA = fineIsA ? fineLevel : fineLevel + 1u;
     face.levelB = fineIsA ? fineLevel + 1u : fineLevel;
+    face.axis = axis;
     face.sub = SubOf(fine, axis);
-    face.weight = 1.0f;
-    face.distance = 1.5f;
+    face.weight = LevelScale(fineLevel) * LevelScale(fineLevel);
+    face.distance = 1.5f * LevelScale(fineLevel);
     face.offsetA = fineIsA ? 0.0f : coarseOffset;
     face.offsetB = fineIsA ? coarseOffset : 0.0f;
     face.height = horizontal ? edgeFine : 0.0f;
@@ -542,6 +560,143 @@ LqFaceRef FineFace(uint cell, int3 p, uint level, uint axis, bool plus, uint sub
 // 開き得る(両側が固くない)面か
 bool BoundaryOpen(LqFaceRef face) {
     return face.found && !IsSolid(face.cellA) && !IsSolid(face.cellB);
+}
+
+// --- 器の疎なフィールド(T-1544。cell_page_store.hlsli の置き場の束。取る・返すは器の段 = 境目のページが変わった時だけ)---
+uint StoreStart(uint field) {
+    return pageStore[CpsBundleStartAddress(field)];
+}
+
+// セルのページ(プールの番号)のフィールドのページ(無ければ CPS_NO_PAGE)
+uint FieldPageOf(uint field, uint slot) {
+    return pageStore[StoreStart(field) + CpsPageOfAddress(slot)];
+}
+
+uint FieldWordAddress(uint field, uint fieldPage, uint word) {
+    const uint start = StoreStart(field);
+    return start + CpsDataAddress(pageStore[start + CPS_H_POOL_PAGES], pageStore[start + CPS_H_CAPACITY],
+                                  pageStore[start + CPS_H_PAGE_WORDS], fieldPage, word);
+}
+
+// B-1(ADR-0590): 細かいレベルがあり、ページが端数を持つ粗いセルは、量を細かい単位(量 × 8 + 端数)で勘定する
+uint FractionPage(uint cell, uint level) {
+    if (level == 0u || !LevelPresent(level - 1u))
+        return CPS_NO_PAGE;
+
+    return FieldPageOf(CPS_FIELD_BOUNDARY_FRACTION, cell >> 9u);
+}
+
+// 液体の枠の番号(無ければ 0)。端数はセル × 8 枠 × u16 の液体の枠に置く
+uint LiquidSlot(uint2 ids) {
+    uint slot = 0;
+
+    [unroll] for (uint k = 0; k < 8u; ++k) {
+        if (IdAt(ids, k) == liquidId)
+            slot = k;
+    }
+
+    return slot;
+}
+
+uint FractionAddress(uint cell, uint fractionPage, uint liquidSlot) {
+    return FieldWordAddress(CPS_FIELD_BOUNDARY_FRACTION, fractionPage, (cell & 511u) * 4u + (liquidSlot >> 1u));
+}
+
+uint FractionOf(uint cell, uint fractionPage) {
+    if (fractionPage == CPS_NO_PAGE)
+        return 0;
+
+    const uint slot = LiquidSlot(pagesRead.Load2(PlaneAddress(cell, LQ_PLANE_A, 8u)));
+    return (pageStore[FractionAddress(cell, fractionPage, slot)] >> ((slot & 1u) * 16u)) & 0xFFFFu;
+}
+
+// 勘定の単位の倍率(端数を持つ粗いセル = 8)と、その単位の中身
+uint UnitScale(uint cell, uint level) {
+    return FractionPage(cell, level) == CPS_NO_PAGE ? 1u : 8u;
+}
+
+uint HeldUnits(uint cell, uint level) {
+    const uint page = FractionPage(cell, level);
+    const uint liquid = LiquidOf(cell);
+    return page == CPS_NO_PAGE ? liquid : liquid * 8u + FractionOf(cell, page);
+}
+
+// B-2: − 側に粗い隣を持つ細かいページの − 側の境目の面の速さ(3 面 × 64 セル × 気体 f16〔下〕+ 液体 f16〔上〕)
+uint MinusFacePage(uint cell) {
+    return FieldPageOf(CPS_FIELD_MINUS_FACE_SPEED, cell >> 9u);
+}
+
+uint MinusFaceAddress(uint cell, int3 p, uint axis) {
+    const int3 local = p & 7;
+    const uint faceCell = (uint)dot(local, OtherStepLow(axis)) + 8u * (uint)dot(local, OtherStepHigh(axis));
+    return FieldWordAddress(CPS_FIELD_MINUS_FACE_SPEED, MinusFacePage(cell), axis * CP_PAGE_FACE_CELLS + faceCell);
+}
+
+// 速さのスクラッチの − 側の境目の面(f32 × 2 = x・z。セルの +x・+y・+z の f32 × 3 の後ろ = プール × 512 × 12 B から)
+uint MinusVelocityAddress(uint cell, uint axis) {
+    return poolPages * LQ_PAGE_CELLS * 12u + cell * 8u + (axis == 0u ? 0u : 4u);
+}
+
+float LoadMinusVelocity(uint cell, uint axis) {
+    return asfloat(velocity.Load(MinusVelocityAddress(cell, axis)));
+}
+
+float StateMinusVelocity(uint cell, int3 p, uint axis) {
+    if ((flags & LQ_FLAG_VELOCITY_F32) != 0u)
+        return LoadMinusVelocity(cell, axis);
+
+    return f16tof32(pageStore[MinusFaceAddress(cell, p, axis)] >> 16u);
+}
+
+// --- 境目の面を式に入れる(T-1544)。面は両側が同じ関数・同じ引数で作る = 係数・速さ・量が両側で同じ値 ---
+// 使える面 = 開き得る + 粗い側が端数を持つ + 細かい側が + 側なら − 側の面の速さを持つ(そろわない面は閉じて stats[6] に数える)
+bool BoundaryUsable(LqFaceRef face) {
+    if (!BoundaryOpen(face))
+        return false;
+
+    const bool fineIsA = face.levelA < face.levelB;
+    const uint coarse = fineIsA ? face.cellB : face.cellA;
+    return FractionPage(coarse, max(face.levelA, face.levelB)) != CPS_NO_PAGE &&
+           (fineIsA || MinusFacePage(face.cellB) != CPS_NO_PAGE);
+}
+
+// 同じレベルの隣が無い横の面か(レベルをまたぐ面は横だけ = 柱はいつも 1 つのレベルの中)
+bool NeedsBoundary(int3 p, uint level, uint axis, bool plus) {
+    if (axis == 1u)
+        return false;
+
+    return CellAt(plus ? p + AxisStep(axis) : p - AxisStep(axis), level) == LQ_NONE;
+}
+
+// 面 k(0 = 粗い隣・1〜4 = 細かい隣の sub 0〜3)。使えない面は found = false。自分が a ⇔ plus
+LqFaceRef BoundaryAt(uint cell, int3 p, uint level, uint axis, bool plus, uint k) {
+    LqFaceRef face = NoFace();
+    if (k == 0u)
+        face = CoarseFace(cell, p, level, axis, plus);
+    else
+        face = FineFace(cell, p, level, axis, plus, k - 1u);
+
+    if (!BoundaryUsable(face))
+        face.found = false;
+
+    return face;
+}
+
+LqFace BoundaryShape(LqFaceRef face) {
+    return MakeFace(IsUnknown(face.cellA, face.pointA, face.levelA), IsUnknown(face.cellB, face.pointB, face.levelB),
+                    Depth(face.cellA, face.pointA, face.levelA), Depth(face.cellB, face.pointB, face.levelB),
+                    CenterHeight(face.pointA, face.levelA), CenterHeight(face.pointB, face.levelB), false,
+                    EdgeOf(face.levelA));
+}
+
+// 行列の係数(A /(d θ)÷ cellEdge)
+float BoundaryCoef(LqFaceRef face, LqFace shape) {
+    return shape.pressure ? shape.coef * (face.weight / face.distance) : 0.0f;
+}
+
+// 面の速さのスクラッチ(細かい側が a = 細かいセルの + 側・b = 細かいセルの − 側の面)
+float BoundarySpeed(LqFaceRef face) {
+    return face.levelA < face.levelB ? LoadVelocity(face.cellA, face.axis) : LoadMinusVelocity(face.cellB, face.axis);
 }
 
 // --- 数の形(LIQUID_SOLVE_INT64 で切り替わるのはここだけ)---
@@ -753,12 +908,55 @@ LqTransfer TransferOf(LqPair pair, uint axis) {
     return transfer;
 }
 
-// 出る合計が中身を超える出し手は、面ごとに 量 × 中身 ÷ 出る合計(切り捨て)
+// 出る合計(勘定の単位)が中身を超える出し手は、面ごとに 量 × 中身 ÷ 出る合計(勘定の単位で切り捨て → 面の単位へ切り捨て)。
+// scale = 面の単位 → 出し手の勘定の単位
+uint ShrinkUnits(uint amount, uint scale, uint donor, uint donorLevel) {
+    const uint have = HeldUnits(donor, donorLevel);
+    const uint outgoing = outflowTotal[donor];
+    return outgoing > have ? (uint)(((uint64_t)(amount * scale) * have) / outgoing) / scale : amount;
+}
+
+// 出る合計が中身を超える出し手は、面ごとに 量 × 中身 ÷ 出る合計(切り捨て)。端数を持つ粗い出し手は細かい単位で比べる
 uint Scaled(LqTransfer transfer, LqPair pair) {
     const uint donor = transfer.upward ? pair.cellA : pair.cellB;
+    if (FractionPage(donor, pair.level) != CPS_NO_PAGE)
+        return ShrinkUnits(transfer.amount, 8u, donor, pair.level);
+
     const uint have = LiquidOf(donor);
     const uint outgoing = outflowTotal[donor];
     return outgoing > have ? (uint)(((uint64_t)transfer.amount * have) / outgoing) : transfer.amount;
+}
+
+// 境目の面の量(細かい単位の最も近い整数・ADR-0590)。出し手の水が掛かるのは面の縦の範囲の濡れの割合
+// (粗い出し手は面の下端 offset から。細かい出し手は満ち具合 = 同じレベルの横の面と同じ)
+LqTransfer BoundaryTransferOf(LqFaceRef face) {
+    LqTransfer transfer;
+    const float speed = BoundarySpeed(face);
+    transfer.upward = speed > 0;
+    const uint donor = transfer.upward ? face.cellA : face.cellB;
+    const uint donorLevel = transfer.upward ? face.levelA : face.levelB;
+    const float offset = transfer.upward ? face.offsetA : face.offsetB;
+    const float fill = (float)min(LiquidOf(donor), LQ_FULL) / (float)LQ_FULL;
+    const float wet = saturate((fill * EdgeOf(donorLevel) - offset) / face.height);
+    const float magnitude = abs(speed) * (LQ_DT / EdgeOf(min(face.levelA, face.levelB))) * (float)LQ_FULL;
+    transfer.amount = (uint)(magnitude * wet + 0.5f);
+    return transfer;
+}
+
+// 面の側(a / b)のセルの勘定の単位の倍率: 粗い側は細かい単位そのまま(端数を持つ)・細かい側は自分の倍率
+uint BoundaryUnits(LqFaceRef face, bool sideA) {
+    const uint level = sideA ? face.levelA : face.levelB;
+    if (level > min(face.levelA, face.levelB))
+        return 1u;
+
+    return UnitScale(sideA ? face.cellA : face.cellB, level);
+}
+
+// 縮めた後の量(細かい単位)
+uint BoundaryScaled(LqTransfer transfer, LqFaceRef face) {
+    const uint donor = transfer.upward ? face.cellA : face.cellB;
+    const uint donorLevel = transfer.upward ? face.levelA : face.levelB;
+    return ShrinkUnits(transfer.amount, BoundaryUnits(face, transfer.upward), donor, donorLevel);
 }
 
 // 面で実際に移る量(a → b を正)。閉じた面は 0

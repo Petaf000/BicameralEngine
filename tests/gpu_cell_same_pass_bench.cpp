@@ -44,7 +44,7 @@ namespace {
     constexpr uint32_t LIQUID_ID = 3;
     constexpr uint32_t SMOKE_ID = 6;
     constexpr uint32_t COLUMN_GROUP = 64;
-    constexpr uint32_t UAV_COUNT = 21;
+    constexpr uint32_t UAV_COUNT = 22;
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t NO_LEVEL = 0xFFFFFFFFu;
     constexpr uint32_t ROOT_CONSTANTS = 12;
@@ -281,6 +281,7 @@ namespace {
         AmountNext,
         Stats,
         RunTops,
+        PageStore,  // 器の疎なフィールドの置き場の束(液体の u19。T-1544。レベルが 1 つの輪では読まない)
         GasLimits,
         GasState,
         BufferCount
@@ -324,6 +325,7 @@ namespace {
                 cells * 4,
                 256,
                 pages * RUN_COLUMNS * 2 * 4,
+                256,
                 cells * 4,
                 256};
     }
