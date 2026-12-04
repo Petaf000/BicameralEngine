@@ -36,7 +36,7 @@ T-1374 の続きの洗い出し(作業役)。**読むだけ**で調べた(コー
 | 覗き窓 | sim/probe_peek(437 行)・ApplyPeekChange(1277)・`--peek` | 観察で細かくする影 | **付け替えない(D-724 で止める)** |
 | 連鎖のトレース | sim/probe_trace(526 行)・frame/trace_capture・StartRequestedTrace(3032)・`--trace` | 伝導の Work Graph の記録 | 後回し(新しい世界の段が決まってから。15 §3.1 の「法則の行の出来事」と一つにできるか見る)|
 | 物理の突き合わせ | frame_loop: CheckPhysics(1077)・PushFromCommand(1063)・`--check-physics` | CPU の物理と比べる(ビット一致)| 物の結合(T-0743)と一緒に。比べは許容誤差へ |
-| 坂の計器の CLI | sim/slope_gauge(19 行)・frame/slope_gauge_cli | ProbeSim で回す | D-704 の新しい形で要るかを先に決める(inventory H)|
+| 坂の計器の CLI | sim/slope_gauge(19 行)・frame/slope_gauge_cli **2026-12-04 D-752: 新しい世界へ移す**(新しい世界の反応の行の上で数え直す = T-1563 の R-13a-10) | ProbeSim で回す | D-704 の新しい形で要るかを先に決める(inventory H)|
 | 実験室 | editor/lab_panel(1022)・gauge_panel(408)・sim/lab_session(740)・lab_box(1024)・gpu_lab_box(223)・lab_gauge・lab_comparison | **Probe の参照 0。もう多重解像度の世界**。ただし同期(ImmediateQueue)・毎刻み CPU とビット一致 | 後回しでよい(R-12)|
 | 起動の引数 | main.cpp(6 行: `--peek`・`--trace` の範囲を `PROBE_GRID_SIZE` で検査)| | 小 |
 | 窓の自動の確認 | frame_loop: MakeAutoPlayStrokes(2600〜2631: `ProbePlaceShape`)・auto_play・auto_reload・`--auto-place` の光線(セル座標)| 決まった置き方がセル座標 | 中(試験ごとに直す)|
@@ -98,8 +98,8 @@ T-1374 の続きの洗い出し(作業役)。**読むだけ**で調べた(コー
 | R-10 | 再生ファイル版 3: 世界の種類「新しい世界」・機械の指紋・ずれの扱い(§4)| replay_file の試験(版 1〜3)・指紋が違う時は止めずに「刻み t からずれた」を出す | R-7 |
 | R-11 | 輪の見る口: 輪ごとの見る体積(入れ子)・描画は細かい体積から辿る | 2 輪の場面で境目に穴・二重の描画が無い(画像)| W-5(輪が動く)|
 | R-12 | 実験室を GpuWorld の箱の形へ(同期をやめる・CPU との並べ比べはボタンで許容誤差)| window_lab* を新しい世界で | R-8a |
-| R-13a | 既定の世界を新しい世界に・残りの窓の試験を向け替え・仮の世界の版の試験を消す | ctest が新しい世界だけで通る | R-7〜R-10・W-4 |
-| R-13b | 仮の世界を消す(sim/probe_* 約 7,200 行・probe_tick 系のシェーダー・包み・覗き窓・`--peek`)= D-513 | ビルドが通る・Probe の名前が engine/src に残らない(止める側を除く)| R-13a |
+| R-13a | 既定の世界を新しい世界に・残りの窓の試験を向け替え・仮の世界の版の試験を消す **2026-12-04 D-750: 既定の切り替えは気体・液体・物が新しい世界に入ってから**(それまで引数なしは古い世界・`--new-world` で新しい世界。段は T-1563 §3) | ctest が新しい世界だけで通る | R-7〜R-10・W-4 |
+| R-13b | 仮の世界を消す(sim/probe_* 約 7,200 行・probe_tick 系のシェーダー・包み・覗き窓・`--peek`)= D-513 **2026-12-04 D-751: 版 1・2 の再生ファイルは読めなくしてよい**(試験の基準は版 3 で作り直す) | ビルドが通る・Probe の名前が engine/src に残らない(止める側を除く)| R-13a |
 
 - 並べ方: R-0 → R-1 → (R-2 → R-3 → R-4a → R-4b → R-5)と並走で(R-6a → R-6b)→ R-7 → R-8a → R-8b → R-9 / R-10 / R-12(並走可)→ R-11(W-5 の後)→ R-13a・b。
 - **窓で見て触れるようになる所**:
