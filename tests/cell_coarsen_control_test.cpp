@@ -2,7 +2,7 @@
 // 確かめること:
 //   1. 世界の値: 並びに入らない値(段の上限 > 16・HOLD > 上限・比の分母 0)は作れない・初めの像の値
 //   2. 眠らせた制御: 断った要求は計器で数えるが、粗くしない(段 0・輪は初めのまま)
-//   3. 動かした制御: 断ったティックの次に遠い境から 1 段ずつ粗く({4, 16, 40} → {2, 8, 24} の 5 段)→ もう粗くできない を数える →
+//   3. 動かした制御: 断ったティックの次に遠い境から 1 段ずつ粗く({4, 16, 40} → {2, 8, 16} の 6 段)→ もう粗くできない を数える →
 //      フィールドが埋まっている間は戻さない → 返した後は HOLD ごとに 1 段ずつ戻して初めの輪へ
 //   4. 行き来: 戻してから窓の内にまた粗くすると HOLD を倍に(上限まで)・粗くしない時間が続けば初めに
 //   5. D-742 の丸め: 結果は ⌊sum / 2^s⌋ か + 1・余り 0 なら厳密・同じ鍵で同じ・多くの鍵で平均が合う(÷ 8・÷ 512)
@@ -100,24 +100,24 @@ namespace {
         for (uint64_t tick = 0; tick < 7; ++tick)
             steps.push_back(Tick(store, control, tick, TAKE).steps);
 
-        Expect(steps == std::vector<uint32_t>{1, 2, 3, 4, 5, 5, 5}, "取れない間に 1 段ずつ 5 段まで粗くしていない");
+        Expect(steps == std::vector<uint32_t>{1, 2, 3, 4, 5, 6, 6}, "取れない間に 1 段ずつ 6 段まで粗くしていない");
         Expect(
-            control.Word(CC_W_RADIUS) == 2 && control.Word(CC_W_RADIUS + 1) == 8 && control.Word(CC_W_RADIUS + 2) == 24,
-            "5 段粗くした輪が {2, 8, 24} でない");
-        Expect(control.Word(CC_W_CANNOT) == 2, "もう粗くできない を 2 回数えていない");
+            control.Word(CC_W_RADIUS) == 2 && control.Word(CC_W_RADIUS + 1) == 8 && control.Word(CC_W_RADIUS + 2) == 16,
+            "6 段粗くした輪が {2, 8, 16} でない");
+        Expect(control.Word(CC_W_CANNOT) == 1, "もう粗くできない を 1 回数えていない");
 
         // フィールドが埋まっている(4 / 4 > 85 %)間は戻さない
         for (uint64_t tick = 7; tick < 20; ++tick)
             Expect(Tick(store, control, tick, 0).change == CC_CHANGE_NONE, "フィールドが埋まっているのに戻した");
 
-        // 返す → HOLD(6)ごとに 1 段ずつ戻す: 20・26・32・38・44
+        // 返す → HOLD(6)ごとに 1 段ずつ戻す: 20・26・32・38・44・50
         std::vector<uint64_t> restored;
         for (uint64_t tick = 20; tick < 60; ++tick) {
             if (Tick(store, control, tick, tick == 20 ? RELEASE : 0).change == CC_CHANGE_RESTORE)
                 restored.push_back(tick);
         }
 
-        Expect(restored == std::vector<uint64_t>{20, 26, 32, 38, 44}, "返した後に HOLD ごとに戻していない");
+        Expect(restored == std::vector<uint64_t>{20, 26, 32, 38, 44, 50}, "返した後に HOLD ごとに戻していない");
         Expect(control.Word(CC_W_STEPS) == 0 && control.Word(CC_W_RADIUS) == 4 && control.Word(CC_W_RADIUS + 1) == 16 &&
                    control.Word(CC_W_RADIUS + 2) == 40,
                "全部戻した輪が初めでない");

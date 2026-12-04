@@ -792,7 +792,7 @@ namespace {
 
     // フレーム 1〜7 の最初のティックで全部のページが境目の端数を取りたがり(容量 4 → 毎回 12 を断る)、フレーム 8 で全部返す。
     // CPU の参照(CellPageStore::Step + CellCoarsenControl::Step)とティックごとの計器・最後の器と制御の像がビット単位で同じ。
-    // 粗くする 5 段(輪 {4, 16, 40} → {2, 8, 24})・もう粗くできない 2 回・返した後に 5 段とも戻す
+    // 粗くする 6 段(輪 {4, 16, 40} → {2, 8, 16}。遠い境から縮められる所を順に)・もう粗くできない 1 回・返した後に 6 段とも戻す
     std::expected<void, std::string> CheckCellCoarsen(ID3D12Device5* device, const test::GpuTestOptions& options,
                                                       const sim::BakedReactionTable& table, const Scene& scene) {
         constexpr uint32_t POOL = 16;
@@ -860,7 +860,7 @@ namespace {
 
         using namespace cell_coarsen;
         const std::vector<uint32_t>& w = cpuControl.Image();
-        const bool shape = w[CC_W_COARSEN_EVENTS] == 5 && w[CC_W_CANNOT] == 2 && w[CC_W_RESTORE_EVENTS] == 5 &&
+        const bool shape = w[CC_W_COARSEN_EVENTS] == 6 && w[CC_W_CANNOT] == 1 && w[CC_W_RESTORE_EVENTS] == 6 &&
                            w[CC_W_STEPS] == 0 && w[CC_W_RADIUS] == 4 && w[CC_W_RADIUS + 1] == 16 &&
                            w[CC_W_RADIUS + 2] == 40 && w[CC_W_OSCILLATIONS] == 0;
         if (!shape)
@@ -869,7 +869,7 @@ namespace {
                                                w[CC_W_STEPS]));
 
         Log(Channel::Gpu, Level::Info,
-            "gpu_world_test: C-6 の制御(粗く 5・もう粗くできない 2・戻す 5・断った累計 {})が {} 刻みで CPU と同じ(OK)",
+            "gpu_world_test: C-6 の制御(粗く 6・もう粗くできない 1・戻す 6・断った累計 {})が {} 刻みで CPU と同じ(OK)",
             w[CC_W_SHORTAGE_TOTAL], summaries.size());
         return {};
     }
