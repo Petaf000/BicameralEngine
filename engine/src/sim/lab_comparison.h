@@ -8,6 +8,8 @@
 // 保存点は記録から流し直して作る(箱は決定的。ADR-0008・ADR-0037)。保存点までのハッシュは元の実験と突き合わせるので、
 // 流し直した箱が保存点で同じでなければ失敗にする。箱は 1 つだけ(debug では箱の作成に時間がかかるので、2 つ目の箱を作らない)。
 // GPU と CPU リファレンスは刻みごとに比べたまま流す(食い違えば失敗)。流し終えた箱は B の状態。
+// 新しい世界の実験室(sim::LabWorldSession。T-1543)も同じ段取り: 計器をティックごとに読んで A → B を流す(CPU とは比べない。
+// D-709 で CPU は許容誤差つきの参照 = 使う側が FirstGaugeOutside で見る)。保存点までのハッシュは GpuWorld の要約(同じ機械で同じ)。
 #pragma once
 
 #include <cstdint>
@@ -18,6 +20,7 @@
 
 #include "sim/lab_gauge.h"
 #include "sim/lab_session.h"
+#include "sim/lab_world_session.h"
 
 namespace bicameral::sim {
 
@@ -38,6 +41,11 @@ namespace bicameral::sim {
 
     // 段取りを session の箱で A → B の順に流す。session の今の実験は捨てる(初めの箱から流し直す)。見るセルは session の今のもの
     [[nodiscard]] std::expected<LabComparison, std::string> RunLabComparison(LabSession& session,
+                                                                             const LabComparisonPlan& plan);
+
+    // 新しい世界の実験室で段取りを A → B の順に流す(計器はティックごとに読む。流し終えたら元の読み方に戻す)。
+    // session の今の実験は捨てる。見るセルは session の今のもの。流し終えた箱は B の状態
+    [[nodiscard]] std::expected<LabComparison, std::string> RunLabComparison(LabWorldSession& session,
                                                                              const LabComparisonPlan& plan);
 
 }  // namespace bicameral::sim

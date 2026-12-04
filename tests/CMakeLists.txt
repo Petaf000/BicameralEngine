@@ -1257,6 +1257,10 @@ set_tests_properties(window_lab_newworld_blank PROPERTIES LABELS gpu TIMEOUT 900
   PASS_REGULAR_EXPRESSION "--auto-lab.新しい世界.: 材料の無い表で空の箱")
 add_test(NAME window_lab_compare COMMAND bicameral --world sample --editor --play --auto-lab-compare --frames 20)  # 計器と比べる画面(T-0221)
 set_tests_properties(window_lab_compare PROPERTIES LABELS gpu TIMEOUT 900)
+# 計器と比べる画面の新しい世界の側(T-1543): 計器をティックごとに読んで同じ実験を流し、CPU と許容誤差つき・A は元の実験と同じ・B は刻み 20 から違う
+add_test(NAME window_lab_compare_newworld COMMAND bicameral --new-world --world sample --editor --play --auto-lab-compare --frames 20)
+set_tests_properties(window_lab_compare_newworld PROPERTIES LABELS gpu TIMEOUT 900
+  PASS_REGULAR_EXPRESSION "--auto-lab-compare: 新しい世界: ")
 # 世界に物を置く筆(T-0222): パネルの筆で置く・足す・はみ出す・当たらない値を投げて火を付け、当たるはずのものが全部 GPU で
 # 当たったか(--auto-place。通らなければ 1)を記録し、別の起動で再生して同じハッシュ列になる(置くコマンドも再生ファイルだけで再現)。
 # 元に戻す(T-0278・ADR-0101): 円柱・直方体のドラッグの運びを 1 つずつ元に戻し(保存点へ戻して除いて流し直す。戻す前と違う状態になる)、

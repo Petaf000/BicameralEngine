@@ -1,7 +1,8 @@
 // lab_world_panel.cpp — 実験室のパネル(editor/lab_panel.h)の新しい世界の側(--new-world。R-12・T-1532・ADR-0589)。
 // 箱は世界と同じ sim::GpuWorld の箱の形(sim::LabWorldSession)。刻むのは待たずに投げ、毎フレーム Poll で読む。
 // CPU とはボタン「CPU と比べる」で許容誤差つき(D-709)。表の差し替え(物質の一覧が同じ表)と記録のファイル(BLAB 版 7 =
-// GpuWorld のハッシュ + 機械の指紋)と断面(待たずに頼む読み戻し)は T-1533。物質の付け替えは T-1542。細かくする・計器はまだ(T-1542・T-1543)。
+// GpuWorld のハッシュ + 機械の指紋)と断面(待たずに頼む読み戻し)は T-1533。物質の付け替えは T-1542。計器と比べる画面は
+// editor/gauge_world_panel.cpp(T-1543。計器の値は断面と同じ読み戻しから取る)。細かくする・立方体でない箱はまだ(T-1557・T-1558)。
 #include <algorithm>
 #include <array>
 #include <format>
@@ -257,6 +258,22 @@ namespace bicameral::editor {
         }
 
         return sim::LabWholeBox(m_worldSession->Shape());
+    }
+
+    // 計器と比べる画面の B に足す条件(新しい世界の箱は細かくしないので範囲のコマンドだけ。T-1543)
+    std::optional<sim::Command> LabPanel::ComposedWorldCommand(bool temperatureOnly) const {
+        if (!m_worldSession)
+            return std::nullopt;
+
+        const auto milliKelvin = static_cast<uint32_t>(m_temperatureKelvin) * 1000u;
+        if (temperatureOnly)
+            return sim::MakeLabTemperatureRegionCommand(0, 0, WorldPlaceRange(), milliKelvin);
+
+        const std::vector<sim::SpeciesAmount> contents = ComposeMaterial(m_worldSession->Table(), m_rows, milliKelvin);
+        if (contents.empty())
+            return std::nullopt;
+
+        return sim::MakeLabFillRegionCommand(0, 0, WorldPlaceRange(), contents, milliKelvin);
     }
 
     void LabPanel::BuildWorldControls() {
