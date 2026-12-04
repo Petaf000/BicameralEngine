@@ -5,6 +5,9 @@
 //   joints: ジョイント(T-1556)。振り子・鎖 10 本・板 2 枚の橋で、留める点が離れない・振れる・橋が箱を支えて止まる・2 回の実行で一致
 //   joint_break: ジョイントの傷みと切れ(T-1570)。力の比が θ を超えると傷みが進んで後から切れる・強さ以上ですぐ切れる・
 //         切れる橋(100 kg の箱)で板どうしのジョイントが箱で切れ、切れる前は板どうしの接触が無く、切れた後にできる
+//   rolling: 転がりの抵抗(T-1555・D-748)。丸めた凸の柱は係数 0.5 で立ったまま・0 で倒れる・箱の柱には効かない
+//   convex: 丸めた凸の当たり(T-1586)。凸包の数・角のある凸の立方体が箱と同じ所に止まる・丸めた立方体が丸めの分外に止まる・
+//         丸めの印・丸めた凸の山が地面を抜けない・2 回の実行で一致
 //   objects: 物の連立(T-1555 本 4・(B2))。整数のブロックの LDLᵀ が double の解と合う・物の無い場面はハッシュが変わらない・
 //         鎖と橋を物にまとめて解いても離れない・止まる・2 回の実行で一致
 //   scene <名前>: 場面(stack・mass_ratio・pile)を整数で走らせ、チケットの基準を判定する。
@@ -15,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,6 +27,7 @@
 #include "common/physics_math.hlsli"
 #include "core/log.h"
 #include "core/singleton.h"
+#include "sim/physics_convex.h"
 #include "sim/physics_object.h"
 #include "sim/physics_scene.h"
 #include "sim/physics_world.h"
@@ -567,33 +572,45 @@ namespace {
     }
 
     // --- 転がりの抵抗(T-1555・D-740)---
-    // 地面に、細い柱(0.2 × 1 × 0.2 m・100 kg)を z の回りに 20° 傾けて角 1 本で立てる。重心は角より 0.077 m 外にあり、
-    // 抵抗が無ければ倒れる。係数 0.5 なら抵抗の回る力の上限 0.5 × m g × 腕 0.504 m が倒す力 m g × 0.077 m を超えて立ったまま。
-    // 箱だけの物理で「接触の回りの行」が効くことを見る場面(転がる丸い塊は丸めた凸〔Q221〕の後)
-    constexpr int64_t TILTED_ROTATION_Z = 186453311;    // sin 10°(Q1.30)
-    constexpr int64_t TILTED_ROTATION_W = 1057429273;   // cos 10°
-    constexpr int64_t TILTED_CENTER_Y = 529583;         // 角の高さ 0.50405 m + 1 mm(2^-20 m)
-    constexpr int64_t FALLEN_ROTATION_Z = 500000000;    // 約 55°(sin 27.7°)
-    constexpr int64_t STANDING_ROTATION_Z = 230000000;  // 約 25°
+    // 地面に、細い柱(0.2 × 1 × 0.2 m・100 kg)を z の回りに 20° 傾けて角 1 本で立てる。重心は角より外にあり、
+    // 抵抗が無ければ倒れる。転がりの抵抗は丸めた凸の当たりの点だけに効く(D-748・T-1586)ので、柱は丸めた凸
+    // (芯 0.15 × 0.95 × 0.15 m を半径 0.025 m で丸めた形。重心は角の接触より 0.092 m 外)。
+    // 係数 0.5 なら抵抗の回る力の上限が倒す力 m g × 0.092 m を超えて立ったまま。箱の柱は係数 0.5 でも倒れる(箱には付けない)
+    constexpr int64_t TILTED_ROTATION_Z = 186453311;     // sin 10°(Q1.30)
+    constexpr int64_t TILTED_ROTATION_W = 1057429273;    // cos 10°
+    constexpr int64_t TILTED_BOX_CENTER_Y = 529583;      // 箱: 角の高さ 0.50405 m + 1 mm(2^-20 m)
+    constexpr int64_t TILTED_ROUNDED_CENTER_Y = 522197;  // 丸めた凸: 芯の角の高さ 0.47201 m + 丸め 0.025 m + 1 mm
+    constexpr int64_t COLUMN_ROUNDING = 26214;           // 0.025 m(格子の 1 つも同じ)
+    constexpr int64_t FALLEN_ROTATION_Z = 500000000;     // 約 55°(sin 27.7°)
+    constexpr int64_t STANDING_ROTATION_Z = 230000000;   // 約 25°
 
-    sim::PhysicsScene MakeTiltedColumnScene(uint32_t rollingResistanceQ16) {
+    sim::PhysicsScene MakeTiltedColumnScene(uint32_t rollingResistanceQ16, bool rounded) {
         sim::PhysicsScene scene = sim::MakeStackScene();
         scene.name = "tilted_column";
         scene.bodies.resize(2);
         sim::PhysicsSceneBody& column = scene.bodies[1];
         column.halfExtent = {METER_UNITS / 10, METER_UNITS / 2, METER_UNITS / 10};
         column.massMilligrams = 100 * 1000000ull;
-        column.position = {0, TILTED_CENTER_Y, 0};
+        column.position = {0, rounded ? TILTED_ROUNDED_CENTER_Y : TILTED_BOX_CENTER_Y, 0};
         column.rotation = {0, 0, (int32_t)TILTED_ROTATION_Z, (int32_t)TILTED_ROTATION_W};
         for (sim::PhysicsSceneBody& body : scene.bodies)
             body.rollingResistanceQ16 = rollingResistanceQ16;
+
+        if (rounded) {
+            sim::PhysicsSceneConvex shape{.latticeStep = COLUMN_ROUNDING, .rounding = COLUMN_ROUNDING};
+            for (int corner = 0; corner < 8; ++corner)
+                shape.lattice.push_back({corner & 1 ? 3 : -3, corner & 2 ? 19 : -19, corner & 4 ? 3 : -3});
+
+            scene.convexShapes.push_back(shape);
+            column.convex = 0;
+        }
 
         return scene;
     }
 
     // 3 s 進めた柱の向き(四元数の z。Q1.30)と、最後の刻みの速さ(各軸の最大。2^-20 m/s)
-    std::pair<int64_t, int64_t> RunTiltedColumn(uint32_t rollingResistanceQ16) {
-        const sim::PhysicsScene scene = MakeTiltedColumnScene(rollingResistanceQ16);
+    std::pair<int64_t, int64_t> RunTiltedColumn(uint32_t rollingResistanceQ16, bool rounded) {
+        const sim::PhysicsScene scene = MakeTiltedColumnScene(rollingResistanceQ16, rounded);
         sim::PhysicsWorld world(
             scene,
             sim::PhysicsParametersFor({.gravityMicrometersPerSecond2 = sim::STANDARD_GRAVITY_MICROMETERS_PER_SECOND2}));
@@ -603,19 +620,154 @@ namespace {
         const sim::PhysicsBody& column = world.Bodies()[1];
         const int64_t speed = std::max(
             {std::abs(column.velocity.x), std::abs(column.velocity.y), std::abs(column.velocity.z)});
-        Log(Channel::Physics, Level::Info, "転がりの抵抗 {}(Q16): 柱の向き z = {}・速さ {}", rollingResistanceQ16,
-            column.rotation.z, speed);
+        Log(Channel::Physics, Level::Info, "転がりの抵抗 {}(Q16)・{}: 柱の向き z = {}・速さ {}", rollingResistanceQ16,
+            rounded ? "丸めた凸" : "箱", column.rotation.z, speed);
         return {column.rotation.z, speed};
     }
 
     void TestRolling() {
-        const auto [freeRotation, freeSpeed] = RunTiltedColumn(0);
-        Expect(freeRotation > FALLEN_ROTATION_Z, "転がりの抵抗 0 で、傾けた柱が倒れない");
+        const auto [freeRotation, freeSpeed] = RunTiltedColumn(0, true);
+        Expect(freeRotation > FALLEN_ROTATION_Z, "転がりの抵抗 0 で、傾けた丸めた凸の柱が倒れない");
 
-        const auto [heldRotation, heldSpeed] = RunTiltedColumn(32768);
-        Expect(heldRotation < STANDING_ROTATION_Z, "転がりの抵抗 0.5 で、傾けた柱が倒れた");
-        Expect(heldSpeed < METER_UNITS / 100, "転がりの抵抗 0.5 で、傾けた柱が止まらない(1 cm/s 以上)");
-        Expect(RunTiltedColumn(32768).first == heldRotation, "転がりの抵抗: 2 回目の実行が食い違った");
+        const auto [heldRotation, heldSpeed] = RunTiltedColumn(32768, true);
+        Expect(heldRotation < STANDING_ROTATION_Z, "転がりの抵抗 0.5 で、傾けた丸めた凸の柱が倒れた");
+        Expect(heldSpeed < METER_UNITS / 100, "転がりの抵抗 0.5 で、傾けた丸めた凸の柱が止まらない(1 cm/s 以上)");
+        Expect(RunTiltedColumn(32768, true).first == heldRotation, "転がりの抵抗: 2 回目の実行が食い違った");
+
+        // 箱どうしの接触には転がりの行を付けない(D-748): 係数 0.5 でも、抵抗 0 の箱と同じ結果
+        const auto [boxRotation, boxSpeed] = RunTiltedColumn(32768, false);
+        Expect(boxRotation > FALLEN_ROTATION_Z, "転がりの抵抗 0.5 の箱の柱が倒れない(箱に転がりの行が付いた)");
+        Expect(RunTiltedColumn(0, false).first == boxRotation, "箱の柱: 転がりの抵抗で結果が変わった(D-748)");
+    }
+
+    // --- 丸めた凸の当たり(T-1586・D-748・D-749)---
+    // 形: 格子の点の凸包の数(立方体 3 × 3 × 3 から角 8 つを除いた点 = 立方八面体: 頂点 12・辺 24・面 14)
+    void TestConvexHull() {
+        sim::PhysicsSceneConvex shape{.latticeStep = METER_UNITS / 4};
+        for (int x = -1; x <= 1; ++x) {
+            for (int y = -1; y <= 1; ++y) {
+                for (int z = -1; z <= 1; ++z) {
+                    if (std::abs(x) + std::abs(y) + std::abs(z) < 3)
+                        shape.lattice.push_back({x, y, z});
+                }
+            }
+        }
+
+        sim::PhysicsConvexPool pool;
+        const PxConvexHull hull = pool.Hull(pool.AddLatticeHull(shape));
+        Expect(hull.vertexCount == 12 && hull.edgeCount == 24 && hull.faceCount == 14,
+               std::format("立方八面体の凸包の数が違う(頂点 {}・辺 {}・面 {})", hull.vertexCount, hull.edgeCount,
+                           hull.faceCount));
+        const PxConvexPool view = pool.View();
+        for (uint32_t e = 0; e < hull.edgeCount; ++e) {
+            const PxConvexEdge& edge = view.edges[hull.firstEdge + e];
+            Expect(edge.faceA != edge.faceB, "凸包の辺が 2 つの面に挟まれていない");
+        }
+    }
+
+    // 地面の上に、丸めた凸(または箱)を 1 つ落とす場面。core = 芯の半分の辺(2^-20 m)・rounding = 丸め
+    sim::PhysicsScene MakeDropScene(bool convex, int64_t core, int64_t rounding) {
+        sim::PhysicsScene scene = sim::MakeStackScene();
+        scene.name = "convex_drop";
+        scene.bodies.resize(2);
+        sim::PhysicsSceneBody& body = scene.bodies[1];
+        body.halfExtent = {core + rounding, core + rounding, core + rounding};
+        body.massMilligrams = 100 * 1000000ull;
+        body.position = {0, core + rounding + METER_UNITS / 20, 0};
+        if (convex) {
+            sim::PhysicsSceneConvex shape{.latticeStep = core, .rounding = rounding};
+            for (int corner = 0; corner < 8; ++corner)
+                shape.lattice.push_back({corner & 1 ? 1 : -1, corner & 2 ? 1 : -1, corner & 4 ? 1 : -1});
+
+            scene.convexShapes.push_back(shape);
+            body.convex = 0;
+        }
+
+        return scene;
+    }
+
+    sim::PhysicsWorld RunScene(const sim::PhysicsScene& scene, int ticks) {
+        sim::PhysicsWorld world(
+            scene,
+            sim::PhysicsParametersFor({.gravityMicrometersPerSecond2 = sim::STANDARD_GRAVITY_MICROMETERS_PER_SECOND2}));
+        for (int tick = 0; tick < ticks; ++tick)
+            world.Step();
+
+        return world;
+    }
+
+    bool AllPointsRounded(const sim::PhysicsWorld& world, bool rounded) {
+        bool all = !world.Manifolds().empty();
+        for (const auto& [key, manifold] : world.Manifolds()) {
+            for (uint32_t k = 0; k < manifold.count; ++k)
+                all = all && ((manifold.points[k].feature & PX_FEATURE_ROUNDED) != 0) == rounded;
+        }
+
+        return all;
+    }
+
+    // 角のある凸(丸め 0)の立方体は、箱の式と同じ所に止まる(凸の式の芯が箱と合う)。丸めた立方体は丸めの分だけ外に止まる
+    void TestConvexDrop() {
+        const sim::PhysicsWorld box = RunScene(MakeDropScene(false, METER_UNITS / 2, 0), 120);
+        const sim::PhysicsWorld sharp = RunScene(MakeDropScene(true, METER_UNITS / 2, 0), 120);
+        const int64_t boxY = box.Bodies()[1].position.y;
+        const int64_t sharpY = sharp.Bodies()[1].position.y;
+        Log(Channel::Physics, Level::Info, "落とした立方体の高さ: 箱 {:.5f} m・角のある凸 {:.5f} m", Meters(boxY),
+            Meters(sharpY));
+        Expect(std::abs(boxY - sharpY) < METER_UNITS / 1000, "角のある凸の立方体が箱と 1 mm 以上違う所に止まった");
+        Expect(AllPointsRounded(sharp, false), "丸め 0 の凸の点に丸めの印が付いた");
+
+        const sim::PhysicsScene roundedScene = MakeDropScene(true, METER_UNITS * 2 / 5, METER_UNITS / 10);
+        const sim::PhysicsWorld rounded = RunScene(roundedScene, 120);
+        const sim::PhysicsBody& body = rounded.Bodies()[1];
+        const int64_t speed = std::max(
+            {std::abs(body.velocity.x), std::abs(body.velocity.y), std::abs(body.velocity.z)});
+        Log(Channel::Physics, Level::Info,
+            "丸めた立方体(芯 0.8 m・丸め 0.1 m): 高さ {:.5f} m・速さ {:.5f} m/s・食い込み {:.5f} m",
+            Meters(body.position.y), Meters(speed), Meters(rounded.Stats().maxPenetration));
+        Expect(std::abs(body.position.y - METER_UNITS / 2) < METER_UNITS * 3 / 1000,
+               "丸めた立方体が 0.5 m ± 3 mm に止まらない");
+        Expect(speed < METER_UNITS / 100, "丸めた立方体が止まらない(1 cm/s 以上)");
+        Expect(AllPointsRounded(rounded, true), "丸めた凸の点に丸めの印が無い");
+        Expect(RunScene(roundedScene, 120).StateHash() == rounded.StateHash(), "丸めた凸: 2 回目の実行が食い違った");
+    }
+
+    // 丸めた立方八面体 6 つを少しずつずらして積み落とす: 地面を抜けない・食い込みが小さい・2 回の実行で一致
+    void TestConvexPile() {
+        sim::PhysicsScene scene = sim::MakeStackScene();
+        scene.name = "convex_pile";
+        scene.bodies.resize(1);
+        sim::PhysicsSceneConvex shape{.latticeStep = METER_UNITS / 4, .rounding = METER_UNITS / 16};
+        for (int x = -1; x <= 1; ++x) {
+            for (int y = -1; y <= 1; ++y) {
+                for (int z = -1; z <= 1; ++z) {
+                    if (std::abs(x) + std::abs(y) + std::abs(z) < 3)
+                        shape.lattice.push_back({x, y, z});
+                }
+            }
+        }
+
+        scene.convexShapes.push_back(shape);
+        for (int64_t i = 0; i < 6; ++i) {
+            sim::PhysicsSceneBody body{
+                .halfExtent = {METER_UNITS / 4, METER_UNITS / 4, METER_UNITS / 4},
+                .massMilligrams = 20 * 1000000ull,
+                .position = {(i % 3 - 1) * METER_UNITS / 8, METER_UNITS / 2 + i * METER_UNITS * 7 / 10,
+                             (i % 2) * METER_UNITS / 10},
+                .convex = 0};
+            scene.bodies.push_back(body);
+        }
+
+        const sim::PhysicsWorld world = RunScene(scene, 240);
+        int64_t lowest = std::numeric_limits<int64_t>::max();
+        for (size_t i = 1; i < world.Bodies().size(); ++i)
+            lowest = std::min(lowest, world.Bodies()[i].position.y);
+
+        Log(Channel::Physics, Level::Info, "丸めた凸の山(6 つ・4 s): 一番低い中心 {:.4f} m・食い込み {:.5f} m・接触 {}",
+            Meters(lowest), Meters(world.Stats().maxPenetration), world.Stats().contactCount);
+        Expect(lowest > METER_UNITS / 8, "丸めた凸が地面を抜けた");
+        Expect(world.Stats().maxPenetration < METER_UNITS / 100, "丸めた凸の山の食い込みが 1 cm 以上");
+        Expect(RunScene(scene, 240).StateHash() == world.StateHash(), "丸めた凸の山: 2 回目の実行が食い違った");
     }
 
     // --- ジョイント(T-1556)---
@@ -1008,7 +1160,11 @@ int main(int argc, char** argv) {
         TestEnergy();
     else if (mode == "rolling")
         TestRolling();
-    else if (mode == "joints")
+    else if (mode == "convex") {
+        TestConvexHull();
+        TestConvexDrop();
+        TestConvexPile();
+    } else if (mode == "joints")
         TestJoints();
     else if (mode == "objects")
         TestObjects();
@@ -1017,7 +1173,7 @@ int main(int argc, char** argv) {
         TestBridgeBreak();
     } else {
         Log(Channel::Physics, Level::Error,
-            "使い方: physics_test math | gravity | energy | rolling | joints | joint_break | objects | scene "
+            "使い方: physics_test math | gravity | energy | rolling | convex | joints | joint_break | objects | scene "
             "stack|mass_ratio|pile [--full]");
         failureCount = 1;
     }

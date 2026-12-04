@@ -12,7 +12,17 @@
 
 namespace bicameral::sim {
 
-    // 物の 1 つ。形は直方体(T-0016 の範囲。ボクセルの物は T-0043)
+    // 丸めた凸の当たりの形(T-1586・D-748): 格子の点(ボクセルの中心)の凸包を、丸めの半径の球で掃いた形。
+    // 局所の点 = latticeOrigin + 格子 × latticeStep(物の中心からの相対。2^-20 m)。凸包の頂点は 32 まで(physics_convex.h)
+    struct PhysicsSceneConvex {
+        std::vector<std::array<int32_t, 3>> lattice;
+        int64_t latticeStep = 0;                 // 格子の 1 つ(2^-20 m。ボクセルの大きさ)
+        std::array<int64_t, 3> latticeOrigin{};  // 格子 (0, 0, 0) の局所の位置(2^-20 m)
+        int64_t rounding = 0;                    // 丸めの半径(2^-20 m。ボクセルの半分が既定の案 = T-1503 の roundedpc)
+    };
+
+    // 物の 1 つ。形は直方体(T-0016 の範囲。ボクセルの物は T-0043)。convex を指せば当たりは丸めた凸
+    // (質量と慣性は今は halfExtent の箱のまま = 仮。割れの道具〔T-1492〕が凸の体積から作る)
     struct PhysicsSceneBody {
         // --- 形 ---
         std::array<int64_t, 3> halfExtent{};  // 半分の辺(2^-20 m)
@@ -29,7 +39,11 @@ namespace bicameral::sim {
         uint64_t removeTick = UINT64_MAX;
 
         // --- 材料の値(T-1555・D-740)---
-        uint32_t rollingResistanceQ16 = 0;  // 転がりの抵抗の係数(Q16.16。0 = 抵抗しない)
+        uint32_t rollingResistanceQ16 =
+            0;  // 転がりの抵抗の係数(Q16.16。0 = 抵抗しない。丸めた凸の当たりの点だけに効く。D-748)
+
+        // --- 当たりの形(T-1586)---
+        int32_t convex = -1;  // PhysicsScene::convexShapes の番号(-1 = 箱)
     };
 
     // ジョイントの行の硬さの「硬い」(physics::PX_JOINT_HARD と同じ値。physics_world.h の static_assert)
@@ -56,7 +70,8 @@ namespace bicameral::sim {
     struct PhysicsScene {
         std::string name;
         std::vector<PhysicsSceneBody> bodies;
-        std::vector<PhysicsSceneJoint> joints;  // T-1556(無ければ前の版と同じ)
+        std::vector<PhysicsSceneJoint> joints;         // T-1556(無ければ前の版と同じ)
+        std::vector<PhysicsSceneConvex> convexShapes;  // T-1586(物の convex が指す。今は CPU の手本だけ)
 
         uint64_t tickCount = 0;
         uint32_t frictionQ16 = 1u << 15;  // 摩擦係数(Q16.16。全部の組で同じ)
