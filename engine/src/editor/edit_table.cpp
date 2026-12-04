@@ -1,7 +1,7 @@
 // edit_table.cpp — 編集の境界 E に当てる反応表を、控えの中の差し替えの印で決め直す(T-0548・ADR-0246)。流れは edit_table.h。
 #include "editor/edit_table.h"
 
-#include "common/probe_sim.hlsli"
+#include "common/world_command.hlsli"
 
 namespace bicameral::editor {
 
@@ -24,7 +24,7 @@ namespace bicameral::editor {
     }  // namespace
 
     bool IsTableMarker(const sim::Command& command) {
-        return command.type == sim::PROBE_COMMAND_TYPE_TABLE;
+        return command.type == sim::WORLD_COMMAND_TYPE_TABLE;
     }
 
     uint64_t TableMarkerVersion(const sim::Command& command) {

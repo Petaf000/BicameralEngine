@@ -1,4 +1,4 @@
-// gpu_place_bench.cpp — 置くコマンド(PROBE_COMMAND_TYPE_PLACE。ADR-0067・ADR-0089)が 1 刻みにたくさん来た時の、
+// gpu_place_bench.cpp — 置くコマンド(WORLD_COMMAND_TYPE_CELL_PLACE。ADR-0067・ADR-0089)が 1 刻みにたくさん来た時の、
 // 適用の単位(probe_tick.hlsl の ApplyCommands。1 スレッドで番号の順)の GPU 時間を測る(T-0280)。
 //
 // 筆のドラッグは 1 フレームに 8 個・止めている間に塗ると 1 刻みに約 64 個溜まる(ADR-0089 §2)。いちばん重い形
@@ -25,36 +25,36 @@
 #include "sim/probe_sim.h"
 
 using namespace bicameral;
-using namespace bicameral::sim;  // probe_sim.hlsli・probe_place.hlsli の定数
+using namespace bicameral::sim;  // probe_sim.hlsli・cell_edit.hlsli の定数
 
 namespace {
 
     constexpr uint32_t REPEAT = 8;      // 1 つの場面を続けて当てる刻みの数
     constexpr uint32_t LATTICE = 4;     // 置く場所の格子(1 軸の数)
     constexpr uint32_t SPACING = 16;    // 置く場所の間隔(セル)
-    constexpr uint32_t HALF_WIDTH = 8;  // 半幅・半径(上限 PROBE_PLACE_MAX_RADIUS)
+    constexpr uint32_t HALF_WIDTH = 8;  // 半幅・半径(上限 CELL_EDIT_PLACE_MAX_RADIUS)
 
     struct Scenario {
         std::string_view name;
-        uint32_t kind = PROBE_PLACE_SHAPE_SPHERE;
+        uint32_t kind = CELL_EDIT_PLACE_SHAPE_SPHERE;
         bool replace = true;
         uint32_t count = 0;  // 1 刻みに当てる数
     };
 
     constexpr std::array<Scenario, 13> SCENARIOS = {{
         {.name = "なし", .count = 0},
-        {.name = "球 r8 置き換え", .kind = PROBE_PLACE_SHAPE_SPHERE, .replace = true, .count = 1},
-        {.name = "球 r8 置き換え", .kind = PROBE_PLACE_SHAPE_SPHERE, .replace = true, .count = 8},
-        {.name = "球 r8 置き換え", .kind = PROBE_PLACE_SHAPE_SPHERE, .replace = true, .count = 64},
-        {.name = "球 r8 足す", .kind = PROBE_PLACE_SHAPE_SPHERE, .replace = false, .count = 1},
-        {.name = "球 r8 足す", .kind = PROBE_PLACE_SHAPE_SPHERE, .replace = false, .count = 8},
-        {.name = "球 r8 足す", .kind = PROBE_PLACE_SHAPE_SPHERE, .replace = false, .count = 64},
-        {.name = "直方体 8³ 置き換え", .kind = PROBE_PLACE_SHAPE_BOX, .replace = true, .count = 1},
-        {.name = "直方体 8³ 置き換え", .kind = PROBE_PLACE_SHAPE_BOX, .replace = true, .count = 8},
-        {.name = "直方体 8³ 置き換え", .kind = PROBE_PLACE_SHAPE_BOX, .replace = true, .count = 64},
-        {.name = "直方体 8³ 足す", .kind = PROBE_PLACE_SHAPE_BOX, .replace = false, .count = 1},
-        {.name = "直方体 8³ 足す", .kind = PROBE_PLACE_SHAPE_BOX, .replace = false, .count = 8},
-        {.name = "直方体 8³ 足す", .kind = PROBE_PLACE_SHAPE_BOX, .replace = false, .count = 64},
+        {.name = "球 r8 置き換え", .kind = CELL_EDIT_PLACE_SHAPE_SPHERE, .replace = true, .count = 1},
+        {.name = "球 r8 置き換え", .kind = CELL_EDIT_PLACE_SHAPE_SPHERE, .replace = true, .count = 8},
+        {.name = "球 r8 置き換え", .kind = CELL_EDIT_PLACE_SHAPE_SPHERE, .replace = true, .count = 64},
+        {.name = "球 r8 足す", .kind = CELL_EDIT_PLACE_SHAPE_SPHERE, .replace = false, .count = 1},
+        {.name = "球 r8 足す", .kind = CELL_EDIT_PLACE_SHAPE_SPHERE, .replace = false, .count = 8},
+        {.name = "球 r8 足す", .kind = CELL_EDIT_PLACE_SHAPE_SPHERE, .replace = false, .count = 64},
+        {.name = "直方体 8³ 置き換え", .kind = CELL_EDIT_PLACE_SHAPE_BOX, .replace = true, .count = 1},
+        {.name = "直方体 8³ 置き換え", .kind = CELL_EDIT_PLACE_SHAPE_BOX, .replace = true, .count = 8},
+        {.name = "直方体 8³ 置き換え", .kind = CELL_EDIT_PLACE_SHAPE_BOX, .replace = true, .count = 64},
+        {.name = "直方体 8³ 足す", .kind = CELL_EDIT_PLACE_SHAPE_BOX, .replace = false, .count = 1},
+        {.name = "直方体 8³ 足す", .kind = CELL_EDIT_PLACE_SHAPE_BOX, .replace = false, .count = 8},
+        {.name = "直方体 8³ 足す", .kind = CELL_EDIT_PLACE_SHAPE_BOX, .replace = false, .count = 64},
     }};
 
     struct Timing {
@@ -80,8 +80,8 @@ namespace {
         return {at(index % perAxis), at((index / perAxis) % perAxis), at(index / (perAxis * perAxis))};
     }
 
-    ProbePlaceShape MakeShape(const Scenario& scenario, std::array<uint32_t, 3> center) {
-        const bool box = scenario.kind == PROBE_PLACE_SHAPE_BOX;
+    CellEditPlaceShape MakeShape(const Scenario& scenario, std::array<uint32_t, 3> center) {
+        const bool box = scenario.kind == CELL_EDIT_PLACE_SHAPE_BOX;
 
         return {.x = center[0],
                 .y = center[1],
@@ -103,13 +103,15 @@ namespace {
     }
 
     uint32_t CoveredCells(const ProbeCommand& command, uint32_t speciesCount) {
-        const ProbePlace place = DecodePlaceCommand(command, speciesCount);
+        const CellEditPlace place = DecodeCellPlaceCommand(command, speciesCount);
         uint32_t covered = 0;
-        for (uint32_t z = ProbePlaceBegin(place.z, place.extentZ); z < ProbePlaceEnd(place.z, place.extentZ); ++z) {
-            for (uint32_t y = ProbePlaceBegin(place.y, place.extentY); y < ProbePlaceEnd(place.y, place.extentY); ++y) {
-                for (uint32_t x = ProbePlaceBegin(place.x, place.extentX); x < ProbePlaceEnd(place.x, place.extentX);
-                     ++x)
-                    covered += ProbePlaceCovers(place, x, y, z) ? 1 : 0;
+        for (uint32_t z = CellEditPlaceBegin(place.z, place.extentZ); z < CellEditPlaceEnd(place.z, place.extentZ);
+             ++z) {
+            for (uint32_t y = CellEditPlaceBegin(place.y, place.extentY); y < CellEditPlaceEnd(place.y, place.extentY);
+                 ++y) {
+                for (uint32_t x = CellEditPlaceBegin(place.x, place.extentX);
+                     x < CellEditPlaceEnd(place.x, place.extentX); ++x)
+                    covered += CellEditPlaceCovers(place, x, y, z) ? 1 : 0;
             }
         }
 
@@ -135,8 +137,8 @@ namespace {
         for (uint32_t repeat = 0; repeat < REPEAT; ++repeat, ++tick) {
             std::vector<ProbeCommand> commands;
             for (uint32_t index = 0; index < scenario.count; ++index)
-                commands.push_back(MakePlaceCommand(tick, index, MakeShape(scenario, Center(index, scenario.count)),
-                                                    material->contents));
+                commands.push_back(MakeCellPlaceCommand(tick, index, MakeShape(scenario, Center(index, scenario.count)),
+                                                        material->contents));
 
             if (!commands.empty())
                 result.cellsPerCommand = CoveredCells(commands.front(), speciesCount);

@@ -35,10 +35,10 @@ namespace bicameral::sim {
     // --- 入れ子の枠(shaders/sim/multires_peek.hlsl の PEEK_MIRROR_SLOT と同じ)---
     inline constexpr uint32_t PEEK_MIRROR_SLOT = 0;
     inline constexpr uint32_t PEEK_FIRST_SHADOW_SLOT = 1;
-    inline constexpr uint32_t PEEK_LEVEL_COUNT = PROBE_PEEK_MAX_LEVELS;
+    inline constexpr uint32_t PEEK_LEVEL_COUNT = VIEW_VOLUME_PEEK_MAX_LEVELS;
     inline constexpr uint32_t PEEK_BLOCK_CAPACITY = PEEK_FIRST_SHADOW_SLOT + PEEK_LEVEL_COUNT;
-    static_assert(PROBE_PEEK_BLOCK_CELLS == multires::MR_BLOCK_CELLS &&
-                  PROBE_PEEK_BLOCK_EDGE == multires::MR_BLOCK_EDGE);
+    static_assert(VIEW_VOLUME_PEEK_BLOCK_CELLS == multires::MR_BLOCK_CELLS &&
+                  VIEW_VOLUME_PEEK_BLOCK_EDGE == multires::MR_BLOCK_EDGE);
 
     // 覗く世界のセル
     struct PeekCell {
@@ -127,7 +127,7 @@ namespace bicameral::sim {
             BakedReactionTable table;
         };
 
-        ProbePeek(GpuMultires&& nest, const std::array<uint32_t, PROBE_VIEW_SPECIES_COUNT>& viewSpecies)
+        ProbePeek(GpuMultires&& nest, const std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT>& viewSpecies)
             : m_nest(std::move(nest)), m_viewSpecies(viewSpecies) {}
 
         void ApplyDueTables(const ProbeExtractContext& context);
@@ -136,7 +136,7 @@ namespace bicameral::sim {
         std::vector<PendingTable> m_pendingTables;  // 世界が替えた、まだ覗き窓が替えていない表(刻みの順)
         ComPtr<ID3D12PipelineState> m_mirrorPipeline;
         ComPtr<ID3D12PipelineState> m_extractPipeline;
-        std::array<uint32_t, PROBE_VIEW_SPECIES_COUNT> m_viewSpecies{};
+        std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT> m_viewSpecies{};
         PeekState m_state;
         bool m_uploaded = false;  // 空の入れ子を写したか(最初のフックで 1 回)
     };
@@ -159,7 +159,7 @@ namespace bicameral::sim {
 
         [[nodiscard]] const MultiresNest& Nest() const { return m_nest; }
 
-        // 抽出の覗きの欄(PROBE_EXTRACTION_PEEK_WORDS 語。GPU の ExtractShadow と同じ値。書かない語は 0)
+        // 抽出の覗きの欄(VIEW_VOLUME_PEEK_WORDS 語。GPU の ExtractShadow と同じ値。書かない語は 0)
         [[nodiscard]] std::vector<uint32_t> Extraction() const;
 
     private:
@@ -170,7 +170,7 @@ namespace bicameral::sim {
 
         const BakedReactionTable* m_table;
         std::vector<PendingTable> m_pendingTables;
-        std::array<uint32_t, PROBE_VIEW_SPECIES_COUNT> m_viewSpecies{};
+        std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT> m_viewSpecies{};
         MultiresNest m_nest;
         PeekState m_state;
     };

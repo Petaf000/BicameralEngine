@@ -83,7 +83,7 @@ namespace bicameral::sim {
         uint32_t differingBlocks = 0;
     };
 
-    // 同じ刻みの全部のセルの抽出の語(PROBE_CELL_COUNT × PROBE_EXTRACTION_CELL_WORDS 個。温度と見る物質 3 つ。
+    // 同じ刻みの全部のセルの抽出の語(PROBE_CELL_COUNT × VIEW_VOLUME_CELL_WORDS 個。温度と見る物質 3 つ。
     // CPU は MakeProbeExtractionCells)を比べる。全部同じなら nullopt
     [[nodiscard]] std::optional<ProbeDivergence> FindCellDivergence(uint64_t tick, std::span<const uint32_t> gpuCells,
                                                                     std::span<const uint32_t> cpuCells);

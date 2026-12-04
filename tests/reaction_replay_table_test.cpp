@@ -2,7 +2,7 @@
 // 同じ表で再生でき、刻みごとのハッシュ列が一致することを CPU リファレンス(sim::ProbeReference。GPU とのビット一致は別のテスト)で確かめる。
 //
 // 流れ: 試験の表のパッケージを一時フォルダに写して読む(初期状態の表)→ 速度と熱容量を書き換えて読み直す(差し替える表)
-//   → 記録: 木箱の壁に火をつけ、刻み SWAP_TICK に差し替えの印(PROBE_COMMAND_TYPE_TABLE)を入れて進め、ハッシュと表の中身を再生ファイルに書く
+//   → 記録: 木箱の壁に火をつけ、刻み SWAP_TICK に差し替えの印(WORLD_COMMAND_TYPE_TABLE)を入れて進め、ハッシュと表の中身を再生ファイルに書く
 //   → パッケージのフォルダを消す(読めなくなったことも確かめる)
 //   → 再生: 再生ファイルの表の中身だけから表を作り直し(script::RebuildReactionTable)、ReplayPlayer でコマンドを流してハッシュを突き合わせる。
 // ほかに: 作り直した表が元の表とバイトで同じ・差し替えが結果を変えている(試験になっている)・壊れた中身と違う版は拒否する。
@@ -107,8 +107,8 @@ namespace {
             const std::array<SpeciesAmount, 1> contents = {
                 SpeciesAmount{.species = ozone->table.SpeciesId("ozone"), .amount = 50'000'000}};
             commands.push_back(MakeTableCommand(SPECIES_ADD_TICK, 4, ozone->tableVersion));
-            commands.push_back(
-                MakePlaceCommand(OZONE_PLACE_TICK, 5, {.x = 30, .y = 30, .z = PROBE_VIEW_Z, .radius = 1}, contents));
+            commands.push_back(MakeCellPlaceCommand(OZONE_PLACE_TICK, 5,
+                                                    {.x = 30, .y = 30, .z = PROBE_VIEW_Z, .radius = 1}, contents));
             commands.push_back(MakeTableCommand(SPECIES_REMOVE_TICK, 6, swapVersion));
         }
 
@@ -128,7 +128,7 @@ namespace {
         for (uint64_t tick = 0; tick < TOTAL_TICKS; ++tick) {
             const BakedReactionTable* newTable = nullptr;
             for (const ProbeCommand& command : commands) {
-                if (command.targetTick != tick || command.type != PROBE_COMMAND_TYPE_TABLE)
+                if (command.targetTick != tick || command.type != WORLD_COMMAND_TYPE_TABLE)
                     continue;
 
                 const auto found = tables.find(TableCommandVersion(command));
@@ -191,7 +191,7 @@ namespace {
         // オゾンを消す差し替えが結果を変えている(消さずに進めると、消した後のハッシュが違う)
         std::vector<ProbeCommand> withoutRemove = commands;
         std::erase_if(withoutRemove, [](const ProbeCommand& command) {
-            return command.type == PROBE_COMMAND_TYPE_TABLE && command.targetTick == SPECIES_REMOVE_TICK;
+            return command.type == WORLD_COMMAND_TYPE_TABLE && command.targetTick == SPECIES_REMOVE_TICK;
         });
         const std::vector<save::ReplayTickHash> kept = Run(initial->table, withoutRemove, tables);
         EXPECT(kept[SPECIES_REMOVE_TICK - 1] == recorded[SPECIES_REMOVE_TICK - 1] && kept.back() != recorded.back());
@@ -199,7 +199,7 @@ namespace {
         // 差し替えが結果を変えている(差し替えの印を除いて進めると、差し替えの後のハッシュが違う)
         std::vector<ProbeCommand> withoutSwap = commands;
         std::erase_if(withoutSwap,
-                      [](const ProbeCommand& command) { return command.type == PROBE_COMMAND_TYPE_TABLE; });
+                      [](const ProbeCommand& command) { return command.type == WORLD_COMMAND_TYPE_TABLE; });
         const std::vector<save::ReplayTickHash> unswapped = Run(initial->table, withoutSwap, {});
         EXPECT(unswapped[SWAP_TICK - 1] == recorded[SWAP_TICK - 1] && unswapped.back() != recorded.back());
         std::printf("  表の中身 %zu バイト・%zu バイト。差し替えなし S(%llu) = %016llx\n", initial->tableBytes.size(),

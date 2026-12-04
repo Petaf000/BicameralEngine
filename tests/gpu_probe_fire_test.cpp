@@ -105,8 +105,8 @@ namespace {
     FireSnapshot Summarize(std::span<const uint32_t> extraction, std::span<const uint32_t> walls) {
         FireSnapshot snapshot;
         for (uint32_t index = 0; index < PROBE_CELL_COUNT; ++index) {
-            const uint32_t temperature = extraction[size_t{index} * PROBE_EXTRACTION_CELL_WORDS];
-            const uint32_t cellulose = extraction[size_t{index} * PROBE_EXTRACTION_CELL_WORDS + 3];
+            const uint32_t temperature = extraction[size_t{index} * VIEW_VOLUME_CELL_WORDS];
+            const uint32_t cellulose = extraction[size_t{index} * VIEW_VOLUME_CELL_WORDS + 3];
             snapshot.maxMilliKelvin = std::max(snapshot.maxMilliKelvin, temperature);
             snapshot.burningCells += temperature >= BURNING_MILLIKELVIN ? 1 : 0;
             if (walls[index] == 0)

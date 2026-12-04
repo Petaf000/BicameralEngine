@@ -1,8 +1,8 @@
-// gpu_probe_place_test.cpp — 世界に物を置く筆のコマンド(PROBE_COMMAND_TYPE_PLACE。T-0222・D-449)が、仮の世界の GPU と
+// gpu_probe_place_test.cpp — 世界に物を置く筆のコマンド(WORLD_COMMAND_TYPE_CELL_PLACE。T-0222・D-449)が、仮の世界の GPU と
 // CPU リファレンスで毎刻みビット一致するかを確かめる。
 //
 // 確かめること:
-//   - (CPU)1 セルに当てる関数(common/probe_place.hlsli): 置き換えは sim::MakeReactionCell と同じセル・足すは量の和と
+//   - (CPU)1 セルに当てる関数(common/cell_edit.hlsli): 置き換えは sim::MakeReactionCell と同じセル・足すは量の和と
 //     持ち込むエネルギーの和・球の形(半径 1 = 7 セル・2 = 33 セル)・当てられない値(格子の外・半径・物質・量・温度・置き方)は飛ばす
 //   - (CPU)置く刻みのエネルギーの合計は、湧き出しの欄に数えた分だけ変わる(伝導と反応では変わらない)
 //   - (GPU)木の球を置いて同じ刻みに火を付ける・木炭を足す・格子からはみ出す・大きく足す・当てられない値・木箱の壁を窒素に置き換える、
@@ -36,7 +36,7 @@
 #include "sim/view_solid_mark.h"
 
 using namespace bicameral;
-using namespace bicameral::sim;  // probe_sim.hlsli・probe_place.hlsli の定数
+using namespace bicameral::sim;  // probe_sim.hlsli・cell_edit.hlsli の定数
 
 namespace {
 
@@ -59,22 +59,22 @@ namespace {
         return *rng::find(materials, name, &LabMaterial::name);
     }
 
-    ProbePlace Decode(const ProbeCommand& command, const BakedReactionTable& table) {
-        ProbePlacePayload payload{};
+    CellEditPlace Decode(const ProbeCommand& command, const BakedReactionTable& table) {
+        CellEditPlacePayload payload{};
         rng::copy(command.payload, std::begin(payload.words));
 
-        return ProbeDecodePlace(payload, static_cast<uint32_t>(table.species.size()));
+        return CellEditDecodePlace(payload, static_cast<uint32_t>(table.species.size()));
     }
 
     // --- CPU: 1 セルに当てる関数 ---
 
-    uint32_t CoveredCells(const ProbePlace& place) {
+    uint32_t CoveredCells(const CellEditPlace& place) {
         uint32_t covered = 0;
-        for (uint32_t z = ProbePlaceBegin(place.z, place.extentZ); z < ProbePlaceEnd(place.z, place.extentZ); ++z) {
-            for (uint32_t y = ProbePlaceBegin(place.y, place.extentY); y < ProbePlaceEnd(place.y, place.extentY); ++y) {
-                for (uint32_t x = ProbePlaceBegin(place.x, place.extentX); x < ProbePlaceEnd(place.x, place.extentX);
+        for (uint32_t z = CellEditPlaceBegin(place.z, place.extentZ); z < CellEditPlaceEnd(place.z, place.extentZ); ++z) {
+            for (uint32_t y = CellEditPlaceBegin(place.y, place.extentY); y < CellEditPlaceEnd(place.y, place.extentY); ++y) {
+                for (uint32_t x = CellEditPlaceBegin(place.x, place.extentX); x < CellEditPlaceEnd(place.x, place.extentX);
                      ++x)
-                    covered += ProbePlaceCovers(place, x, y, z) ? 1 : 0;
+                    covered += CellEditPlaceCovers(place, x, y, z) ? 1 : 0;
             }
         }
 
@@ -88,11 +88,11 @@ namespace {
         const ReactionTableView view = table.View();
 
         // --- 置き換え = MakeReactionCell ---
-        const ProbeCommand replace = MakePlaceCommand(0, 0, {.x = 5, .y = 6, .z = 7, .radius = 2}, wood.contents);
-        const ProbePlace replacePlace = Decode(replace, table);
+        const ProbeCommand replace = MakeCellPlaceCommand(0, 0, {.x = 5, .y = 6, .z = 7, .radius = 2}, wood.contents);
+        const CellEditPlace replacePlace = Decode(replace, table);
         const reaction::RxCell air = MakeReactionCell(table, Material(materials, "空気").contents,
                                                       TEMPERATURE_MILLIKELVIN);
-        const ProbePlaced replaced = ProbePlaceCell(view, air, replacePlace);
+        const CellEditPlaced replaced = CellEditApplyPlace(view, air, replacePlace);
         failures.Check(replacePlace.valid == 1 && replaced.applied == 1 &&
                            HashReactionCell(replaced.cell) ==
                                HashReactionCell(MakeReactionCell(table, wood.contents, TEMPERATURE_MILLIKELVIN)),
@@ -100,11 +100,11 @@ namespace {
         failures.Check(CoveredCells(replacePlace) == 33, "球の形: 半径 2 は 33 セル");
 
         // --- 足す: 量の和・持ち込むエネルギーの和 ---
-        const ProbeCommand add = MakePlaceCommand(
+        const ProbeCommand add = MakeCellPlaceCommand(
             0, 0, {.x = 5, .y = 6, .z = 7, .radius = 1, .replace = false, .temperatureMilliKelvin = 900000},
             charcoal.contents);
-        const ProbePlace addPlace = Decode(add, table);
-        const ProbePlaced added = ProbePlaceCell(view, replaced.cell, addPlace);
+        const CellEditPlace addPlace = Decode(add, table);
+        const CellEditPlaced added = CellEditApplyPlace(view, replaced.cell, addPlace);
         const reaction::RxCell charcoalHot = MakeReactionCell(table, charcoal.contents, 900000);
         bool amountsAdded = added.applied == 1;
         for (const SpeciesAmount& entry : charcoal.contents) {
@@ -120,7 +120,7 @@ namespace {
         failures.Check(CoveredCells(addPlace) == 7, "球の形: 半径 1 は 7 セル");
 
         // --- 格子の端で切る ---
-        const ProbePlace corner = Decode(MakePlaceCommand(0, 0, {.x = 0, .y = 0, .z = 0, .radius = 1}, wood.contents),
+        const CellEditPlace corner = Decode(MakeCellPlaceCommand(0, 0, {.x = 0, .y = 0, .z = 0, .radius = 1}, wood.contents),
                                          table);
         failures.Check(corner.valid == 1 && CoveredCells(corner) == 4, "格子の角: 半径 1 は格子の中の 4 セル");
 
@@ -128,24 +128,24 @@ namespace {
         const std::vector<SpeciesAmount> unknown = {
             {.species = static_cast<uint32_t>(table.species.size()), .amount = 1}};
         const std::vector<SpeciesAmount> twice = {{.species = 1, .amount = 1}, {.species = 1, .amount = 2}};
-        const std::vector<SpeciesAmount> tooMuch = {{.species = 1, .amount = PROBE_PLACE_MAX_AMOUNT + 1}};
-        const std::vector<SpeciesAmount> sumTooMuch = {{.species = 1, .amount = PROBE_PLACE_MAX_AMOUNT / 2},
-                                                       {.species = 2, .amount = (PROBE_PLACE_MAX_AMOUNT / 2) + 1}};
+        const std::vector<SpeciesAmount> tooMuch = {{.species = 1, .amount = CELL_EDIT_PLACE_MAX_AMOUNT + 1}};
+        const std::vector<SpeciesAmount> sumTooMuch = {{.species = 1, .amount = CELL_EDIT_PLACE_MAX_AMOUNT / 2},
+                                                       {.species = 2, .amount = (CELL_EDIT_PLACE_MAX_AMOUNT / 2) + 1}};
         const std::vector<SpeciesAmount> four = {{.species = 1, .amount = 1},
                                                  {.species = 2, .amount = 1},
                                                  {.species = 3, .amount = 1},
                                                  {.species = 4, .amount = 1}};
         const std::array<ProbeCommand, 9> rejected = {
-            MakePlaceCommand(0, 0, {.x = PROBE_GRID_SIZE, .y = 0, .z = 0}, wood.contents),
-            MakePlaceCommand(0, 0, {.radius = PROBE_PLACE_MAX_RADIUS + 1}, wood.contents),
-            MakePlaceCommand(0, 0, {.temperatureMilliKelvin = PROBE_PLACE_MAX_TEMPERATURE_MILLIKELVIN + 1},
+            MakeCellPlaceCommand(0, 0, {.x = PROBE_GRID_SIZE, .y = 0, .z = 0}, wood.contents),
+            MakeCellPlaceCommand(0, 0, {.radius = CELL_EDIT_PLACE_MAX_RADIUS + 1}, wood.contents),
+            MakeCellPlaceCommand(0, 0, {.temperatureMilliKelvin = CELL_EDIT_PLACE_MAX_TEMPERATURE_MILLIKELVIN + 1},
                              wood.contents),
-            MakePlaceCommand(0, 0, {}, unknown),
-            MakePlaceCommand(0, 0, {}, twice),
-            MakePlaceCommand(0, 0, {}, tooMuch),
-            MakePlaceCommand(0, 0, {}, sumTooMuch),
-            MakePlaceCommand(0, 0, {}, four),
-            MakePlaceCommand(0, 0, {}, {}),
+            MakeCellPlaceCommand(0, 0, {}, unknown),
+            MakeCellPlaceCommand(0, 0, {}, twice),
+            MakeCellPlaceCommand(0, 0, {}, tooMuch),
+            MakeCellPlaceCommand(0, 0, {}, sumTooMuch),
+            MakeCellPlaceCommand(0, 0, {}, four),
+            MakeCellPlaceCommand(0, 0, {}, {}),
         };
 
         failures.Check(
@@ -153,33 +153,33 @@ namespace {
             "当てられない値(格子の外・半径・温度・表に無い物質・重なる物質・量・量の合計・物質の数 4・0)は飛ばす");
 
         // --- 足す: 足した後のセルの合計がセルの器(ADR-0260)を超えるセルは飛ばす。ちょうどなら足す ---
-        const uint64_t airTotal = ProbeCellTotalAmount(air);
+        const uint64_t airTotal = CellEditTotalAmount(air);
         const uint32_t woodSpecies = wood.contents.front().species;
         const auto addAmount = [&](uint64_t amount) {
             const std::vector<SpeciesAmount> contents = {{.species = woodSpecies, .amount = amount}};
-            return ProbePlaceCell(view, air,
-                                  Decode(MakePlaceCommand(0, 0, {.radius = 0, .replace = false}, contents), table));
+            return CellEditApplyPlace(view, air,
+                                  Decode(MakeCellPlaceCommand(0, 0, {.radius = 0, .replace = false}, contents), table));
         };
-        const ProbePlaced fits = addAmount(PROBE_PLACE_MAX_AMOUNT - airTotal);
-        failures.Check(fits.applied == 1 && ProbeCellTotalAmount(fits.cell) == PROBE_PLACE_MAX_AMOUNT,
+        const CellEditPlaced fits = addAmount(CELL_EDIT_PLACE_MAX_AMOUNT - airTotal);
+        failures.Check(fits.applied == 1 && CellEditTotalAmount(fits.cell) == CELL_EDIT_PLACE_MAX_AMOUNT,
                        "足す: 合計がちょうどセルの器なら足す(1 物質 2147 mol を超えてよい)");
-        failures.Check(addAmount(PROBE_PLACE_MAX_AMOUNT - airTotal + 1).applied == 0,
+        failures.Check(addAmount(CELL_EDIT_PLACE_MAX_AMOUNT - airTotal + 1).applied == 0,
                        "足す: 合計がセルの器を超えるセルは飛ばす");
 
         // --- 気体のぶん: 置いた後の気体のぶんが気体の器(2^31 µmol 未満。T-0622)に入らないセルは飛ばす。凝縮相は数えない ---
         const uint64_t gasLimit = fx::CELL_GAS_AMOUNT_LIMIT_MICROMOLES;
-        const uint64_t airGas = ProbeCellGasAmount(view, air);
+        const uint64_t airGas = CellEditGasAmount(view, air);
         const uint32_t gasSpecies = air.species[0];
         const auto placeGas = [&](uint64_t amount, bool replace) {
             const std::vector<SpeciesAmount> contents = {{.species = gasSpecies, .amount = amount}};
-            return ProbePlaceCell(view, air,
-                                  Decode(MakePlaceCommand(0, 0, {.radius = 0, .replace = replace}, contents), table));
+            return CellEditApplyPlace(view, air,
+                                  Decode(MakeCellPlaceCommand(0, 0, {.radius = 0, .replace = replace}, contents), table));
         };
-        const ProbePlaced gasFits = placeGas(gasLimit - 1 - airGas, false);
+        const CellEditPlaced gasFits = placeGas(gasLimit - 1 - airGas, false);
         failures.Check((table.species[gasSpecies].flags & reaction::RX_SPECIES_GAS) != 0 &&
                            (table.species[woodSpecies].flags & reaction::RX_SPECIES_GAS) == 0 && airGas == airTotal,
                        "気体のぶん: 空気は気体・木は凝縮相として数える");
-        failures.Check(gasFits.applied == 1 && ProbeCellGasAmount(view, gasFits.cell) == gasLimit - 1,
+        failures.Check(gasFits.applied == 1 && CellEditGasAmount(view, gasFits.cell) == gasLimit - 1,
                        "足す: 気体のぶんが器 − 1 までなら足す");
         failures.Check(placeGas(gasLimit - airGas, false).applied == 0, "足す: 気体のぶんが器に届くセルは飛ばす");
         failures.Check(placeGas(gasLimit - 1, true).applied == 1 && placeGas(gasLimit, true).applied == 0,
@@ -190,57 +190,57 @@ namespace {
     void TestShapes(const BakedReactionTable& table, Failures& failures) {
         const std::vector<LabMaterial> materials = MakeLabMaterials(table);
         const std::vector<SpeciesAmount>& wood = Material(materials, "木").contents;
-        const auto decode = [&](const ProbePlaceShape& shape) {
-            return Decode(MakePlaceCommand(0, 0, shape, wood), table);
+        const auto decode = [&](const CellEditPlaceShape& shape) {
+            return Decode(MakeCellPlaceCommand(0, 0, shape, wood), table);
         };
 
-        const ProbePlace box = decode(
-            {.x = 10, .y = 10, .z = 10, .radius = 1, .kind = PROBE_PLACE_SHAPE_BOX, .size2 = 2, .size3 = 0});
+        const CellEditPlace box = decode(
+            {.x = 10, .y = 10, .z = 10, .radius = 1, .kind = CELL_EDIT_PLACE_SHAPE_BOX, .size2 = 2, .size3 = 0});
         failures.Check(box.valid == 1 && CoveredCells(box) == 15, "直方体: 半幅 (1, 2, 0) は 3 × 5 × 1 = 15 セル");
 
-        const ProbePlace boxCorner = decode(
-            {.x = 0, .y = 63, .z = 0, .radius = 2, .kind = PROBE_PLACE_SHAPE_BOX, .size2 = 2, .size3 = 2});
+        const CellEditPlace boxCorner = decode(
+            {.x = 0, .y = 63, .z = 0, .radius = 2, .kind = CELL_EDIT_PLACE_SHAPE_BOX, .size2 = 2, .size3 = 2});
         failures.Check(boxCorner.valid == 1 && CoveredCells(boxCorner) == 27, "直方体: 格子の角で 3 × 3 × 3 に切る");
 
-        const ProbePlace upright = decode(
-            {.x = 10, .y = 10, .z = 10, .radius = 2, .kind = PROBE_PLACE_SHAPE_CYLINDER, .size2 = 1, .size3 = 1});
+        const CellEditPlace upright = decode(
+            {.x = 10, .y = 10, .z = 10, .radius = 2, .kind = CELL_EDIT_PLACE_SHAPE_CYLINDER, .size2 = 1, .size3 = 1});
         failures.Check(
             upright.valid == 1 && CoveredCells(upright) == 39 && upright.extentY == 1 && upright.extentX == 2,
             "円柱(y の軸): 半径 2 の円 13 セル × 高さ 3 = 39 セル");
 
-        const ProbePlace disc = decode(
-            {.x = 10, .y = 10, .z = 10, .radius = 1, .kind = PROBE_PLACE_SHAPE_CYLINDER, .size2 = 0, .size3 = 2});
+        const CellEditPlace disc = decode(
+            {.x = 10, .y = 10, .z = 10, .radius = 1, .kind = CELL_EDIT_PLACE_SHAPE_CYLINDER, .size2 = 0, .size3 = 2});
         failures.Check(disc.valid == 1 && CoveredCells(disc) == 5 && disc.extentZ == 0,
                        "円柱(z の軸): 半径 1・厚さ 1 は 5 セル");
 
-        const ProbePlace largest = decode({.x = 32,
+        const CellEditPlace largest = decode({.x = 32,
                                            .y = 32,
                                            .z = 32,
-                                           .radius = PROBE_PLACE_MAX_RADIUS,
-                                           .kind = PROBE_PLACE_SHAPE_BOX,
-                                           .size2 = PROBE_PLACE_MAX_RADIUS,
-                                           .size3 = PROBE_PLACE_MAX_RADIUS});
+                                           .radius = CELL_EDIT_PLACE_MAX_RADIUS,
+                                           .kind = CELL_EDIT_PLACE_SHAPE_BOX,
+                                           .size2 = CELL_EDIT_PLACE_MAX_RADIUS,
+                                           .size3 = CELL_EDIT_PLACE_MAX_RADIUS});
         failures.Check(largest.valid == 1 && CoveredCells(largest) == 17 * 17 * 17,
                        "直方体: 1 コマンドの上限は 17³ セル");
 
-        const std::array<ProbePlaceShape, 5> rejected = {{
+        const std::array<CellEditPlaceShape, 5> rejected = {{
             {.kind = 3},
-            {.radius = 1, .kind = PROBE_PLACE_SHAPE_SPHERE, .size2 = 1},
-            {.radius = 1, .kind = PROBE_PLACE_SHAPE_BOX, .size2 = PROBE_PLACE_MAX_RADIUS + 1},
-            {.radius = 1, .kind = PROBE_PLACE_SHAPE_CYLINDER, .size2 = 1, .size3 = 3},
-            {.radius = PROBE_PLACE_MAX_RADIUS + 1, .kind = PROBE_PLACE_SHAPE_BOX},
+            {.radius = 1, .kind = CELL_EDIT_PLACE_SHAPE_SPHERE, .size2 = 1},
+            {.radius = 1, .kind = CELL_EDIT_PLACE_SHAPE_BOX, .size2 = CELL_EDIT_PLACE_MAX_RADIUS + 1},
+            {.radius = 1, .kind = CELL_EDIT_PLACE_SHAPE_CYLINDER, .size2 = 1, .size3 = 3},
+            {.radius = CELL_EDIT_PLACE_MAX_RADIUS + 1, .kind = CELL_EDIT_PLACE_SHAPE_BOX},
         }};
-        failures.Check(rng::none_of(rejected, [&](const ProbePlaceShape& shape) { return decode(shape).valid; }),
+        failures.Check(rng::none_of(rejected, [&](const CellEditPlaceShape& shape) { return decode(shape).valid; }),
                        "当てられない形(知らない形・球の余分な大きさ・半幅の上限・円柱の軸・大きさ 1 の上限)は飛ばす");
 
         // --- T-0222 の記録(形の欄が 0)は球のまま・格子の外の古い印(中心の語の上の 8 ビット)は当てない ---
-        ProbePlacePayload legacy{};
-        rng::copy(MakePlaceCommand(0, 0, {.x = 10, .y = 10, .z = 10, .radius = 2}, wood).payload,
+        CellEditPlacePayload legacy{};
+        rng::copy(MakeCellPlaceCommand(0, 0, {.x = 10, .y = 10, .z = 10, .radius = 2}, wood).payload,
                   std::begin(legacy.words));
-        const ProbePlace legacySphere = ProbeDecodePlace(legacy, static_cast<uint32_t>(table.species.size()));
-        legacy.words[PROBE_PLACE_WORD_CENTER] = 0xFF000000u;
-        const ProbePlace legacyOutside = ProbeDecodePlace(legacy, static_cast<uint32_t>(table.species.size()));
-        failures.Check(legacySphere.valid == 1 && legacySphere.shape == PROBE_PLACE_SHAPE_SPHERE &&
+        const CellEditPlace legacySphere = CellEditDecodePlace(legacy, static_cast<uint32_t>(table.species.size()));
+        legacy.words[CELL_EDIT_PLACE_WORD_CENTER] = 0xFF000000u;
+        const CellEditPlace legacyOutside = CellEditDecodePlace(legacy, static_cast<uint32_t>(table.species.size()));
+        failures.Check(legacySphere.valid == 1 && legacySphere.shape == CELL_EDIT_PLACE_SHAPE_SPHERE &&
                            CoveredCells(legacySphere) == 33 && legacyOutside.valid == 0,
                        "T-0222 の形: 球のまま・格子の外の印は当てない");
     }
@@ -252,8 +252,8 @@ namespace {
         const auto& wood = Material(materials, "木").contents;
         uint32_t sequence = 0;
         std::vector<ProbeCommand> commands;
-        const auto place = [&](uint64_t tick, ProbePlaceShape shape, std::span<const SpeciesAmount> contents) {
-            commands.push_back(MakePlaceCommand(tick, sequence++, shape, contents));
+        const auto place = [&](uint64_t tick, CellEditPlaceShape shape, std::span<const SpeciesAmount> contents) {
+            commands.push_back(MakeCellPlaceCommand(tick, sequence++, shape, contents));
         };
 
         // 木箱の左の空気に木の球を置き、同じ刻みに(後の番号で)火を付ける
@@ -262,15 +262,15 @@ namespace {
         place(2, {.x = 20, .y = 32, .z = 32, .radius = 1, .replace = false}, Material(materials, "木炭").contents);
         place(3, {.x = 0, .y = 0, .z = 0, .temperatureMilliKelvin = 900000},
               Material(materials, "二酸化炭素").contents);
-        place(3, {.x = 63, .y = 63, .z = 40, .radius = PROBE_PLACE_MAX_RADIUS, .replace = false},
+        place(3, {.x = 63, .y = 63, .z = 40, .radius = CELL_EDIT_PLACE_MAX_RADIUS, .replace = false},
               Material(materials, "空気").contents);
-        place(5, {.x = 40, .y = 10, .z = 10, .radius = PROBE_PLACE_MAX_RADIUS + 1}, wood);  // 当たらない
+        place(5, {.x = 40, .y = 10, .z = 10, .radius = CELL_EDIT_PLACE_MAX_RADIUS + 1}, wood);  // 当たらない
         place(7, {.x = 28, .y = 32, .z = 32, .radius = 2}, Material(materials, "窒素").contents);
-        place(9, {.x = 32, .y = 32, .z = 32, .radius = PROBE_PLACE_MAX_RADIUS, .replace = false}, wood);
+        place(9, {.x = 32, .y = 32, .z = 32, .radius = CELL_EDIT_PLACE_MAX_RADIUS, .replace = false}, wood);
         commands.push_back(MakePokeCommand(11, sequence++, 30, 32, 32));
 
         // 球以外の形(T-0245): 木の直方体の壁・木炭の円柱(縦)・格子の端からはみ出す空気の円柱(z の軸)を足す
-        place(13, {.x = 12, .y = 40, .z = 32, .radius = 1, .kind = PROBE_PLACE_SHAPE_BOX, .size2 = 6, .size3 = 4},
+        place(13, {.x = 12, .y = 40, .z = 32, .radius = 1, .kind = CELL_EDIT_PLACE_SHAPE_BOX, .size2 = 6, .size3 = 4},
               wood);
         place(13,
               {.x = 12,
@@ -278,7 +278,7 @@ namespace {
                .z = 32,
                .radius = 2,
                .replace = false,
-               .kind = PROBE_PLACE_SHAPE_CYLINDER,
+               .kind = CELL_EDIT_PLACE_SHAPE_CYLINDER,
                .size2 = 3,
                .size3 = 1},
               Material(materials, "木炭").contents);
@@ -288,7 +288,7 @@ namespace {
                .z = 60,
                .radius = 5,
                .replace = false,
-               .kind = PROBE_PLACE_SHAPE_CYLINDER,
+               .kind = CELL_EDIT_PLACE_SHAPE_CYLINDER,
                .size2 = 8,
                .size3 = 2},
               Material(materials, "空気").contents);
@@ -309,14 +309,14 @@ namespace {
     std::vector<ProbeEvent> ExpectedEvents(const BakedReactionTable& table, std::span<const ProbeCommand> commands) {
         std::vector<ProbeEvent> events;
         for (const ProbeCommand& command : commands) {
-            if (command.type == PROBE_COMMAND_TYPE_POKE) {
+            if (command.type == WORLD_COMMAND_TYPE_CELL_POKE) {
                 events.push_back({.tick = command.targetTick,
                                   .type = PROBE_EVENT_POKE_APPLIED,
                                   .place = ProbePokePlace(command.payload[0], command.payload[1], command.payload[2])});
             }
 
-            const ProbePlace place = Decode(command, table);
-            if (command.type == PROBE_COMMAND_TYPE_PLACE && place.valid == 1) {
+            const CellEditPlace place = Decode(command, table);
+            if (command.type == WORLD_COMMAND_TYPE_CELL_PLACE && place.valid == 1) {
                 events.push_back({.tick = command.targetTick,
                                   .type = PROBE_EVENT_PLACE_APPLIED,
                                   .place = ProbePokePlace(place.x, place.y, place.z)});

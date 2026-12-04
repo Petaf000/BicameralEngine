@@ -190,9 +190,9 @@ namespace bicameral::frame {
             const uint32_t cellsPerSide = volume.cellsPerSide;
 
             constants.cellsPerSide = cellsPerSide;
-            constants.blockFlagsOffset = sim::ProbeViewBlockFlagsOffset(cellsPerSide);
-            constants.peekOffset = sim::ProbeViewPeekOffset(cellsPerSide);
-            constants.bodyOffset = sim::ProbeViewBodyOffset(cellsPerSide);
+            constants.blockFlagsOffset = sim::ViewVolumeBlockFlagsOffset(cellsPerSide);
+            constants.peekOffset = sim::ViewVolumePeekOffset(cellsPerSide);
+            constants.bodyOffset = sim::ViewVolumeBodyOffset(cellsPerSide);
             constants.physicsOriginCells = {static_cast<float>(static_cast<double>(volume.originMm.x) / cellMm),
                                             static_cast<float>(static_cast<double>(volume.originMm.y) / cellMm),
                                             static_cast<float>(static_cast<double>(volume.originMm.z) / cellMm)};
@@ -1243,7 +1243,7 @@ namespace bicameral::frame {
                 span.peakMilliseconds, span.peakRatio * 100.0, span.peakBlocks);
         }
 
-        // 押すコマンド(probe_sim.hlsli の PROBE_COMMAND_TYPE_PUSH の payload)を CPU の物理へ
+        // 押すコマンド(world_command.hlsli の WORLD_COMMAND_TYPE_PUSH の payload)を CPU の物理へ
         void PushFromCommand(sim::PhysicsWorld& world, const sim::Command& command) {
             const auto word64 = [&](size_t index) {
                 return static_cast<int64_t>(uint64_t{command.payload[index]} |
@@ -1519,7 +1519,7 @@ namespace bicameral::frame {
 
             TakeTableSwaps(start, limit, commands);
             for (const sim::Command& command : commands) {
-                if (command.type == sim::PROBE_COMMAND_TYPE_TABLE)
+                if (command.type == sim::WORLD_COMMAND_TYPE_TABLE)
                     m_lastTableSwapTick = std::max(m_lastTableSwapTick.value_or(0), command.targetTick);
             }
 
@@ -1532,7 +1532,7 @@ namespace bicameral::frame {
 
             if (m_physicsCheck) {
                 rng::copy_if(commands, std::back_inserter(m_physicsCheckPushes),
-                             [](const sim::Command& command) { return command.type == sim::PROBE_COMMAND_TYPE_PUSH; });
+                             [](const sim::Command& command) { return command.type == sim::WORLD_COMMAND_TYPE_PUSH; });
             }
 
             return commands;
@@ -3453,7 +3453,7 @@ namespace bicameral::frame {
         void AttachReplayTables(save::ReplayFile& replay, const TableHotReload& tables) {
             std::set<uint64_t> versions{tables.InitialVersion()};
             for (const sim::Command& command : replay.commands) {
-                if (command.type == sim::PROBE_COMMAND_TYPE_TABLE)
+                if (command.type == sim::WORLD_COMMAND_TYPE_TABLE)
                     versions.insert(sim::TableCommandVersion(command));
             }
 

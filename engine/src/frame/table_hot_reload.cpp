@@ -103,7 +103,7 @@ namespace bicameral::frame {
     // commands の中の印(足し直す・再生する)を、知っている表から探して予定に積む
     std::expected<void, std::string> TableHotReload::ScheduleMarked(std::span<const sim::ProbeCommand> commands) {
         for (const sim::ProbeCommand& command : commands) {
-            if (command.type != sim::PROBE_COMMAND_TYPE_TABLE)
+            if (command.type != sim::WORLD_COMMAND_TYPE_TABLE)
                 continue;
 
             const uint64_t version = sim::TableCommandVersion(command);

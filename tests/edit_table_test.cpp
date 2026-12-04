@@ -35,7 +35,7 @@ namespace {
 
     sim::Command Marker(uint64_t tick, uint32_t sequence, uint64_t version) {
         sim::Command command{
-            .targetTick = tick, .sequence = sequence, .type = static_cast<uint16_t>(sim::PROBE_COMMAND_TYPE_TABLE)};
+            .targetTick = tick, .sequence = sequence, .type = static_cast<uint16_t>(sim::WORLD_COMMAND_TYPE_TABLE)};
         command.payload[0] = static_cast<uint32_t>(version);
         command.payload[1] = static_cast<uint32_t>(version >> 32);
 

@@ -1,6 +1,6 @@
 // probe_view.hlsl — 世界の見る体積(N³ のセル。sim/world_port.h の WorldViewVolume)のデバッグ表示(T-0015。前は z = 32 の面だけ: T-0004・T-0005)。
 // 格子の大きさ N・抽出の区画の先頭・物理の座標からセルへの倍率と原点は、フレームの定数の値で受ける(T-1441。格子の大きさを焼き込まない)。
-// 色分けする量は 4 通り(T-0089): 温度と、抽出に写す物質の枠 1〜3(抽出の 4 語。probe_sim.hlsli。どの物質か・色が 1 になる量・
+// 色分けする量は 4 通り(T-0089): 温度と、抽出に写す物質の枠 1〜3(抽出の 4 語。common/view_volume.hlsli。どの物質か・色が 1 になる量・
 // 幅からの減りを塗るかはパッケージの view_quantities。T-0399)。
 //
 // データの流れ: シミュ(compute キュー)が抽出の 3 組のどれかに全部のセルと活性の印を書く → 描画(direct キュー)がフェンスを待ってから、
@@ -12,7 +12,7 @@
 // 物(T-0098): 抽出の物の欄の動く物を、回った箱として描く(立体では不透明な面と辺、断面では切り口)。物理の座標も格子の座標も y が上なので、
 // 見る体積の原点とセルの大きさ(定数の倍率と原点)だけで置く(probe_sim.hlsli の対応。T-0619・T-1441)。
 // 浮動小数点はここ(描画)だけ。決定性は求めない(10 の目的)。
-#include "common/probe_sim.hlsli"
+#include "common/view_volume.hlsli"
 
 StructuredBuffer<uint32_t> extraction0 : register(t0);
 StructuredBuffer<uint32_t> extraction1 : register(t1);
@@ -164,12 +164,12 @@ uint32_t LoadExtraction(uint32_t extraction, uint32_t index) {
 uint32_t CellWordBase(uint3 cell) {
     const uint32_t n = ViewCellsPerSide();
 
-    return ((cell.z * n + cell.y) * n + cell.x) * PROBE_EXTRACTION_CELL_WORDS;
+    return ((cell.z * n + cell.y) * n + cell.x) * VIEW_VOLUME_CELL_WORDS;
 }
 
 bool IsBlockActive(uint32_t extraction, uint3 cell) {
-    const uint32_t blocksPerSide = ViewCellsPerSide() / PROBE_BLOCK_SIZE;
-    const uint3 block = cell / PROBE_BLOCK_SIZE;
+    const uint32_t blocksPerSide = ViewCellsPerSide() / VIEW_VOLUME_BLOCK_EDGE;
+    const uint3 block = cell / VIEW_VOLUME_BLOCK_EDGE;
     const uint32_t index = (block.z * blocksPerSide + block.y) * blocksPerSide + block.x;
 
     return LoadExtraction(extraction, ViewBlockFlagsOffset() + index) != 0;
@@ -269,7 +269,7 @@ bool OnGridEdge(float3 location, float width) {
     return OnBoxEdge(location, 0.0, ViewGridExtent(), width);
 }
 
-// --- 覗きの段(T-0096。抽出の覗きの欄、並びは probe_sim.hlsli)---
+// --- 覗きの段(T-0096。抽出の覗きの欄、並びは common/view_volume.hlsli)---
 
 struct PeekLevel {
     float cellsPerWorld;  // この段のセルの数 / 世界のセル 1 つ(2^レベル)
@@ -279,18 +279,18 @@ struct PeekLevel {
 };
 
 uint32_t PeekLevelCount(uint32_t extraction) {
-    return min(LoadExtraction(extraction, ViewPeekOffset()), PROBE_PEEK_MAX_LEVELS);
+    return min(LoadExtraction(extraction, ViewPeekOffset()), VIEW_VOLUME_PEEK_MAX_LEVELS);
 }
 
 PeekLevel LoadPeekLevel(uint32_t extraction, uint32_t index) {
-    const uint32_t header = ViewPeekOffset() + PROBE_PEEK_LEVEL_WORDS + index * PROBE_PEEK_LEVEL_WORDS;
+    const uint32_t header = ViewPeekOffset() + VIEW_VOLUME_PEEK_LEVEL_WORDS + index * VIEW_VOLUME_PEEK_LEVEL_WORDS;
     PeekLevel level;
     level.cellsPerWorld = exp2((float)LoadExtraction(extraction, header));
     level.origin = float3((float)(int)LoadExtraction(extraction, header + 1),
                           (float)(int)LoadExtraction(extraction, header + 2),
                           (float)(int)LoadExtraction(extraction, header + 3));
     level.low = level.origin / level.cellsPerWorld;
-    level.high = (level.origin + (float)PROBE_PEEK_BLOCK_EDGE) / level.cellsPerWorld;
+    level.high = (level.origin + (float)VIEW_VOLUME_PEEK_BLOCK_EDGE) / level.cellsPerWorld;
 
     return level;
 }
@@ -302,12 +302,12 @@ bool InsidePeekLevel(PeekLevel level, float3 location) {
 // 段 index のセル(場所 location を含む)の 4 語の始まり
 uint32_t PeekCellWordBase(PeekLevel level, uint32_t index, float3 location) {
     const uint3 local = (uint3)clamp(floor(location * level.cellsPerWorld - level.origin), 0.0,
-                                     (float)PROBE_PEEK_BLOCK_EDGE - 1.0);
-    const uint32_t cell = local.x + PROBE_PEEK_BLOCK_EDGE * (local.y + PROBE_PEEK_BLOCK_EDGE * local.z);
+                                     (float)VIEW_VOLUME_PEEK_BLOCK_EDGE - 1.0);
+    const uint32_t cell = local.x + VIEW_VOLUME_PEEK_BLOCK_EDGE * (local.y + VIEW_VOLUME_PEEK_BLOCK_EDGE * local.z);
 
-    const uint32_t cellOffset = ViewPeekOffset() + PROBE_PEEK_HEADER_WORDS;
+    const uint32_t cellOffset = ViewPeekOffset() + VIEW_VOLUME_PEEK_HEADER_WORDS;
 
-    return cellOffset + (index * PROBE_PEEK_BLOCK_CELLS + cell) * PROBE_EXTRACTION_CELL_WORDS;
+    return cellOffset + (index * VIEW_VOLUME_PEEK_BLOCK_CELLS + cell) * VIEW_VOLUME_CELL_WORDS;
 }
 
 // 潜っている段(1〜9。0 なら潜っていない)の枠の色
@@ -341,7 +341,7 @@ bool PeekBoxEdges(ViewConstants constants, Ray ray, out float3 color) {
     return found;
 }
 
-// --- 物(T-0098。抽出の物の欄、並びは probe_sim.hlsli)---
+// --- 物(T-0098。抽出の物の欄、並びは common/view_volume.hlsli)---
 
 struct BodyView {
     float3 center;      // 格子の座標
@@ -358,7 +358,7 @@ float LoadExtractionInt64(uint32_t extraction, uint32_t index) {
 }
 
 BodyView LoadBodyView(uint32_t extraction, uint32_t index) {
-    const uint32_t base = ViewBodyOffset() + PROBE_BODY_VIEW_HEADER_WORDS + index * PROBE_BODY_VIEW_WORDS;
+    const uint32_t base = ViewBodyOffset() + VIEW_VOLUME_BODY_HEADER_WORDS + index * VIEW_VOLUME_BODY_WORDS;
     const float cellsPerUnit = ViewCellsPerPhysicsUnit();
     const float3 position = float3(LoadExtractionInt64(extraction, base), LoadExtractionInt64(extraction, base + 2),
                                    LoadExtractionInt64(extraction, base + 4)) *
@@ -381,14 +381,14 @@ BodyView LoadBodyView(uint32_t extraction, uint32_t index) {
     body.halfExtent = float3(asint(LoadExtraction(extraction, base + 10)), asint(LoadExtraction(extraction, base + 11)),
                              asint(LoadExtraction(extraction, base + 12))) *
                       cellsPerUnit;
-    body.visible = (flags & (PROBE_BODY_VIEW_DYNAMIC | PROBE_BODY_VIEW_ACTIVE)) ==
-                   (PROBE_BODY_VIEW_DYNAMIC | PROBE_BODY_VIEW_ACTIVE);
+    body.visible = (flags & (VIEW_VOLUME_BODY_DYNAMIC | VIEW_VOLUME_BODY_ACTIVE)) ==
+                   (VIEW_VOLUME_BODY_DYNAMIC | VIEW_VOLUME_BODY_ACTIVE);
 
     return body;
 }
 
 uint32_t BodyViewCount(uint32_t extraction) {
-    return min(LoadExtraction(extraction, ViewBodyOffset()), PROBE_MAX_VIEW_BODIES);
+    return min(LoadExtraction(extraction, ViewBodyOffset()), VIEW_VOLUME_MAX_BODIES);
 }
 
 // 格子の点を物の局所座標へ(回転は直交なので逆は転置)

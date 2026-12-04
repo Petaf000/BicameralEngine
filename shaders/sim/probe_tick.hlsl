@@ -8,9 +8,9 @@
 //   → (刻みの境界の状態があれば)Extract が全部のセルの温度と見る物質の量・活性の印を抽出の 3 組のどれかに写す(描画が読む。T-0015)
 //   → イベントとハッシュの表を CPU へ読み戻す(CPU は待たずに数フレーム後に読む。06 §3)
 // 入口ごとに別の .cso にする(shaders/CMakeLists.txt)。整数だけ(D-205)。バッファの結び方は sim/probe_bindings.hlsli。
+#include "common/cell_edit.hlsli"
 #include "common/physics_heat.hlsli"
 #include "common/physics_push.hlsli"
-#include "common/probe_place.hlsli"
 #include "sim/probe_bindings.hlsli"
 
 // 物理の物(T-0098。sim/gpu_physics の物のバッファ。物の数はフレームの入力の見出し。0 なら結んであるのは仮の置き場で、読まない)。
@@ -80,40 +80,40 @@ void ApplyPush(uint32_t address) {
 // 適用の単位のスレッドの数(T-0280・ADR-0125)。コマンドは番号の順に 1 つずつ、置くコマンドのセルだけをグループの全部のスレッドで分けて当てる
 static const uint32_t PROBE_APPLY_GROUP_SIZE = 256;
 
-// 置く(T-0222・T-0245。common/probe_place.hlsli): 形(球・直方体・円柱)の中のセルを置き換える・足す。変わったエネルギーは湧き出しの欄へ。
+// 置く(T-0222・T-0245。common/cell_edit.hlsli): 形(球・直方体・円柱)の中のセルを置き換える・足す。変わったエネルギーは湧き出しの欄へ。
 // セルは形を囲む箱の中の通し番号で、スレッド thread が thread, thread + PROBE_APPLY_GROUP_SIZE, … を受け持つ(T-0280・ADR-0125)。
-// 1 つのコマンドの中のセルは互いに読まない(ProbePlaceCell は自分のセルだけ)ので、どの順に当てても CPU の (z, y, x) の順と同じ結果。
+// 1 つのコマンドの中のセルは互いに読まない(CellEditApplyPlace は自分のセルだけ)ので、どの順に当てても CPU の (z, y, x) の順と同じ結果。
 // 湧き出しは整数の和(順に依らない)。触ったブロック(形を囲む箱が重なるブロック全部。CPU も同じ)は「刻みの直前に変わった」にし、
 // 起こす刻みを今にする(この後の WakeDueBlocks が一覧へ 1 回だけ足す。ADR-0018)。ブロックとイベントとトレースはスレッド 0 だけ
 // (今までと同じ順)。物質の数は適用の単位の引数(その刻みの表)
 void ApplyPlace(uint64_t tick, uint32_t address, uint32_t thread) {
-    ProbePlacePayload payload;
-    for (uint32_t word = 0; word < PROBE_PLACE_PAYLOAD_WORDS; ++word)
+    CellEditPlacePayload payload;
+    for (uint32_t word = 0; word < CELL_EDIT_PLACE_PAYLOAD_WORDS; ++word)
         payload.words[word] = commandQueue.Load(address + 16 + (word * 4));
 
-    const ProbePlace place = ProbeDecodePlace(payload, argument);
+    const CellEditPlace place = CellEditDecodePlace(payload, argument);
     if (place.valid == 0)
         return;
 
     // --- セル(グループで分ける)---
     const uint32_t base = GenerationBase(tick);
-    const uint32_t beginX = ProbePlaceBegin(place.x, place.extentX);
-    const uint32_t beginY = ProbePlaceBegin(place.y, place.extentY);
-    const uint32_t beginZ = ProbePlaceBegin(place.z, place.extentZ);
-    const uint32_t sizeX = ProbePlaceEnd(place.x, place.extentX) - beginX;
-    const uint32_t sizeY = ProbePlaceEnd(place.y, place.extentY) - beginY;
-    const uint32_t volume = sizeX * sizeY * (ProbePlaceEnd(place.z, place.extentZ) - beginZ);
+    const uint32_t beginX = CellEditPlaceBegin(place.x, place.extentX);
+    const uint32_t beginY = CellEditPlaceBegin(place.y, place.extentY);
+    const uint32_t beginZ = CellEditPlaceBegin(place.z, place.extentZ);
+    const uint32_t sizeX = CellEditPlaceEnd(place.x, place.extentX) - beginX;
+    const uint32_t sizeY = CellEditPlaceEnd(place.y, place.extentY) - beginY;
+    const uint32_t volume = sizeX * sizeY * (CellEditPlaceEnd(place.z, place.extentZ) - beginZ);
     int64_t source = 0;
     for (uint32_t boxCell = thread; boxCell < volume; boxCell += PROBE_APPLY_GROUP_SIZE) {
         const uint32_t x = beginX + (boxCell % sizeX);
         const uint32_t y = beginY + ((boxCell / sizeX) % sizeY);
         const uint32_t z = beginZ + (boxCell / (sizeX * sizeY));
-        if (!ProbePlaceCovers(place, x, y, z))
+        if (!CellEditPlaceCovers(place, x, y, z))
             continue;
 
         const uint32_t index = base + ProbeCellIndex(x, y, z);
         const RxCell before = cells[index];
-        const ProbePlaced placed = ProbePlaceCell(ReactionTable(), before, place);
+        const CellEditPlaced placed = CellEditApplyPlace(ReactionTable(), before, place);
         if (placed.applied == 0)
             continue;
 
@@ -131,12 +131,12 @@ void ApplyPlace(uint64_t tick, uint32_t address, uint32_t thread) {
         return;
 
     // --- ブロック ---
-    const uint32_t blockBeginX = ProbePlaceBegin(place.x, place.extentX) / PROBE_BLOCK_SIZE;
-    const uint32_t blockBeginY = ProbePlaceBegin(place.y, place.extentY) / PROBE_BLOCK_SIZE;
-    const uint32_t blockBeginZ = ProbePlaceBegin(place.z, place.extentZ) / PROBE_BLOCK_SIZE;
-    const uint32_t blockEndX = (ProbePlaceEnd(place.x, place.extentX) - 1) / PROBE_BLOCK_SIZE;
-    const uint32_t blockEndY = (ProbePlaceEnd(place.y, place.extentY) - 1) / PROBE_BLOCK_SIZE;
-    const uint32_t blockEndZ = (ProbePlaceEnd(place.z, place.extentZ) - 1) / PROBE_BLOCK_SIZE;
+    const uint32_t blockBeginX = CellEditPlaceBegin(place.x, place.extentX) / PROBE_BLOCK_SIZE;
+    const uint32_t blockBeginY = CellEditPlaceBegin(place.y, place.extentY) / PROBE_BLOCK_SIZE;
+    const uint32_t blockBeginZ = CellEditPlaceBegin(place.z, place.extentZ) / PROBE_BLOCK_SIZE;
+    const uint32_t blockEndX = (CellEditPlaceEnd(place.x, place.extentX) - 1) / PROBE_BLOCK_SIZE;
+    const uint32_t blockEndY = (CellEditPlaceEnd(place.y, place.extentY) - 1) / PROBE_BLOCK_SIZE;
+    const uint32_t blockEndZ = (CellEditPlaceEnd(place.z, place.extentZ) - 1) / PROBE_BLOCK_SIZE;
     for (uint32_t bz = blockBeginZ; bz <= blockEndZ; ++bz) {
         for (uint32_t by = blockBeginY; by <= blockEndY; ++by) {
             for (uint32_t bx = blockBeginX; bx <= blockEndX; ++bx) {
@@ -157,7 +157,7 @@ void ApplyPlace(uint64_t tick, uint32_t address, uint32_t thread) {
 // 置くコマンドはグループの全部のスレッドで、ほかはスレッド 0 だけが当てる(T-0280)
 void ApplyCommand(uint64_t tick, uint4 commandHead, uint32_t address, uint32_t thread) {
     const uint32_t type = commandHead.w & 0xFFFFu;
-    if (type == PROBE_COMMAND_TYPE_PLACE) {
+    if (type == WORLD_COMMAND_TYPE_CELL_PLACE) {
         ApplyPlace(tick, address, thread);
         return;
     }
@@ -165,12 +165,12 @@ void ApplyCommand(uint64_t tick, uint4 commandHead, uint32_t address, uint32_t t
     if (thread != 0)
         return;
 
-    if (type == PROBE_COMMAND_TYPE_PUSH) {
+    if (type == WORLD_COMMAND_TYPE_PUSH) {
         ApplyPush(address);
         return;
     }
 
-    if (type != PROBE_COMMAND_TYPE_POKE)
+    if (type != WORLD_COMMAND_TYPE_CELL_POKE)
         return;
 
     const uint3 cell = commandQueue.Load3(address + 16);
@@ -181,7 +181,7 @@ void ApplyCommand(uint64_t tick, uint4 commandHead, uint32_t address, uint32_t t
 
     const uint32_t index = GenerationBase(tick) + ProbeCellIndex(cell.x, cell.y, cell.z);
     RxCell poked = cells[index];
-    const int64_t energy = ProbePokeEnergy(ReactionTable(), poked);
+    const int64_t energy = CellEditPokeEnergy(ReactionTable(), poked);
     poked.energy += energy;
     cells[index] = poked;
     thermal[index] = ProbeMakeCache(ReactionTable(), poked);
@@ -539,7 +539,7 @@ void StoreExtraction(uint32_t index, uint32_t value) {
 // 物の欄(T-0098。並びは probe_sim.hlsli): 物 1 つの姿勢と形と印
 void StoreBodyView(uint32_t index) {
     const PxBody body = bodies[index];
-    const uint32_t base = PROBE_EXTRACTION_BODY_OFFSET + PROBE_BODY_VIEW_HEADER_WORDS + index * PROBE_BODY_VIEW_WORDS;
+    const uint32_t base = PROBE_EXTRACTION_BODY_OFFSET + VIEW_VOLUME_BODY_HEADER_WORDS + index * VIEW_VOLUME_BODY_WORDS;
     const int64_t position[3] = {body.position.x, body.position.y, body.position.z};
     const int64_t rotation[4] = {body.rotation.x, body.rotation.y, body.rotation.z, body.rotation.w};
     const int64_t halfExtent[3] = {body.halfExtent.x, body.halfExtent.y, body.halfExtent.z};
@@ -552,7 +552,7 @@ void StoreBodyView(uint32_t index) {
     [unroll] for (uint32_t component = 0; component < 4; ++component)
         StoreExtraction(base + 6 + component, (uint32_t)rotation[component]);
 
-    const uint32_t flags = (PxIsDynamic(body) ? PROBE_BODY_VIEW_DYNAMIC : 0) | (body.active != 0 ? PROBE_BODY_VIEW_ACTIVE : 0);
+    const uint32_t flags = (PxIsDynamic(body) ? VIEW_VOLUME_BODY_DYNAMIC : 0) | (body.active != 0 ? VIEW_VOLUME_BODY_ACTIVE : 0);
     StoreExtraction(base + 13, flags);
 }
 
@@ -562,7 +562,7 @@ void StoreBodyView(uint32_t index) {
         return;
 
     // 物の欄(物理なしなら数 0)
-    const uint32_t viewBodies = min(BodyCount(), PROBE_MAX_VIEW_BODIES);
+    const uint32_t viewBodies = min(BodyCount(), VIEW_VOLUME_MAX_BODIES);
     if (cellIndex == 0)
         StoreExtraction(PROBE_EXTRACTION_BODY_OFFSET, viewBodies);
 
@@ -575,9 +575,9 @@ void StoreBodyView(uint32_t index) {
 
     const uint32_t source = GenerationBase(CurrentTick()) + cellIndex;
     const RxCell cell = cells[source];
-    const uint32_t base = cellIndex * PROBE_EXTRACTION_CELL_WORDS;
+    const uint32_t base = cellIndex * VIEW_VOLUME_CELL_WORDS;
     StoreExtraction(base, thermal[source].temperature);
-    [unroll] for (uint32_t view = 0; view < PROBE_VIEW_SPECIES_COUNT; ++view)
+    [unroll] for (uint32_t view = 0; view < VIEW_VOLUME_SPECIES_COUNT; ++view)
         StoreExtraction(base + 1 + view, ProbeViewAmount(cell, HeaderWord(PROBE_HEADER_VIEW_SPECIES + view)));
 
     if (cellIndex >= PROBE_BLOCK_COUNT)

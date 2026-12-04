@@ -130,13 +130,14 @@ namespace {
             SpeciesAmount{.species = table.SpeciesId("cellulose"), .amount = 38600000},
             SpeciesAmount{.species = table.SpeciesId("oxygen"), .amount = 983000},
             SpeciesAmount{.species = table.SpeciesId("nitrogen"), .amount = 3697000}};
-        const ProbePlaceShape shell{.x = 12, .y = 32, .z = 32, .radius = 4, .temperatureMilliKelvin = REFERENCE_300_K};
-        ProbePlaceShape core = shell;
+        const CellEditPlaceShape shell{
+            .x = 12, .y = 32, .z = 32, .radius = 4, .temperatureMilliKelvin = REFERENCE_300_K};
+        CellEditPlaceShape core = shell;
         core.radius = 1;
         core.temperatureMilliKelvin = scene.coreMk;
-        commands.push_back(MakePlaceCommand(COLD_FROM_TICK, 1, shell, wood));
-        commands.push_back(MakePlaceCommand(COLD_FROM_TICK, 2, core, wood));
-        commands.push_back(MakePlaceCommand(COLD_UNTIL_TICK, 3, shell, wood));
+        commands.push_back(MakeCellPlaceCommand(COLD_FROM_TICK, 1, shell, wood));
+        commands.push_back(MakeCellPlaceCommand(COLD_FROM_TICK, 2, core, wood));
+        commands.push_back(MakeCellPlaceCommand(COLD_UNTIL_TICK, 3, shell, wood));
 
         return commands;
     }

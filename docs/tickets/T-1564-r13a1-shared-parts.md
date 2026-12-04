@@ -1,6 +1,6 @@
 # T-1564 R-13a-1 新しい世界が借りている部品を probe_* から出す(名前と置き場だけ・ハッシュ不変)
 
-- Status: Todo(2026-12-04 wt6 が T-1563 の段の 1 本目として起票)
+- Status: In Progress(2026-12-04 wt6・t-1564-r13a-1)
 - 種類: 工学
 - PC: 必須
 - 見積もり: 2 時間(超えたら C++ の側とシェーダーの側で 2 本に分ける)
@@ -27,3 +27,18 @@ GpuWorld(新しい世界)とその CPU の参照・見る体積が、仮の世�
 - wt4 が物の物理の GPU 版を進めている(physics_step)。触るのは置く形・見る体積・コマンドの型だけで、物理のファイルには触らない見込み。
 
 ## 作業ログ
+- 2026-12-04(wt6・t-1564-r13a-1): 名前と置き場だけ動かした(値・式は同じ = ハッシュ不変の見込み。試験の結果は下)。
+  - 置く形とつつく → **`shaders/common/cell_edit.hlsli`**(旧 probe_place.hlsli + probe_world.hlsli の ProbePokeEnergy + probe_sim.hlsli の PROBE_POKE_*)。
+    名前は `CellEdit*`・`CELL_EDIT_*`(例 ProbePlace → CellEditPlace・ProbePlaceCell → CellEditApplyPlace・ProbeDecodePlace → CellEditDecodePlace・ProbePokeEnergy → CellEditPokeEnergy)。
+    票の仮の名前 world_place は、sim/world_command.h に世界の長さの `WorldPlace`(R-4a)が既にあって重なるので、セルの形 = cell_edit にした。
+    置く形の中心の範囲は `CELL_EDIT_GRID_SIZE = 64`(payload は 1 軸 8 bit)。仮の世界の PROBE_GRID_SIZE と同じことを probe_sim.h の static_assert が確かめる。
+  - C++ の口 `ProbePlaceShape`・`MakePlaceCommand`・`DecodePlaceCommand` → **`sim/cell_edit.h/.cpp`** の `CellEditPlaceShape`・`MakeCellPlaceCommand`・`DecodeCellPlaceCommand`(Command を返す)。
+  - コマンドの型 1〜4 → **`shaders/common/world_command.hlsli`** の `WORLD_COMMAND_TYPE_CELL_POKE`(1)・`PUSH`(2)・`TABLE`(3)・`CELL_PLACE`(4)。値は同じ = 記録の版 1〜3 が同じに読める。
+    世界の長さの型(16・17)は sim/world_command.h のまま(POKE_AT・PLACE_AT と区別するため、セルの形の 2 つに CELL_ を付けた)。
+    sim/command.h は save からも使い、save のライブラリはシェーダーの置き場を include できないので、command.h からは読まない(コメントで指すだけ)。
+  - 見る体積の並び → **`shaders/common/view_volume.hlsli`**(`VIEW_VOLUME_*`・`ViewVolume*Offset/Words`)。仮の世界の PROBE_EXTRACTION_*(1 辺 64 の区画の先頭)と PROBE_EXTRACTION_COUNT は仮の世界のものとして probe_sim.hlsli に残し、view_volume の関数と同じかを static_assert で確かめる。
+    描画 shaders/render/probe_view.hlsl は probe_sim.hlsli でなく view_volume.hlsli を読む(PROBE_BLOCK_SIZE → VIEW_VOLUME_BLOCK_EDGE)。R-13a-2 は改名だけになる。
+    gpu_world.cpp の static_assert は GwView* と ViewVolume* を 1 辺 64・32・8 で比べる形に。`GpuWorld::CELL_SIZE_MM == PROBE_CELL_SIZE_MM` は probe_world.cpp へ移した。
+  - 新しい世界(gpu_world.cpp・gpu_world_reference.cpp・gpu_world.hlsl・view_solid_mark.cpp・edit_table.cpp)は probe_* のヘッダを読まなくなった。
+  - 残したもの: `PROBE_GRID_SIZE` は仮の世界の格子として残す(world_layout.cpp の BakeFlowAreas の「仮の世界は世界いっぱいの区画 1 つ」・main.cpp・gas_fastest_layout.cpp は仮の世界の意味で使っている = R-13b で消す時に一緒に直す)。
+    GwView*(common/gpu_world.hlsli)と ViewVolume* の二重は、wt2・wt3 が GpuWorld を触っている間はぶつかりを避けて残した(R-13a-2 で 1 つにする)。ProbeViewSpecies(probe_sim.cpp)は仮の世界の関数のまま。

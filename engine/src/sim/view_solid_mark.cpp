@@ -3,7 +3,7 @@
 
 #include <span>
 
-#include "common/probe_sim.hlsli"
+#include "common/view_volume.hlsli"
 #include "core/log.h"
 #include "gpu/resources.h"
 
@@ -16,8 +16,8 @@ namespace bicameral::sim {
         if (!volume.solidMark)
             return result;
 
-        result.m_offsetWords = ProbeViewSolidMarkOffset(volume.cellsPerSide);
-        result.m_words = ProbeViewSolidMarkWords(volume.cellsPerSide);
+        result.m_offsetWords = ViewVolumeSolidMarkOffset(volume.cellsPerSide);
+        result.m_words = ViewVolumeSolidMarkWords(volume.cellsPerSide);
         result.m_slots.resize(slotCount);
         for (Slot& slot : result.m_slots) {
             slot.readback = gpu::CreateBuffer(device, uint64_t{result.m_words} * 4, gpu::BufferKind::Readback);

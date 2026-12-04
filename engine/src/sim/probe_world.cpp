@@ -8,6 +8,7 @@
 
 #include "core/log.h"
 #include "gpu/resources.h"
+#include "sim/gpu_world.h"
 #include "sim/world_query.h"
 
 namespace bicameral::sim {
@@ -16,6 +17,10 @@ namespace bicameral::sim {
     static_assert(PROBE_PUSH_NOTHING == WORLD_PUSHED_NOTHING);
 
     namespace {
+
+        // 置く形の長さ → セルの丸めを新しい世界(GpuWorld::ToGpuWorldBoxCommand)と同じにする(T-1564 で gpu_world.cpp から移した)
+        static_assert(GpuWorld::CELL_SIZE_MM == PROBE_CELL_SIZE_MM);
+
         // 仮の世界の場所の語(x | y << 8 | z << 16。セルの番号)→ セルの中心(mm)
         WorldPointMm ProbePlaceCenter(uint32_t place) {
             return ProbeViewVolume().CellCenter(place & 0xFFu, (place >> 8) & 0xFFu, (place >> 16) & 0xFFu);
@@ -36,15 +41,15 @@ namespace bicameral::sim {
             const WorldPlace& place = decoded.place;
             const std::array<uint32_t, 3> cell = ProbeCellOf(place.center);
             const bool cylinder = place.kind == WorldPlaceKind::Cylinder;
-            const ProbePlaceShape shape{.x = cell[0],
-                                        .y = cell[1],
-                                        .z = cell[2],
-                                        .radius = ProbeCells(place.size1Mm),
-                                        .replace = place.replace,
-                                        .temperatureMilliKelvin = place.temperatureMilliKelvin,
-                                        .kind = static_cast<uint32_t>(place.kind),
-                                        .size2 = ProbeCells(place.size2Mm),
-                                        .size3 = cylinder ? place.axis : ProbeCells(place.size3Mm)};
+            const CellEditPlaceShape shape{.x = cell[0],
+                                           .y = cell[1],
+                                           .z = cell[2],
+                                           .radius = ProbeCells(place.size1Mm),
+                                           .replace = place.replace,
+                                           .temperatureMilliKelvin = place.temperatureMilliKelvin,
+                                           .kind = static_cast<uint32_t>(place.kind),
+                                           .size2 = ProbeCells(place.size2Mm),
+                                           .size3 = cylinder ? place.axis : ProbeCells(place.size3Mm)};
 
             // 材料の数は書いたまま(上限を超えたコマンドは仮の世界でも断られる。超えた行の中身は使われない)
             std::vector<SpeciesAmount> contents(decoded.count);
@@ -55,7 +60,7 @@ namespace bicameral::sim {
                     .amount = CellAmountFromDensity(decoded.amounts[i].micromolesPerCubicMeter, PROBE_CELL_SIZE_MM)};
             }
 
-            return MakePlaceCommand(command.targetTick, command.sequence, shape, contents);
+            return MakeCellPlaceCommand(command.targetTick, command.sequence, shape, contents);
         }
     }  // namespace
 

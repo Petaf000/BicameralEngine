@@ -52,7 +52,7 @@ namespace bicameral::sim {
         };
 
         std::vector<Slot> m_slots;
-        uint32_t m_offsetWords = 0;  // 書き先の中の区画の先頭(probe_sim.hlsli の ProbeViewSolidMarkOffset)
+        uint32_t m_offsetWords = 0;  // 書き先の中の区画の先頭(view_volume.hlsli の ViewVolumeSolidMarkOffset)
         uint32_t m_words = 0;        // 区画の語の数
         bool m_enabled = false;
     };

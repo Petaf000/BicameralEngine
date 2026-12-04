@@ -10,6 +10,7 @@
 #ifndef BICAMERAL_PROBE_WORLD_HLSLI
 #define BICAMERAL_PROBE_WORLD_HLSLI
 
+#include "cell_edit.hlsli"
 #include "heat_conduction.hlsli"
 #include "probe_sim.hlsli"
 
@@ -117,16 +118,6 @@ FX_FN ProbeCellStep ProbeStepCell(Table table, RxCell cell, HcThermalCache self,
     result.cache = HcMakeCache(step.thermal, HcCellConductance(table, step.cell, HcCacheTemperature(step.thermal)));
 
     return result;
-}
-
-// つつき: そのセルを約 2700 K 温めるエネルギー(mJ。熱容量 nJ/K から。probe_sim.hlsli)
-template <typename Table>
-FX_FN int64_t ProbePokeEnergy(Table table, RxCell cell) {
-    const uint64_t heatCapacity = RxHeatCapacity(table, cell);
-    const FxU128 product = FxMulU64Full(heatCapacity, PROBE_POKE_ENERGY_MULTIPLIER);
-    FX_ASSERT((product.hi >> PROBE_POKE_ENERGY_SHIFT) == 0);
-
-    return (int64_t)((product.hi << (64 - PROBE_POKE_ENERGY_SHIFT)) | (product.lo >> PROBE_POKE_ENERGY_SHIFT));
 }
 
 // 1 セルの寄与。状態のハッシュ = 全セルの寄与の和(mod 2^64)。和は足す順番に依存しないので、
