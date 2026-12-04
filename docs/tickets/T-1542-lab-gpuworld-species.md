@@ -53,3 +53,8 @@ T-1533 の「分けたもの」= GpuWorld の側が要るもののうち、物�
 - GpuWorld の共通部分(枠・見る体積の段・コマンドの当て方)には触っていない。触ったのは表の差し替えの道だけ。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
+- 2026-12-04 wt2: GpuWorld の物質の付け替え(CheckTableChange・RecordTableChange = 表・セルの付け替え・液体の印・見る物質を 1 つの道で)と
+  LabWorldSession(CPU の参照の RemapLabBox・置く操作の RemapLabCommand・続く印の確かめ)。release 警告 0(rebase の後も)。
+  RTX 3070 Ti で gpu_lab_world(新。替えたティック・替えた表で 40 ティック・元へ戻して 20 ティックで CPU との差 0・再生が同じ。単体 1.2 s)・
+  gpu_world・gpu_world_reference・gpu_lab_box・gpu_world_copy・window_lab_newworld・window_lab_newworld_blank・window_newworld_record / play /
+  rewind / editor_rewind・lab_box・world_port・dxil_alloca_check・float_check 系 8 本・archmap --check が通った。残りは T-1557・T-1558。
