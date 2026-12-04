@@ -28,6 +28,9 @@
 // 新しいセルのページの器(T-1539・T-1541・ADR-0593・ADR-0598): GpuWorldOptions::cellPages でページの見出し + 密な並びと疎なフィールドの
 //   置き場の束を持つ(最初のフレームで空の像を写す)。中身を書く段はまだ無い(C の列)。状態の置き場(StateSpans)に入るので、
 //   セーブポイントと早送りは木の置き場と同じ形(1 KiB のチャンク・前と同じチャンクは共有)でこれも写す。
+// 表の差し替え(T-1533・T-1542・ADR-0603): 物質の一覧が変わる表なら、差し替えのティックのコマンドの前に世界の全部のセルを名前で付け替える
+//   (GpuLabBox::RecordSpeciesRemap = CPU の RemapLabBox と同じ RxRemapCell)。表から決まるもの(GPU の表・要約の液体の印・見る物質)は
+//   RecordTableChange が一緒に替える(差し替え・セーブポイントへ戻す・早送りの 3 か所が同じ道)。帳簿の列の数は作った時の表のまま。
 // まだの所(骨組み): 輪(R-11)・根が立方体に並ばない世界・
 //   細かくする印(LAB_COMMAND_TYPE_REFINE。細かくする枠を持たないので当てない)・組み立ての層(settled_umol。箱の木は層を持たない)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
@@ -186,9 +189,21 @@ namespace bicameral::sim {
         };
         [[nodiscard]] SavePointUsage SavePointUse() const;
 
-        // --- World: 反応表(物質の一覧が同じ表だけ。付け替えは R-8 で)---
+        // --- World: 反応表(物質の一覧が変わる表は、差し替えのティックに世界のセルを名前で付け替える。T-1542・ADR-0603)---
         [[nodiscard]] const BakedReactionTable& Table() const override { return m_table; }
-        [[nodiscard]] std::expected<void, std::string> CheckTableSwap(const BakedReactionTable& table) const override;
+        [[nodiscard]] std::expected<void, std::string> CheckTableSwap(const BakedReactionTable& table) const override {
+            return CheckTableChange(m_table, table);
+        }
+
+        // 表 from から表 to へ替えられるか(差し替えが続く時は 1 つ前の表から。断る時は理由)。物質の数が要約の液体の印と
+        // 見る物質の欄(16 bit)に入り、名前で付け替えられる(BuildSpeciesRemap)こと
+        [[nodiscard]] static std::expected<void, std::string> CheckTableChange(const BakedReactionTable& from,
+                                                                               const BakedReactionTable& to);
+
+        // 見る体積に量を書く物質(作った時の GpuWorldOptions::viewSpecies を、物質の一覧が変わるたびに名前で追う。消えた物質は 0 = 無し)
+        [[nodiscard]] const std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT>& ViewSpecies() const {
+            return m_viewSpecies;
+        }
 
         // --- World: 見る体積 ---
         [[nodiscard]] WorldViewVolume ViewVolume() const override;
@@ -289,12 +304,18 @@ namespace bicameral::sim {
         void RecordSaveRelease(ID3D12GraphicsCommandList10* list, uint32_t row);
         // 状態の置き場ごとに、チャンクを 1 グループずつ(起動のグループの上限で分ける)
         void RecordSaveSpans(ID3D12GraphicsCommandList10* list, ID3D12PipelineState* pipeline, uint32_t rowWord);
-        [[nodiscard]] bool RecordRestoreTable(FrameSlot& frame, uint32_t row);
+        [[nodiscard]] bool RecordRestoreTable(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint32_t row);
+
+        // 表を table へ替える(GPU の表・要約の液体の印・見る物質を一緒に)。remapCells なら物質の一覧の違いを世界のセルへ名前で
+        // 付け替える(差し替えの印。セーブポイントへ戻す・早送りは状態が表と一緒に来るので付け替えない)。T-1542
+        [[nodiscard]] bool RecordTableChange(ID3D12GraphicsCommandList10* list, FrameSlot& frame,
+                                             const BakedReactionTable& table, bool remapCells);
         void RecordSaveStatus(ID3D12GraphicsCommandList10* list, FrameSlot& frame);
         void ReadSaveStatus(FrameSlot& frame);
 
         BakedReactionTable m_table;
         GpuLabBox m_box;
+        std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT> m_viewSpecies{};  // 今の表の ID(ViewSpecies)
         gpu::DebugRing m_ring;
         GpuWorldOptions m_options;
 

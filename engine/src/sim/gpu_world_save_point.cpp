@@ -252,7 +252,7 @@ namespace bicameral::sim {
         if (input.restoreFrom != WORLD_NO_SAVE_POINT) {
             RecordSaveSpans(list, m_saveRestorePipeline.Get(), input.restoreFrom);
             RecordRingClear(list);
-            if (!RecordRestoreTable(frame, input.restoreFrom))
+            if (!RecordRestoreTable(list, frame, input.restoreFrom))
                 return false;
 
             m_saveReference = input.restoreFrom;
@@ -318,19 +318,17 @@ namespace bicameral::sim {
     }
 
     // 保存点の境界の表へ(差し替えをまたいで戻る。呼ぶ側が戻した刻み以降の差し替えをまた頼む = 世界の口の約束・T-0548)
-    bool GpuWorld::RecordRestoreTable(FrameSlot& frame, uint32_t row) {
+    // 状態は保存点の表の ID で戻るので、セルは付け替えない(表から決まる液体の印・見る物質は RecordTableChange が一緒に。T-1542)
+    bool GpuWorld::RecordRestoreTable(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint32_t row) {
         const std::shared_ptr<const BakedReactionTable>& table = m_saveRows[row].table;
         if (!table || table == m_tableSnapshot)
             return true;
 
-        auto retired = m_box.ReplaceTable(*table);
-        if (!retired) {
-            Log(Channel::Sim, Level::Error, "GpuWorld の表を保存点の表へ戻せない: {}", retired.error());
+        if (!RecordTableChange(list, frame, *table, false)) {
+            Log(Channel::Sim, Level::Error, "GpuWorld の表を保存点の表へ戻せない");
             return false;
         }
 
-        frame.keepAlive.insert(frame.keepAlive.end(), retired->begin(), retired->end());
-        m_table = *table;
         m_tableSnapshot = table;
 
         return true;

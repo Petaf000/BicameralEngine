@@ -105,7 +105,8 @@ namespace bicameral::sim {
 
         // --- 反応表 ---
         [[nodiscard]] virtual const BakedReactionTable& Table() const = 0;  // GPU が今使っている表(最後の差し替えの後)
-        // 表 table へ差し替えられるか(断る時は理由)
+        // 表 table へ差し替えられるか(断る時は理由)。物質の一覧が変わる表は、差し替えのティックのコマンドの前に世界のセルを
+        // 名前で付け替える(仮の世界・GpuWorld とも。ADR-0065・ADR-0603)。呼ぶ側はそのティックからのコマンドを新しい表の ID で作る
         [[nodiscard]] virtual std::expected<void, std::string> CheckTableSwap(
             const BakedReactionTable& table) const = 0;
 

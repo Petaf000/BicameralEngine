@@ -82,15 +82,12 @@ namespace bicameral::sim {
         RecordRingClear(list);
         GlobalUavBarrier(list);  // 写した状態を、後ろの段(セーブポイント・単位)が読む
 
-        // --- 写す元の表へ(同じ表でも替える = 写しの表はいつも写す元と同じ)---
-        auto retired = m_box.ReplaceTable(source.m_table);
-        if (!retired) {
-            Log(Channel::Sim, Level::Error, "GpuWorld の表を写す元の表へ替えられない: {}", retired.error());
+        // --- 写す元の表へ(同じ表でも替える = 写しの表はいつも写す元と同じ。状態は写す元の表の ID なので付け替えない)---
+        if (!RecordTableChange(list, frame, source.m_table, false)) {
+            Log(Channel::Sim, Level::Error, "GpuWorld の表を写す元の表へ替えられない");
             return false;
         }
 
-        frame.keepAlive.insert(frame.keepAlive.end(), retired->begin(), retired->end());
-        m_table = source.m_table;
         m_tableSnapshot.reset();
 
         return true;
