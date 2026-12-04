@@ -39,8 +39,13 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
   作り手から見た違い: 係数を大きくすると、丸い物が止まるだけでなく、角で立った物も倒れにくくなる。分けるなら「丸めた凸の丸めの部分の接触だけ転がりの行を付ける」形が要る(Q221 の答えの後)。実際の材料の係数(0.001〜0.05 ほど)では傾きへの効きは小さい。
 - 組の係数は両方の大きい方(仮。柔らかい方の材料が効く)。
 
-## 結果(本 1。2026-12-04 wt4)
-(下に書く)
+## 結果(本 1。2026-12-04 wt4・RTX 3070 Ti)
+- 係数 0 で前の版と同じ: physics_*(checked 含む)・gpu_physics_stack/mass_ratio/pile/wall/stack_alternative が通った(CPU と GPU がビット一致・止まり方の合格)。
+- 係数 > 0: gpu_physics_pile_rolling(全部 0.1)で GPU と CPU がビット一致。physics_rolling: 20° 傾けた柱の 3 s 後の向き(四元数 z)が係数 0 で 759250566(= 90° 倒れた)・係数 0.5 で 186453673(20° のまま・速さ 0)。
+- **1 ティックの費用(gpu_physics_test --profile・pile 1800 ティック)**: 係数 0 で 2.574 ms(T-1524 の 2.655 ms と同じ程度)・**係数 0.1 で 3.061 ms(+0.49 ms・+19 %)**。
+  ほとんどが SolveColor(1.724 → 2.156 ms・1 回 9.8 → 12.3 µs。点ごとの行が 3 → 5 本)。使う色の最大 4 → 5(止まり方が変わって積み方が変わる)。食い込みの最大 5.9 → 1.0 mm・最後の速さ 0。
+  → 転がりの抵抗を持つ材料が多い場面では物の物理が約 2 割重い(Q225 の 2 ms / 4 ms の見積もりに足す)。転がりの行を「丸めた凸の丸めの接触だけ」にすれば箱どうしの組では 0 になる(判断待ちの項)。
+- 寄り道: 行の回し(5 本)を DXC が開かず alloca が増えた → FX_UNROLL で開いたら、物理のシェーダーの alloca が前より減った(solve_color 27 → 16・graph 83 → 71・update_duals 12 → 0・prepare_manifolds 12 → 0・collect_heat 10 → 0・narrowphase 65 → 62。limits.txt を下げた)。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
 - 2026-12-04(wt4・t-1555-physics-step-joints): 起票。置き場と順を ADR-0605(Proposed)に。本 1 = 転がりの抵抗(PxBody.rollingResistanceQ16・PxManifold.rollingQ16・接触点の行 5 本・PxRollingArm・PxLinearizeRollingRow・PxRowBoundsOf)。
