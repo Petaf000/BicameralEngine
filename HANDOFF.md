@@ -9,6 +9,10 @@
 - release ビルド OK・dxil_alloca_check・float_check 5・world_port・replay_file・gpu_world・gpu_world_reference・gpu_liquid_pages・image_probe 4・window_newworld 9・physics_lab_impact 2 合格(20261203-221732-test)→ push。
 - 司令塔の一旦の決定: T-1492(割れを GPU で)は先に tools 側でつないで (A) 毎反復の分解 / (B2) 増えをサブステップの終わりに を測り、形が決まってからエンジンの physics_step にジョイントと物の連立を入れる工学の票を切る。
 - 配り(2 巡目): wt2 R-12 実験室(t-1532-r12-lab)/ wt3 T-1478(t-1478-liquid-ring-sleep)/ wt4 T-1492(t-1492-o5b-gpu-measure)/ wt5 T-1506(作業中)/ wt6 T-1529 → R-9(t-1529-copy-rehome)。
+- **入れた(2 巡目以降)**: t-1478-liquid-ring-sleep(境目の量を端数のフィールドで = 跳ね返り 5.3 → 1.8 %・ADR-0590・bench だけ)/ t-1506-liquid-fall-sheet(縦の移流・支えの無い水は満ち具合の分・幕の速さ ÷ ベルヌーイ 0.99〜1.04・ADR-0587)/ t-1478-foundation-gaps-doc(土台に足りないもの 26 件 → §3 の置き場を司令塔の一旦の決定に・Q223・Q224)/ t-1492-o5b-gpu-measure((B2) が (A) の 1.6〜1.8 倍速い・ADR-0591)/ t-1532-r12-lab(LabWorldSession・CPU とはボタンで許容誤差・ADR-0589)/ t-1522-object-solve-latency(打ち切り = 物の物理の目安 2 ms に届かない → Q225・ADR-0594)/ t-1529-copy-rehome(WorldCopy を sim::World へ・問い合わせの口 sim/world_query・window_copy_* を戻す)/ t-1539-page-header-sparse(ページの見出し + 疎なフィールドの器・ADR-0593)/ t-1526-liquid-overflow-wall(LQ_SWAP → SortPair・溢れは壁の下で持つ・ADR-0592)/ t-1533-lab-rest(表の差し替え・BLAB 版 7・断面・ADR-0595)/ t-1541-page-store-savepoint(器をセーブポイントと早送りへ・ADR-0598)/ t-1523-solve-used-colors(空の色の発行は 1.5 % だけ = 測りだけ・ADR-0596・固定費の芯は反復 × 色 × 約 40 µs)/ t-1534-liquid-ring-pages(1 本目 = 上端・ページの無い所の溢れも持つ〔ADR-0592 追記〕・境目の式の本体は T-1536・T-1544・T-1545 に分けた)/ t-1537-r9-metrics(R-9 遊びの指標を mm で・新しい世界で測る・window_metrics_* を戻す)。
+- 各マージの後に main で release と関係する試験を流して合格を確かめてから push(最後の組は 20261204-003013-test)。
+- サーバーが 2026-12-04 00:1x UTC に止まり wt5・wt6 の作業役が止まった → 自動で再開して報告まで行った。
+- **止め所**: 作業役の報告が約 20 件になったので止めた。次のチャットは claude/58 → NEXT の順。作業ツリーは全部空き。
 
 ## 2026-12-03 本体 36 回目(司令塔・並走)
 - claude/56 の再開。未反映の決定は無し。ランナーは本体 + wt2〜wt6 とも稼働。
