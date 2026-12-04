@@ -14,8 +14,8 @@
 namespace bicameral::sim {
 
     struct CellPageStoreSizes {
-        uint32_t poolPages = 0;                                       // セルのページのプールの大きさ
-        uint32_t fieldCapacity[cell_page::CPS_FIELD_COUNT] = {0, 0};  // 疎なフィールドごとのページの容量
+        uint32_t poolPages = 0;                                          // セルのページのプールの大きさ
+        uint32_t fieldCapacity[cell_page::CPS_FIELD_COUNT] = {0, 0, 0};  // 疎なフィールドごとのページの容量
     };
 
     class CellPageStore {
@@ -24,6 +24,11 @@ namespace bicameral::sim {
 
         // --- 1 つの段(要求の語 × poolPages)---
         void Step(std::span<const uint32_t> requests);
+
+        // --- 押す物質の流れ(D-741・T-1561): 止まった(速さが全部 0 の)ページに返す要求を足す。スリープしたページは見ない ---
+        // GPU の CpsPushFlowQuiet と同じ。器の段(Step)の前に呼ぶ
+        void AddPushFlowReleases(std::span<uint32_t> requests) const;
+        [[nodiscard]] bool PushFlowMoving(uint32_t cellPage) const;  // 持っていなければ false
 
         // --- 読む ---
         [[nodiscard]] uint32_t PoolPages() const { return m_poolPages; }

@@ -96,19 +96,44 @@ FX_FN uint32_t CpSlotMapShift(uint32_t slot) {
     return (slot & 3u) * 8u;
 }
 
-// --- 疎なフィールドの登録(B-1・B-2。design-foundation-gaps §2)---
+// --- 疎なフィールドの登録(B-1・B-2・A-3。design-foundation-gaps §2)---
 // 足す時はここに 1 行と CpsFieldPageWords の 1 行。値の型と単位は使う段の約束(器は語の塊として扱う)。
 FX_CONST uint32_t
     CPS_FIELD_BOUNDARY_FRACTION = 0;  // B-1 境目の端数: 細かい隣を持つ粗いページだけ。セル × 8 枠 × u16(ADR-0590)
 FX_CONST uint32_t CPS_FIELD_MINUS_FACE_SPEED = 1;  // B-2 − 側の境目の面の速さ: − 側に粗い隣を持つ細かいページだけ。
                                                    // 3 面 × 64 セル × (気体 f16 + 液体 f16)(design-cells §6.2 の「新」)
-FX_CONST uint32_t CPS_FIELD_COUNT = 2;
+FX_CONST uint32_t CPS_FIELD_PUSH_FLOW = 2;         // A-3 押す物質の流れ: 流れが 0 でない(動いている)ページだけ(D-741)。
+// セル × (速さ 16 bit × 3 + 印 u16)。並びと持つ / 返すの決まりは下の「押す物質の流れ」
+FX_CONST uint32_t CPS_FIELD_COUNT = 3;
+
+// --- 押す物質の流れ(A-3・D-741・T-1561)---
+// セル c の 2 語: 語 2c = 速さ x(下 16 bit)| 速さ y(上 16 bit)・語 2c + 1 = 速さ z(下 16 bit)| 印(上 16 bit)。
+// 速さの 16 bit の型と単位・印の意味は流れの式の約束(式は未 = 土台に足りないもの。T-1561 のチケットの【エンジン】の問いの下書き)。
+// 器と「止まった」の判定は速さのビットだけを見る: 3 つの速さが全部 0 のビット = 止まっている(印は見ない)。
+// 書く側は止まった速さを 0 のビットで書く(f16 にするなら −0 = 0x8000 を書かない)。
+// 持つ / 返す(1 ティックの初め。どちらも要求の語に足すだけで、当てるのは器の段):
+//   1. 止まったページに返す要求を足す(GPU: cell_page_store.hlsl の CpsPushFlowQuiet・CPU: CellPageStore::AddPushFlowReleases)。
+//      スリープしたページ(CP_FLAG_ASLEEP)は見ない(器はスリープしたページの中身を変えない。止まった流れは眠る前のティックで返る)。
+//   2. 動き始めるページに取る要求を足す(流れの式の側 = 未)→ 器の段 → 流れの式が書く。
+//   取れない要求は断って数える(CPS_H_SHORTAGE)。断ったページを粗くする(D-725)のは C-6 を世界に入れる時(未)。
+FX_CONST uint32_t CPS_PUSH_FLOW_CELL_WORDS = 2;
+
+FX_FN uint32_t CpsPushFlowWord(uint32_t cell, uint32_t item) {
+    return cell * CPS_PUSH_FLOW_CELL_WORDS + item;
+}
+
+// セルの 2 語の速さのビット(0 = 止まっている)
+FX_FN uint32_t CpsPushFlowSpeedBits(uint32_t first, uint32_t second) {
+    return first | (second & 0xFFFFu);
+}
 
 FX_FN uint32_t CpsFieldPageWords(uint32_t field) {
     if (field == CPS_FIELD_BOUNDARY_FRACTION)
         return CP_PAGE_CELLS * 8u / 2u;  // 2048 語 = 8 KB
     if (field == CPS_FIELD_MINUS_FACE_SPEED)
         return 3u * CP_PAGE_FACE_CELLS;  // 192 語 = 768 B
+    if (field == CPS_FIELD_PUSH_FLOW)
+        return CP_PAGE_CELLS * CPS_PUSH_FLOW_CELL_WORDS;  // 1024 語 = 4 KB
 
     return 0;
 }
@@ -209,6 +234,22 @@ FX_FN uint32_t CpsFillValue(uint32_t seed, uint32_t cellPage, uint32_t word, uin
     h *= 0x2C1B3C6Du;
     h ^= h >> 12u;
     return h;
+}
+
+// 試験の書く段のフィールドの値。押す物質の流れは止まる / 動くを混ぜる: ページの 2/8 は止まっている(速さ 0・印だけ)、
+// 1/8 は最後のセルの z だけ動く(速さ 1)、残りは混ぜた値(CpsPushFlowQuiet と AddPushFlowReleases の返す要求を GPU と CPU で比べるため)
+FX_FN uint32_t CpsFillFieldValue(uint32_t seed, uint32_t cellPage, uint32_t word, uint32_t field) {
+    const uint32_t value = CpsFillValue(seed, cellPage, word, field);
+    if (field != CPS_FIELD_PUSH_FLOW)
+        return value;
+
+    const uint32_t kind = CpsFillValue(seed, cellPage, 0xFFFFu, field) % 8u;
+    if (kind >= 3u)
+        return value;
+
+    const uint32_t mark = (word & 1u) != 0u ? (value & 0xFFFF0000u) : 0u;
+    const bool lastZ = word == CpsPushFlowWord(CP_PAGE_CELLS - 1u, 1u);
+    return kind == 2u && lastZ ? mark | 1u : mark;
 }
 
 CP_NAMESPACE_END

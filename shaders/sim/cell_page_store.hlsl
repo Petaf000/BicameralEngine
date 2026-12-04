@@ -5,6 +5,7 @@
 //   CpsReleaseScan (PsGroupCount(poolPages), N) → CpsReleaseGrant (1, N) → CpsReleaseApply (⌈poolPages / 64⌉, N) + CpsSide (⌈poolPages / 64⌉, 1)
 //   → CpsTakeScan (PsGroupCount(poolPages), N) → CpsTakeGrant (1, N) → CpsTakeApply (⌈poolPages / 64⌉, N) + CpsTakeClear (CPS_CLEAR_GROUPS, N)
 //   「+」の 2 つは別の所を書くのでバリアなしで続けてよい。N = CPS_FIELD_COUNT。
+// CpsPushFlowQuiet(poolPages, 1): 押す物質の流れ(D-741・T-1561)が止まったページに返す要求を足す。器の段の前に 1 回(要求の語に OR するだけ)。
 // CpsFill: 試験の書く段。使っていてスリープしていないページの密な並びと、持っているフィールドのページに、決まった値を書く
 //          (スリープしたページは書かない = 器はスリープしたページの中身を持ち続ける、を確かめる)。
 // 浮動小数点は使わない(シミュのコード)。
@@ -237,6 +238,42 @@ uint32_t GrantedPage(uint32_t start, uint32_t field, uint32_t rank) {
         const uint32_t pageWords = StoreHeader(start, CPS_H_PAGE_WORDS);
         const uint32_t first = start + CpsDataAddress(poolPages, capacity, pageWords, page, 0u);
         for (uint32_t word = thread.x; word < pageWords; word += CPS_FILL_THREADS)
-            bundle[first + word] = CpsFillValue(fillSeed, cellPage, word, field);
+            bundle[first + word] = CpsFillFieldValue(fillSeed, cellPage, word, field);
     }
+}
+
+// --- 押す物質の流れが止まったページに返す要求を足す(1 グループ = 1 セルのページ・64 スレッド。D-741・T-1561)---
+// 速さのビット(CpsPushFlowSpeedBits)がページの全部のセルで 0 なら返す。スリープしたページは見ない(common/cell_page_store.hlsli の「押す物質の流れ」)
+#define CPS_QUIET_THREADS 64
+
+groupshared uint32_t cpsPushFlowMoving;
+
+[numthreads(CPS_QUIET_THREADS, 1, 1)] void CpsPushFlowQuiet(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID) {
+    const uint32_t cellPage = group.x;
+    const uint32_t start = StoreStart(CPS_FIELD_PUSH_FLOW);
+    const uint32_t page = bundle[start + CpsPageOfAddress(cellPage)];
+    const bool asleep = (side[CpSideWord(cellPage, CP_H_FLAGS)] & CP_FLAG_ASLEEP) != 0u;
+    const bool active = page != CPS_NO_PAGE && !asleep;  // バリアはグループの全部のスレッドが通る(早く返さない)
+
+    if (thread.x == 0u)
+        cpsPushFlowMoving = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint32_t moving = 0u;
+    if (active) {
+        const uint32_t capacity = StoreHeader(start, CPS_H_CAPACITY);
+        const uint32_t pageWords = CpsFieldPageWords(CPS_FIELD_PUSH_FLOW);
+        const uint32_t first = start + CpsDataAddress(poolPages, capacity, pageWords, page, 0u);
+        for (uint32_t cell = thread.x; cell < CP_PAGE_CELLS; cell += CPS_QUIET_THREADS) {
+            const uint32_t word = first + CpsPushFlowWord(cell, 0u);
+            moving |= CpsPushFlowSpeedBits(bundle[word], bundle[word + 1u]);
+        }
+    }
+
+    if (moving != 0u)
+        InterlockedOr(cpsPushFlowMoving, 1u);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (active && thread.x == 0u && cpsPushFlowMoving == 0u)
+        InterlockedOr(requests[cellPage], 1u << (CPS_REQUEST_RELEASE_SHIFT + CPS_FIELD_PUSH_FLOW));
 }

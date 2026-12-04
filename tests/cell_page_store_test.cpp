@@ -7,6 +7,8 @@
 //   6. セーブポイント: 像に戻すと同じ・大きさの違う器には戻さない
 //   7. 乱数の要求を 500 段: pageOf が重ならない・使っている数 = 高さ − 空きの数 = 持っているセルのページの数
 //   8. 並べて回す形(GPU の前置和のパスと同じ page_scan.hlsli の式。T-1540)が 1 スレッドの段と乱数の 300 段でビット単位で同じ
+//   9. 押す物質の流れ(D-741・T-1561): 4 KB / ページ・止まったページだけに返す要求を足す(印は見ない・−0 のビットは動いている扱い・
+//      スリープしたページは見ない)・返したページを取り直すと 0 から
 #include <algorithm>
 #include <cstdint>
 #include <format>
@@ -46,11 +48,15 @@ namespace {
         return 1u << (CPS_REQUEST_RELEASE_SHIFT + field);
     }
 
-    CellPageStore MakeStore(uint32_t pages, uint32_t fractionCapacity, uint32_t speedCapacity) {
+    constexpr uint32_t PUSH_FLOW = CPS_FIELD_PUSH_FLOW;
+
+    CellPageStore MakeStore(uint32_t pages, uint32_t fractionCapacity, uint32_t speedCapacity,
+                            uint32_t pushFlowCapacity = 4) {
         CellPageStoreSizes sizes;
         sizes.poolPages = pages;
         sizes.fieldCapacity[FRACTION] = fractionCapacity;
         sizes.fieldCapacity[SPEED] = speedCapacity;
+        sizes.fieldCapacity[PUSH_FLOW] = pushFlowCapacity;
         return CellPageStore(sizes);
     }
 
@@ -59,6 +65,8 @@ namespace {
         Expect(CP_HEADER_WORDS * 4 == 32, "見出し = 32 B");
         Expect(CpsFieldPageWords(FRACTION) * 4 == 8192, "境目の端数のページ = 8 KB(512 セル × 8 枠 × u16)");
         Expect(CpsFieldPageWords(SPEED) * 4 == 768, "− 側の境目の面の速さのページ = 768 B");
+        Expect(CpsFieldPageWords(PUSH_FLOW) * 4 == 4096,
+               "押す物質の流れのページ = 4 KB(512 セル × (16 bit × 3 + 印 u16))");
         Expect(CpDepositWord(1, 5, CP_FACE_LIQUID_HEAT) < CpSideWord(2, 0), "預かりの最後の語がページの中");
         Expect(CpSlotMapWord(0, 7) == CpSideWord(0, CP_SIDE_WORDS - 1), "枠の対応がページの最後の語");
     }
@@ -343,8 +351,51 @@ namespace {
 
 }  // namespace
 
+namespace {
+
+    // 押す物質の流れ: 止まったページだけ返す(D-741)
+    void CheckPushFlowQuiet() {
+        CellPageStore store = MakeStore(7, 0, 0, 8);
+        std::vector<uint32_t> requests(7, CPS_REQUEST_USE_PAGE | Take(PUSH_FLOW));
+        requests[6] = CPS_REQUEST_USE_PAGE;  // 6 番は持たない
+        store.Step(requests);
+
+        const uint32_t lastCell = CP_PAGE_CELLS - 1;
+        for (uint32_t page = 0; page < 6; ++page)
+            store.SetFieldWord(PUSH_FLOW, page, CpsPushFlowWord(7, 1), 0xABCD0000u);  // 印だけ(速さ 0)
+        store.SetFieldWord(PUSH_FLOW, 1, CpsPushFlowWord(lastCell, 1), 0xABCD0001u);  // 1: 最後のセルの z だけ動く
+        store.SetFieldWord(PUSH_FLOW, 2, CpsPushFlowWord(0, 0), 0x00010000u);         // 2: 最初のセルの y だけ動く
+        store.SetFieldWord(PUSH_FLOW, 3, CpsPushFlowWord(5, 0), 0x00008000u);         // 3: −0 のビット = 動いている扱い
+        store.SetFieldWord(PUSH_FLOW, 4, CpsPushFlowWord(9, 0), 0x00000001u);         // 4: スリープ(動いているが見ない)
+        store.SetSideWord(4, CP_H_FLAGS, CP_FLAG_IN_USE | CP_FLAG_ASLEEP);
+        store.SetSideWord(5, CP_H_FLAGS, CP_FLAG_IN_USE | CP_FLAG_ASLEEP);  // 5: スリープ(止まっているが見ない)
+
+        std::vector<uint32_t> releases(7, 0);
+        store.AddPushFlowReleases(releases);
+        const uint32_t release = Release(PUSH_FLOW);
+        Expect(releases == std::vector<uint32_t>{release, 0, 0, 0, 0, 0, 0},
+               "止まった 0 番だけに返す要求(印は見ない・−0 は動いている・スリープしたページと持たないページは見ない)");
+        Expect(
+            store.PushFlowMoving(1) && store.PushFlowMoving(2) && !store.PushFlowMoving(0) && !store.PushFlowMoving(6),
+            "PushFlowMoving が速さのビットだけで決まる");
+
+        store.Step(releases);
+        Expect(store.FieldPage(PUSH_FLOW, 0) == CPS_NO_PAGE && store.HeaderWord(PUSH_FLOW, CPS_H_RELEASED) == 1,
+               "止まったページを返した");
+
+        std::vector<uint32_t> again(7, 0);
+        again[0] = Take(PUSH_FLOW);
+        store.Step(again);
+        Expect(
+            store.FieldPage(PUSH_FLOW, 0) != CPS_NO_PAGE && store.FieldWord(PUSH_FLOW, 0, CpsPushFlowWord(7, 1)) == 0,
+            "取り直したページは 0 から(前の印を残さない)");
+    }
+
+}  // namespace
+
 int main() {
     CheckSizes();
+    CheckPushFlowQuiet();
     CheckTakeOrder();
     CheckPageRequests();
     CheckAsleep();
