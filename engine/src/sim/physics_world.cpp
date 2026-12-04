@@ -36,6 +36,7 @@ namespace bicameral::sim {
         body.rotation = PxQuatNormalize(
             PxMakeQuat(source.rotation[0], source.rotation[1], source.rotation[2], source.rotation[3]));
         body.color = PX_NO_COLOR;
+        body.rollingResistanceQ16 = source.rollingResistanceQ16;
 
         return body;
     }
@@ -297,9 +298,9 @@ namespace bicameral::sim {
             const PhysicsBody& a = m_bodies[manifold->bodyA];
             const PhysicsBody& b = m_bodies[manifold->bodyB];
             for (uint32_t k = 0; k < manifold->count; ++k) {
-                system = PxAddPointRows(system, manifold->points[k], manifold->frictionQ16, isA, alphaQ16,
-                                        m_parameters.gapSlop, a.deltaLinear, a.deltaAngular, b.deltaLinear,
-                                        b.deltaAngular);
+                system = PxAddPointRows(system, manifold->points[k], manifold->frictionQ16,
+                                        (int64_t)manifold->rollingQ16, isA, alphaQ16, m_parameters.gapSlop,
+                                        a.deltaLinear, a.deltaAngular, b.deltaLinear, b.deltaAngular);
             }
         }
 
@@ -329,9 +330,9 @@ namespace bicameral::sim {
             const PhysicsBody& b = m_bodies[manifold.bodyB];
             for (uint32_t k = 0; k < manifold.count; ++k) {
                 PhysicsContactPoint& contactPoint = manifold.points[k];
-                contactPoint = PxUpdatePointDuals(contactPoint, manifold.frictionQ16, manifold.beta,
-                                                  manifold.maxPenalty, alphaQ16, m_parameters, a.deltaLinear,
-                                                  a.deltaAngular, b.deltaLinear, b.deltaAngular);
+                contactPoint = PxUpdatePointDuals(contactPoint, manifold.frictionQ16, (int64_t)manifold.rollingQ16,
+                                                  manifold.beta, manifold.maxPenalty, alphaQ16, m_parameters,
+                                                  a.deltaLinear, a.deltaAngular, b.deltaLinear, b.deltaAngular);
                 RecordPointBits(contactPoint);
             }
         }

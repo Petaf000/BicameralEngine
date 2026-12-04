@@ -12,6 +12,7 @@
 #include <format>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/physics_math.hlsli"
@@ -559,6 +560,58 @@ namespace {
         Expect(RunSlide().perTick == slide.perTick, "滑る物: 2 回目の実行の帳簿が食い違った");
     }
 
+    // --- 転がりの抵抗(T-1555・D-740)---
+    // 地面に、細い柱(0.2 × 1 × 0.2 m・100 kg)を z の回りに 20° 傾けて角 1 本で立てる。重心は角より 0.077 m 外にあり、
+    // 抵抗が無ければ倒れる。係数 0.5 なら抵抗の回る力の上限 0.5 × m g × 腕 0.504 m が倒す力 m g × 0.077 m を超えて立ったまま。
+    // 箱だけの物理で「接触の回りの行」が効くことを見る場面(転がる丸い塊は丸めた凸〔Q221〕の後)
+    constexpr int64_t TILTED_ROTATION_Z = 186453311;    // sin 10°(Q1.30)
+    constexpr int64_t TILTED_ROTATION_W = 1057429273;   // cos 10°
+    constexpr int64_t TILTED_CENTER_Y = 529583;         // 角の高さ 0.50405 m + 1 mm(2^-20 m)
+    constexpr int64_t FALLEN_ROTATION_Z = 500000000;    // 約 55°(sin 27.7°)
+    constexpr int64_t STANDING_ROTATION_Z = 230000000;  // 約 25°
+
+    sim::PhysicsScene MakeTiltedColumnScene(uint32_t rollingResistanceQ16) {
+        sim::PhysicsScene scene = sim::MakeStackScene();
+        scene.name = "tilted_column";
+        scene.bodies.resize(2);
+        sim::PhysicsSceneBody& column = scene.bodies[1];
+        column.halfExtent = {METER_UNITS / 10, METER_UNITS / 2, METER_UNITS / 10};
+        column.massMilligrams = 100 * 1000000ull;
+        column.position = {0, TILTED_CENTER_Y, 0};
+        column.rotation = {0, 0, (int32_t)TILTED_ROTATION_Z, (int32_t)TILTED_ROTATION_W};
+        for (sim::PhysicsSceneBody& body : scene.bodies)
+            body.rollingResistanceQ16 = rollingResistanceQ16;
+
+        return scene;
+    }
+
+    // 3 s 進めた柱の向き(四元数の z。Q1.30)と、最後の刻みの速さ(各軸の最大。2^-20 m/s)
+    std::pair<int64_t, int64_t> RunTiltedColumn(uint32_t rollingResistanceQ16) {
+        const sim::PhysicsScene scene = MakeTiltedColumnScene(rollingResistanceQ16);
+        sim::PhysicsWorld world(
+            scene,
+            sim::PhysicsParametersFor({.gravityMicrometersPerSecond2 = sim::STANDARD_GRAVITY_MICROMETERS_PER_SECOND2}));
+        for (int tick = 0; tick < 180; ++tick)
+            world.Step();
+
+        const sim::PhysicsBody& column = world.Bodies()[1];
+        const int64_t speed = std::max(
+            {std::abs(column.velocity.x), std::abs(column.velocity.y), std::abs(column.velocity.z)});
+        Log(Channel::Physics, Level::Info, "転がりの抵抗 {}(Q16): 柱の向き z = {}・速さ {}", rollingResistanceQ16,
+            column.rotation.z, speed);
+        return {column.rotation.z, speed};
+    }
+
+    void TestRolling() {
+        const auto [freeRotation, freeSpeed] = RunTiltedColumn(0);
+        Expect(freeRotation > FALLEN_ROTATION_Z, "転がりの抵抗 0 で、傾けた柱が倒れない");
+
+        const auto [heldRotation, heldSpeed] = RunTiltedColumn(32768);
+        Expect(heldRotation < STANDING_ROTATION_Z, "転がりの抵抗 0.5 で、傾けた柱が倒れた");
+        Expect(heldSpeed < METER_UNITS / 100, "転がりの抵抗 0.5 で、傾けた柱が止まらない(1 cm/s 以上)");
+        Expect(RunTiltedColumn(32768).first == heldRotation, "転がりの抵抗: 2 回目の実行が食い違った");
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -572,9 +625,11 @@ int main(int argc, char** argv) {
         TestGravity();
     else if (mode == "energy")
         TestEnergy();
+    else if (mode == "rolling")
+        TestRolling();
     else {
         Log(Channel::Physics, Level::Error,
-            "使い方: physics_test math | gravity | energy | scene stack|mass_ratio|pile [--full]");
+            "使い方: physics_test math | gravity | energy | rolling | scene stack|mass_ratio|pile [--full]");
         failureCount = 1;
     }
 

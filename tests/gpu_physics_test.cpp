@@ -57,6 +57,7 @@ namespace {
         uint32_t iterations = 0;                                    // 0 = 既定(PxDefaultParameters)。T-1410
         uint32_t dispatchedColors = 0;                              // 0 = 全部(T-1523 の測り)
         uint32_t colorRounds = 0;                                   // 0 = 既定(GpuPhysicsOptions)。T-1410
+        uint32_t rollingResistanceQ16 = 0;                          // 全部の物の転がりの抵抗(--rolling。T-1555)
         sim::WorldPhysics world = sim::StandardWorldPhysics();      // 世界の重力(--gravity µm/s²。T-0423)
         std::vector<std::pair<uint64_t, uint32_t>> gravityChanges;  // (刻み, その刻みからの重力 µm/s²)。T-0444
     };
@@ -412,6 +413,8 @@ namespace {
                 options.solver = ParseSolver(value);
             else if (name == "--iterations")
                 options.iterations = (uint32_t)std::stoul(std::string(value));
+            else if (name == "--rolling")
+                options.rollingResistanceQ16 = (uint32_t)std::stoul(std::string(value));
             else if (name == "--color-rounds")
                 options.colorRounds = (uint32_t)std::stoul(std::string(value));
             else if (name == "--dispatch-colors")
@@ -476,7 +479,10 @@ namespace {
             return 2;
         }
 
-        const sim::PhysicsScene scene = MakeScene(physicsOptions->sceneName);
+        sim::PhysicsScene scene = MakeScene(physicsOptions->sceneName);
+        for (sim::PhysicsSceneBody& body : scene.bodies)
+            body.rollingResistanceQ16 = physicsOptions->rollingResistanceQ16;
+
         const uint64_t tickCount = std::min(physicsOptions->tickLimit, scene.tickCount);
         Log(Channel::Physics, Level::Info,
             "gpu_physics_test: {} を {} 刻み(区間 {}・重力 {} µm/s²)、adapter {}, queue {}, 広域の選別 {}", scene.name,
