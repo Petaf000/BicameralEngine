@@ -210,7 +210,7 @@ namespace {
     std::vector<ProbeEvent> ExpectedEvents(std::span<const ProbeCommand> commands) {
         std::vector<ProbeEvent> events;
         for (const ProbeCommand& command : commands) {
-            if (command.type != PROBE_COMMAND_TYPE_POKE)
+            if (command.type != WORLD_COMMAND_TYPE_CELL_POKE)
                 continue;  // 表の差し替えの印はイベントを出さない(T-0139)
 
             events.push_back({.tick = command.targetTick,

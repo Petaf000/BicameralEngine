@@ -34,7 +34,7 @@ FX_CONST uint32_t LAB_COMMAND_WORDS = 16;
 FX_CONST uint32_t LAB_COMMAND_TYPE_WORD = 3;
 FX_CONST uint32_t LAB_PAYLOAD_BEGIN = 4;
 
-// 種類(仮の世界の PROBE_COMMAND_TYPE_* と重ならない番号)
+// 種類(仮の世界の WORLD_COMMAND_TYPE_* と重ならない番号)
 FX_CONST uint32_t LAB_COMMAND_TYPE_FILL = 0x4C01;         // セルの中身を物質(3 つまで)と温度で置き換える
 FX_CONST uint32_t LAB_COMMAND_TYPE_TEMPERATURE = 0x4C02;  // セルの成分はそのまま、温度を決める(熱を足す・引く)
 // 反応表を替えた印(T-0218・ADR-0055)。セルは変えない。CPU はこの刻みのコマンドを当てる前に表を替え、印は箱を「つつく」

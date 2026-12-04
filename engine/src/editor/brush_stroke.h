@@ -25,7 +25,7 @@ namespace bicameral::editor {
     // 格子のセル(x, y, z)
     using BrushCell = std::array<uint32_t, 3>;
 
-    // 形を囲む箱の、中心から各軸の端のセルまでの半幅(common/probe_place.hlsli の extentX・Y・Z と同じ)
+    // 形を囲む箱の、中心から各軸の端のセルまでの半幅(common/cell_edit.hlsli の extentX・Y・Z と同じ)
     using BrushExtents = std::array<uint32_t, 3>;
 
     class BrushStroke {

@@ -177,10 +177,10 @@ namespace bicameral::sim {
         // ブロック block の中で食い違うセルの数。最初のもの(ブロックの中の z, y, x の順)を first に
         // セル index の抽出の語(温度と見る物質 3 つ)が全部同じか
         bool SameCellWords(std::span<const uint32_t> gpuCells, std::span<const uint32_t> cpuCells, uint32_t index) {
-            const size_t base = size_t{index} * PROBE_EXTRACTION_CELL_WORDS;
+            const size_t base = size_t{index} * VIEW_VOLUME_CELL_WORDS;
 
-            return rng::equal(gpuCells.subspan(base, PROBE_EXTRACTION_CELL_WORDS),
-                              cpuCells.subspan(base, PROBE_EXTRACTION_CELL_WORDS));
+            return rng::equal(gpuCells.subspan(base, VIEW_VOLUME_CELL_WORDS),
+                              cpuCells.subspan(base, VIEW_VOLUME_CELL_WORDS));
         }
 
         uint32_t CountBlockDifferences(uint32_t block, std::span<const uint32_t> gpuCells,
@@ -217,7 +217,7 @@ namespace bicameral::sim {
         }
 
         // 置くコマンドの根(probe_tick.hlsl の ApplyPlace と同じブロック。当てないコマンドは何も足さない)
-        void AppendExpectedPlace(const GraphTraceFilter& filter, uint64_t tick, const ProbePlace& place,
+        void AppendExpectedPlace(const GraphTraceFilter& filter, uint64_t tick, const CellEditPlace& place,
                                  std::vector<uint8_t>& seeds, std::vector<GraphTraceRecord>& expected) {
             if (place.valid == 0)
                 return;
@@ -318,13 +318,13 @@ namespace bicameral::sim {
         // --- つつき(適用の単位と同じく、格子の中のものだけ)と置く(当てられるものだけ。触ったブロック全部。T-0246)→ 根になる ---
         std::vector<uint8_t> seeds(flagsBefore.begin(), flagsBefore.end());
         for (const ProbeCommand& command : commands) {
-            if (command.targetTick == tick && command.type == PROBE_COMMAND_TYPE_PLACE)
-                AppendExpectedPlace(filter, tick, DecodePlaceCommand(command, speciesCount), seeds, expected);
+            if (command.targetTick == tick && command.type == WORLD_COMMAND_TYPE_CELL_PLACE)
+                AppendExpectedPlace(filter, tick, DecodeCellPlaceCommand(command, speciesCount), seeds, expected);
 
             const uint32_t x = command.payload[0];
             const uint32_t y = command.payload[1];
             const uint32_t z = command.payload[2];
-            if (command.targetTick != tick || command.type != PROBE_COMMAND_TYPE_POKE || x >= PROBE_GRID_SIZE ||
+            if (command.targetTick != tick || command.type != WORLD_COMMAND_TYPE_CELL_POKE || x >= PROBE_GRID_SIZE ||
                 y >= PROBE_GRID_SIZE || z >= PROBE_GRID_SIZE) {
                 continue;
             }
@@ -385,7 +385,7 @@ namespace bicameral::sim {
 
     std::optional<ProbeDivergence> FindCellDivergence(uint64_t tick, std::span<const uint32_t> gpuCells,
                                                       std::span<const uint32_t> cpuCells) {
-        constexpr size_t WORDS = size_t{PROBE_CELL_COUNT} * PROBE_EXTRACTION_CELL_WORDS;
+        constexpr size_t WORDS = size_t{PROBE_CELL_COUNT} * VIEW_VOLUME_CELL_WORDS;
         if (gpuCells.size() < WORDS || cpuCells.size() < WORDS)
             return std::nullopt;
 
@@ -407,8 +407,8 @@ namespace bicameral::sim {
                 divergence = ProbeDivergence{.tick = tick,
                                              .block = block,
                                              .cell = first,
-                                             .gpuValue = gpuCells[size_t{index} * PROBE_EXTRACTION_CELL_WORDS],
-                                             .cpuValue = cpuCells[size_t{index} * PROBE_EXTRACTION_CELL_WORDS]};
+                                             .gpuValue = gpuCells[size_t{index} * VIEW_VOLUME_CELL_WORDS],
+                                             .cpuValue = cpuCells[size_t{index} * VIEW_VOLUME_CELL_WORDS]};
             }
         }
 

@@ -190,6 +190,7 @@ add_library(bicameral_sim STATIC
   src/sim/probe_sim_radiation.cpp  # 仮の世界の GPU の刻みに熱の放射の段(T-1154)
   src/sim/world_port.cpp  # 世界の口の値の型(R-1・T-1405)
   src/sim/world_query.cpp  # 世界の問い合わせの答えをセルごとに足す(T-1529)
+  src/sim/cell_edit.cpp  # セルの形で書く置く筆のコマンドを作る・読む(T-1564。R-13 の前に仮の世界の外へ)
   src/sim/world_command.cpp  # 世界の長さで書くコマンド(R-4a・T-1440)
   src/sim/probe_world.cpp  # 仮の世界を世界の口 sim::World の裏に入れる包み(R-1・T-1405)
   src/sim/slope_gauge.cpp  # 開発ビルドの坂の計器(反応が坂を上った量を刻みごとに数える。T-0518)

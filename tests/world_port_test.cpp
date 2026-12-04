@@ -160,7 +160,8 @@ namespace {
     // --- 世界の長さのコマンド(R-4a・T-1440)---
 
     // 見る体積のセルの形 → 世界の長さの置くコマンド(editor/brush_panel の PlaceCommand と同じ写し方)
-    sim::Command WorldPlaceFromCells(const sim::ProbePlaceShape& shape, std::span<const sim::SpeciesAmount> contents) {
+    sim::Command WorldPlaceFromCells(const sim::CellEditPlaceShape& shape,
+                                     std::span<const sim::SpeciesAmount> contents) {
         const sim::WorldViewVolume volume = sim::ProbeViewVolume();
         const uint32_t cell = volume.cellSizeMm;
         sim::WorldPlace place{.center = volume.CellCenter(shape.x, shape.y, shape.z),
@@ -168,7 +169,7 @@ namespace {
                               .size2Mm = shape.size2 * cell,
                               .replace = shape.replace,
                               .temperatureMilliKelvin = shape.temperatureMilliKelvin};
-        if (shape.kind == sim::PROBE_PLACE_SHAPE_CYLINDER) {
+        if (shape.kind == sim::CELL_EDIT_PLACE_SHAPE_CYLINDER) {
             place.kind = sim::WorldPlaceKind::Cylinder;
             place.axis = shape.size3;
         } else {
@@ -207,19 +208,26 @@ namespace {
                                                          {.species = 2, .amount = 2},
                                                          {.species = 3, .amount = 3},
                                                          {.species = 4, .amount = 4}}};
-        const std::array<sim::ProbePlaceShape, 8> shapes = {{
+        const std::array<sim::CellEditPlaceShape, 8> shapes = {{
             {.x = 20, .y = 32, .z = 32, .radius = 3},
             {.x = 20, .y = 32, .z = 32, .radius = 1, .replace = false, .temperatureMilliKelvin = 900000},
             {.x = 0, .y = 0, .z = 0, .radius = 0},
-            {.x = 63, .y = 63, .z = 40, .radius = sim::PROBE_PLACE_MAX_RADIUS},
-            {.x = 20, .y = 32, .z = 32, .radius = sim::PROBE_PLACE_MAX_RADIUS + 1},  // 半径が上限を超える
-            {.x = 10, .y = 11, .z = 12, .radius = 2, .kind = sim::PROBE_PLACE_SHAPE_BOX, .size2 = 4, .size3 = 1},
-            {.x = 10, .y = 11, .z = 12, .radius = 2, .kind = sim::PROBE_PLACE_SHAPE_CYLINDER, .size2 = 5, .size3 = 2},
+            {.x = 63, .y = 63, .z = 40, .radius = sim::CELL_EDIT_PLACE_MAX_RADIUS},
+            {.x = 20, .y = 32, .z = 32, .radius = sim::CELL_EDIT_PLACE_MAX_RADIUS + 1},  // 半径が上限を超える
+            {.x = 10, .y = 11, .z = 12, .radius = 2, .kind = sim::CELL_EDIT_PLACE_SHAPE_BOX, .size2 = 4, .size3 = 1},
+            {.x = 10,
+             .y = 11,
+             .z = 12,
+             .radius = 2,
+             .kind = sim::CELL_EDIT_PLACE_SHAPE_CYLINDER,
+             .size2 = 5,
+             .size3 = 2},
             {.x = sim::PROBE_GRID_SIZE, .y = 0, .z = 0, .radius = 1},  // 格子の外
         }};
-        for (const sim::ProbePlaceShape& shape : shapes) {
-            EXPECT(sim::ToProbeCommand(WorldPlaceFromCells(shape, two)) == sim::MakePlaceCommand(7, 3, shape, two));
-            EXPECT(sim::ToProbeCommand(WorldPlaceFromCells(shape, four)) == sim::MakePlaceCommand(7, 3, shape, four));
+        for (const sim::CellEditPlaceShape& shape : shapes) {
+            EXPECT(sim::ToProbeCommand(WorldPlaceFromCells(shape, two)) == sim::MakeCellPlaceCommand(7, 3, shape, two));
+            EXPECT(sim::ToProbeCommand(WorldPlaceFromCells(shape, four)) ==
+                   sim::MakeCellPlaceCommand(7, 3, shape, four));
         }
 
         const auto decoded = sim::DecodeWorldPlace(WorldPlaceFromCells(shapes[5], two));
@@ -232,7 +240,7 @@ namespace {
         // ほかの型(押す・表の印・古い型)はそのまま
         const sim::Command table = sim::MakeTableCommand(9, 1, 0x123456789ull);
         EXPECT(sim::ToProbeCommand(table) == table);
-        const sim::Command old = sim::MakePlaceCommand(1, 1, shapes[0], two);
+        const sim::Command old = sim::MakeCellPlaceCommand(1, 1, shapes[0], two);
         EXPECT(sim::ToProbeCommand(old) == old);
 
         // 物質の付け替え: 消えた物質の行は落とし、残りを詰める

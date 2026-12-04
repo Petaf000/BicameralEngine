@@ -225,7 +225,7 @@ namespace bicameral::sim {
     }
 
     std::vector<uint32_t> ProbePeekReference::Extraction() const {
-        std::vector<uint32_t> words(PROBE_EXTRACTION_PEEK_WORDS, 0);
+        std::vector<uint32_t> words(VIEW_VOLUME_PEEK_WORDS, 0);
         const ReactionTableView table = m_table->View();
 
         uint32_t levelCount = 0;
@@ -237,7 +237,7 @@ namespace bicameral::sim {
         for (uint32_t level = 0; level < levelCount; ++level) {
             const uint32_t slot = PEEK_FIRST_SHADOW_SLOT + level;
             const MrBlock& block = m_nest.blocks[slot];
-            const uint32_t header = PROBE_PEEK_LEVEL_WORDS + (level * PROBE_PEEK_LEVEL_WORDS);
+            const uint32_t header = VIEW_VOLUME_PEEK_LEVEL_WORDS + (level * VIEW_VOLUME_PEEK_LEVEL_WORDS);
             words[header] = static_cast<uint32_t>(block.level);
             words[header + 1] = static_cast<uint32_t>(static_cast<int32_t>(block.originX));
             words[header + 2] = static_cast<uint32_t>(static_cast<int32_t>(block.originY));
@@ -245,10 +245,10 @@ namespace bicameral::sim {
 
             for (uint32_t index = 0; index < MR_BLOCK_CELLS; ++index) {
                 const RxCell cell = LoadNestCell(m_nest, slot, index);
-                const uint32_t base = PROBE_PEEK_HEADER_WORDS +
-                                      (((level * PROBE_PEEK_BLOCK_CELLS) + index) * PROBE_EXTRACTION_CELL_WORDS);
+                const uint32_t base = VIEW_VOLUME_PEEK_HEADER_WORDS +
+                                      (((level * VIEW_VOLUME_PEEK_BLOCK_CELLS) + index) * VIEW_VOLUME_CELL_WORDS);
                 words[base] = ProbeMakeCache(table, cell).temperature;
-                for (uint32_t view = 0; view < PROBE_VIEW_SPECIES_COUNT; ++view)
+                for (uint32_t view = 0; view < VIEW_VOLUME_SPECIES_COUNT; ++view)
                     words[base + 1 + view] = ProbeViewAmount(cell, m_viewSpecies[view]);
             }
         }

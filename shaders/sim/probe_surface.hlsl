@@ -13,7 +13,7 @@ RWStructuredBuffer<uint32_t> g_surface : register(u1);  // 抽出(印の区画�
 
 cbuffer SurfaceConstants : register(b0) {
     uint32_t g_generationBase;  // 読む世代の先頭(0 か PROBE_CELL_COUNT)
-    uint32_t g_outputOffset;    // 印の区画の先頭の語(probe_sim.hlsli の ProbeViewSolidMarkOffset)
+    uint32_t g_outputOffset;    // 印の区画の先頭の語(view_volume.hlsli の ViewVolumeSolidMarkOffset)
 };
 
 static const uint32_t SURFACE_GROUP_THREADS = 64;

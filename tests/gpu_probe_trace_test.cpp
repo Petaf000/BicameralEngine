@@ -85,13 +85,13 @@ namespace {
         const std::array<SpeciesAmount, 1> carbon = {
             SpeciesAmount{.species = table.SpeciesId("carbon"), .amount = PLACE_CARBON_MICROMOLES}};
 
-        return MakePlaceCommand(PLACE_TICK, sequence,
-                                {.x = PLACE_CENTER[0],
-                                 .y = PLACE_CENTER[1],
-                                 .z = PLACE_CENTER[2],
-                                 .radius = PLACE_RADIUS,
-                                 .temperatureMilliKelvin = PLACE_TEMPERATURE_MILLIKELVIN},
-                                carbon);
+        return MakeCellPlaceCommand(PLACE_TICK, sequence,
+                                    {.x = PLACE_CENTER[0],
+                                     .y = PLACE_CENTER[1],
+                                     .z = PLACE_CENTER[2],
+                                     .radius = PLACE_RADIUS,
+                                     .temperatureMilliKelvin = PLACE_TEMPERATURE_MILLIKELVIN},
+                                    carbon);
     }
 
     // shifted なら SHIFT_TICK のつつきを SHIFT_CELL_CPU にする(CPU リファレンスだけに渡す)。置くコマンドを 1 つ足す

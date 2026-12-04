@@ -19,7 +19,7 @@
 //   → CPU のリファレンスは全部のセルを毎刻み計算し、GPU の結果とビット一致する(活性の取り方が正しいことの試験になる)。
 // 1 刻み t = 単位の列(06 §4・ADR-0011。単位の間は UAV バリア。フレームの切れ目はどの単位の間にも来てよい):
 //   [0] コマンドの適用: GPU のコマンドキューの先頭から targetTick == t のものを番号順に適用する(06 §3。T-0086)。
-//       つつき = 世代 (t & 1) のセルを約 2700 K 温める熱(熱容量 × PROBE_POKE_HEATING_MILLIKELVIN)を足し、そのセルの熱のキャッシュを作り直す。適用したらイベントを刻みの一時置き場へ、
+//       つつき = 世代 (t & 1) のセルを約 2700 K 温める熱(熱容量 × CELL_EDIT_POKE_HEATING_MILLIKELVIN)を足し、そのセルの熱のキャッシュを作り直す。適用したらイベントを刻みの一時置き場へ、
 //       つついたブロックを刻み t の活性の一覧へ。刻み t + 1 の一覧を空にし、ハッシュの表の S(t + 1) の欄を用意する
 //   [1] 伝導と反応(Work Graph。shaders/sim/probe_conduct.hlsl): 刻み t の一覧を GPU の入力として DispatchGraph。
 //       WakeBlocks(スレッド起動)が一覧のブロックと 6 面の隣を予定し(1 刻みに 1 回だけ)、ConductBlock(1 ブロック = 1 グループ)が
@@ -49,6 +49,9 @@
 #define PROBE_NAMESPACE_END
 #endif
 
+#include "view_volume.hlsli"
+#include "world_command.hlsli"
+
 // 64bit の定数(HLSL のリテラル接尾辞に頼らない。fixed.hlsli の FX_U64 と同じ)
 #define PROBE_U64(high32, low32) ((((uint64_t)(high32)) << 32) | ((uint64_t)(low32)))
 
@@ -64,11 +67,6 @@ PROBE_CONST uint32_t PROBE_BLOCKS_PER_AXIS = PROBE_GRID_SIZE / PROBE_BLOCK_SIZE;
 PROBE_CONST uint32_t PROBE_BLOCK_COUNT = PROBE_BLOCKS_PER_AXIS * PROBE_BLOCKS_PER_AXIS * PROBE_BLOCKS_PER_AXIS;
 PROBE_CONST uint32_t PROBE_GROUP_SIZE = 8;          // 重さの試験は 8×8 のスレッドグループ(捨て場は 1 つの面の大きさ)
 PROBE_CONST uint32_t PROBE_LINEAR_GROUP_SIZE = 64;  // コマンド・ハッシュ・抽出は 1 次元の 64
-// つつき 1 回で温める量(mK)。足す熱 = 熱容量(nJ/K)× 2700 K = (熱容量 × 11325) >> 22 mJ(約 2700.1 K。割り算を使わない)。
-// 1 セルの木に火をつけて燃え広がる大きさ(900 K では、燃えた 1 セルの熱が隣を点ける前に薄まって消えた。gpu_probe_fire_test。T-0089)
-PROBE_CONST uint32_t PROBE_POKE_HEATING_MILLIKELVIN = 2700000;
-PROBE_CONST uint64_t PROBE_POKE_ENERGY_MULTIPLIER = 11325;
-PROBE_CONST uint32_t PROBE_POKE_ENERGY_SHIFT = 22;
 PROBE_CONST uint32_t PROBE_WORLD_SEED_LOW = 0x0B1CA3E7u;  // 反応の端数を丸める乱数の世界のシード(R6)
 PROBE_CONST uint32_t PROBE_WORLD_SEED_HIGH = 0x0000C0DEu;
 
@@ -76,36 +74,16 @@ PROBE_CONST uint32_t PROBE_WORLD_SEED_HIGH = 0x0000C0DEu;
 // 抽出は 1 フレームに 1 回まで、投げた単位の後ろで刻みの境界の状態を写す。描画は終わっている最新を読む。
 // 抽出 n は組 n % 3 に書き、終わっている抽出が n − 2 以上のときだけ投げる(frame/frame_loop.cpp)→ 描画が読む組と重ならない
 PROBE_CONST uint32_t PROBE_EXTRACTION_COUNT = 3;
-// 抽出の中身(uint32 の並び。T-0015・T-0089): [0, セルの数 × 4) 刻みの境界の状態の全部のセル(世界と同じ並び)の 4 語
-//   [0] 温度(mK)[1..3] 見る物質 3 つ(フレームの入力の見出しの PROBE_HEADER_VIEW_SPECIES)の物質量(µmol、uint32 で飽和)
-//   → [セルの数 × 4, + ブロックの数) ブロックごとの活性の印(1 = 境界の前の刻みで計算した。刻みの途中の抽出ではその刻みの分も)
-//   → 覗きの欄(T-0096。sim/probe_peek が抽出の後に書く。覗いていなければ段の数 0 だけを Extract が書く):
-//      見出し [0] 段の数 [1..3] 空き、段 i ごとに [4 + 4i] レベル [5 + 4i .. 7 + 4i] 原点 x・y・z(そのレベルのセルの単位、int32)
-//      → 段 i のセル(ブロックの中の番号順に 512 個)の 4 語(世界のセルと同じ意味)
-//   → 物の欄(T-0098。物理を入れたときだけ中身がある): 見出し [0] 物の数(PROBE_MAX_VIEW_BODIES まで)[1..15] 空き、
-//      物 i ごとに 16 語: [0..5] 重心の x・y・z(int64 の下位・上位。2^-20 m、物理の座標)[6..9] 向き (x, y, z, w)(Q1.30)
-//      [10..12] 半分の辺(2^-20 m)[13] 印(PROBE_BODY_VIEW_DYNAMIC・PROBE_BODY_VIEW_ACTIVE)[14, 15] 空き
-PROBE_CONST uint32_t PROBE_EXTRACTION_CELL_WORDS = 4;
-PROBE_CONST uint32_t PROBE_VIEW_SPECIES_COUNT = 3;
-PROBE_CONST uint32_t PROBE_EXTRACTION_BLOCK_OFFSET = PROBE_CELL_COUNT * PROBE_EXTRACTION_CELL_WORDS;
-PROBE_CONST uint32_t PROBE_PEEK_MAX_LEVELS = 9;     // 影の鎖の段の数の上限(k = 1〜9。0.5 m → 約 1 mm)
-PROBE_CONST uint32_t PROBE_PEEK_BLOCK_EDGE = 8;     // 段の 1 辺のセルの数(multires.hlsli の MR_BLOCK_EDGE)
-PROBE_CONST uint32_t PROBE_PEEK_BLOCK_CELLS = 512;  // 段のセルの数(multires.hlsli の MR_BLOCK_CELLS)
-PROBE_CONST uint32_t PROBE_PEEK_HEADER_WORDS = 64;
-PROBE_CONST uint32_t PROBE_PEEK_LEVEL_WORDS = 4;  // 段ごとの見出しの語(レベル・原点 3 つ)
+// 抽出の中身 = 見る体積の並び(common/view_volume.hlsli)を 1 辺 PROBE_GRID_SIZE で書いたもの。
+//   見る物質 3 つはフレームの入力の見出しの PROBE_HEADER_VIEW_SPECIES。覗きの欄は sim/probe_peek が抽出の後に書く(覗いていなければ段の数 0 だけを Extract が書く)。
+//   物の欄は物理を入れたときだけ中身がある
+//   (C++ の static_assert が view_volume.hlsli の区画の先頭と同じかを確かめる)
+PROBE_CONST uint32_t PROBE_EXTRACTION_BLOCK_OFFSET = PROBE_CELL_COUNT * VIEW_VOLUME_CELL_WORDS;
 PROBE_CONST uint32_t PROBE_EXTRACTION_PEEK_OFFSET = PROBE_EXTRACTION_BLOCK_OFFSET + PROBE_BLOCK_COUNT;
-PROBE_CONST uint32_t PROBE_EXTRACTION_PEEK_CELL_OFFSET = PROBE_EXTRACTION_PEEK_OFFSET + PROBE_PEEK_HEADER_WORDS;
-PROBE_CONST uint32_t PROBE_EXTRACTION_PEEK_WORDS = PROBE_PEEK_HEADER_WORDS +
-                                                   (PROBE_PEEK_MAX_LEVELS * PROBE_PEEK_BLOCK_CELLS *
-                                                    PROBE_EXTRACTION_CELL_WORDS);
-PROBE_CONST uint32_t PROBE_EXTRACTION_BODY_OFFSET = PROBE_EXTRACTION_PEEK_OFFSET + PROBE_EXTRACTION_PEEK_WORDS;
-PROBE_CONST uint32_t PROBE_BODY_VIEW_HEADER_WORDS = 16;
-PROBE_CONST uint32_t PROBE_BODY_VIEW_WORDS = 16;
-PROBE_CONST uint32_t PROBE_MAX_VIEW_BODIES = 64;
-PROBE_CONST uint32_t PROBE_BODY_VIEW_DYNAMIC = 1;  // 物の欄の印: 動く物(地面・壁でない)
-PROBE_CONST uint32_t PROBE_BODY_VIEW_ACTIVE = 2;   // 世界にいる
-PROBE_CONST uint32_t PROBE_EXTRACTION_WORDS = PROBE_EXTRACTION_BODY_OFFSET + PROBE_BODY_VIEW_HEADER_WORDS +
-                                              PROBE_MAX_VIEW_BODIES * PROBE_BODY_VIEW_WORDS;
+PROBE_CONST uint32_t PROBE_EXTRACTION_PEEK_CELL_OFFSET = PROBE_EXTRACTION_PEEK_OFFSET + VIEW_VOLUME_PEEK_HEADER_WORDS;
+PROBE_CONST uint32_t PROBE_EXTRACTION_BODY_OFFSET = PROBE_EXTRACTION_PEEK_OFFSET + VIEW_VOLUME_PEEK_WORDS;
+PROBE_CONST uint32_t PROBE_EXTRACTION_WORDS = PROBE_EXTRACTION_BODY_OFFSET + VIEW_VOLUME_BODY_HEADER_WORDS +
+                                              VIEW_VOLUME_MAX_BODIES * VIEW_VOLUME_BODY_WORDS;
 
 // --- 物理(T-0098。sim/gpu_physics の整数の AVBD を刻みの単位に入れる)---
 // 物理の座標(2^-20 m、y が上)と格子の座標(セルの番号の空間。y が上。world_cells・気体と液体の区画と同じ)の対応(T-0619):
@@ -129,18 +107,7 @@ PROBE_CONST uint32_t PROBE_ROOT_CONSTANT_COUNT = 3;
 PROBE_CONST uint32_t PROBE_MAX_COMMANDS = 256;  // 1 フレームに GPU のキューへ足せるコマンドの数
 PROBE_CONST uint32_t PROBE_COMMAND_WORDS = 16;
 PROBE_CONST uint32_t PROBE_COMMAND_BYTES = PROBE_COMMAND_WORDS * 4;
-PROBE_CONST uint32_t PROBE_COMMAND_TYPE_POKE = 1;  // payload: [0] x [1] y [2] z
-// 押す(T-0098。common/physics_push.hlsli): payload: [0..5] 光線の原点 x・y・z(int64 の下位・上位。2^-20 m、物理の座標)
-//   [6..8] 光線の向き(長さ 1 の Q1.30、int32)[9] 力積の大きさ(mN·s)。物理を入れていなければ何もしない
-PROBE_CONST uint32_t PROBE_COMMAND_TYPE_PUSH = 2;
-// 反応表の差し替え(ホットリロード。T-0139・ADR-0047): payload: [0] 新しい表の版の下位 [1] 上位。
-//   GPU の適用の単位は何もしない(印として記録と再生に残る)。表を写すのと、熱のキャッシュを作り直して全部のブロックを起こすのは、
-//   CPU がその刻みの適用の単位の前後に記録する写しと RefreshTable(sim/probe_sim の ProbeFrameInput::tableSwap)
-PROBE_CONST uint32_t PROBE_COMMAND_TYPE_TABLE = 3;
-// 物を置く筆(T-0222・D-449。common/probe_place.hlsli): payload は ProbePlacePayload(中心・半径・置き換えか足すか・温度・物質 3 つまで)。
-//   球の中のセルを置き換える・足す(エディタの明示的な湧き出し。変わったエネルギーは湧き出しの欄へ)。触ったブロックを起こす
-PROBE_CONST uint32_t PROBE_COMMAND_TYPE_PLACE = 4;
-// 5 は使わない(魔法のパッチを置くコマンドだった。D-493 で外した。古い記録の番号と重ねない)
+// 型の番号(WORLD_COMMAND_TYPE_*)は common/world_command.hlsli
 
 // --- GPU のコマンドキュー(06 §3。T-0086)---
 // 環状のバッファ。見出し 16 バイト([0] 末尾 = 足した総数 [1] 先頭 = 取り出した総数。どちらも 2^32 で一周する)+ コマンド × 容量。
@@ -294,38 +261,6 @@ PROBE_FN uint32_t ProbeBlockOfCell(uint32_t x, uint32_t y, uint32_t z) {
     return ProbeBlockIndex(x / PROBE_BLOCK_SIZE, y / PROBE_BLOCK_SIZE, z / PROBE_BLOCK_SIZE);
 }
 
-// 見る体積の抽出の区画の先頭(語。1 辺 n のセル。T-1441): セル n³ × 4 語 → ブロックの活性の印 (n / PROBE_BLOCK_SIZE)³ → 覗きの欄 → 物の欄。
-// 描画(render/probe_view)はこれを値で受ける(n = PROBE_GRID_SIZE で上の PROBE_EXTRACTION_* と同じ。C++ の static_assert)
-PROBE_FN uint32_t ProbeViewBlockFlagsOffset(uint32_t n) {
-    return n * n * n * PROBE_EXTRACTION_CELL_WORDS;
-}
-
-PROBE_FN uint32_t ProbeViewPeekOffset(uint32_t n) {
-    const uint32_t blocks = n / PROBE_BLOCK_SIZE;
-    return ProbeViewBlockFlagsOffset(n) + (blocks * blocks * blocks);
-}
-
-PROBE_FN uint32_t ProbeViewBodyOffset(uint32_t n) {
-    return ProbeViewPeekOffset(n) + PROBE_EXTRACTION_PEEK_WORDS;
-}
-
-// 固い物の印の区画(T-1441・D-733): エディタの時だけ書き先の最後(物の欄の後ろ)に持つ。ゲームの実行では持たない(VRAM も段も 0)。
-// 1 セル 1 ビット: 語 w のビット b = セルの番号 32w + b(番号は x + n(y + nz))。n は PROBE_BLOCK_SIZE の倍数なので n³ は 32 で割り切れる
-PROBE_FN uint32_t ProbeViewSolidMarkOffset(uint32_t n) {
-    return ProbeViewBodyOffset(n) + PROBE_BODY_VIEW_HEADER_WORDS + (PROBE_MAX_VIEW_BODIES * PROBE_BODY_VIEW_WORDS);
-}
-
-PROBE_FN uint32_t ProbeViewSolidMarkWords(uint32_t n) {
-    return (n * n * n) / 32;
-}
-
-#ifdef __cplusplus
-static_assert(ProbeViewBlockFlagsOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BLOCK_OFFSET);
-static_assert(ProbeViewPeekOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_PEEK_OFFSET);
-static_assert(ProbeViewBodyOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BODY_OFFSET);
-static_assert(ProbeViewSolidMarkOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_WORDS);
-#endif
-
 // 物理の座標(2^-20 m)の 1 軸を格子の座標へ(格子の外は端のセルに寄せる。物理の熱を必ず世界のどこかへ返すため。T-0542)
 PROBE_FN uint32_t ProbeGridAxisOfPhysics(int64_t units) {
     const int64_t cell = units >> PROBE_PHYSICS_CELL_SHIFT;  // 負は −∞ 側へ(算術シフト)
@@ -358,6 +293,15 @@ PROBE_FN uint32_t ProbePokePlace(uint32_t x, uint32_t y, uint32_t z) {
 PROBE_FN uint64_t ProbeEventKey(uint32_t type, uint32_t place) {
     return PROBE_U64(type, place);
 }
+
+#ifdef __cplusplus
+// 活性のブロックは見る体積の活性の印のブロックと同じ大きさ(抽出がブロックの印をそのまま写す)
+static_assert(PROBE_BLOCK_SIZE == VIEW_VOLUME_BLOCK_EDGE);
+static_assert(ViewVolumeBlockFlagsOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BLOCK_OFFSET);
+static_assert(ViewVolumePeekOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_PEEK_OFFSET);
+static_assert(ViewVolumeBodyOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BODY_OFFSET);
+static_assert(ViewVolumeSolidMarkOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_WORDS);
+#endif
 
 PROBE_NAMESPACE_END
 

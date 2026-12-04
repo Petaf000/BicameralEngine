@@ -37,7 +37,6 @@
 #include "common/physics_heat.hlsli"
 #include "common/probe_gas_gpu.hlsli"
 #include "common/probe_liquid_gpu.hlsli"
-#include "common/probe_place.hlsli"
 #include "common/probe_sim.hlsli"
 #include "common/probe_world.hlsli"
 #include "gpu/com_ptr.h"
@@ -48,6 +47,7 @@
 #include "gpu/work_graph.h"
 #include "gpu/work_graph_stats.h"
 #include "sim/cascade_light.h"
+#include "sim/cell_edit.h"
 #include "sim/command.h"
 #include "sim/gpu_cascade_light.h"
 #include "sim/gpu_gas.h"
@@ -64,51 +64,31 @@ namespace bicameral::sim {
 
     using ProbeCommand = Command;
     static_assert(sizeof(ProbeCommand) == PROBE_COMMAND_BYTES);
+    // 置く形の中心のセルの範囲(common/cell_edit.hlsli)は仮の世界の格子と同じ
+    static_assert(PROBE_GRID_SIZE == CELL_EDIT_GRID_SIZE);
 
-    // 反応表の差し替えの印(PROBE_COMMAND_TYPE_TABLE。T-0139・ADR-0047)。GPU の適用は何もせず、記録と再生に「刻み targetTick の始めに
+    // 反応表の差し替えの印(WORLD_COMMAND_TYPE_TABLE。T-0139・ADR-0047)。GPU の適用は何もせず、記録と再生に「刻み targetTick の始めに
     // 版 version の表に変わった」を残す。表そのものは同じ刻みの ProbeFrameInput::tableSwap で渡す
     [[nodiscard]] ProbeCommand MakeTableCommand(uint64_t targetTick, uint32_t sequence, uint64_t version);
     [[nodiscard]] inline uint64_t TableCommandVersion(const ProbeCommand& command) {
         return uint64_t{command.payload[0]} | (uint64_t{command.payload[1]} << 32);
     }
 
-    // セル (x, y, z) を約 2700 K 温める熱を足す(PROBE_POKE_HEATING_MILLIKELVIN。明示的な湧き出し)
+    // セル (x, y, z) を約 2700 K 温める熱を足す(CELL_EDIT_POKE_HEATING_MILLIKELVIN。明示的な湧き出し)
     [[nodiscard]] ProbeCommand MakePokeCommand(uint64_t targetTick, uint32_t sequence, uint32_t x, uint32_t y,
                                                uint32_t z);
 
-    // 光線で物を押す(T-0098。PROBE_COMMAND_TYPE_PUSH)。origin は物理の座標(2^-20 m)、direction は長さ 1 の Q1.30、力積は mN·s
+    // 光線で物を押す(T-0098。WORLD_COMMAND_TYPE_PUSH)。origin は物理の座標(2^-20 m)、direction は長さ 1 の Q1.30、力積は mN·s
     [[nodiscard]] ProbeCommand MakePushCommand(uint64_t targetTick, uint32_t sequence,
                                                const std::array<int64_t, 3>& origin,
                                                const std::array<int32_t, 3>& direction,
                                                uint32_t impulseMillinewtonSeconds);
 
-    // 物を置く筆(T-0222・D-449。PROBE_COMMAND_TYPE_PLACE。common/probe_place.hlsli)。中心 (x, y, z)・半径(セル)の球
-    // (T-0245 から直方体・円柱も)の中のセルを、
-    // contents(1 セルあたりの µmol。3 つまで)と温度で置き換える(replace)か、今の中身に足す。当てられない値(格子の外・半径や物質の数が
-    // 上限を超える・表に無い物質)のコマンドは GPU も CPU リファレンスも何もしない
-    struct ProbePlaceShape {
-        uint32_t x = 0;
-        uint32_t y = 0;
-        uint32_t z = 0;
-        uint32_t radius = 0;  // セル。0 = 中心の 1 セル(上限 PROBE_PLACE_MAX_RADIUS)
-        bool replace = true;  // false なら足す
-        uint32_t temperatureMilliKelvin = 300000;
-
-        // --- 球以外の形(T-0245・ADR-0089。common/probe_place.hlsli の語 [0]・[1] の約束)---
-        uint32_t kind = PROBE_PLACE_SHAPE_SPHERE;
-        uint32_t size2 = 0;  // 直方体: y の半幅・円柱: 軸の向きの半幅(球は 0)
-        uint32_t size3 = 0;  // 直方体: z の半幅・円柱: 軸(0 = x・1 = y・2 = z)(球は 0)
-    };
-
-    [[nodiscard]] ProbeCommand MakePlaceCommand(uint64_t targetTick, uint32_t sequence, const ProbePlaceShape& shape,
-                                                std::span<const SpeciesAmount> contents);
-
-    // 置くコマンドの中身を読む(GPU の ApplyPlace と同じ ProbeDecodePlace。speciesCount はその刻みの表の物質の数。当てないコマンドは valid = 0)
-    [[nodiscard]] ProbePlace DecodePlaceCommand(const ProbeCommand& command, uint32_t speciesCount);
+    // 置く筆のコマンドを作る・読む口(MakeCellPlaceCommand・DecodeCellPlaceCommand)は sim/cell_edit.h(T-1564)
 
     // 置くコマンドが触るブロック(形を囲む箱が重なるブロック全部。z, y, x の順。GPU の ApplyPlace と同じ)。
     // CPU リファレンスの適用と連鎖のトレースの予想(T-0246)が使う
-    [[nodiscard]] std::vector<uint32_t> ProbePlaceBlocks(const ProbePlace& place);
+    [[nodiscard]] std::vector<uint32_t> ProbePlaceBlocks(const CellEditPlace& place);
 
     // 置くコマンドの物質 ID を、物質の一覧が変わる表への付け替え remap(sim/species_remap.h)で新しい表の ID にする(T-0242)。
     // 消えた物質の材料は落とす。
@@ -342,7 +322,7 @@ namespace bicameral::sim {
         // 放つセルの一覧のセルだけ回す = 結果は同じ。1 側の形〔0 K の空〕はいつも全部)
         bool radiationSourcesAll = false;
 
-        // 抽出(見る体積)に固い物の印の区画を持つ(T-1441・D-733。エディタの時だけ。並びは probe_sim.hlsli の ProbeViewSolidMarkOffset)。
+        // 抽出(見る体積)に固い物の印の区画を持つ(T-1441・D-733。エディタの時だけ。並びは view_volume.hlsli の ViewVolumeSolidMarkOffset)。
         // 偽なら抽出は前と同じ大きさで、印の段も作らない
         bool viewSolidMark = false;
     };
@@ -685,7 +665,7 @@ namespace bicameral::sim {
         // 表 4 つ・セル・キャッシュ(1 世代ぶん。2 世代に写す)・予定の印(初めの起こす刻みの印。ProbeInitialScheduleWords)
         std::array<ComPtr<ID3D12Resource>, 7> m_initialUploads;
         bool m_initialized = false;
-        std::array<uint32_t, PROBE_VIEW_SPECIES_COUNT> m_viewSpecies{};  // 抽出に写す物質(ProbeViewSpecies)
+        std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT> m_viewSpecies{};  // 抽出に写す物質(ProbeViewSpecies)
         uint32_t m_speciesCount = 0;  // 今の表の物質の数(適用の単位の引数。置くコマンドの検査。T-0222)
         std::array<ComPtr<ID3D12Resource>, PROBE_EXTRACTION_COUNT> m_extractions;
         ComPtr<ID3D12Resource> m_busySink;
@@ -775,7 +755,7 @@ namespace bicameral::sim {
     void SetLayoutRegions(const WorldLayout& layout, ProbeSimOptions& options);
 
     // 抽出に写す物質(パッケージの view_quantities の slot_1〜3。描画の色分け。書いていない枠は 0。T-0399)
-    [[nodiscard]] std::array<uint32_t, PROBE_VIEW_SPECIES_COUNT> ProbeViewSpecies(const BakedReactionTable& table);
+    [[nodiscard]] std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT> ProbeViewSpecies(const BakedReactionTable& table);
 
     // --- CPU リファレンス(GPU とビット一致するはずのもの。D-307・CLAUDE.md 原則 4)---
 
@@ -960,10 +940,10 @@ namespace bicameral::sim {
     // エネルギーの合計(Σ mJ の mod 2^64。GPU の表のエネルギーの合計と同じ値になる)
     [[nodiscard]] uint64_t ProbeEnergySum(std::span<const reaction::RxCell> cells);
 
-    // 抽出のセルの部分(PROBE_CELL_COUNT × PROBE_EXTRACTION_CELL_WORDS 語: 温度と見る物質 3 つ)を CPU で作る。GPU の Extract と同じ値
+    // 抽出のセルの部分(PROBE_CELL_COUNT × VIEW_VOLUME_CELL_WORDS 語: 温度と見る物質 3 つ)を CPU で作る。GPU の Extract と同じ値
     [[nodiscard]] std::vector<uint32_t> MakeProbeExtractionCells(
         std::span<const reaction::RxCell> cells, std::span<const reaction::HcThermalCache> caches,
-        const std::array<uint32_t, PROBE_VIEW_SPECIES_COUNT>& viewSpecies);
+        const std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT>& viewSpecies);
 
     // 抽出の語の要約(比べるため。順番に依存する FNV 風の混ぜ方)
     [[nodiscard]] uint64_t ProbeExtractionHash(std::span<const uint32_t> words);

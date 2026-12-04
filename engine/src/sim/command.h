@@ -4,7 +4,7 @@
 //   - CPU は「適用する刻み」(targetTick)と、同じ刻みの中の順番(sequence。CPU が通しで増やす)を付けて GPU のコマンドキューへ足す。
 //   - GPU は刻み targetTick の適用の単位で (targetTick, sequence) の順に適用する(sim/probe_sim・shaders/sim/probe_tick.hlsl)。
 //   - 再生ファイル(save/replay_file)は初期状態とこの列を持つ。これだけで世界が再現できる(D-205・D-110)。
-// payload の中身の意味は type ごと(種類の一覧はシミュごとの .hlsli。今は common/probe_sim.hlsli の PROBE_COMMAND_TYPE_*)。
+// payload の中身の意味は type ごと(セルの形の型 1〜4 は common/world_command.hlsli の WORLD_COMMAND_TYPE_*・世界の長さの型は sim/world_command.h)。
 // ここは GPU を知らない(save からも使う)。
 #pragma once
 

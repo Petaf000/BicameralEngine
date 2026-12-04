@@ -12,9 +12,9 @@
 // 64bit の値は 32bit の 2 つに分けて足し、下位の桁上がりは 32bit の比べで上位へ回す(64bit の引き算・比べを並べない。CLAUDE.md §4)。
 // 要約の段は波(wave)の中で先に整数の和にまとめ、波の先頭だけが原子的に足す(T-1435。整数の和なので足す順に依らない)。
 // 出来事は当てる段のスレッド 0 がコマンドの順に書く(1 グループ = 分け方に依らない。T-1435)。
+#include "common/cell_edit.hlsli"
 #include "common/gpu_world.hlsli"
 #include "common/lab_box.hlsli"
-#include "common/probe_place.hlsli"
 #include "sim/multires_bindings.hlsli"
 
 // 要約の欄(SummarizeWorld・SummarizeWorldRegion)・見る体積の書き先(ExtractWorldView)・コマンドのリング(Enqueue・Apply)
@@ -315,7 +315,7 @@ bool GwApplyCell(uint32_t slot, uint32_t local, LabCommand command) {
     return true;
 }
 
-// --- 世界の長さのコマンドを箱のセルへ直したもの(GW_COMMAND_TYPE_*。T-1500。中身は仮の世界と同じ形 = probe_place.hlsli)---
+// --- 世界の長さのコマンドを箱のセルへ直したもの(GW_COMMAND_TYPE_*。T-1500。中身は仮の世界と同じ形 = cell_edit.hlsli)---
 
 bool GwIsBoxCellCommand(LabCommand command) {
     const uint32_t type = LabCommandType(command);
@@ -323,17 +323,17 @@ bool GwIsBoxCellCommand(LabCommand command) {
     return type == GW_COMMAND_TYPE_POKE_CELL || type == GW_COMMAND_TYPE_PLACE_CELLS;
 }
 
-ProbePlace GwDecodePlace(LabCommand command, uint32_t speciesCount) {
-    ProbePlacePayload payload;
+CellEditPlace GwDecodePlace(LabCommand command, uint32_t speciesCount) {
+    CellEditPlacePayload payload;
     FX_UNROLL
-    for (uint32_t word = 0; word < PROBE_PLACE_PAYLOAD_WORDS; ++word)
+    for (uint32_t word = 0; word < CELL_EDIT_PLACE_PAYLOAD_WORDS; ++word)
         payload.words[word] = command.words[4 + word];
 
-    return ProbeDecodePlace(payload, speciesCount);
+    return CellEditDecodePlace(payload, speciesCount);
 }
 
 // 箱のセル (x, y, z)(レベル 0)につつき・置くを当てる。当てたら true(一様なブロック・覆われたセル・入らないセルは当てない)
-bool GwApplyBoxCell(LabBoxShape shape, uint32_t x, uint32_t y, uint32_t z, bool poke, ProbePlace place) {
+bool GwApplyBoxCell(LabBoxShape shape, uint32_t x, uint32_t y, uint32_t z, bool poke, CellEditPlace place) {
     const uint32_t slot = LabRootSlot(shape, x / MR_BLOCK_EDGE, y / MR_BLOCK_EDGE, z / MR_BLOCK_EDGE);
     const uint32_t local = MrCellIndex(x % MR_BLOCK_EDGE, y % MR_BLOCK_EDGE, z % MR_BLOCK_EDGE);
     const MrBlock block = g_blocks[slot];
@@ -344,9 +344,9 @@ bool GwApplyBoxCell(LabBoxShape shape, uint32_t x, uint32_t y, uint32_t z, bool 
     const RxCell before = g_cells[address];
     RxCell after = before;
     if (poke) {
-        after.energy = before.energy + ProbePokeEnergy(MakeTable(), before);
+        after.energy = before.energy + CellEditPokeEnergy(MakeTable(), before);
     } else {
-        const ProbePlaced placed = ProbePlaceCell(MakeTable(), before, place);
+        const CellEditPlaced placed = CellEditApplyPlace(MakeTable(), before, place);
         if (placed.applied == 0)
             return false;
 
@@ -364,7 +364,7 @@ bool GwApplyBoxCell(LabBoxShape shape, uint32_t x, uint32_t y, uint32_t z, bool 
 
 // 置くの形を箱の中で切った範囲(軸ごと [begin, end))
 uint32_t GwPlaceEnd(uint32_t center, uint32_t extent, uint32_t boxSide) {
-    return min(ProbePlaceEnd(center, extent), boxSide);
+    return min(CellEditPlaceEnd(center, extent), boxSide);
 }
 
 // つつき・置くを、グループのスレッドで分けて当てる(1 つのコマンドの中のセルは互いに読まない = 分け方に依らない。ADR-0125)。当てたセルの根を返す
@@ -378,20 +378,20 @@ uint64_t GwApplyBoxCellCommand(LabBoxShape shape, LabCommand command, uint32_t s
         if (thread != 0 || !inside)
             return 0;
 
-        const ProbePlace unused = (ProbePlace)0;
+        const CellEditPlace unused = (CellEditPlace)0;
 
         return GwApplyBoxCell(shape, x, y, z, true, unused)
                    ? LabRootBit(LabRootSlot(shape, x / MR_BLOCK_EDGE, y / MR_BLOCK_EDGE, z / MR_BLOCK_EDGE))
                    : 0;
     }
 
-    const ProbePlace place = GwDecodePlace(command, speciesCount);
+    const CellEditPlace place = GwDecodePlace(command, speciesCount);
     if (place.valid == 0 || place.x >= boxSide || place.y >= boxSide || place.z >= boxSide)
         return 0;
 
-    const uint32_t beginX = ProbePlaceBegin(place.x, place.extentX);
-    const uint32_t beginY = ProbePlaceBegin(place.y, place.extentY);
-    const uint32_t beginZ = ProbePlaceBegin(place.z, place.extentZ);
+    const uint32_t beginX = CellEditPlaceBegin(place.x, place.extentX);
+    const uint32_t beginY = CellEditPlaceBegin(place.y, place.extentY);
+    const uint32_t beginZ = CellEditPlaceBegin(place.z, place.extentZ);
     const uint32_t sizeX = GwPlaceEnd(place.x, place.extentX, boxSide) - beginX;
     const uint32_t sizeY = GwPlaceEnd(place.y, place.extentY, boxSide) - beginY;
     const uint32_t volume = sizeX * sizeY * (GwPlaceEnd(place.z, place.extentZ, boxSide) - beginZ);
@@ -400,7 +400,7 @@ uint64_t GwApplyBoxCellCommand(LabBoxShape shape, LabCommand command, uint32_t s
         const uint32_t x = beginX + (i % sizeX);
         const uint32_t y = beginY + ((i / sizeX) % sizeY);
         const uint32_t z = beginZ + (i / (sizeX * sizeY));
-        if (ProbePlaceCovers(place, x, y, z) && GwApplyBoxCell(shape, x, y, z, false, place))
+        if (CellEditPlaceCovers(place, x, y, z) && GwApplyBoxCell(shape, x, y, z, false, place))
             touched |= LabRootBit(LabRootSlot(shape, x / MR_BLOCK_EDGE, y / MR_BLOCK_EDGE, z / MR_BLOCK_EDGE));
     }
 
@@ -495,7 +495,7 @@ void GwRecordEvent(LabBoxShape shape, LabCommand command, uint32_t speciesCount,
         // つつき・置く(T-1500): 場所は中心のセル。当てられない形(箱の外・断る中身)は出来事にしない
         const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;
         poked = LabCommandType(command) == GW_COMMAND_TYPE_POKE_CELL;
-        const ProbePlace place = GwDecodePlace(command, speciesCount);
+        const CellEditPlace place = GwDecodePlace(command, speciesCount);
         const uint32_t x = poked ? command.words[4] : place.x;
         const uint32_t y = poked ? command.words[5] : place.y;
         const uint32_t z = poked ? command.words[6] : place.z;

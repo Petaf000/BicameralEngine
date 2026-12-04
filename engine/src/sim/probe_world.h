@@ -24,7 +24,7 @@ namespace bicameral::sim {
     inline constexpr uint32_t PROBE_CELL_SIZE_MM = 500;
     // 置く形の大きさ(半径・半幅。sim::WorldPlace の size*Mm)の上限: これ以下なら仮の世界が大きさで断らない(8 セル。筆のパネルの上限。
     // 口にはまだこの値の欄が無い = T-1442「土台に足りないもの」)
-    inline constexpr uint32_t PROBE_MAX_PLACE_SIZE_MM = PROBE_PLACE_MAX_RADIUS * PROBE_CELL_SIZE_MM;
+    inline constexpr uint32_t PROBE_MAX_PLACE_SIZE_MM = CELL_EDIT_PLACE_MAX_RADIUS * PROBE_CELL_SIZE_MM;
 
     // --- 型の写し替え(GPU なしで試せる。tests/world_port_test)---
     [[nodiscard]] WorldTickSummary ToWorldSummary(const ProbeTickHash& hash);

@@ -2,7 +2,7 @@
 //
 // GpuWorld の 1 刻み(単位 0 = コマンドを当てる・単位 1 = 刻む)を CPU で同じ順にたどる。世界の長さのコマンドは
 // ToGpuWorldBoxCommand で箱のセルの形へ直し、つつく・置くは shaders/sim/gpu_world.hlsl の GwApplyBoxCellCommand と同じ範囲と式
-// (common/probe_world.hlsli の ProbePokeEnergy・common/probe_place.hlsli の ProbePlaceCell)、ほかは実験室の箱の ApplyLabCommands。
+// (common/cell_edit.hlsli の CellEditPokeEnergy・CellEditApplyPlace)、ほかは実験室の箱の ApplyLabCommands。
 // 当てた根をつついてから StepNest(LabStepOptions)。D-709: GPU とはビット一致を求めず、許容誤差で比べる(遊びの指標の参照など)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象)。
 #include <algorithm>
@@ -10,10 +10,10 @@
 #include <optional>
 #include <span>
 
+#include "sim/cell_edit.h"
 #include "sim/gpu_world.h"
 #include "sim/lab_box.h"
 #include "sim/multires_nest_internal.h"
-#include "sim/probe_sim.h"
 
 using namespace bicameral::multires;
 using namespace bicameral::reaction;
@@ -24,7 +24,7 @@ namespace bicameral::sim {
 
         // 箱のセル (x, y, z)(レベル 0)につつき・置くを当てる(gpu_world.hlsl の GwApplyBoxCell と同じ)。当てたら true
         bool ApplyBoxCell(MultiresNest& nest, const ReactionTableView& table, lab::LabBoxShape shape,
-                          std::array<uint32_t, 3> cell, const ProbePlace* place) {
+                          std::array<uint32_t, 3> cell, const CellEditPlace* place) {
             const uint32_t slot = lab::LabRootSlot(shape, cell[0] / MR_BLOCK_EDGE, cell[1] / MR_BLOCK_EDGE,
                                                    cell[2] / MR_BLOCK_EDGE);
             const uint32_t local = MrCellIndex(cell[0] % MR_BLOCK_EDGE, cell[1] % MR_BLOCK_EDGE,
@@ -36,9 +36,9 @@ namespace bicameral::sim {
             const RxCell before = nest_detail::LoadCellAt(nest, slot, local);
             RxCell after = before;
             if (place == nullptr) {
-                after.energy = before.energy + ProbePokeEnergy(table, before);
+                after.energy = before.energy + CellEditPokeEnergy(table, before);
             } else {
-                const ProbePlaced placed = ProbePlaceCell(table, before, *place);
+                const CellEditPlaced placed = CellEditApplyPlace(table, before, *place);
                 if (placed.applied == 0)
                     return false;
 
@@ -74,18 +74,19 @@ namespace bicameral::sim {
             }
 
             // --- 置く: 形の範囲を箱の中で切り、(z, y, x) の順(1 つのコマンドの中のセルは互いに読まない = GPU の分け方と同じ結果)---
-            const ProbePlace place = DecodePlaceCommand(command, static_cast<uint32_t>(table.species.size()));
+            const CellEditPlace place = DecodeCellPlaceCommand(command, static_cast<uint32_t>(table.species.size()));
             if (place.valid == 0 || place.x >= boxSide || place.y >= boxSide || place.z >= boxSide)
                 return 0;
 
             const auto end = [&](uint32_t center, uint32_t extent) {
-                return std::min(ProbePlaceEnd(center, extent), boxSide);
+                return std::min(CellEditPlaceEnd(center, extent), boxSide);
             };
             uint64_t touched = 0;
-            for (uint32_t z = ProbePlaceBegin(place.z, place.extentZ); z < end(place.z, place.extentZ); ++z) {
-                for (uint32_t y = ProbePlaceBegin(place.y, place.extentY); y < end(place.y, place.extentY); ++y) {
-                    for (uint32_t x = ProbePlaceBegin(place.x, place.extentX); x < end(place.x, place.extentX); ++x) {
-                        if (ProbePlaceCovers(place, x, y, z) && ApplyBoxCell(nest, view, shape, {x, y, z}, &place))
+            for (uint32_t z = CellEditPlaceBegin(place.z, place.extentZ); z < end(place.z, place.extentZ); ++z) {
+                for (uint32_t y = CellEditPlaceBegin(place.y, place.extentY); y < end(place.y, place.extentY); ++y) {
+                    for (uint32_t x = CellEditPlaceBegin(place.x, place.extentX); x < end(place.x, place.extentX);
+                         ++x) {
+                        if (CellEditPlaceCovers(place, x, y, z) && ApplyBoxCell(nest, view, shape, {x, y, z}, &place))
                             touched |= rootBit(x, y, z);
                     }
                 }

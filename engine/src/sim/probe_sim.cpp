@@ -67,7 +67,7 @@ namespace bicameral::sim {
         constexpr uint32_t BLOCK_GROUPS = (PROBE_BLOCK_COUNT + PROBE_LINEAR_GROUP_SIZE - 1) / PROBE_LINEAR_GROUP_SIZE;
         constexpr uint32_t EXTRACTION_BYTES = PROBE_EXTRACTION_WORDS * 4;
         // 固い物の印の区画(viewSolidMark の時だけ抽出の後ろに足す。T-1441・D-733)
-        constexpr uint32_t SOLID_MARK_WORDS = ProbeViewSolidMarkWords(PROBE_GRID_SIZE);
+        constexpr uint32_t SOLID_MARK_WORDS = ViewVolumeSolidMarkWords(PROBE_GRID_SIZE);
         static_assert(SOLID_MARK_WORDS == PROBE_SURFACE_WORDS);
         // 印の段のルート署名: u0 = 世界のセル(読むだけ)・u1 = 抽出・b0 = 読む世代の先頭・印の区画の先頭(shaders/sim/probe_surface.hlsl)
         constexpr gpu::RootSignatureLayout SOLID_MARK_ROOT_LAYOUT{.uavCount = 2, .rootConstantCount = 2};
@@ -164,7 +164,7 @@ namespace bicameral::sim {
     ProbeCommand MakePokeCommand(uint64_t targetTick, uint32_t sequence, uint32_t x, uint32_t y, uint32_t z) {
         ProbeCommand command{.targetTick = targetTick,
                              .sequence = sequence,
-                             .type = static_cast<uint16_t>(PROBE_COMMAND_TYPE_POKE),
+                             .type = static_cast<uint16_t>(WORLD_COMMAND_TYPE_CELL_POKE),
                              .size = 12};
 
         command.payload[0] = x;
@@ -178,7 +178,7 @@ namespace bicameral::sim {
                                  const std::array<int32_t, 3>& direction, uint32_t impulseMillinewtonSeconds) {
         ProbeCommand command{.targetTick = targetTick,
                              .sequence = sequence,
-                             .type = static_cast<uint16_t>(PROBE_COMMAND_TYPE_PUSH),
+                             .type = static_cast<uint16_t>(WORLD_COMMAND_TYPE_PUSH),
                              .size = 40};
 
         for (size_t axis = 0; axis < 3; ++axis) {
@@ -193,49 +193,13 @@ namespace bicameral::sim {
         return command;
     }
 
-    ProbeCommand MakePlaceCommand(uint64_t targetTick, uint32_t sequence, const ProbePlaceShape& shape,
-                                  std::span<const SpeciesAmount> contents) {
-        ProbeCommand command{.targetTick = targetTick,
-                             .sequence = sequence,
-                             .type = static_cast<uint16_t>(PROBE_COMMAND_TYPE_PLACE),
-                             .size = PROBE_PLACE_PAYLOAD_WORDS * 4};
-
-        // 範囲の外の値は、当てないコマンドになる値にして書く(ProbeDecodePlace が飛ばす)
-        const uint32_t mode = shape.replace ? PROBE_PLACE_MODE_REPLACE : PROBE_PLACE_MODE_ADD;
-        const auto count = static_cast<uint32_t>(contents.size());
-        const bool inside = shape.x < PROBE_GRID_SIZE && shape.y < PROBE_GRID_SIZE && shape.z < PROBE_GRID_SIZE;
-        // 形の大きさ 2・3 は 4 ビット(上限を超える値は 0xF にして当てないコマンドに)。格子の外は x = 0xFF
-        const uint32_t sizes = (std::min(shape.size2, 0xFu) << 24) | (std::min(shape.size3, 0xFu) << 28);
-        command.payload[PROBE_PLACE_WORD_CENTER] = inside ? shape.x | (shape.y << 8) | (shape.z << 16) | sizes : 0xFFu;
-        command.payload[PROBE_PLACE_WORD_SHAPE] = std::min(shape.radius, 0xFFu) | (mode << 8) |
-                                                  (std::min(count, 0xFFu) << 16) | (std::min(shape.kind, 0xFFu) << 24);
-        command.payload[PROBE_PLACE_WORD_TEMPERATURE] = shape.temperatureMilliKelvin;
-
-        const uint32_t written = std::min(count, PROBE_PLACE_MAX_SPECIES);
-        for (uint32_t i = 0; i < written; ++i) {
-            const uint32_t word = PROBE_PLACE_WORD_ENTRIES + (PROBE_PLACE_WORDS_PER_ENTRY * i);
-            command.payload[word] = contents[i].species;
-            command.payload[word + 1] = static_cast<uint32_t>(contents[i].amount);
-            command.payload[word + 2] = static_cast<uint32_t>(contents[i].amount >> 32);
-        }
-
-        return command;
-    }
-
-    ProbePlace DecodePlaceCommand(const ProbeCommand& command, uint32_t speciesCount) {
-        ProbePlacePayload payload{};
-        rng::copy(command.payload, std::begin(payload.words));
-
-        return ProbeDecodePlace(payload, speciesCount);
-    }
-
-    std::vector<uint32_t> ProbePlaceBlocks(const ProbePlace& place) {
-        const uint32_t beginX = ProbePlaceBegin(place.x, place.extentX) / PROBE_BLOCK_SIZE;
-        const uint32_t beginY = ProbePlaceBegin(place.y, place.extentY) / PROBE_BLOCK_SIZE;
-        const uint32_t beginZ = ProbePlaceBegin(place.z, place.extentZ) / PROBE_BLOCK_SIZE;
-        const uint32_t endX = (ProbePlaceEnd(place.x, place.extentX) - 1) / PROBE_BLOCK_SIZE;
-        const uint32_t endY = (ProbePlaceEnd(place.y, place.extentY) - 1) / PROBE_BLOCK_SIZE;
-        const uint32_t endZ = (ProbePlaceEnd(place.z, place.extentZ) - 1) / PROBE_BLOCK_SIZE;
+    std::vector<uint32_t> ProbePlaceBlocks(const CellEditPlace& place) {
+        const uint32_t beginX = CellEditPlaceBegin(place.x, place.extentX) / PROBE_BLOCK_SIZE;
+        const uint32_t beginY = CellEditPlaceBegin(place.y, place.extentY) / PROBE_BLOCK_SIZE;
+        const uint32_t beginZ = CellEditPlaceBegin(place.z, place.extentZ) / PROBE_BLOCK_SIZE;
+        const uint32_t endX = (CellEditPlaceEnd(place.x, place.extentX) - 1) / PROBE_BLOCK_SIZE;
+        const uint32_t endY = (CellEditPlaceEnd(place.y, place.extentY) - 1) / PROBE_BLOCK_SIZE;
+        const uint32_t endZ = (CellEditPlaceEnd(place.z, place.extentZ) - 1) / PROBE_BLOCK_SIZE;
 
         std::vector<uint32_t> blocks;
         for (uint32_t bz = beginZ; bz <= endZ; ++bz) {
@@ -252,36 +216,36 @@ namespace bicameral::sim {
         if (remap.identity)
             return command;
 
-        if (command.type != PROBE_COMMAND_TYPE_PLACE)
+        if (command.type != WORLD_COMMAND_TYPE_CELL_PLACE)
             return command;
 
         // --- 残る物質の材料だけ、新しい ID で詰め直す(当てられない数のコマンドは当てられないまま)---
-        const uint32_t shape = command.payload[PROBE_PLACE_WORD_SHAPE];
+        const uint32_t shape = command.payload[CELL_EDIT_PLACE_WORD_SHAPE];
         const uint32_t count = (shape >> 16) & 0xFFu;
-        if (count > PROBE_PLACE_MAX_SPECIES)
+        if (count > CELL_EDIT_PLACE_MAX_SPECIES)
             return command;
 
         ProbeCommand remapped = command;
         uint32_t kept = 0;
         for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t from = PROBE_PLACE_WORD_ENTRIES + (PROBE_PLACE_WORDS_PER_ENTRY * i);
+            const uint32_t from = CELL_EDIT_PLACE_WORD_ENTRIES + (CELL_EDIT_PLACE_WORDS_PER_ENTRY * i);
             const uint32_t oldId = command.payload[from];
             const uint32_t newId = oldId < remap.newIds.size() ? remap.newIds[oldId] : 0;
             if (newId == 0)
                 continue;
 
-            const uint32_t to = PROBE_PLACE_WORD_ENTRIES + (PROBE_PLACE_WORDS_PER_ENTRY * kept);
+            const uint32_t to = CELL_EDIT_PLACE_WORD_ENTRIES + (CELL_EDIT_PLACE_WORDS_PER_ENTRY * kept);
             remapped.payload[to] = newId;
             remapped.payload[to + 1] = command.payload[from + 1];
             remapped.payload[to + 2] = command.payload[from + 2];
             kept += 1;
         }
 
-        for (uint32_t word = PROBE_PLACE_WORD_ENTRIES + (PROBE_PLACE_WORDS_PER_ENTRY * kept);
-             word < PROBE_PLACE_PAYLOAD_WORDS; ++word)
+        for (uint32_t word = CELL_EDIT_PLACE_WORD_ENTRIES + (CELL_EDIT_PLACE_WORDS_PER_ENTRY * kept);
+             word < CELL_EDIT_PLACE_PAYLOAD_WORDS; ++word)
             remapped.payload[word] = 0;
 
-        remapped.payload[PROBE_PLACE_WORD_SHAPE] = (shape & 0xFF00FFFFu) | (kept << 16);
+        remapped.payload[CELL_EDIT_PLACE_WORD_SHAPE] = (shape & 0xFF00FFFFu) | (kept << 16);
 
         return remapped;
     }
@@ -289,7 +253,7 @@ namespace bicameral::sim {
     ProbeCommand MakeTableCommand(uint64_t targetTick, uint32_t sequence, uint64_t version) {
         ProbeCommand command{.targetTick = targetTick,
                              .sequence = sequence,
-                             .type = static_cast<uint16_t>(PROBE_COMMAND_TYPE_TABLE),
+                             .type = static_cast<uint16_t>(WORLD_COMMAND_TYPE_TABLE),
                              .size = 8};
 
         command.payload[0] = static_cast<uint32_t>(version);
@@ -1349,7 +1313,7 @@ namespace bicameral::sim {
     // 後ろの段は自分のルート署名を結び直す(RecordUnit・RecordReadbacks。抽出の後のフックと同じ)
     void ProbeSim::RecordSolidMark(ID3D12GraphicsCommandList10* list, uint64_t tick, uint32_t target) const {
         const std::array<uint32_t, 2> constants = {static_cast<uint32_t>(tick & 1) * PROBE_CELL_COUNT,
-                                                   ProbeViewSolidMarkOffset(PROBE_GRID_SIZE)};
+                                                   ViewVolumeSolidMarkOffset(PROBE_GRID_SIZE)};
         list->SetComputeRootSignature(m_solidMarkRootSignature.Get());
         list->SetPipelineState(m_solidMarkPipeline.Get());
         list->SetComputeRootUnorderedAccessView(0, m_cells->GetGPUVirtualAddress());
@@ -1571,8 +1535,8 @@ namespace bicameral::sim {
         }
     }
 
-    std::array<uint32_t, PROBE_VIEW_SPECIES_COUNT> ProbeViewSpecies(const BakedReactionTable& table) {
-        static_assert(PROBE_VIEW_SPECIES_COUNT == VIEW_QUANTITY_SLOT_COUNT);
+    std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT> ProbeViewSpecies(const BakedReactionTable& table) {
+        static_assert(VIEW_VOLUME_SPECIES_COUNT == VIEW_QUANTITY_SLOT_COUNT);
         const auto& slots = table.templates.viewQuantities;
 
         return {slots[0].species, slots[1].species, slots[2].species};
@@ -1636,22 +1600,23 @@ namespace bicameral::sim {
         uint64_t ApplyPlace(const ReactionTableView& table, uint32_t speciesCount, ReferenceGeneration current,
                             uint64_t tick, const ProbeCommand& command, std::vector<uint8_t>& seeds,
                             std::vector<uint64_t>& changedMarks) {
-            const ProbePlace place = DecodePlaceCommand(command, speciesCount);
+            const CellEditPlace place = DecodeCellPlaceCommand(command, speciesCount);
             if (place.valid == 0)
                 return 0;
 
             // --- セル ---
             int64_t source = 0;
-            for (uint32_t z = ProbePlaceBegin(place.z, place.extentZ); z < ProbePlaceEnd(place.z, place.extentZ); ++z) {
-                for (uint32_t y = ProbePlaceBegin(place.y, place.extentY); y < ProbePlaceEnd(place.y, place.extentY);
-                     ++y) {
-                    for (uint32_t x = ProbePlaceBegin(place.x, place.extentX);
-                         x < ProbePlaceEnd(place.x, place.extentX); ++x) {
-                        if (!ProbePlaceCovers(place, x, y, z))
+            for (uint32_t z = CellEditPlaceBegin(place.z, place.extentZ); z < CellEditPlaceEnd(place.z, place.extentZ);
+                 ++z) {
+                for (uint32_t y = CellEditPlaceBegin(place.y, place.extentY);
+                     y < CellEditPlaceEnd(place.y, place.extentY); ++y) {
+                    for (uint32_t x = CellEditPlaceBegin(place.x, place.extentX);
+                         x < CellEditPlaceEnd(place.x, place.extentX); ++x) {
+                        if (!CellEditPlaceCovers(place, x, y, z))
                             continue;
 
                         const uint32_t index = ProbeCellIndex(x, y, z);
-                        const ProbePlaced placed = ProbePlaceCell(table, current.cells[index], place);
+                        const CellEditPlaced placed = CellEditApplyPlace(table, current.cells[index], place);
                         if (placed.applied == 0)
                             continue;
 
@@ -1678,10 +1643,10 @@ namespace bicameral::sim {
                             std::vector<uint64_t>& changedMarks) {
             uint64_t source = 0;
             for (const ProbeCommand& command : commands) {
-                if (command.targetTick == tick && command.type == PROBE_COMMAND_TYPE_PLACE)
+                if (command.targetTick == tick && command.type == WORLD_COMMAND_TYPE_CELL_PLACE)
                     source += ApplyPlace(table, speciesCount, current, tick, command, seeds, changedMarks);
 
-                if (command.targetTick != tick || command.type != PROBE_COMMAND_TYPE_POKE)
+                if (command.targetTick != tick || command.type != WORLD_COMMAND_TYPE_CELL_POKE)
                     continue;
 
                 const uint32_t x = command.payload[0];
@@ -1691,7 +1656,7 @@ namespace bicameral::sim {
                     continue;
 
                 const uint32_t index = ProbeCellIndex(x, y, z);
-                const int64_t energy = ProbePokeEnergy(table, current.cells[index]);
+                const int64_t energy = CellEditPokeEnergy(table, current.cells[index]);
                 current.cells[index].energy += energy;
                 current.caches[index] = ProbeMakeCache(table, current.cells[index]);
                 source += static_cast<uint64_t>(energy);
@@ -2064,9 +2029,9 @@ namespace bicameral::sim {
 
     std::vector<uint32_t> MakeProbeExtractionCells(std::span<const reaction::RxCell> cells,
                                                    std::span<const reaction::HcThermalCache> caches,
-                                                   const std::array<uint32_t, PROBE_VIEW_SPECIES_COUNT>& viewSpecies) {
+                                                   const std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT>& viewSpecies) {
         std::vector<uint32_t> words;
-        words.reserve(cells.size() * PROBE_EXTRACTION_CELL_WORDS);
+        words.reserve(cells.size() * VIEW_VOLUME_CELL_WORDS);
         for (size_t index = 0; index < cells.size(); ++index) {
             words.push_back(caches[index].temperature);
             for (const uint32_t species : viewSpecies)

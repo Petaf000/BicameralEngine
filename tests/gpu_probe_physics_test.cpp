@@ -195,7 +195,8 @@ namespace {
     };
 
     std::vector<uint32_t> ReadBodyView(ID3D12Device5* device, ID3D12Resource* extraction) {
-        constexpr size_t WORDS = PROBE_BODY_VIEW_HEADER_WORDS + size_t{PROBE_MAX_VIEW_BODIES} * PROBE_BODY_VIEW_WORDS;
+        constexpr size_t WORDS = VIEW_VOLUME_BODY_HEADER_WORDS +
+                                 size_t{VIEW_VOLUME_MAX_BODIES} * VIEW_VOLUME_BODY_WORDS;
         std::vector<uint32_t> words(WORDS);
         auto queue = gpu::ImmediateQueue::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE);
         const ComPtr<ID3D12Resource> readback = gpu::CreateBuffer(device, WORDS * 4, gpu::BufferKind::Readback);
@@ -491,9 +492,9 @@ namespace {
         for (size_t index = 0; index < bodies.size(); ++index) {
             const PhysicsBody& body = bodies[index];
             const std::span<const uint32_t> words = view.subspan(
-                PROBE_BODY_VIEW_HEADER_WORDS + index * PROBE_BODY_VIEW_WORDS, PROBE_BODY_VIEW_WORDS);
-            const uint32_t flags = (body.massMilligrams > 0 ? PROBE_BODY_VIEW_DYNAMIC : 0) |
-                                   (body.active != 0 ? PROBE_BODY_VIEW_ACTIVE : 0);
+                VIEW_VOLUME_BODY_HEADER_WORDS + index * VIEW_VOLUME_BODY_WORDS, VIEW_VOLUME_BODY_WORDS);
+            const uint32_t flags = (body.massMilligrams > 0 ? VIEW_VOLUME_BODY_DYNAMIC : 0) |
+                                   (body.active != 0 ? VIEW_VOLUME_BODY_ACTIVE : 0);
             const bool same = ReadViewInt64(words, 0) == body.position.x &&
                               ReadViewInt64(words, 2) == body.position.y &&
                               ReadViewInt64(words, 4) == body.position.z &&

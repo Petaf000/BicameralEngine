@@ -259,7 +259,7 @@ namespace {
         for (uint32_t i = 0; i < air.speciesCount; ++i)
             amounts.push_back({.species = air.species[i], .amount = air.amounts[i]});
 
-        return MakeReactionCell(table, amounts, AIR_TEMPERATURE + (int32_t)PROBE_POKE_HEATING_MILLIKELVIN).energy -
+        return MakeReactionCell(table, amounts, AIR_TEMPERATURE + (int32_t)CELL_EDIT_POKE_HEATING_MILLIKELVIN).energy -
                MakeReactionCell(table, amounts, AIR_TEMPERATURE).energy;
     }
 

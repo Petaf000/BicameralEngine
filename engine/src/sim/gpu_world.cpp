@@ -9,12 +9,12 @@
 #include <type_traits>
 #include <utility>
 
+#include "common/view_volume.hlsli"
 #include "core/log.h"
 #include "gpu/resources.h"
+#include "sim/cell_edit.h"
 #include "sim/multires_nest_internal.h"
 #include "sim/multires_state.h"
-#include "sim/probe_sim.h"
-#include "sim/probe_world.h"
 #include "sim/species_remap.h"
 #include "sim/world_command.h"
 #include "sim/world_layout.h"
@@ -34,19 +34,20 @@ namespace bicameral::sim {
         constexpr uint64_t EVENT_HEADER_BYTES = uint64_t{gpuworld::GW_EVENT_HEADER_WORDS} * 4;
         constexpr uint64_t LIQUID_MASK_BYTES = uint64_t{gpuworld::GW_LIQUID_MASK_WORDS} * 4;
 
-        // 見る体積は描画の抽出の並び(T-1500): 1 辺 64 なら仮の世界の抽出と同じ語の並び = 窓の描画がそのまま読む
-        static_assert(gpuworld::GwViewBlockOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BLOCK_OFFSET);
-        static_assert(gpuworld::GwViewPeekOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_PEEK_OFFSET);
-        static_assert(gpuworld::GwViewBodyOffset(PROBE_GRID_SIZE) == PROBE_EXTRACTION_BODY_OFFSET);
-        static_assert(gpuworld::GwViewWords(PROBE_GRID_SIZE) == PROBE_EXTRACTION_WORDS);
-        // 描画は見る体積の 1 辺 N から区画の先頭を求める(T-1441 の probe_sim.hlsli の ProbeView*Offset)。箱 1 つ〜4³ 根の大きさで同じ並び
-        static_assert(gpuworld::GwViewPeekOffset(32) == ProbeViewPeekOffset(32));
-        static_assert(gpuworld::GwViewBodyOffset(32) == ProbeViewBodyOffset(32));
-        static_assert(gpuworld::GwViewBodyOffset(8) == ProbeViewBodyOffset(8));
-        static_assert(gpuworld::GwViewSolidMarkOffset(32) == ProbeViewSolidMarkOffset(32));
-        static_assert(gpuworld::GwViewSolidMarkWords(32) == ProbeViewSolidMarkWords(32));
-        static_assert(gpuworld::GW_VIEW_BLOCK_EDGE == PROBE_BLOCK_SIZE);
-        static_assert(GpuWorld::CELL_SIZE_MM == PROBE_CELL_SIZE_MM);  // 置く形の長さ → セルの丸めを仮の世界と同じにする
+        // 見る体積は描画の抽出の並び(common/view_volume.hlsli。T-1500・T-1564): 1 辺 N の区画の先頭が同じ = 窓の描画がそのまま読む。
+        // 箱 1 つ〜4³ 根の大きさ・仮の世界の 1 辺 64 で確かめる
+        consteval bool SameViewLayout(uint32_t side) {
+            return gpuworld::GwViewBlockOffset(side) == ViewVolumeBlockFlagsOffset(side) &&
+                   gpuworld::GwViewPeekOffset(side) == ViewVolumePeekOffset(side) &&
+                   gpuworld::GwViewBodyOffset(side) == ViewVolumeBodyOffset(side) &&
+                   gpuworld::GwViewSolidMarkOffset(side) == ViewVolumeSolidMarkOffset(side) &&
+                   gpuworld::GwViewSolidMarkWords(side) == ViewVolumeSolidMarkWords(side);
+        }
+
+        static_assert(gpuworld::GW_VIEW_CELL_WORDS == VIEW_VOLUME_CELL_WORDS);
+        static_assert(gpuworld::GW_VIEW_SPECIES_COUNT == VIEW_VOLUME_SPECIES_COUNT);
+        static_assert(gpuworld::GW_VIEW_BLOCK_EDGE == VIEW_VOLUME_BLOCK_EDGE);
+        static_assert(SameViewLayout(64) && SameViewLayout(32) && SameViewLayout(8));
         constexpr uint32_t REGION_ITEMS_PER_GROUP = gpuworld::GW_GROUP_THREADS * gpuworld::GW_REGION_ITEMS_PER_THREAD;
         constexpr uint32_t MAX_REGION_ITEMS = 65535 * REGION_ITEMS_PER_GROUP;  // 1 回の起動のグループの数の上限
         constexpr uint32_t MAX_LOGGED_DEBUG_MESSAGES = 32;
@@ -660,15 +661,15 @@ namespace bicameral::sim {
                 return (lengthMm + (CELL_SIZE_MM / 2)) / CELL_SIZE_MM;
             };
             const bool cylinder = place.kind == WorldPlaceKind::Cylinder;
-            const ProbePlaceShape shape{.x = (*cell)[0],
-                                        .y = (*cell)[1],
-                                        .z = (*cell)[2],
-                                        .radius = cells(place.size1Mm),
-                                        .replace = place.replace,
-                                        .temperatureMilliKelvin = place.temperatureMilliKelvin,
-                                        .kind = static_cast<uint32_t>(place.kind),
-                                        .size2 = cells(place.size2Mm),
-                                        .size3 = cylinder ? place.axis : cells(place.size3Mm)};
+            const CellEditPlaceShape shape{.x = (*cell)[0],
+                                           .y = (*cell)[1],
+                                           .z = (*cell)[2],
+                                           .radius = cells(place.size1Mm),
+                                           .replace = place.replace,
+                                           .temperatureMilliKelvin = place.temperatureMilliKelvin,
+                                           .kind = static_cast<uint32_t>(place.kind),
+                                           .size2 = cells(place.size2Mm),
+                                           .size3 = cylinder ? place.axis : cells(place.size3Mm)};
 
             std::vector<SpeciesAmount> contents(decoded->count);
             const uint32_t read = std::min(decoded->count, WORLD_PLACE_MAX_SPECIES);
@@ -678,13 +679,13 @@ namespace bicameral::sim {
                     .amount = CellAmountFromDensity(decoded->amounts[i].micromolesPerCubicMeter, CELL_SIZE_MM)};
             }
 
-            Command placed = MakePlaceCommand(command.targetTick, command.sequence, shape, contents);
+            Command placed = MakeCellPlaceCommand(command.targetTick, command.sequence, shape, contents);
             placed.type = static_cast<uint16_t>(gpuworld::GW_COMMAND_TYPE_PLACE_CELLS);
             return placed;
         }
 
         // --- 押す: 新しい世界はまだ物を持たない(当てない)---
-        if (command.type == PROBE_COMMAND_TYPE_PUSH)
+        if (command.type == WORLD_COMMAND_TYPE_PUSH)
             return std::nullopt;
 
         return command;

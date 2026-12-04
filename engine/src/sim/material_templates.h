@@ -23,7 +23,7 @@ namespace bicameral::sim {
 
     struct BakedReactionTable;
 
-    // 抽出に写す物質の数(common/probe_sim.hlsli の PROBE_VIEW_SPECIES_COUNT と同じ。probe_sim.cpp が確かめる)
+    // 抽出に写す物質の数(common/view_volume.hlsli の VIEW_VOLUME_SPECIES_COUNT と同じ。probe_sim.cpp が確かめる)
     inline constexpr uint32_t VIEW_QUANTITY_SLOT_COUNT = 3;
 
     // --- 定義(パッケージに書いた名前と値)---

@@ -36,7 +36,7 @@ static const uint32_t PEEK_GROUP_THREADS = 64;
 // 段の数 = 最初の枠から続く影のブロックの数(覗いていなければ 0)
 uint32_t CountShadowLevels() {
     uint32_t count = 0;
-    for (uint32_t i = 0; i < PROBE_PEEK_MAX_LEVELS; ++i) {
+    for (uint32_t i = 0; i < VIEW_VOLUME_PEEK_MAX_LEVELS; ++i) {
         const uint32_t slot = g_external3 + i;
         if (slot >= g_blockCount || g_blocks[slot].kind != MR_BLOCK_SHADOW)
             break;
@@ -60,8 +60,8 @@ uint32_t CountShadowLevels() {
     // --- 段の見出し(段の最初のスレッド)---
     const MrBlock block = g_blocks[g_external3 + level];
     if (index == 0) {
-        const uint32_t header = PROBE_EXTRACTION_PEEK_OFFSET + PROBE_PEEK_LEVEL_WORDS +
-                                (level * PROBE_PEEK_LEVEL_WORDS);
+        const uint32_t header = PROBE_EXTRACTION_PEEK_OFFSET + VIEW_VOLUME_PEEK_LEVEL_WORDS +
+                                (level * VIEW_VOLUME_PEEK_LEVEL_WORDS);
         g_extraction[header] = (uint32_t)block.level;
         g_extraction[header + 1] = (uint32_t)(int32_t)block.originX;
         g_extraction[header + 2] = (uint32_t)(int32_t)block.originY;
@@ -71,7 +71,7 @@ uint32_t CountShadowLevels() {
     // --- セルの 4 語(世界の抽出と同じ: 温度と見る物質の量)---
     const RxCell cell = LoadBlockCell(block, g_external3 + level, index);
     const uint32_t base = PROBE_EXTRACTION_PEEK_CELL_OFFSET +
-                          (((level * PROBE_PEEK_BLOCK_CELLS) + index) * PROBE_EXTRACTION_CELL_WORDS);
+                          (((level * VIEW_VOLUME_PEEK_BLOCK_CELLS) + index) * VIEW_VOLUME_CELL_WORDS);
     g_extraction[base] = ProbeMakeCache(MakeTable(), cell).temperature;
     g_extraction[base + 1] = ProbeViewAmount(cell, g_external0);
     g_extraction[base + 2] = ProbeViewAmount(cell, g_external1);

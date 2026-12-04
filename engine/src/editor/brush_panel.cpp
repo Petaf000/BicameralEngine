@@ -18,7 +18,7 @@ namespace bicameral::editor {
         static_assert(lab::LAB_MAX_FILL_SPECIES == sim::WORLD_PLACE_MAX_SPECIES,
                       "材料の行の数 = 置くコマンドの物質の数");
 
-        constexpr int MAX_TEMPERATURE_KELVIN = 6000;  // common/probe_place.hlsli の温度の上限
+        constexpr int MAX_TEMPERATURE_KELVIN = 6000;  // common/cell_edit.hlsli の温度の上限
         // パネルの大きさの上限(セル)。当てる側の上限がもっと大きい世界でも、1 つの形が重くなりすぎない所で止める
         constexpr uint32_t MAX_SIZE_CELLS = 64;
 

@@ -145,13 +145,13 @@ namespace {
             return false;
 
         const uint32_t levelCount = cpu[0];
-        const size_t headerWords = PROBE_PEEK_LEVEL_WORDS * size_t{levelCount};
-        const size_t cellWords = size_t{levelCount} * PROBE_PEEK_BLOCK_CELLS * PROBE_EXTRACTION_CELL_WORDS;
+        const size_t headerWords = VIEW_VOLUME_PEEK_LEVEL_WORDS * size_t{levelCount};
+        const size_t cellWords = size_t{levelCount} * VIEW_VOLUME_PEEK_BLOCK_CELLS * VIEW_VOLUME_CELL_WORDS;
 
-        return rng::equal(gpu.subspan(PROBE_PEEK_LEVEL_WORDS, headerWords),
-                          cpu.subspan(PROBE_PEEK_LEVEL_WORDS, headerWords)) &&
-               rng::equal(gpu.subspan(PROBE_PEEK_HEADER_WORDS, cellWords),
-                          cpu.subspan(PROBE_PEEK_HEADER_WORDS, cellWords));
+        return rng::equal(gpu.subspan(VIEW_VOLUME_PEEK_LEVEL_WORDS, headerWords),
+                          cpu.subspan(VIEW_VOLUME_PEEK_LEVEL_WORDS, headerWords)) &&
+               rng::equal(gpu.subspan(VIEW_VOLUME_PEEK_HEADER_WORDS, cellWords),
+                          cpu.subspan(VIEW_VOLUME_PEEK_HEADER_WORDS, cellWords));
     }
 
     // 影の鎖の家族(親のセル 1 つの子 2³)のうち、子どうしが同じでないものの数(影の中で細部が動いている。
@@ -200,7 +200,7 @@ namespace {
                       uint64_t tick) {
         MultiresNest gpuNest;
         const std::vector<uint32_t> gpuExtraction = ReadBack<uint32_t>(
-            side.device, side.extraction, uint64_t{PROBE_EXTRACTION_PEEK_OFFSET} * 4, PROBE_EXTRACTION_PEEK_WORDS);
+            side.device, side.extraction, uint64_t{PROBE_EXTRACTION_PEEK_OFFSET} * 4, VIEW_VOLUME_PEEK_WORDS);
         if (!side.gpu->Read(gpuNest) || gpuExtraction.empty())
             return false;
 
