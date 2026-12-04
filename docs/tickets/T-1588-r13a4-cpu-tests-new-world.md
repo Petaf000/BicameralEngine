@@ -1,6 +1,6 @@
 # T-1588 R-13a-4: 世界に依らない機能の CPU の試験を、仮の世界の ProbeReference から新しい世界の CPU の参照へ
 
-- Status: Doing(2026-12-05 wt6・t-1588-r13a-4。コードは書いた・release のビルドと試験の途中で区切る = 下の「引き継ぎ」)
+- Status: Done(2026-12-05 wt6・t-1588-r13a-4。main〔a07265a3 = Merge t-1575 の後〕へ rebase 済み)
 - 種類: 工学(試験の乗り換え。エンジンの機能は変えない)
 - PC: 必須(ビルド・試験)
 - 見積もり: チャット 1 回分
@@ -27,8 +27,8 @@ ProbeReference(64³ の CPU の刻み)から新しい世界の CPU の参照(Ste
       再生ファイルは新しい世界の記録(SetSimulation(GpuWorld)・読み直して simulation が GpuWorld)。コマンドは世界の長さ(MakeWorldPokeCommand・MakeWorldPlaceCommand)
 - [x] play_metric: 範囲の中だけの量を、仮の世界のセルの並び(ProbeCellIndex・MeasurePlayMetricQuantity)から新しい世界の問い合わせ(MakePlayMetricWorldQuery → AnswerGpuWorldQueries)へ
 - [x] 表の差し替えの印 MakeTableCommand・TableCommandVersion を sim/probe_sim から sim/world_command へ移した(世界に依らない印。probe_sim.h は world_command.h を読むので呼び手はそのまま)。map.yaml に該当のノードは無い
-- [ ] release のビルド(警告 0)・archmap --check
-- [ ] 試験: blank_world・reaction_package_scene・reaction_replay_table・play_metric・world_port(MakeTableCommand を使う)・gpu_world・gpu_world_reference・window_newworld_*・dxil_alloca_check
+- [x] release のビルド(警告 0)・archmap --check
+- [x] 試験: blank_world・reaction_package_scene・reaction_replay_table・play_metric・world_port(MakeTableCommand を使う)・gpu_world・gpu_world_reference・window_newworld_*・dxil_alloca_check(作業ログ)
 
 ## メモ
 - **blank_world の見方を変えた**: 新しい世界の状態の要約(= GpuWorld の WorldTickSummary::cellHash)はブロックの見出しの区画(blocks)を含み、
@@ -46,3 +46,6 @@ ProbeReference(64³ の CPU の刻み)から新しい世界の CPU の参照(Ste
   release のビルド(警告 0)・archmap --check。rebase の前の試験(release): blank_world・reaction_package_scene・reaction_replay_table・play_metric・
   world_port・world_layout・dxil_alloca_check(CPU 7 本)と gpu_world・gpu_world_reference・gpu_play_metric・window_newworld_*・image_newworld_*・
   window_replay_(record・play・editor)・window_hot_reload_(copy・record・play)・window_table_edit(GPU 22 本)が通った。
+- 同日: main(a07265a3)へ rebase。release のビルド(警告 0)・archmap --check・CPU 7 本(blank_world・reaction_package_scene・reaction_replay_table・play_metric・
+  world_port・world_layout・dxil_alloca_check)と GPU 22 本(gpu_world・gpu_world_reference・gpu_play_metric・window_newworld_*・image_newworld_*・
+  window_replay_(record・play)・window_hot_reload_(copy・record・play))が通った。R-13a-10(坂の計器を新しい世界へ)には進んでいない(司令塔の指示)。
