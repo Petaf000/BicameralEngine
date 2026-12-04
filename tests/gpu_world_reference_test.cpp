@@ -388,7 +388,7 @@ namespace {
     // 根 2 × 1 × 1(16 × 8 × 8 セル)・細かくする枠つき。箱の角は組み立ての格子の (0, 4, 4) = 木の塊は箱のセル x 9〜12・y 5〜7・z 5〜7(根 1)。
     //   刻み 1: 木の角を含む範囲を 2 段細かくする(印だけ = 帳簿の量は細かくする前と同じはず)
     //   刻み 3: 世界の mm で、細かくした所の隣の木をつつく(世界のセル (12, 11, 11) = 箱のセル (12, 7, 7)。熱が細かい所へ伝わる)
-    //   刻み 5: 世界の mm で、根 0 と根 1 の境をまたぐ直方体に木を置く(箱のセル x 7・8, y 2, z 2 の 2 セル)
+    //   刻み 5: 世界の mm で、根 0 と根 1 の境をまたぐ直方体に木を置く(中心は境 = 箱のセル x 8 の端・y 2・z 2。置かれるのは x 7〜9)
     //   刻み 9: 箱の下 2 層の温度(実験室の範囲のコマンド)
     constexpr lab::LabBoxShape REFINE_SHAPE = {
         .rootsX = 2, .rootsY = 1, .rootsZ = 1, .refineBlocks = sim::LAB_DEFAULT_REFINE_BLOCKS};
@@ -468,8 +468,60 @@ namespace {
         return nest;
     }
 
-    // 帳簿の量(液体・エネルギー)が細かくする前と後で同じ(CPU。要約の段と同じ関数 SummarizeGpuWorldNest。T-1582)。
-    // 液体の物質を足した表で、立方体でない箱を液体の水と窒素で満たし、2 段細かくする(刻まない = 細かくする段だけを見る)
+    // 帳簿の量を試験の中で別に数えた厳密な値: レベルごとの和を一番深いレベル(LAB_MAX_REFINE_LEVELS)の単位にそろえて足し、
+    // 8^最深 で -∞ 向きに割る(int64 に収まる大きさの場面だけ)
+    struct ExactLedger {
+        int64_t energy = 0;
+        int64_t liquid = 0;
+        bool valid = true;
+    };
+
+    [[nodiscard]] int64_t DivideDown(int64_t value, int64_t divisor) {
+        const int64_t quotient = value / divisor;
+        return (value % divisor != 0 && value < 0) ? quotient - 1 : quotient;
+    }
+
+    ExactLedger ExactLedgerOf(const sim::MultiresNest& nest, uint32_t liquidSpecies) {
+        constexpr uint32_t DEEPEST = lab::LAB_MAX_REFINE_LEVELS;
+        std::array<int64_t, DEEPEST + 1> energy{};
+        std::array<int64_t, DEEPEST + 1> liquid{};
+        ExactLedger result;
+        for (uint32_t slot = 0; slot < nest.blocks.size(); ++slot) {
+            const multires::MrBlock& block = nest.blocks[slot];
+            if (block.kind != multires::MR_BLOCK_REAL)
+                continue;
+
+            if (block.level < 0 || block.level > static_cast<int32_t>(DEEPEST)) {
+                result.valid = false;
+                continue;
+            }
+
+            for (uint32_t index = 0; index < multires::MR_BLOCK_CELLS; ++index) {
+                const reaction::RxCell cell = sim::LoadNestCell(nest, slot, index);
+                energy[block.level] += cell.energy;
+                liquid[block.level] += static_cast<int64_t>(AmountOf(cell, liquidSpecies));
+            }
+        }
+
+        int64_t energySum = 0;
+        int64_t liquidSum = 0;
+        for (uint32_t level = 0; level <= DEEPEST; ++level) {
+            const int64_t scale = int64_t{1} << (3 * (DEEPEST - level));
+            energySum += energy[level] * scale;
+            liquidSum += liquid[level] * scale;
+        }
+
+        const int64_t deepest = int64_t{1} << (3 * DEEPEST);
+        result.energy = DivideDown(energySum, deepest);
+        result.liquid = DivideDown(liquidSum, deepest);
+
+        return result;
+    }
+
+    // 帳簿の量(液体・エネルギー)が細かくする前と後で同じ・別に数えた厳密な値と同じ(CPU。要約の段と同じ関数 SummarizeGpuWorldNest。
+    // T-1582)。液体の物質を足した表で、立方体でない箱を液体の水と窒素で満たし(エネルギーは負 = 化学のエネルギー)、細かくする所の
+    // 隅の 1 列だけ窒素(正)にして、細かいブロックのスレッドの和に正と負が混ざるようにする(負の和の切り捨ての確かめ)。
+    // 2 段細かくする(刻まない = 細かくする段だけを見る)
     std::expected<std::string, std::string> CheckLedgerCpu() {
         sim::ReactionTableDefinition definition = sim::MakeCombustionTestTable();
         definition.species.push_back({.name = "liquid_water",
@@ -488,17 +540,29 @@ namespace {
         const std::array<sim::SpeciesAmount, 2> contents = {
             sim::SpeciesAmount{.species = table->SpeciesId("liquid_water"), .amount = LEDGER_WATER_MICROMOLES},
             sim::SpeciesAmount{.species = table->SpeciesId("nitrogen"), .amount = LEDGER_NITROGEN_MICROMOLES}};
-        const std::array<sim::Command, 1> fill = {
-            sim::MakeLabFillRegionCommand(0, 0, sim::LabWholeBox(REFINE_SHAPE), contents, ROOM_MILLIKELVIN)};
+        const std::array<sim::SpeciesAmount, 1> nitrogenOnly = {
+            sim::SpeciesAmount{.species = table->SpeciesId("nitrogen"), .amount = LEDGER_NITROGEN_MICROMOLES}};
+        const std::array<sim::Command, 2> fill = {
+            sim::MakeLabFillRegionCommand(0, 0, sim::LabWholeBox(REFINE_SHAPE), contents, ROOM_MILLIKELVIN),
+            sim::MakeLabFillRegionCommand(0, 1, {.low = {.x = 8, .y = 4, .z = 4}, .high = {.x = 8, .y = 4, .z = 7}},
+                                          nitrogenOnly, ROOM_MILLIKELVIN)};
         static_cast<void>(sim::ApplyLabCommands(nest, *table, fill, REFINE_SHAPE));
         const auto before = sim::SummarizeGpuWorldNest(nest, *table);
 
         const std::array<sim::Command, 1> refine = {
-            sim::MakeLabRefineCommand(0, 1, REFINE_RANGE, lab::LAB_MAX_REFINE_LEVELS)};
+            sim::MakeLabRefineCommand(0, 2, REFINE_RANGE, lab::LAB_MAX_REFINE_LEVELS)};
         static_cast<void>(sim::ApplyLabRefines(nest, refine, REFINE_SHAPE));
         const auto after = sim::SummarizeGpuWorldNest(nest, *table);
         if (!before || !after)
             return std::unexpected("要約できない");
+
+        const ExactLedger exact = ExactLedgerOf(nest, table->SpeciesId("liquid_water"));
+        if (!exact.valid || after->energy != static_cast<uint64_t>(exact.energy) ||
+            after->liquidAmount != static_cast<uint64_t>(exact.liquid)) {
+            return std::unexpected(
+                std::format("要約が別に数えた厳密な値と違う(エネルギー {} / {} mJ・液体 {} / {} µmol)",
+                            static_cast<int64_t>(after->energy), exact.energy, after->liquidAmount, exact.liquid));
+        }
 
         if (after->realBlocks <= before->realBlocks || before->liquidAmount == 0)
             return std::unexpected(std::format("CPU の帳簿の場面が細かくならない(ブロック {} → {}・液体 {})",
@@ -509,8 +573,9 @@ namespace {
                 std::format("細かくする前と後で帳簿が違う(CPU。エネルギー {} → {} mJ・液体 {} → {} µmol)",
                             before->energy, after->energy, before->liquidAmount, after->liquidAmount));
 
-        return std::format("ブロック {} → {}・液体 {} µmol・エネルギー {} mJ が同じ", before->realBlocks,
-                           after->realBlocks, after->liquidAmount, after->energy);
+        return std::format("ブロック {} → {}・液体 {} µmol・エネルギー {} mJ が同じで、別に数えた厳密な値とも同じ",
+                           before->realBlocks, after->realBlocks, after->liquidAmount,
+                           static_cast<int64_t>(after->energy));
     }
 
     [[nodiscard]] uint64_t CelluloseAt(const sim::MultiresNest& nest, const Scene& scene, uint32_t x) {
@@ -520,7 +585,7 @@ namespace {
 
     // 立方体でない箱を細かくする場面の合格: 要約が欠けない・細かくした刻みで本物のブロックが増え、帳簿の量(エネルギー・液体)は
     // 細かくする前と同じ(D-709 の帳簿。細かいセルを 8^レベル 倍に数えない)・細かくしたブロックの数が CPU の参照と同じ・
-    // 根の境をまたいで置いた木が GPU にも CPU の参照にも 2 セルだけ(x 7 と 8)・箱のセルが CPU の参照と許容の内・
+    // 根の境をまたいで置いた木が根の境の両側にあり GPU と CPU の参照で同じ・箱のセルが CPU の参照と許容の内・
     // 最後の要約が読み戻した木の要約と同じ・帳簿の量が CPU の参照と許容の内(CheckSummary)
     std::expected<std::string, std::string> CheckRefineRun(const test::GpuTestOptions& options, const RunResult& run,
                                                            const sim::MultiresNest& reference, const Scene& scene) {
@@ -540,7 +605,8 @@ namespace {
 
         if (after.energy != before.energy || after.liquidAmount != before.liquidAmount)
             return std::unexpected(std::format("細かくする前と後で帳簿が違う(GPU。エネルギー {} → {} mJ・液体 {} → {})",
-                                               before.energy, after.energy, before.liquidAmount, after.liquidAmount));
+                                               static_cast<int64_t>(before.energy), static_cast<int64_t>(after.energy),
+                                               before.liquidAmount, after.liquidAmount));
 
         const uint32_t gpuRefined = sim::LabRefinedBlockCount(run.nest);
         const uint32_t cpuRefined = sim::LabRefinedBlockCount(reference);
@@ -548,14 +614,19 @@ namespace {
             return std::unexpected(std::format("細かくしたブロック GPU {}・CPU {}", gpuRefined, cpuRefined));
 
         // --- 根の境をまたいで置いた木(世界の長さのコマンド。CPU の参照 ApplyBoxCellCommand の立方体でない形)---
-        for (const sim::MultiresNest* nest : {&run.nest, &reference}) {
-            const bool placed = CelluloseAt(*nest, scene, sim::LAB_BOX_EDGE - 1) != 0 &&
-                                CelluloseAt(*nest, scene, sim::LAB_BOX_EDGE) != 0;
-            const bool outside = CelluloseAt(*nest, scene, sim::LAB_BOX_EDGE - 2) != 0 ||
-                                 CelluloseAt(*nest, scene, sim::LAB_BOX_EDGE + 1) != 0;
-            if (!placed || outside)
-                return std::unexpected(
-                    std::format("根の境をまたいで置いた木が{}で違う", nest == &run.nest ? "GPU" : "CPU"));
+        const auto across = [&](const sim::MultiresNest& nest) {
+            return std::array<uint64_t, 4>{
+                CelluloseAt(nest, scene, sim::LAB_BOX_EDGE - 2), CelluloseAt(nest, scene, sim::LAB_BOX_EDGE - 1),
+                CelluloseAt(nest, scene, sim::LAB_BOX_EDGE), CelluloseAt(nest, scene, sim::LAB_BOX_EDGE + 1)};
+        };
+        const std::array<uint64_t, 4> gpuAcross = across(run.nest);
+        const std::array<uint64_t, 4> cpuAcross = across(reference);
+        // 根の境の両側(x 7 と 8)に置かれ、GPU と CPU の参照が同じ(置く範囲の端の切り方は ToGpuWorldBoxCommand の約束のまま)
+        if (gpuAcross != cpuAcross || gpuAcross[1] == 0 || gpuAcross[2] == 0) {
+            return std::unexpected(
+                std::format("根の境をまたいで置いた木(箱のセル x 6〜9 のセルロース): GPU {} {} {} {}・CPU {} {} {} {}",
+                            gpuAcross[0], gpuAcross[1], gpuAcross[2], gpuAcross[3], cpuAcross[0], cpuAcross[1],
+                            cpuAcross[2], cpuAcross[3]));
         }
 
         const Comparison comparison = Compare(run.nest, reference, scene);
@@ -570,7 +641,8 @@ namespace {
         return std::format(
             "細かくしたブロック {} 個・帳簿は細かくする前と同じ(エネルギー {} mJ)・CPU の参照との差 "
             "エネルギー最大 {} mJ・量の最大 {} µmol",
-            gpuRefined, after.energy, comparison.maxEnergyDifference, comparison.maxAmountDifference);
+            gpuRefined, static_cast<int64_t>(after.energy), comparison.maxEnergyDifference,
+            comparison.maxAmountDifference);
     }
 
     int Run(std::span<char*> arguments) {

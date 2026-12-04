@@ -245,7 +245,8 @@ namespace bicameral::sim {
                     threadLiquid += gpuworld::GwLiquidAmount(view, cell);
                 }
 
-                const gpuworld::GwLevelAmount energyParts = gpuworld::GwSplitLevelAmount(threadEnergy, level);
+                const gpuworld::GwLevelAmount energyParts = gpuworld::GwSplitLevelEnergy(
+                    static_cast<int64_t>(threadEnergy), level);
                 const gpuworld::GwLevelAmount liquidParts = gpuworld::GwSplitLevelAmount(threadLiquid, level);
                 energy.whole += energyParts.whole;
                 energy.remainder += energyParts.remainder;

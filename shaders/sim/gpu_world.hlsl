@@ -87,7 +87,7 @@ struct GwLiquidMask {
         liquid += GwLiquidAmount(mask, cell);
     }
 
-    const GwLevelAmount energyParts = GwSplitLevelAmount(energy, (uint32_t)block.level);
+    const GwLevelAmount energyParts = GwSplitLevelEnergy((int64_t)energy, (uint32_t)block.level);
     const GwLevelAmount liquidParts = GwSplitLevelAmount(liquid, (uint32_t)block.level);
     GwWaveAddWide(GW_SUMMARY_ENERGY_LOW, energyParts.whole);
     GwWaveAddWide(GW_SUMMARY_LIQUID_LOW, liquidParts.whole);

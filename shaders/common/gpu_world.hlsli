@@ -205,19 +205,30 @@ namespace bicameral::gpuworld {
         uint64_t remainder;  // 8^-GW_SUMMARY_REMAINDER_LEVEL の単位の余り
     };
 
-    // 64bit の引き算・比べを使わない(CLAUDE.md §4。下の桁は排他的論理和で取り出す)
-    FX_FN GwLevelAmount GwSplitLevelAmount(uint64_t amount, uint32_t level) {
+    // whole = value を 8^level で割った切り捨て(呼ぶ側が符号に合わせて求める)。下の桁(0 以上 8^level 未満)を余りの単位へ。
+    // 64bit の引き算・比べを使わない(CLAUDE.md §4。下の桁は排他的論理和で取り出す = whole << shift と上の桁が同じ)
+    FX_FN GwLevelAmount GwLevelParts(uint64_t value, uint64_t whole, uint32_t level) {
         const uint32_t shift = GW_SUMMARY_LEVEL_SHIFT * level;
         GwLevelAmount result;
-        result.whole = amount >> shift;
+        result.whole = whole;
 
-        const uint64_t lowBits = amount ^ (result.whole << shift);
+        const uint64_t lowBits = value ^ (whole << shift);
         if (level <= GW_SUMMARY_REMAINDER_LEVEL)
             result.remainder = lowBits << (GW_SUMMARY_LEVEL_SHIFT * (GW_SUMMARY_REMAINDER_LEVEL - level));
         else
             result.remainder = lowBits >> (GW_SUMMARY_LEVEL_SHIFT * (level - GW_SUMMARY_REMAINDER_LEVEL));
 
         return result;
+    }
+
+    // 量(µmol。負にならない)
+    FX_FN GwLevelAmount GwSplitLevelAmount(uint64_t amount, uint32_t level) {
+        return GwLevelParts(amount, amount >> (GW_SUMMARY_LEVEL_SHIFT * level), level);
+    }
+
+    // エネルギー(mJ。負になりうる = 化学のエネルギー): 算術シフトで -∞ 向きの切り捨て。整数部は 2 の補数のまま足す(mod 2^64)
+    FX_FN GwLevelAmount GwSplitLevelEnergy(int64_t energy, uint32_t level) {
+        return GwLevelParts((uint64_t)energy, (uint64_t)(energy >> (GW_SUMMARY_LEVEL_SHIFT * level)), level);
     }
 
     // 整数部の和と余りの和から、レベル 0 の単位の帳簿の量(切り捨て)
