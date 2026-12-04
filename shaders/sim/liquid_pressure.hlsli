@@ -44,6 +44,8 @@
 #define LQ_LEVEL_SHIFT 30u            // awakeList の値 = レベルの中のページの位置 | レベル << 30
 #define LQ_COORD_MASK 0x3FFFFFFFu
 #define LQ_STATS 7u  // stats の語の数(LqCapture が 0 にする)
+// ウェイクの要求の bit は器の CP_WAKE_*(common/cell_page_store.hlsli)。液体は CP_WAKE_NEIGHBOR(境の面の速さ)と CP_WAKE_DEPOSIT(預かり)
+static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
 
 static const uint LQ_FULL = 60000u;      // 量の 1.0(design-cells §1 の注)
 static const uint LQ_HOLD_MAX = 65535u;  // 天井(壁)の下のセルが持てる量(u16 の上限 = 9 % まで溢れて持つ。T-1526)
@@ -114,6 +116,9 @@ RWStructuredBuffer<float> runTops : register(u18);
 // 器の疎なフィールドの置き場の束(cell_page_store.hlsli。B-1 境目の端数・B-2 − 側の境目の面の速さ。T-1544)。
 // レベルが 1 つの輪では読まない
 RWStructuredBuffer<uint> pageStore : register(u19);
+// ページの見出しと見出しの隣の密な並び(cell_page_store.hlsli の CP_SIDE_*。ページのプールの番号で引く。T-1535):
+// スリープの印(CP_FLAG_ASLEEP)を読み、スリープしたページの預かり(CP_FACE_LIQUID)とウェイクの要求(CP_H_WAKE)へ原子的に足す
+RWStructuredBuffer<uint> pageSide : register(u20);
 
 // --- 番地(T-1536: レベル L のページの数 = レベル 0 の数を 2^L で割って切り上げ・セルの辺 = cellEdge × 2^L)---
 bool LevelPresent(uint level) {
@@ -178,7 +183,8 @@ float LevelScale(uint level) {
 
 // グループ(= 1 ページ)のスレッドのセル
 struct LqThread {
-    int3 p;  // レベルの中のセルの位置
+    int3 p;      // レベルの中のセルの位置
+    uint3 page;  // レベルの中のページの位置(グループで同じ)
     uint cell;
     uint slot;
     uint level;  // 0 = 一番細かい
@@ -192,6 +198,7 @@ LqThread ThreadOf(uint group, uint thread) {
     self.level = awake >> LQ_LEVEL_SHIFT;
     self.edge = EdgeOf(self.level);
     const uint3 page = PageCoordOf(coord, self.level);
+    self.page = page;
     self.slot = pageOf[pageOf[self.level] + coord];
     self.cell = self.slot * LQ_PAGE_CELLS + thread;
     self.p = (int3)(page * 8u + uint3(thread & 7u, (thread >> 3u) & 7u, thread >> 6u));
@@ -385,6 +392,82 @@ uint ToHalfNearest(float value) {
 float WarmOf(uint cell) {
     const uint2 c = pagesRead.Load2(PlaneAddress(cell, LQ_PLANE_C, 8u));
     return f16tof32(c.x >> 16u);
+}
+
+// --- スリープ(T-1535。T-1454 §6・design-cells §5.2)---
+// スリープしたページは一覧に無く、読みも書きもしない(中身は凍ったまま。読みと書きの 2 枚は同じ)。起きた隣との面は起きた側が計算する:
+// スリープした側の P は固定値(g η_run + 面 C の暖めた始まり = Assemble の暖めた始まりと同じ式)を右辺へ・量は預かり・速さが変わったらウェイクの要求
+bool PageAsleep(uint slot) {
+    return (pageSide[CpSideWord(slot, CP_H_FLAGS)] & CP_FLAG_ASLEEP) != 0u;
+}
+
+// このスレッドのページの同じレベルの 6 つの隣のページのどれかがスリープしているか(グループで同じ値 = 分岐がそろう)。
+// 境の面を何度も調べるパス(Velocity・Apply)が初めに LoadNearAsleep で置く。置かないパスは true = 縁のセルだけ見出しを読む
+// (Predict・Assemble は調べる所が少なく、置くための引きの方が重かった: 解き 1.570 → 1.578 ms。T-1535 2 本目)
+static bool s_nearAsleep = true;
+
+void LoadNearAsleep(LqThread self) {
+    const int3 pages = (int3)LevelPages(self.level);
+    bool found = false;
+
+    // 6 方向をウェーブのレーンに分けて 1 回ずつ引き、ウェーブでまとめる(スレッドごとに 6 回引くと解きが +1.7 % 重かった)
+    for (uint direction = WaveGetLaneIndex(); direction < 6u; direction += WaveGetLaneCount()) {
+        const uint axis = direction >> 1u;
+        const int3 step = int3(axis == 0u ? 1 : 0, axis == 1u ? 1 : 0, axis == 2u ? 1 : 0);
+        const int3 page = (int3)self.page + ((direction & 1u) == 0u ? step : -step);
+        if (any(page < 0) || any(page >= pages))
+            continue;
+
+        const uint slot = SlotAt((uint3)page, self.level);
+        found = found || (slot != LQ_NONE && PageAsleep(slot));
+    }
+
+    s_nearAsleep = WaveActiveAnyTrue(found);
+}
+
+// 起きたセル awake から見た cell(awake の同じレベルの隣のページまで)がスリープしているか。T-1535 2 本目(何も眠らない場面のコスト +4〜5 % の直し):
+// 隣のページがどれも起きているページ(s_nearAsleep = false。ページで同じ)と、awake と同じページのセルは見出しを読まない。
+// awake = LQ_NONE は「起きたセルが分からない・レベルをまたぐ隣」= いつも見出しを読む
+bool AsleepFrom(uint awake, uint cell) {
+    if (cell == LQ_NONE)
+        return false;
+    if (awake != LQ_NONE && (!s_nearAsleep || (cell >> 9u) == (awake >> 9u)))
+        return false;
+
+    return PageAsleep(cell >> 9u);
+}
+
+// − 側の隣が別のページか(ページは 8³ に揃う: p = ページ × 8 + ページの中の位置)。同じページの隣はこのセルと同じく起きている
+bool OnMinusPageEdge(int3 p, uint axis) {
+    const int coordinate = axis == 0u ? p.x : (axis == 1u ? p.y : p.z);
+    return (coordinate & 7) == 0;
+}
+
+// スリープしたセルの + 側の面 axis の係数を 0 に(行列の外。書くのは − 側の隣 = 境の起きたセルだけ = 成分ごとに書き手は 1 つ)
+void ZeroPlusCoefficient(uint cell, uint axis) {
+    if (axis == 0u)
+        coefficients[cell].x = 0u;
+    else if (axis == 1u)
+        coefficients[cell].y = 0u;
+    else
+        coefficients[cell].z = 0u;
+}
+
+float FrozenPressure(uint cell) {
+    return LQ_G * etaRun[cell] + WarmOf(cell);
+}
+
+void RequestWake(uint slot, uint reason) {
+    InterlockedOr(pageSide[CpSideWord(slot, CP_H_WAKE)], reason);
+}
+
+// スリープしたページの面 face(CP_FACES の並び)の液体の預かりへ足す(i32 を u32 のビットで。整数なので順に依らない)
+void DepositLiquid(uint slot, uint face, int amount) {
+    if (amount == 0)
+        return;
+
+    InterlockedAdd(pageSide[CpDepositWord(slot, face, CP_FACE_LIQUID)], (uint)amount);
+    RequestWake(slot, CP_WAKE_DEPOSIT);
 }
 
 // --- 面(a = 低い側・b = 高い側。どちらのセルが計算しても同じ引数の順 = 同じ値)---
@@ -916,9 +999,13 @@ uint ShrinkUnits(uint amount, uint scale, uint donor, uint donorLevel) {
     return outgoing > have ? (uint)(((uint64_t)(amount * scale) * have) / outgoing) / scale : amount;
 }
 
-// 出る合計が中身を超える出し手は、面ごとに 量 × 中身 ÷ 出る合計(切り捨て)。端数を持つ粗い出し手は細かい単位で比べる
-uint Scaled(LqTransfer transfer, LqPair pair) {
+// 出る合計が中身を超える出し手は、面ごとに 量 × 中身 ÷ 出る合計(切り捨て)。端数を持つ粗い出し手は細かい単位で比べる。
+// awake = 計算する起きたセル(出し手が同じページなら見出しを読まない。T-1535 2 本目)
+uint Scaled(LqTransfer transfer, LqPair pair, uint awake) {
     const uint donor = transfer.upward ? pair.cellA : pair.cellB;
+    // スリープした出し手は出る合計を数えない(凍った中身を超えない分だけ。T-1535)
+    if (AsleepFrom(awake, donor))
+        return min(transfer.amount, LiquidOf(donor));
     if (FractionPage(donor, pair.level) != CPS_NO_PAGE)
         return ShrinkUnits(transfer.amount, 8u, donor, pair.level);
 
@@ -960,12 +1047,12 @@ uint BoundaryScaled(LqTransfer transfer, LqFaceRef face) {
 }
 
 // 面で実際に移る量(a → b を正)。閉じた面は 0
-float MovedOf(LqPair pair, uint axis) {
+float MovedOf(LqPair pair, uint axis, uint awake) {
     if (!pair.open)
         return 0.0f;
 
     const LqTransfer transfer = TransferOf(pair, axis);
-    const float moved = (float)Scaled(transfer, pair);
+    const float moved = (float)Scaled(transfer, pair, awake);
     return transfer.upward ? moved : -moved;
 }
 
@@ -981,9 +1068,9 @@ float CarriedVelocity(uint cell, int3 p, uint level, uint axis) {
 
     const LqPair before = PairMinus(cell, p, level, axis);
     const LqPair after = PairPlus(face.cellB, face.pointB, level, axis);
-    const float movedBefore = MovedOf(before, axis);
-    const float moved = MovedOf(face, axis);
-    const float movedAfter = MovedOf(after, axis);
+    const float movedBefore = MovedOf(before, axis, cell);
+    const float moved = MovedOf(face, axis, cell);
+    const float movedAfter = MovedOf(after, axis, cell);
     const float speedBefore = before.open ? LoadVelocity(before.cellA, axis) : 0.0f;
     const float speedAfter = after.open ? LoadVelocity(face.cellB, axis) : 0.0f;
 

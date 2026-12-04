@@ -59,7 +59,7 @@ namespace {
     constexpr uint32_t LIQUID_ID = 3;
     constexpr uint32_t WALL_ID = 1;
     constexpr uint32_t COLUMN_GROUP = 64;
-    constexpr uint32_t UAV_COUNT = 20;
+    constexpr uint32_t UAV_COUNT = 21;
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t LEVEL_SHIFT = 30;  // awakeList の値 = 位置 | レベル << 30
     constexpr uint32_t NO_PAGE = 0xFFFFFFFFu;
@@ -155,6 +155,7 @@ namespace {
         uint32_t listStride = 1;        // ウェイクしている一覧の並べ方(位置の順を何個飛びで回るか。互いに素な数)
         std::vector<uint32_t> amounts;  // 量(x + X (z + Z y))
         std::vector<uint8_t> walls;     // 壁(空 = 壁なし。同じ並び)
+        std::vector<uint8_t> asleep;    // T-1535: スリープしたレベル 0 のページ(ページの位置。空 = 全部起きている)
 
         // --- レベル 1(T-1536): 0 = 1 レベル。偶数 n なら、レベル 0 のページ x ≥ n は無く、レベル 1 のページ x ≥ n/2 が覆う ---
         uint32_t coarseFromPageX = 0;
@@ -182,10 +183,11 @@ namespace {
         [[nodiscard]] bool CoarsePresent(uint32_t coarseCoord) const {
             return Levels() == 2 && (((coarseCoord % CoarseX()) * 2 >= coarseFromPageX) != coarseLeft);
         }
+        [[nodiscard]] bool Asleep(uint32_t coord) const { return coord < asleep.size() && asleep[coord] != 0; }
         [[nodiscard]] uint32_t AwakeCount() const {
             uint32_t count = 0;
             for (uint32_t coord = 0; coord < PageCount(); ++coord)
-                count += FinePresent(coord) ? 1 : 0;
+                count += FinePresent(coord) && !Asleep(coord) ? 1 : 0;
             for (uint32_t coord = 0; coord < CoarsePageCount(); ++coord)
                 count += CoarsePresent(coord) ? 1 : 0;
 
@@ -280,6 +282,7 @@ namespace {
         Scene scene;
         std::optional<sim::CellPageStore> store;  // 器の疎なフィールド(B-1・B-2。T-1544)の CPU の像
         ComPtr<ID3D12Resource> pageStore;
+        ComPtr<ID3D12Resource> pageSide;  // ページの見出しと密な並び(スリープの印・預かり・ウェイクの要求。T-1535)
         uint32_t readIndex = 0;
         ComPtr<ID3D12Resource> pages[2];
         ComPtr<ID3D12Resource> pageOf;
@@ -356,7 +359,7 @@ namespace {
         std::vector<uint32_t> list;
         for (uint32_t index = 0; index < scene.PageCount(); ++index) {
             const auto coord = static_cast<uint32_t>((uint64_t{index} * scene.listStride) % scene.PageCount());
-            if (scene.FinePresent(coord))
+            if (scene.FinePresent(coord) && !scene.Asleep(coord))
                 list.push_back(coord);
         }
 
@@ -462,6 +465,11 @@ namespace {
         if (!world.pageStore || !Upload(context, world.pageStore.Get(), std::as_bytes(std::span(bundle))))
             return std::unexpected("器の置き場を作れない");
 
+        const std::vector<uint32_t>& side = world.store->SideImage();
+        world.pageSide = make(side.size() * 4);
+        if (!world.pageSide || !Upload(context, world.pageSide.Get(), std::as_bytes(std::span(side))))
+            return std::unexpected("ページの見出しを作れない");
+
         const std::vector<std::byte> pages = BuildPages(world.scene);
         const std::vector<uint32_t> pageOf = PageOfTable(world.scene);
         const std::vector<uint32_t> awake = AwakeListOf(world.scene);
@@ -528,7 +536,8 @@ namespace {
                                                     world.amountNext.Get(),
                                                     world.stats.Get(),
                                                     world.runTops.Get(),
-                                                    world.pageStore.Get()};
+                                                    world.pageStore.Get(),
+                                                    world.pageSide.Get()};
         for (uint32_t slot = 0; slot < UAV_COUNT; ++slot)
             list->SetComputeRootUnorderedAccessView(slot, buffers[slot]->GetGPUVirtualAddress());
 
@@ -2423,6 +2432,178 @@ namespace {
         return taken;
     }
 
+    // ===== T-1535: スリープしたページとの境(1 本目 = 解き・面の速さ・預かり・ウェイクの要求。眠る・起きる段は 2〜3 本目)=====
+    // レベル 0 のページ coords をスリープに: 見出しに CP_FLAG_ASLEEP・一覧から外す・読みのページを書きのページへ写して 2 枚を揃える
+    // (C-5 の ⑤ と同じ。スリープしたページは 1 ティック以上起きていた = η_run・面 C の暖めた始まり・速さのスクラッチがそろった後に眠らせる)
+    bool SetAsleep(Context& context, World& world, std::span<const uint32_t> coords) {
+        using namespace bicameral::cell_page;
+        Scene& scene = world.scene;
+        scene.asleep.assign(scene.PageCount(), 0);
+        for (const uint32_t coord : coords) {
+            scene.asleep[coord] = 1;
+            const uint32_t slot = scene.SlotOf(coord);
+            world.store->SetSideWord(slot, CP_H_FLAGS, world.store->SideWord(slot, CP_H_FLAGS) | CP_FLAG_ASLEEP);
+        }
+
+        const std::vector<uint32_t>& side = world.store->SideImage();
+        const std::vector<uint32_t> awake = AwakeListOf(scene);
+        if (!Upload(context, world.pageSide.Get(), std::as_bytes(std::span(side))) ||
+            !Upload(context, world.awakeList.Get(), std::as_bytes(std::span(awake))))
+            return false;
+
+        ID3D12GraphicsCommandList10* list = context.queue->Begin();
+        if (list == nullptr)
+            return false;
+
+        list->CopyBufferRegion(world.pages[1 - world.readIndex].Get(), 0, world.pages[world.readIndex].Get(), 0,
+                               uint64_t{scene.PoolPages()} * PAGE_BYTES);
+        return context.queue->ExecuteAndWait();
+    }
+
+    std::expected<std::vector<uint32_t>, std::string> ReadSide(const Context& context, const World& world) {
+        const uint64_t bytes = world.store->SideImage().size() * 4;
+        const ComPtr<ID3D12Resource> back = gpu::CreateBuffer(context.device, bytes, gpu::BufferKind::Readback);
+        ID3D12GraphicsCommandList10* list = context.queue->Begin();
+        if (!back || list == nullptr)
+            return std::unexpected("見出しの読み戻しを作れない");
+
+        list->CopyBufferRegion(back.Get(), 0, world.pageSide.Get(), 0, bytes);
+        std::vector<uint32_t> side(bytes / 4);
+        if (!context.queue->ExecuteAndWait() || !gpu::ReadBuffer(back.Get(), std::as_writable_bytes(std::span(side))))
+            return std::unexpected("見出しを読み戻せない");
+
+        return side;
+    }
+
+    // 液体の預かりの和(全部のページ・6 面。i32)
+    int64_t DepositTotal(const Scene& scene, const std::vector<uint32_t>& side) {
+        using namespace bicameral::cell_page;
+        int64_t total = 0;
+        for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot) {
+            for (uint32_t face = 0; face < CP_FACES; ++face)
+                total += static_cast<int32_t>(side[CpDepositWord(slot, face, CP_FACE_LIQUID)]);
+        }
+
+        return total;
+    }
+
+    struct SleepRecord {
+        bool conserved = true;  // セル + 預かり が毎回ビット単位で同じ
+        bool frozen = true;     // スリープしたページのバイトが眠った時と同じ
+        double awakeSpeed = 0;  // 起きたページの面の速さの最大(m/s。最後の読み)
+        int64_t deposits = 0;   // 最後の預かりの和
+        std::vector<uint32_t>
+            firstWakeTick;               // スリープしたページ(coords の順)の最初にウェイクの要求が立った読み(0 = 無い)
+        std::vector<uint32_t> wakeBits;  // その bit(最後の読み)
+    };
+
+    // 場面 scene を 1 ティック起きたまま回してから coords をスリープにし、samples 回 × ticks ティック回して読む
+    std::expected<SleepRecord, std::string> RunSleep(Context& context, const Scene& scene,
+                                                     std::span<const uint32_t> coords, uint32_t samples,
+                                                     uint32_t ticks) {
+        using namespace bicameral::cell_page;
+        auto world = CreateWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+        if (!InitWorld(context, *world, Solve::Float32))
+            return std::unexpected("初めの段に失敗");
+        if (auto warm = RunTicks(context, *world, Solve::Float32, 1, false); !warm)
+            return std::unexpected(warm.error());
+        if (!SetAsleep(context, *world, coords))
+            return std::unexpected("スリープにできない");
+
+        auto start = ReadWorld(context, *world, false);
+        if (!start)
+            return std::unexpected(start.error());
+
+        const uint64_t startTotal = TotalAmount(*start);
+        SleepRecord record;
+        record.firstWakeTick.assign(coords.size(), 0);
+        record.wakeBits.assign(coords.size(), 0);
+        for (uint32_t sample = 1; sample <= samples; ++sample) {
+            if (auto run = RunTicks(context, *world, Solve::Float32, ticks, false); !run)
+                return std::unexpected(run.error());
+
+            auto snapshot = ReadWorld(context, *world, false);
+            auto side = ReadSide(context, *world);
+            if (!snapshot || !side)
+                return std::unexpected(!snapshot ? snapshot.error() : side.error());
+
+            record.deposits = DepositTotal(world->scene, *side);
+            record.conserved = record.conserved && static_cast<int64_t>(TotalAmount(*snapshot)) + record.deposits ==
+                                                       static_cast<int64_t>(startTotal);
+            for (size_t index = 0; index < coords.size(); ++index) {
+                const uint64_t first = uint64_t{world->scene.SlotOf(coords[index])} * PAGE_BYTES;
+                record.frozen = record.frozen &&
+                                std::equal(snapshot->pages.begin() + first,
+                                           snapshot->pages.begin() + first + PAGE_BYTES, start->pages.begin() + first);
+                const uint32_t bits = (*side)[CpSideWord(world->scene.SlotOf(coords[index]), CP_H_WAKE)];
+                record.wakeBits[index] = bits;
+                if (bits != 0 && record.firstWakeTick[index] == 0)
+                    record.firstWakeTick[index] = sample * ticks;
+            }
+
+            record.awakeSpeed = 0;
+            for (uint32_t y = 0; y < scene.Y(); ++y) {
+                for (uint32_t z = 0; z < scene.Z(); ++z) {
+                    for (uint32_t x = 0; x < scene.X(); ++x) {
+                        if (world->scene.Asleep((x / 8) + scene.pagesX * ((z / 8) + scene.pagesZ * (y / 8))))
+                            continue;
+
+                        for (uint32_t axis = 0; axis < 3; ++axis) {
+                            const uint64_t address = scene.Address(x, y, z, PLANE_E, 8) + axis * 2;
+                            const double speed = std::abs(HalfToFloat(LoadAt<uint16_t>(snapshot->pages, address)));
+                            record.awakeSpeed = std::max(record.awakeSpeed, speed);
+                        }
+                    }
+                }
+            }
+        }
+
+        return record;
+    }
+
+    std::expected<void, std::string> CheckSleep(Context& context) {
+        // ① 静かな池(16 m・2 m・右の 2 ページがスリープ = 起きた側の + 側の面): 起きた側が止まったまま・凍ったまま・ウェイクの要求なし
+        Scene still{.pagesX = 4, .pagesY = 1, .pagesZ = 1, .dx = 0.5, .frictionShift = 7, .listStride = 1};
+        FillScene(still, [](double, double) { return 2.0; });
+        const uint32_t stillAsleep[] = {2, 3};
+        auto quiet = RunSleep(context, still, stillAsleep, 10, 60);
+        if (!quiet)
+            return std::unexpected(quiet.error());
+
+        Expect(quiet->conserved && quiet->deposits == 0,
+               std::format("スリープ: 静かな池の量(セル + 預かり)が 10 秒の毎秒厳密(預かり {})", quiet->deposits));
+        Expect(quiet->frozen, "スリープ: 静かな池のスリープしたページが凍ったまま(バイト単位で同じ)");
+        Expect(quiet->awakeSpeed < 1e-4,
+               std::format("スリープ: 静かな池の起きた側が止まったまま(面の速さの最大 {:.2e} m/s < 1e-4)",
+                           quiet->awakeSpeed));
+        Expect(quiet->wakeBits[0] == 0 && quiet->wakeBits[1] == 0,
+               std::format("スリープ: 静かな池でウェイクの要求が立たない({:#x} / {:#x})", quiet->wakeBits[0],
+                           quiet->wakeBits[1]));
+
+        // ② 水位の差(左 8 m がスリープ 2 m・右 8 m が起きて 2.5 m = 起きた側の − 側の面): 量が毎ティック厳密・
+        //    境のページに 1 ティックでウェイクの要求・境から離れたページには立たない
+        Scene step{.pagesX = 4, .pagesY = 1, .pagesZ = 1, .dx = 0.5, .frictionShift = 7, .listStride = 1};
+        FillScene(step, [](double x, double) { return x < 8.0 ? 2.0 : 2.5; });
+        const uint32_t stepAsleep[] = {0, 1};
+        auto flow = RunSleep(context, step, stepAsleep, 30, 1);
+        if (!flow)
+            return std::unexpected(flow.error());
+
+        Expect(
+            flow->conserved && flow->deposits > 0,
+            std::format("スリープ: 水位の差の量(セル + 預かり)が 30 ティックの毎ティック厳密(預かり {} 単位が入った)",
+                        flow->deposits));
+        Expect(flow->frozen, "スリープ: 水位の差のスリープしたページが凍ったまま(バイト単位で同じ)");
+        Expect(
+            flow->firstWakeTick[1] == 1 && flow->firstWakeTick[0] == 0,
+            std::format(
+                "スリープ: 境のページに 1 ティック目でウェイクの要求(ティック {}・bit {:#x})・離れたページは無し({})",
+                flow->firstWakeTick[1], flow->wakeBits[1], flow->firstWakeTick[0]));
+        return {};
+    }
+
     std::expected<void, std::string> RunAll(Context& context, const Arguments& arguments) {
         if (arguments.channel)
             return MeasureChannel(context);
@@ -2459,6 +2640,8 @@ namespace {
             return levels;
         if (auto boundary = CheckBoundaryFaces(context, Solve::Float32); !boundary)
             return boundary;
+        if (auto sleep = CheckSleep(context); !sleep)
+            return sleep;
 
         if (!arguments.measure)
             return {};
