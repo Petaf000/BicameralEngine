@@ -1,6 +1,6 @@
 # T-1540 前置和の共通の部品で器(ページの器)の段を並べて回す
 
-- Status: Doing(2026-12-04 wt3・t-1540-page-scan-dispatch)
+- Status: Done(2026-12-04 wt3・t-1540-page-scan-dispatch。マージ待ち)
 - 種類: 工学(土台の共通部分 C-1。司令塔の一旦の決定 = docs/inbox/design-foundation-gaps.md §3 の 6)
 - PC: 必須
 - 見積もり: 2 時間
@@ -12,12 +12,12 @@ T-1539 の器の段(1 スレッドで番号の順に取る・返す)を、前置
 1 スレッドの段(CPU の参照)と像がビット単位で同じこと。C-6 の試作の前置和と配る も同じ部品にする(C-1 の「3 回書かない」)。
 
 ## 完了条件(チェックできる形で)
-- [ ] `shaders/common/page_scan.hlsli`(C++ と HLSL の共通。グループの中の前置和・配る数・スタック / リングの配る先)
-- [ ] shaders/sim/cell_page_store.hlsl の 1 つの段 = 8 つのパス(1 スレッドの CpsStep は外す)。作業の並びは cell_page_store.hlsli の CPS_SCAN_*
-- [ ] ctest `cell_page_store`: 並べて回す形の式(page_scan.hlsli)を CPU で写した段が 1 スレッドの段と乱数の 300 段でビット単位で同じ(プール 40・2500)
-- [ ] ctest `gpu_cell_page_store`: プール 64(前置和のグループ 1)と 3000(グループ 3)で、GPU の並べた段と CPU の像が 10 段ごとにビット単位で同じ・スリープしたページが変わらない・セーブポイントから戻して同じ
-- [ ] C-6 の試作(bench/cell_coarsen.hlsl)の CcScanLocal・CcGrant・GrantedPage を共通の部品に置き換え、`gpu_cell_coarsen_bench` の CPU のモデルとの突き合わせが今のまま合う
-- [ ] release(警告 0)・dxil_alloca_check・float_check・gpu_liquid_pages・gpu_world・C-5 / C-6 の試験・world_port・archmap --check
+- [x] `shaders/common/page_scan.hlsli`(C++ と HLSL の共通。グループの中の前置和・配る数・スタック / リングの配る先)
+- [x] shaders/sim/cell_page_store.hlsl の 1 つの段 = 8 つのパス(1 スレッドの CpsStep は外す)。作業の並びは cell_page_store.hlsli の CPS_SCAN_*
+- [x] ctest `cell_page_store`: 並べて回す形の式(page_scan.hlsli)を CPU で写した段が 1 スレッドの段と乱数の 300 段でビット単位で同じ(プール 40・2500)
+- [x] ctest `gpu_cell_page_store`: プール 64(前置和のグループ 1)と 3000(グループ 3)で、GPU の並べた段と CPU の像が 10 段ごとにビット単位で同じ・スリープしたページが変わらない・セーブポイントから戻して同じ
+- [x] C-6 の試作(bench/cell_coarsen.hlsl)の CcScanLocal・CcGrant・GrantedPage を共通の部品に置き換え、`gpu_cell_coarsen_bench` の CPU のモデルとの突き合わせが今のまま合う
+- [x] release(警告 0)・dxil_alloca_check・float_check・gpu_liquid_pages・gpu_world・C-5 / C-6 の試験・world_port・archmap --check
 
 ## 触る所(並走の注意)
 - 新しく作る: shaders/common/page_scan.hlsli・ADR-0601。
@@ -42,10 +42,17 @@ T-1539 の器の段(1 スレッドで番号の順に取る・返す)を、前置
   リングのキュー(C-6 の空きのページ)の器は持たず、位置の式 PsRingPosition だけを置いた。C-6 を世界に入れる時(E-4)に器が要るかはそのチケットで。
 - ゲームの中身へ: 無し。
 
-## 結果
+## 結果(2026-12-04・RTX 3070 Ti・release)
+- **既定の結果(ハッシュ)は変わらない**: 器の像は 1 スレッドの段(CPU の参照)とビット単位で同じ・器を回すのは試験だけ・GpuWorld の置き場は変えていない(gpu_world が今のまま通る)。C-6 の試作も CPU のモデルと毎ティック「厳密・同じ」。
+- ctest `cell_page_store`: 並べて回す形の式の CPU の写しが 1 スレッドの段と 300 段同じ(プール 40・2500。断る要求のある場面)。
+- ctest `gpu_cell_page_store`: 64 ページ(グループ 1)と 3000 ページ(グループ 3。端数: 取った 6075・返した 5375・断った 18673)の両方で 10 段ごとに CPU とビット単位で同じ・スリープした 8 ページが変わらない・セーブポイントから戻して 20 段後も同じ。
+- `gpu_cell_coarsen_bench`(C-6): steady / burst / flicker の 6 場面すべて OK(量と CPU = 厳密・同じ)。`gpu_cell_sleep_bench`(C-5): EXIT 0(触っていない)。
+- 通した試験: release(警告 0)・world_port・cell_page_store・float_check 5 本・dxil_alloca_check・gpu_world・gpu_liquid_pages・gpu_cell_page_store・gpu_cell_coarsen_bench・gpu_cell_sleep_bench・archmap --check。
 
 ## 分けたもの・残り
 - GpuWorld が器の段を回す所(当てるパスが要求を書く・段を刻みの中に並べる)は、C の列の中身(T-1534・T-1535)が器を使う時に。段を並べる順は cell_page_store.hlsl の頭と試験の RecordStep(engine に移す時はそこから)。
 - 1 段の時間(プール 1 万〜10 万ページ)を docs/perf.md に: 今の試験は正しさだけ。計る時は gpu_cell_page_store_test に --pages を足す。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
+- 2026-12-04(wt3): page_scan.hlsli・器の段の 8 つのパス・C-6 の試作の置き換え・試験 2 本(CPU の写し・3000 ページの場面)。1 回目のビルド(警告 0)と試験で全部通った。
+  ランナー: timeout 25 で続けて投げた 3 本のうち 1 本が 0 バイトの .part で残った(_to_delete/from_wt3_runner_queue/ へ移して投げ直した)。
