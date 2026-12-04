@@ -16,6 +16,7 @@
 #include "common/physics_heat.hlsli"
 #include "common/physics_push.hlsli"
 #include "common/physics_step.hlsli"
+#include "sim/physics_convex.h"
 #include "sim/physics_object.h"
 #include "sim/physics_scene.h"
 
@@ -130,6 +131,7 @@ namespace bicameral::sim {
                                                               const std::vector<int32_t>& peelRounds) const;
         void AssignSmallestColor(uint32_t index, const std::vector<uint32_t>& neighbors);
         void RecollideMidStep();
+        [[nodiscard]] bool UsesConvex(uint32_t a, uint32_t b) const;
         void SolveColor(int32_t color, int64_t alphaQ16);
         void SolveBody(uint32_t index, int64_t alphaQ16);
         [[nodiscard]] physics::PxBodySystem BuildBodySystem(uint32_t index, int64_t alphaQ16) const;
@@ -158,6 +160,9 @@ namespace bicameral::sim {
         void ReturnHeat();
 
         PhysicsScene m_scene;
+        // --- 丸めた凸の当たり(T-1586)。凸の物があれば、全部の物に凸包を持つ(箱は丸めの無い凸包。凸と箱の組を凸の式で当てる)---
+        PhysicsConvexPool m_convexPool;
+        std::vector<uint32_t> m_bodyHull;  // 物 → 凸包の池の番号(凸の物が無ければ空)
         physics::PxParameters m_parameters;
         int64_t m_rate = 0;  // 1 秒あたりの小刻みの数
         std::vector<PhysicsBody> m_bodies;

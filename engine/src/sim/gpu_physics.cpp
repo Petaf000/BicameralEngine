@@ -171,6 +171,10 @@ namespace bicameral::sim {
                 return std::unexpected("物理のバッファを作れない");
         }
 
+        // 丸めた凸の当たりは今は CPU の手本だけ(T-1586。GPU は本 4b ②)
+        if (!scene.convexShapes.empty())
+            return std::unexpected("丸めた凸の当たりの物は GPU の物理にまだ無い(T-1586 の ②)");
+
         std::vector<PhysicsBody> initialBodies;
         initialBodies.reserve(scene.bodies.size());
         const int64_t rate = PxStepRate(m_parameters);

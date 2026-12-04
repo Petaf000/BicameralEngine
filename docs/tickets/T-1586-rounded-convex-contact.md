@@ -1,6 +1,6 @@
 # T-1586 塊の当たりを丸めた凸に・転がりの抵抗は丸めの接触だけ(T-1555 の本 4b)(工学)
 
-- Status: Todo(2026-12-04 wt4 の作業役が起票。本 4 = T-1585 で 2 時間を使ったので手を付けていない。下の「引き継ぎ」から始める)
+- Status: In progress(2026-12-04 wt4: ① CPU の手本と式のファイルまで。② GPU のパス = T-1591・③ 7 場面の比べ = T-1592 に分けた)
 - 種類: 工学(形は D-748・D-749 で決まった。当たりの式は試作 tools/physics_lab の convex_collision・convex_contact_gpu にある)
 - PC: 必須(GPU。gpu_physics_* と physics_*)
 - 見積もり: 2〜3 本(1 本 2 時間。① CPU の手本と式のファイル ② GPU のパス ③ 7 場面の比べ)
@@ -16,7 +16,7 @@
 ## 完了条件(T-1555 の表の本 4b の合格)
 - [ ] 7 場面(physics_lab の impact と同じ)で割れた直後の重なりが箱の約 1/4・同じ機械で 2 回の実行が一致・箱だけの場面のハッシュが変わらない
 - [ ] CPU の手本と GPU は許容誤差つき(当たりの有無の差 1 % 未満。D-709)
-- [ ] float_check: 例外のファイル以外は今のまま落ちる(shaders/CMakeLists.txt の BICAMERAL_FLOAT_ALLOWED に当たりの式のファイルだけを足す。同じ所のコメントを D-749 に直し、CLAUDE.md §4 の一覧と合わせる)
+- [x] float_check: 例外のファイル以外は今のまま落ちる(shaders/CMakeLists.txt の BICAMERAL_FLOAT_ALLOWED に当たりの式のファイルだけを足す。同じ所のコメントを D-749 に直し、CLAUDE.md §4 の一覧と合わせる)
 - [ ] 1 ティックの費用を docs/perf.md に(丸めた凸の当たりの組の数ごと。目安 4 ms は本 7 の合格線)
 - [ ] release で警告 0・dxil_alloca_check・archmap --check
 
@@ -34,5 +34,27 @@
   スピン(法線の回り)の抵抗は入れないまま・組の係数は両方の大きい方(どちらも仮のまま。D-748 で変えていない)。
 - 7 場面: エンジンに割れが無い(T-1492 の残り)。physics_lab の impact の割れた直後の塊(位置・凸包)を場面のファイルに書き出して、エンジンの PhysicsScene に読む道具が要る(先にそれを作る)。
 
+## 結果(① 2026-12-04 wt4・t-1586-rounded-convex。置き方は ADR-0620〔丸めた凸の当たりは float の式 1 ファイルに閉じる〕)
+- 式 `shaders/common/physics_convex_contact.hlsli`(32bit float。試作の CollideCores + 丸め + 4 点に減らすを移した。入口と出口は整数)を
+  float_check の例外に足した(BICAMERAL_FLOAT_ALLOWED・CLAUDE.md §4 の②)。凸包の池 `engine/src/sim/physics_convex.{h,cpp}`(格子の整数で厳密に)。
+- 場面 `convexShapes` + 物の `convex`。PxBody の空き unusedMaterial → `convexHull`(0 = 箱。472 B のまま)。凸と当たる組だけ凸の式(箱どうしは前のまま)。
+- 転がりの行は特徴のビット 29(PX_FEATURE_ROUNDED)の点だけ(`PxUsesRow(r, rollingQ16, feature)`。GPU も同じ関数)。
+- GPU は凸の物の場面を断る(T-1591 で入れる)。
+- 試験(release・rebase の前の t-1585 の上): physics_convex(新。立方八面体の凸包 = 頂点 12・辺 24・面 14 / 角のある凸の立方体が箱と同じ 0.50000 m に止まる /
+  芯 0.8 m + 丸め 0.1 m の立方体が 0.50000 m・速さ 0 / 丸めた立方八面体 6 つの山が 4 s で一番低い中心 0.3125 m・食い込み 0.06 mm / 2 回で一致)・
+  physics_rolling(柱を丸めた凸に: 係数 0 で倒れる・0.5 で立つ・**箱の柱は 0.5 でも係数 0 と同じ**)・physics_* の残り(箱だけの場面のハッシュ)は通った。
+- 仮(ユーザー未確認): 丸めの和 > 0 の組の点は全部「丸めの接触」(平らな面どうしの 4 点にも転がりの行)・接線の回り 2 本だけ・組の係数は大きい方(D-748 のまま)・
+  凸の物の質量と慣性と押す光線は halfExtent の箱のまま(割れの道具が凸の体積から作る)・1 つの物に凸包 1 つ(凸のまとまりは割れの本)。
+- 作り手から見た違い: 箱に付けた転がりの抵抗の係数は効かなくなった(gpu_physics_pile_rolling は pile と同じ動きの比べになった。消すか丸めた凸の山に替えるのは T-1591)。
+
+## 引き継ぎ(② T-1591・③ T-1592)
+- ② GPU(T-1591): 凸の組 1 つ = 1 ウェーブ(試作 convex_contact_gpu.hlsl の形)。式のファイルの小さい関数(置く・面の問い・辺の問い・切り抜き・減らす・整数へ)を使い、
+  池を g_convexHulls / g_convexVertices / g_convexFaces / g_convexEdges / g_convexLoops の器で渡す(PX_CV_* のマクロ)。式のファイルを include する GPU のシェーダーは
+  dxil_float_check の例外の範囲をユーザーに確かめる(CLAUDE.md §4)。PxCvCandidates(候補 64 個)を 1 スレッドの局所に持つと alloca になる = groupshared に。
+  GPU = CPU は許容誤差つき(当たりの有無の差 1 % 未満)。1 ティックの費用 → perf.md。HLSL でこのファイルをコンパイルした確かめもここで(今は C++ だけが読む)。
+- ③ 7 場面(T-1592): physics_lab の impact の割れた直後の塊(位置・ボクセルの中心の点・丸め)を場面のファイルに書き出す道具 → PhysicsScene に読む →
+  重なりが箱の約 1/4・2 回で一致。支えの点で頂点を 32 に減らす所は書き出す側(試作の SelectSupportPoints)で。
+
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
 - 2026-12-04(wt4): 起票(本 4 = T-1585 の後の引き継ぎ)。
+- 2026-12-04(wt4・t-1586-rounded-convex): ① CPU の手本と式のファイル(ADR-0620)。physics_convex・physics_rolling ほか physics_* が通った。② を T-1591・③ を T-1592 に分けた。

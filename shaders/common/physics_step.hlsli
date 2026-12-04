@@ -64,7 +64,8 @@ struct PxBody {
     // --- 材料の値(T-1555・D-740。塊の材料の表〔ADR-0605〕が入るまでの置き場)---
     uint32_t
         rollingResistanceQ16;  // 転がりの抵抗の係数(Q16.16。抵抗の力 = これ × 法線の力。0 = 抵抗しない = 前の版と同じ)
-    uint32_t unusedMaterial;
+    uint32_t
+        convexHull;  // 当たりの形: 0 = 箱(halfExtent)/ 1 以上 = 凸包の池の番号 + 1(丸めた凸。T-1586・D-748。今は CPU の手本だけ)
 };
 
 // --- 接触 -------------------------------------------------------------------------------------
@@ -547,13 +548,13 @@ FX_FN PxManifold PxLinearizeManifold(PxManifold manifold, PxBody a, PxBody b) {
 // 反復の途中で、今の推定の姿勢(刻みの初め + Δ)で接触を探し直し、まだ無い特徴の点を足す(回って当たる角・跳ね返りで当たる面)。
 // 刻みの初めの姿勢で線形化する(ほかの点と同じ式)。組は増やさない(彩色が変わるため)。
 // 止まっている組(1 刻みの動きが recollideMinMotion 以下)は探さない(静止の釣り合いを崩さない)
-FX_FN PxManifold PxRecollideManifold(PxManifold manifold, PxBody a, PxBody b, PxParameters p) {
-    if (PxStepMotion(a) + PxStepMotion(b) <= p.recollideMinMotion)
-        return manifold;
+FX_FN bool PxShouldRecollide(PxBody a, PxBody b, PxParameters p) {
+    return PxStepMotion(a) + PxStepMotion(b) > p.recollideMinMotion;
+}
 
-    const PxBox shapeA = PxEstimatedShape(a);
-    const PxBox shapeB = PxEstimatedShape(b);
-    const PxContactGeometry geometry = PxCollideBoxes(shapeA, shapeB, p.collisionMargin);
+// 探し直した当たり(今の推定の姿勢 shapeA・shapeB で作った geometry)のうち、まだ無い特徴の点を足す
+FX_FN PxManifold PxMergeRecollided(PxManifold manifold, PxBody a, PxBody b, PxBox shapeA, PxBox shapeB,
+                                   PxContactGeometry geometry) {
     for (uint32_t k = 0; k < geometry.count && manifold.count < PX_MANIFOLD_POINTS; ++k) {
         bool known = false;
         for (uint32_t j = 0; j < manifold.count; ++j)
@@ -569,6 +570,16 @@ FX_FN PxManifold PxRecollideManifold(PxManifold manifold, PxBody a, PxBody b, Px
     }
 
     return manifold;
+}
+
+// 箱どうしの探し直し(丸めた凸の組は CPU の手本が PxCollideConvex で同じ形に作る。T-1586)
+FX_FN PxManifold PxRecollideManifold(PxManifold manifold, PxBody a, PxBody b, PxParameters p) {
+    if (!PxShouldRecollide(a, b, p))
+        return manifold;
+
+    const PxBox shapeA = PxEstimatedShape(a);
+    const PxBox shapeB = PxEstimatedShape(b);
+    return PxMergeRecollided(manifold, a, b, shapeA, shapeB, PxCollideBoxes(shapeA, shapeB, p.collisionMargin));
 }
 
 // --- 反復: 物ごとの 6×6 と、λ と硬さの更新 ----------------------------------------------------------
@@ -592,9 +603,13 @@ FX_FN PxRowBounds PxRowBoundsOf(uint32_t r, int64_t frictionBound, int64_t rolli
     return bounds;
 }
 
-// 行 r を解きに入れるか(転がりの抵抗が 0 の組は転がりの行を足さない = 前の版と同じ 6×6)
-FX_FN bool PxUsesRow(uint32_t r, int64_t rollingQ16) {
-    return r < PX_FIRST_ROLLING_ROW || rollingQ16 != 0;
+// 丸めた凸の当たりの点の印(physics_convex_contact.hlsli の PX_FEATURE_ROUNDED と同じ値。箱どうしの特徴は使わないビット)
+FX_CONST uint32_t PX_ROUNDED_FEATURE_BIT = 1u << 29;
+
+// 行 r を解きに入れるか。転がりの行は、転がりの抵抗のある組の、丸めた凸の当たりの点だけ(D-748。T-1586)。
+// 箱どうし・抵抗 0 の組は転がりの行を足さない(= 前の版の抵抗 0 と同じ 6×6)
+FX_FN bool PxUsesRow(uint32_t r, int64_t rollingQ16, uint32_t feature) {
+    return r < PX_FIRST_ROLLING_ROW || (rollingQ16 != 0 && (feature & PX_ROUNDED_FEATURE_BIT) != 0);
 }
 
 // 1 つの接触点の行を、物の 6×6 に足す(物が A なら法線の向きを逆に)
@@ -605,7 +620,7 @@ FX_FN PxBodySystem PxAddPointRows(PxBodySystem system, PxContactPoint contactPoi
     const int64_t rollingBound = PxFrictionBound(contactPoint, rollingQ16);
     FX_UNROLL
     for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
-        if (!PxUsesRow(r, rollingQ16))
+        if (!PxUsesRow(r, rollingQ16, contactPoint.feature))
             continue;
 
         const PxRow row = contactPoint.rows[r];
@@ -646,7 +661,7 @@ FX_FN PxContactPoint PxUpdatePointDuals(PxContactPoint contactPoint, int64_t fri
     const int64_t rollingBound = PxFrictionBound(contactPoint, rollingQ16);
     FX_UNROLL
     for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
-        if (!PxUsesRow(r, rollingQ16))
+        if (!PxUsesRow(r, rollingQ16, contactPoint.feature))
             continue;
 
         PxRow row = contactPoint.rows[r];

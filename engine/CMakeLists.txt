@@ -134,6 +134,7 @@ target_link_libraries(bicameral_case_b PUBLIC bicameral_multires)
 
 # --- physics: 物理の場面の定義と整数のソルバーの CPU 側(08。T-0016)。GPU を知らない。浮動小数点は禁止 ---
 add_library(bicameral_physics STATIC
+  src/sim/physics_convex.cpp
   src/sim/physics_object.cpp
   src/sim/physics_scene.cpp
   src/sim/physics_world.cpp

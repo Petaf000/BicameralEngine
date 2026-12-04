@@ -14,9 +14,12 @@ set(BICAMERAL_FLOAT_CHECK_DIR ${PROJECT_SOURCE_DIR}/tools/float_check)
 # 依存の取りこぼしを避けるため、どのシェーダーも shaders/ 以下のすべてのヘッダに依存させる(数が少ないうちはこれで十分)
 file(GLOB_RECURSE BICAMERAL_SHADER_HEADERS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.hlsli)
 
-# float_check の例外(ADR-0567・D-735 Accepted): 液体の圧の解きの 2 ファイルだけ浮動小数点を書ける(量は整数のまま)。
-# 足す時は ADR を書く(液体の圧の解きより広げない)。f16 に詰める決まりは整数のビットで common/f16_pack.hlsli に置いた(T-1560・ADR-0604 = 例外を広げない)
-set(BICAMERAL_FLOAT_ALLOWED sim/liquid_pressure.hlsl sim/liquid_pressure.hlsli)
+# float_check の例外(CLAUDE.md §4 の一覧と同じ。広げる時はユーザーに聞く):
+#  ① 液体の陰解法の圧力の解きの 2 ファイル(ADR-0567・D-735 Accepted。量は整数のまま)
+#  ② 物の当たりの式 common/physics_convex_contact.hlsli(D-749 = 丸めた凸どうしの接触の点・法線・深さだけ。入口と出口は整数で、
+#     物の解き〔AVBD〕へ float は漏れない。組ごとに独立なので同じ機械・同じ入力で同じ結果。T-1586・ADR-0620)
+# f16 に詰める決まりは整数のビットで common/f16_pack.hlsli に置いた(T-1560・ADR-0604 = 例外を広げない)
+set(BICAMERAL_FLOAT_ALLOWED sim/liquid_pressure.hlsl sim/liquid_pressure.hlsli common/physics_convex_contact.hlsli)
 
 # Debug では最適化を切り、デバッグ情報を埋め込む(PIX でソースを見るため)。整数の結果は最適化で変わらない(04「未確認」、T-0013 で確かめる)
 set(BICAMERAL_DXC_CONFIG_FLAGS $<$<CONFIG:Debug>:-Od$<SEMICOLON>-Zi$<SEMICOLON>-Qembed_debug>)

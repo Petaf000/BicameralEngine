@@ -65,3 +65,4 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
 - 2026-12-04(wt4・t-1570-joint-break): 本 3 = T-1570(強さ 3 つ・θ・傷みの速さ・最後の力。刻みの終わりの PxJointDamageStep・GPU のパス UpdateJointDamage・切れる橋)。
   強さは力の単位の 3 つの値で持つ(仮。断面と材料の表から書き直すのは O-6)。本 4 以降へ: 今夜の決定(欠片は丸めた凸・転がりの抵抗は丸めた凸の接触だけ・当たりの式だけ浮動小数点・1 ティック 4 ms)は本 3 では触れていない。
 - 2026-12-04(本体 39 回目): t-1585-convex-contact(5ae7af25)を main へ = 本 4 = T-1585 済。本 4b = T-1586 は wt4 が作業中。
+- 2026-12-04(wt4・t-1586-rounded-convex): 本 4b ① = T-1586(丸めた凸の当たりの CPU の手本・式は float の 1 ファイル・転がりの行は丸めの点だけ。ADR-0620)。② GPU = T-1591・③ 7 場面 = T-1592。

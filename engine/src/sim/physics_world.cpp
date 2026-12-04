@@ -6,6 +6,8 @@
 #include <limits>
 #include <ranges>
 
+#include "core/aliases.h"
+
 namespace bicameral::sim {
 
     namespace {
@@ -75,6 +77,22 @@ namespace bicameral::sim {
         : m_scene(scene), m_parameters(parameters), m_rate(PxStepRate(parameters)) {
         for (const PhysicsSceneBody& source : scene.bodies)
             m_bodies.push_back(MakePhysicsBody(source, m_rate));
+
+        // 丸めた凸の当たり(T-1586): 凸の物の当たりの外接球は凸包から。箱だけの場面は池を作らない(前の版とビット一致)
+        if (rng::any_of(scene.bodies, [](const PhysicsSceneBody& body) { return body.convex >= 0; })) {
+            for (uint32_t i = 0; i < m_bodies.size(); ++i) {
+                const int32_t convex = scene.bodies[i].convex;
+                if (convex < 0) {
+                    m_bodyHull.push_back(m_convexPool.AddBoxHull(m_bodies[i].halfExtent));
+                    continue;
+                }
+
+                const uint32_t hull = m_convexPool.AddLatticeHull(scene.convexShapes.at((size_t)convex));
+                m_bodyHull.push_back(hull);
+                m_bodies[i].convexHull = hull + 1;
+                m_bodies[i].boundingRadius = m_convexPool.Hull(hull).boundingRadius;
+            }
+        }
 
         m_bodyManifolds.resize(m_bodies.size());
         m_bodyJoints.resize(m_bodies.size());
@@ -147,7 +165,11 @@ namespace bicameral::sim {
                 if (margin < 0 || IsJoined(a, b))  // D-739: 直接ジョイントでつながった組は当たりを取らない
                     continue;
 
-                const PxContactGeometry geometry = PxCollideBoxes(PxShapeOf(bodyA), PxShapeOf(bodyB), margin);
+                const PxContactGeometry geometry = UsesConvex(a, b)
+                                                       ? PxCollideConvex(m_convexPool.View(), m_bodyHull[a],
+                                                                         PxShapeOf(bodyA), m_bodyHull[b],
+                                                                         PxShapeOf(bodyB), margin)
+                                                       : PxCollideBoxes(PxShapeOf(bodyA), PxShapeOf(bodyB), margin);
                 if (geometry.count == 0)
                     continue;
 
@@ -339,7 +361,19 @@ namespace bicameral::sim {
     void PhysicsWorld::RecollideMidStep() {
         for (auto& [key, manifold] : m_manifolds) {
             const uint32_t before = manifold.count;
-            manifold = PxRecollideManifold(manifold, m_bodies[manifold.bodyA], m_bodies[manifold.bodyB], m_parameters);
+            const PhysicsBody& bodyA = m_bodies[manifold.bodyA];
+            const PhysicsBody& bodyB = m_bodies[manifold.bodyB];
+            if (!UsesConvex(manifold.bodyA, manifold.bodyB))
+                manifold = PxRecollideManifold(manifold, bodyA, bodyB, m_parameters);
+            else if (PxShouldRecollide(bodyA, bodyB, m_parameters)) {
+                const PxBox shapeA = PxEstimatedShape(bodyA);
+                const PxBox shapeB = PxEstimatedShape(bodyB);
+                const PxContactGeometry geometry = PxCollideConvex(m_convexPool.View(), m_bodyHull[manifold.bodyA],
+                                                                   shapeA, m_bodyHull[manifold.bodyB], shapeB,
+                                                                   m_parameters.collisionMargin);
+                manifold = PxMergeRecollided(manifold, bodyA, bodyB, shapeA, shapeB, geometry);
+            }
+
             m_stats.contactCount += manifold.count - before;
         }
 
@@ -348,6 +382,11 @@ namespace bicameral::sim {
             if (IsJointLive(joint))
                 joint = PxRelinearizeJoint(joint, m_bodies[joint.bodyA], m_bodies[joint.bodyB]);
         }
+    }
+
+    // 組のどちらかが丸めた凸なら凸の式で当てる(箱どうしは前の箱の式のまま = 箱だけの場面のハッシュを変えない)
+    bool PhysicsWorld::UsesConvex(uint32_t a, uint32_t b) const {
+        return m_bodies[a].convexHull != 0 || m_bodies[b].convexHull != 0;
     }
 
     // 同じ色の物は拘束を共有しないので、どの順に解いても結果は同じ(GPU では並列に解く)
