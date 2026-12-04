@@ -236,6 +236,9 @@ namespace bicameral::sim {
         [[nodiscard]] const std::vector<uint64_t>& LastRegionHashes() const { return m_lastRegionHashes; }
         // 最後の ReadFrame の刻みごとの、要約の段(帳簿 + 区画)の GPU の時間(タイムスタンプの刻み。計測用)
         [[nodiscard]] const std::vector<uint64_t>& LastSummaryGpuTicks() const { return m_lastSummaryTicks; }
+        // 最後に読んだフレームの刻みごとの器の段(器の 8 パス + 返す要求 + C-6 の制御 + 要求を 0 に = 11 パス)の GPU の時間
+        // (タイムスタンプの刻み。器を持つ世界だけ・持たなければ空。T-1566)
+        [[nodiscard]] const std::vector<uint64_t>& LastCellPageGpuTicks() const { return m_lastCellPageTicks; }
 
     private:
         struct FrameSlot {
@@ -372,6 +375,7 @@ namespace bicameral::sim {
         std::vector<StateRegion> m_regions;  // ハッシュに入る区画(VisitNestState の順)
         std::vector<uint64_t> m_lastRegionHashes;
         std::vector<uint64_t> m_lastSummaryTicks;
+        std::vector<uint64_t> m_lastCellPageTicks;
 
         // --- 問い合わせ(T-1529): 答えを待っている枠(無ければ WORLD_NO_SAVE_POINT)・読み戻した木の置き場 ---
         uint32_t m_querySlot = WORLD_NO_SAVE_POINT;

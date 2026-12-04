@@ -27,9 +27,11 @@ namespace bicameral::sim {
         constexpr uint64_t SUMMARY_BYTES = uint64_t{gpuworld::GW_SUMMARY_WORDS} * 4;
         constexpr uint64_t FRAME_SUMMARY_BYTES = SUMMARY_BYTES * GpuWorld::MAX_TICKS_PER_FRAME;
         constexpr uint64_t FRAME_COMMAND_BYTES = uint64_t{GpuWorld::COMMAND_CAPACITY} * COMMAND_BYTES;
-        // 始め・単位ごとの終わり・リストの終わり・刻みごとの要約の段の始め(SUMMARY_STAMP_BASE から)
+        // 始め・単位ごとの終わり・リストの終わり・刻みごとの要約の段の始め(SUMMARY_STAMP_BASE から)・
+        // 刻みごとの器の段の終わり(CELL_PAGE_STAMP_BASE から。器を持つ世界だけ。T-1566)
         constexpr uint32_t SUMMARY_STAMP_BASE = GpuWorld::MAX_UNITS_PER_FRAME + 2;
-        constexpr uint32_t TIMESTAMPS_PER_SLOT = SUMMARY_STAMP_BASE + GpuWorld::MAX_TICKS_PER_FRAME;
+        constexpr uint32_t CELL_PAGE_STAMP_BASE = SUMMARY_STAMP_BASE + GpuWorld::MAX_TICKS_PER_FRAME;
+        constexpr uint32_t TIMESTAMPS_PER_SLOT = CELL_PAGE_STAMP_BASE + GpuWorld::MAX_TICKS_PER_FRAME;
         constexpr uint64_t EVENT_LIST_BYTES = uint64_t{gpuworld::GW_EVENT_LIST_WORDS} * 4;
         constexpr uint64_t EVENT_HEADER_BYTES = uint64_t{gpuworld::GW_EVENT_HEADER_WORDS} * 4;
         constexpr uint64_t LIQUID_MASK_BYTES = uint64_t{gpuworld::GW_LIQUID_MASK_WORDS} * 4;
@@ -873,8 +875,11 @@ namespace bicameral::sim {
                     GlobalUavBarrier(list);
 
                 // ティックの初めにセルのページの器の段と C-6 の制御(器を持つ世界だけ。T-1565。gpu_world_cell_pages.cpp)
-                if (m_cellPageSide)
+                if (m_cellPageSide) {
                     RecordCellPageTick(list, slot, summaryIndex, tick);
+                    list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                   (slot * TIMESTAMPS_PER_SLOT) + CELL_PAGE_STAMP_BASE + summaryIndex);
+                }
 
                 // コマンドは単位 0 が当てたので、箱の刻みにはコマンドなしで(細かくする印も無い = 細かくする枠を持たない箱)
                 if (!m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, {}, 0)) {
@@ -1054,6 +1059,12 @@ namespace bicameral::sim {
                                    frame.summaryCount, frame.timestampReadback.Get(), uint64_t{SUMMARY_STAMP_BASE} * 8);
         }
 
+        if (m_cellPageSide && frame.summaryCount > 0) {
+            list->ResolveQueryData(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + CELL_PAGE_STAMP_BASE,
+                                   frame.summaryCount, frame.timestampReadback.Get(),
+                                   uint64_t{CELL_PAGE_STAMP_BASE} * 8);
+        }
+
         gpu::RecordCopyToReadback(list, frame.summaries.Get(), frame.summaryReadback.Get());
         gpu::RecordCopyToReadback(list, frame.events.Get(), frame.eventReadback.Get());
         m_ring.RecordReadbackAndReset(list, slot);
@@ -1158,6 +1169,7 @@ namespace bicameral::sim {
         // --- GPU の時間(単位ごと・要約の段 = 要約の始めから刻む単位の終わりまで)---
         std::vector<uint64_t> stamps(TIMESTAMPS_PER_SLOT);
         m_lastSummaryTicks.clear();
+        m_lastCellPageTicks.clear();
         result.firstUnit = frame.firstUnit;
         if (gpu::ReadBuffer(frame.timestampReadback.Get(), std::as_writable_bytes(std::span(stamps)))) {
             for (uint32_t index = 0; index < frame.unitCount; ++index)
@@ -1166,6 +1178,11 @@ namespace bicameral::sim {
             for (uint32_t index = 0; index < frame.summaryCount; ++index) {
                 const uint32_t unitEnd = SummaryUnitIndex(frame.firstUnit, index) + 1;
                 m_lastSummaryTicks.push_back(stamps[unitEnd] - stamps[SUMMARY_STAMP_BASE + index]);
+                if (m_cellPageSide) {
+                    // 器の段 = 刻む単位の始め(前の単位の終わり)から器の段の終わりまで(T-1566)
+                    const uint32_t unitStart = unitEnd - 1;
+                    m_lastCellPageTicks.push_back(stamps[CELL_PAGE_STAMP_BASE + index] - stamps[unitStart]);
+                }
             }
 
             result.gpuBeginTimestamp = stamps.front();
