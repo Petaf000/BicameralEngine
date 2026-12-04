@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "common/cell_page_store.hlsli"
 #include "core/aliases.h"
 #include "core/log.h"
 #include "core/singleton.h"
@@ -47,8 +48,7 @@ namespace {
     constexpr uint32_t SMOKE_ID = 6;
     constexpr uint32_t COLUMN_GROUP = 64;
     constexpr uint32_t UAV_COUNT = 23;
-    constexpr uint32_t
-        SIDE_WORDS_PER_PAGE = 154;        // ページの見出し + 密な並び(cell_page_store.hlsli の CP_SIDE_WORDS。T-1535)
+    constexpr uint32_t SIDE_WORDS_PER_PAGE = cell_page::CP_SIDE_WORDS;  // ページの見出し + 密な並び(T-1535)
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t NO_LEVEL = 0xFFFFFFFFu;
     constexpr uint32_t ROOT_CONSTANTS = 12;

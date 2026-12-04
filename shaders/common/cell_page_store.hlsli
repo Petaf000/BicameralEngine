@@ -61,6 +61,14 @@ FX_CONST uint32_t CP_FLAG_SUNLIT = 8u;     // 日の当たるセルがある(C-5
 FX_CONST uint32_t
     CP_FLAG_WRITTEN = 16u;  // 前のセーブポイントの後に書いた(T-1512 の案 C の置き場。立てるのは当てるパス = 後)
 
+// --- ウェイクの要求(CP_H_WAKE の bit。原子的な OR。C-5 の試作 SL_WAKE_* と同じ値。T-1535 2 本目で器へ寄せた)---
+FX_CONST uint32_t CP_WAKE_NEIGHBOR = 1u;  // 起きた隣が計算した境の面の速さが凍った値から εu を超えて変わった
+FX_CONST uint32_t CP_WAKE_DEPOSIT = 2u;   // 預かりに入った(閾値は C-5 / 液体の起きる段)
+FX_CONST uint32_t CP_WAKE_COMMAND = 4u;   // 外からの書き込み(コマンド)
+FX_CONST uint32_t CP_WAKE_PERIODIC = 8u;  // 定期の見回り
+FX_CONST uint32_t CP_WAKE_FORCED = 16u;   // 起こしたままにする所(試験・計器)
+FX_CONST uint32_t CP_WAKE_SUN = 32u;      // 溜めた日の熱が預かりの閾値を超えた(D-729。T-1471)
+
 // --- 面の 12 語(F0・預かり)---
 FX_CONST uint32_t CP_FACE_SLOTS = 8;         // 0〜7 = 枠 k の物質の量(枠の対応で物質 ID)
 FX_CONST uint32_t CP_FACE_HEAT = 8;          // 熱(Q8 の 1/16 K。面の 64 セルの和)
