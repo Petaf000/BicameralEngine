@@ -1,6 +1,6 @@
 # T-1564 R-13a-1 新しい世界が借りている部品を probe_* から出す(名前と置き場だけ・ハッシュ不変)
 
-- Status: In Progress(2026-12-04 wt6・t-1564-r13a-1)
+- Status: Done(2026-12-04 wt6・t-1564-r13a-1)
 - 種類: 工学
 - PC: 必須
 - 見積もり: 2 時間(超えたら C++ の側とシェーダーの側で 2 本に分ける)
@@ -12,14 +12,14 @@ GpuWorld(新しい世界)とその CPU の参照・見る体積が、仮の世�
 仮の世界を消す段(R-13b)で、新しい世界まで壊れないようにする。動きは変えない(名前と置き場だけ)。
 
 ## 完了条件
-- [ ] 移すもの(着手時に `grep -rn "Probe[A-Z]\|PROBE_\|probe_" engine/src/sim/gpu_world* shaders/sim/gpu_world* engine/src/sim/view_solid_mark* engine/src/sim/material_templates.h engine/src/sim/command.h engine/src/editor/edit_table.cpp engine/src/sim/world_layout.cpp` で確かめる):
+- [x] 移すもの(着手時に `grep -rn "Probe[A-Z]\|PROBE_\|probe_" engine/src/sim/gpu_world* shaders/sim/gpu_world* engine/src/sim/view_solid_mark* engine/src/sim/material_templates.h engine/src/sim/command.h engine/src/editor/edit_table.cpp engine/src/sim/world_layout.cpp` で確かめる):
   - 置く形: `common/probe_place.hlsli`(gpu_world.hlsl が読む)・ProbePlace / ProbePlaced / ProbePlaceCell / ProbePlaceBegin / ProbePlaceEnd / ProbePlaceCovers・DecodePlaceCommand・MakePlaceCommand → `common/world_place.hlsli`・`sim/world_place.h`(仮)
   - つつくエネルギー: ProbePokeEnergy(common/probe_world.hlsli)→ 同じ置き場
   - 見る体積の並び: PROBE_EXTRACTION_*・ProbeViewPeekOffset 等・ProbeViewSolidMark*・ProbeViewSpecies / PROBE_VIEW_SPECIES_COUNT・PROBE_GRID_SIZE → `common/view_volume.hlsli`(仮)。gpu_world.cpp の static_assert は新しい名前で残す
   - コマンドの型の名前: PROBE_COMMAND_TYPE_* → WORLD_COMMAND_TYPE_*(値は同じ = 記録の版 1〜3 が同じに読める)
-- [ ] 仮の世界の側は新しい置き場を include して使う(仮の世界の動きも変えない)。古い名前の別名は作らない(R-13b で消す時に残らないように)
-- [ ] release 警告 0・`python3 tools/archmap/archmap.py --check`(関数を移したら docs/architecture/map.yaml も)
-- [ ] 試験: gpu_world・gpu_world_reference・world_port・replay_file・dxil_alloca_check・float_check 系・window_newworld_*・image_newworld_*・window_replay_record/play(仮の世界のハッシュも不変)
+- [x] 仮の世界の側は新しい置き場を include して使う(仮の世界の動きも変えない)。古い名前の別名は作らない(R-13b で消す時に残らないように)
+- [x] release 警告 0・`python3 tools/archmap/archmap.py --check`(関数を移したら docs/architecture/map.yaml も)
+- [x] 試験: gpu_world・gpu_world_reference・world_port・replay_file・dxil_alloca_check・float_check 系・window_newworld_*・image_newworld_*・window_replay_record/play(仮の世界のハッシュも不変)
 
 ## メモ・参考
 - 名前は docs/terms.md の一般の技術用語に合わせる。世界の側の名前は world_*・見る体積は view_*。
@@ -42,3 +42,7 @@ GpuWorld(新しい世界)とその CPU の参照・見る体積が、仮の世�
   - 新しい世界(gpu_world.cpp・gpu_world_reference.cpp・gpu_world.hlsl・view_solid_mark.cpp・edit_table.cpp)は probe_* のヘッダを読まなくなった。
   - 残したもの: `PROBE_GRID_SIZE` は仮の世界の格子として残す(world_layout.cpp の BakeFlowAreas の「仮の世界は世界いっぱいの区画 1 つ」・main.cpp・gas_fastest_layout.cpp は仮の世界の意味で使っている = R-13b で消す時に一緒に直す)。
     GwView*(common/gpu_world.hlsli)と ViewVolume* の二重は、wt2・wt3 が GpuWorld を触っている間はぶつかりを避けて残した(R-13a-2 で 1 つにする)。ProbeViewSpecies(probe_sim.cpp)は仮の世界の関数のまま。
+  - 確かめ: release 警告 0・archmap --check OK(235)。試験(rebase の前と、main 06372169 = t-1565 の後へ rebase した後の 2 回): dxil_alloca_check・float_check_*・world_port・replay_file・edit_table・
+    reaction_replay_table・rest_return・world_layout・gpu_world・gpu_world_reference・gpu_world_copy・gpu_probe_place(_warp)・window_replay_record/play・window_place_*(tick0 を含む)・
+    window_newworld_*(9 本)・image_newworld_*_capture・image_probe_*(基準の絵との差 0)がすべて通った。
+  - 次の段(司令塔へ): R-13a-2 は probe_view の改名だけになった(並びは view_volume.hlsli を読む)。GwView* を ViewVolume* に 1 つにするのも R-13a-2 で(gpu_world.hlsli・gpu_world.hlsl・gpu_world_test。wt2・wt3 と重なるので並走の外で)。
