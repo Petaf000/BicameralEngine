@@ -1,26 +1,30 @@
 // reaction_package_scene_test.cpp — ランタイムが読む反応表(データのフォルダのパッケージ。T-0157)で、今の場面がビット単位で
-// 前と同じ結果になるかを CPU リファレンス(sim::ProbeReference。GPU とビット一致を別のテストが確かめている)で確かめる。
+// 前と同じ結果になるかを、新しい世界の CPU の参照(StepGpuWorldReference。tests/new_world_reference.h)で確かめる
+// (T-1588・R-13a-4 で仮の世界の ProbeReference から載せ替えた。表の読み方の試験なので世界の作りに依らない)。
 //
 // 見るもの: exe の横の data/packages(ビルドがリポジトリの data/packages を写したもの)を、ランタイムと同じ入り口
 //           (script::LoadReactionTable)で読んだ表と、テストが使う試験の表(MakeCombustionTestTable。リポジトリの
 //           data/packages を読む。T-0169)で、
-//   - 仮の世界(空気の中の木箱。frame_loop の --auto-ignite と同じ壁に火をつける)を進め、刻みごとの状態のハッシュ・エネルギーの合計が同じ
-//   - 最後の状態(全部のセルのバイト)と熱のキャッシュ・抽出(描画が読むもの)がバイトで同じ
-//   - 反応が起きている(火をつけた壁が熱分解して炭と水蒸気ができた。燃える場面を比べている)。熱の放射の段(RC。T-1113)も既定で両方に入る。
-//     T-1113 で基準を取り直した: 現実の伝導率(D-637)と放射では、火をつけた 3 セルは 1 秒で炭になるが、気体の区画の無い仮の世界では孔の O2 しか無く、
-//     熱いセル(1 秒で 6600 K)では CO2 ができない(放射ありで 19 秒に 6 µmol)。前の基準の CO2 は伝導の倍率が熱を周りへ逃がしていたため
+//   - 新しい世界の箱(窓の --new-world と同じ 32³・表の世界の組み立ての空気の中の木箱。frame_loop の --auto-ignite と同じ壁に
+//     火をつける)を進め、刻みごとの状態の要約(区画ごとのハッシュ = GpuWorld の刻みの要約と同じ関数)・エネルギーの合計が同じ
+//   - 最後の状態の区画のハッシュが全部同じ(前の版の「全部のセルのバイト・熱のキャッシュ・抽出」の代わり。新しい世界の熱の
+//     キャッシュと見る体積は状態から作るので、状態が同じなら同じ)
+//   - 反応が起きている(火をつけた壁が熱分解して炭と水蒸気ができた。燃える場面を比べている)
 // 失敗すると失敗した条件を表示して 1 を返す(ctest が落ちる)。CPU だけ(GPU を使わない)。
-// `--distribution [刻み] [間引き]` は比べずに、同じ場面の成分の数と進む規則の数の分布を表示する(T-0163 の研究)。
+// `--distribution [刻み] [間引き]` は比べずに、同じ場面の成分の数と進む規則の数の分布を表示する(T-0163 の研究)。これは仮の世界の
+// 刻みの中身(ブロックの印・待ちの種)を読むので仮の世界のまま(ctest では流さない。仮の世界を消す R-13b-2 で消すか移す)。
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
+#include <expected>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 #include "core/aliases.h"
+#include "new_world_reference.h"
 #include "reaction_test_table.h"
 #include "script/reaction_table_loader.h"
 #include "sim/probe_sim.h"
@@ -44,33 +48,43 @@ namespace {
 
 #define EXPECT(condition) Expect((condition), #condition, __LINE__)
 
-    template <typename T>
-    bool SameBytes(std::span<const T> left, std::span<const T> right) {
-        return left.size() == right.size() &&
-               (left.empty() || std::memcmp(left.data(), right.data(), left.size_bytes()) == 0);
+    // frame_loop の --auto-ignite と同じ木箱の壁(世界のセル (28, 32, 32) = AUTO_IGNITE_POINT)に火をつけ、少し後にもう一度つつく
+    // (燃え広がる場面)。世界の長さのコマンド(新しい世界の箱のセルへは刻みの参照が直す)
+    std::vector<Command> MakeCommands() {
+        return {MakeWorldPokeCommand(0, 0, WorldCellCenter(28, 32, 32)),
+                MakeWorldPokeCommand(0, 1, WorldCellCenter(28, 33, 32)),
+                MakeWorldPokeCommand(7, 2, WorldCellCenter(28, 32, 32)),
+                MakeWorldPokeCommand(19, 3, WorldCellCenter(28, 31, 32))};
     }
 
-    // frame_loop の --auto-ignite と同じ木箱の壁 (28, 32, PROBE_VIEW_Z) に火をつけ、少し後にもう一度つつく(燃え広がる場面)
-    std::vector<ProbeCommand> MakeCommands() {
+    // 同じ場面の仮の世界のセルのコマンド(--distribution だけが使う)
+    std::vector<ProbeCommand> MakeProbeCommands() {
         return {MakePokeCommand(0, 0, 28, 32, PROBE_VIEW_Z), MakePokeCommand(0, 1, 28, 33, PROBE_VIEW_Z),
                 MakePokeCommand(7, 2, 28, 32, PROBE_VIEW_Z), MakePokeCommand(19, 3, 28, 31, PROBE_VIEW_Z)};
     }
 
-    bool HasSpecies(const BakedReactionTable& table, std::span<const reaction::RxCell> cells, const char* name) {
-        const uint32_t id = table.SpeciesId(name);
-
-        return rng::any_of(cells, [&](const reaction::RxCell& cell) { return ProbeViewAmount(cell, id) > 0; });
+    bool SameSummary(const std::expected<GpuWorldNestSummary, std::string>& left,
+                     const std::expected<GpuWorldNestSummary, std::string>& right) {
+        return left.has_value() && right.has_value() && left->regionNames == right->regionNames &&
+               left->regionHashes == right->regionHashes && left->stateHash == right->stateHash &&
+               left->energy == right->energy && left->liquidAmount == right->liquidAmount &&
+               left->realBlocks == right->realBlocks;
     }
 
     // --- 同じ場面を 2 つの表で進めて比べる ---
 
     void TestSameScene(const BakedReactionTable& package, const BakedReactionTable& testTable) {
-        const std::vector<ProbeCommand> commands = MakeCommands();
-        ProbeReference fromPackage(package);
-        ProbeReference fromTestTable(testTable);
+        const std::vector<Command> commands = MakeCommands();
+        NewWorldReference fromPackage(package);
+        NewWorldReference fromTestTable(testTable);
 
-        const uint64_t initialHash = ProbeStateHash(
-            fromPackage.State(0));  // State は 2 世代を使い回すので、先に取っておく
+        const auto initial = fromPackage.Summary();
+        EXPECT(initial.has_value());
+        if (!initial) {
+            std::printf("  要約を作れない: %s\n", initial.error().c_str());
+            return;
+        }
+
         size_t firstDifferentTick = SIZE_MAX;
         for (uint64_t tick = 0; tick <= TOTAL_TICKS; ++tick) {
             if (tick > 0) {
@@ -78,10 +92,7 @@ namespace {
                 fromTestTable.Advance(tick - 1, commands);
             }
 
-            const bool same = ProbeStateHash(fromPackage.State(tick)) == ProbeStateHash(fromTestTable.State(tick)) &&
-                              ProbeEnergySum(fromPackage.State(tick)) == ProbeEnergySum(fromTestTable.State(tick)) &&
-                              fromPackage.ScheduledBlocks() == fromTestTable.ScheduledBlocks();
-            if (!same && firstDifferentTick == SIZE_MAX)
+            if (!SameSummary(fromPackage.Summary(), fromTestTable.Summary()) && firstDifferentTick == SIZE_MAX)
                 firstDifferentTick = tick;
         }
 
@@ -90,25 +101,19 @@ namespace {
 
         EXPECT(firstDifferentTick == SIZE_MAX);
 
-        // --- 最後の状態・熱のキャッシュ・抽出がバイトで同じ ---
-        const std::span<const reaction::RxCell> last = fromPackage.State(TOTAL_TICKS);
-        EXPECT(SameBytes(last, fromTestTable.State(TOTAL_TICKS)));
-        EXPECT(SameBytes(fromPackage.Caches(TOTAL_TICKS), fromTestTable.Caches(TOTAL_TICKS)));
-
-        const std::vector<uint32_t> extraction = MakeProbeExtractionCells(last, fromPackage.Caches(TOTAL_TICKS),
-                                                                          ProbeViewSpecies(package));
-        const std::vector<uint32_t> testExtraction = MakeProbeExtractionCells(
-            fromTestTable.State(TOTAL_TICKS), fromTestTable.Caches(TOTAL_TICKS), ProbeViewSpecies(testTable));
-        EXPECT(SameBytes(std::span<const uint32_t>(extraction), std::span<const uint32_t>(testExtraction)));
-
         // --- 燃える場面を比べている(何も起きない世界どうしで一致しても意味がない)---
-        EXPECT(HasSpecies(package, last, "carbon"));
-        EXPECT(HasSpecies(package, last, "water_vapor"));
-        EXPECT(ProbeStateHash(last) != initialHash);
+        const auto last = fromPackage.Summary();
+        EXPECT(last.has_value() && last->stateHash != initial->stateHash);
+        const uint64_t carbon = fromPackage.SpeciesAmount(package.SpeciesId("carbon"));
+        const uint64_t waterVapor = fromPackage.SpeciesAmount(package.SpeciesId("water_vapor"));
+        EXPECT(carbon > 0);
+        EXPECT(waterVapor > 0);
 
-        std::printf("刻み %llu まで: 状態のハッシュ %016llx(ランタイムの表とテストの試験の表で毎刻み同じ)\n",
-                    static_cast<unsigned long long>(TOTAL_TICKS),
-                    static_cast<unsigned long long>(ProbeStateHash(last)));
+        std::printf(
+            "刻み %llu まで: 状態のハッシュ %016llx(ランタイムの表とテストの試験の表で毎刻み同じ)・炭 %llu µmol・"
+            "水蒸気 %llu µmol\n",
+            static_cast<unsigned long long>(TOTAL_TICKS), static_cast<unsigned long long>(last ? last->stateHash : 0),
+            static_cast<unsigned long long>(carbon), static_cast<unsigned long long>(waterVapor));
     }
 
     // --- 成分の数と候補の数の分布(T-0163 の研究。`--distribution [刻み] [間引き]` の時だけ。ctest では流さない)---
@@ -174,7 +179,7 @@ namespace {
     }
 
     int MeasureDistribution(const BakedReactionTable& table, uint64_t ticks, uint64_t every) {
-        const std::vector<ProbeCommand> commands = MakeCommands();
+        const std::vector<ProbeCommand> commands = MakeProbeCommands();
         ProbeReference reference(table);
         Distribution result;
         for (uint64_t tick = 0; tick < ticks; ++tick) {

@@ -57,6 +57,7 @@
 #include "sim/probe_liquid.h"
 #include "sim/reaction_table.h"
 #include "sim/species_remap.h"
+#include "sim/world_command.h"
 
 namespace bicameral::sim {
 
@@ -67,12 +68,7 @@ namespace bicameral::sim {
     // 置く形の中心のセルの範囲(common/cell_edit.hlsli)は仮の世界の格子と同じ
     static_assert(PROBE_GRID_SIZE == CELL_EDIT_GRID_SIZE);
 
-    // 反応表の差し替えの印(WORLD_COMMAND_TYPE_TABLE。T-0139・ADR-0047)。GPU の適用は何もせず、記録と再生に「刻み targetTick の始めに
-    // 版 version の表に変わった」を残す。表そのものは同じ刻みの ProbeFrameInput::tableSwap で渡す
-    [[nodiscard]] ProbeCommand MakeTableCommand(uint64_t targetTick, uint32_t sequence, uint64_t version);
-    [[nodiscard]] inline uint64_t TableCommandVersion(const ProbeCommand& command) {
-        return uint64_t{command.payload[0]} | (uint64_t{command.payload[1]} << 32);
-    }
+    // 反応表の差し替えの印(MakeTableCommand・TableCommandVersion)は世界に依らないので sim/world_command.h(T-1588)
 
     // セル (x, y, z) を約 2700 K 温める熱を足す(CELL_EDIT_POKE_HEATING_MILLIKELVIN。明示的な湧き出し)
     [[nodiscard]] ProbeCommand MakePokeCommand(uint64_t targetTick, uint32_t sequence, uint32_t x, uint32_t y,

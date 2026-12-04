@@ -1,5 +1,7 @@
 // reaction_replay_table_test.cpp — 再生ファイルに残した反応表(T-0170・T-0193・ADR-0050)だけで、元のパッケージのフォルダが無くても
-// 同じ表で再生でき、刻みごとのハッシュ列が一致することを CPU リファレンス(sim::ProbeReference。GPU とのビット一致は別のテスト)で確かめる。
+// 同じ表で再生でき、刻みごとのハッシュ列が一致することを、新しい世界の CPU の参照(StepGpuWorldReference。tests/new_world_reference.h。
+// T-1588・R-13a-4 で仮の世界の ProbeReference から載せ替えた)で確かめる。ハッシュは GpuWorld の刻みの要約と同じ作り(SummarizeGpuWorldNest)。
+// 場面は窓の --new-world と同じ箱(32³)。再生ファイルは新しい世界の記録(版 3・ReplaySimulation::GpuWorld)として書く。
 //
 // 流れ: 試験の表のパッケージを一時フォルダに写して読む(初期状態の表)→ 速度と熱容量を書き換えて読み直す(差し替える表)
 //   → 記録: 木箱の壁に火をつけ、刻み SWAP_TICK に差し替えの印(WORLD_COMMAND_TYPE_TABLE)を入れて進め、ハッシュと表の中身を再生ファイルに書く
@@ -21,13 +23,13 @@
 #include <vector>
 
 #include "core/aliases.h"
+#include "new_world_reference.h"
 #include "save/replay_session.h"
 #include "script/reaction_table_loader.h"
-#include "sim/probe_sim.h"
 #include "sim/species_remap.h"
 
 using namespace bicameral;
-using namespace bicameral::sim;  // probe_sim.hlsli の定数(PROBE_*)
+using namespace bicameral::sim;
 
 namespace {
 
@@ -99,16 +101,19 @@ namespace {
 
     // frame_loop の --auto-ignite と同じ木箱の壁に火をつけ、刻み SWAP_TICK の始めに表を差し替える。
     // オゾンの表(ozone)があれば、物質を足す・置く・消す差し替えも(T-0242)
-    std::vector<ProbeCommand> MakeCommands(uint64_t swapVersion, const script::LoadedReactionTable* ozone = nullptr) {
-        std::vector<ProbeCommand> commands = {
-            MakePokeCommand(0, 0, 28, 32, PROBE_VIEW_Z), MakePokeCommand(0, 1, 28, 33, PROBE_VIEW_Z),
-            MakePokeCommand(7, 2, 28, 32, PROBE_VIEW_Z), MakeTableCommand(SWAP_TICK, 3, swapVersion)};
+    // 世界の長さのコマンド(世界のセル (28, 32, 32) = 窓の AUTO_IGNITE_POINT。新しい世界の箱のセルへは刻みの参照が直す)
+    std::vector<Command> MakeCommands(uint64_t swapVersion, const script::LoadedReactionTable* ozone = nullptr) {
+        std::vector<Command> commands = {MakeWorldPokeCommand(0, 0, WorldCellCenter(28, 32, 32)),
+                                         MakeWorldPokeCommand(0, 1, WorldCellCenter(28, 33, 32)),
+                                         MakeWorldPokeCommand(7, 2, WorldCellCenter(28, 32, 32)),
+                                         MakeTableCommand(SWAP_TICK, 3, swapVersion)};
         if (ozone != nullptr) {
-            const std::array<SpeciesAmount, 1> contents = {
-                SpeciesAmount{.species = ozone->table.SpeciesId("ozone"), .amount = 50'000'000}};
+            // 1 セルあたり 50 mol(0.5 m のセル = 1/8 m³ → 400 mol/m³)を、世界のセル (30, 30, 32) を中心に半径 1 セルの球へ
+            const std::array<WorldPlaceAmount, 1> contents = {
+                WorldPlaceAmount{.species = ozone->table.SpeciesId("ozone"), .micromolesPerCubicMeter = 400'000'000}};
+            const WorldPlace place{.center = WorldCellCenter(30, 30, 32), .size1Mm = GpuWorld::CELL_SIZE_MM};
             commands.push_back(MakeTableCommand(SPECIES_ADD_TICK, 4, ozone->tableVersion));
-            commands.push_back(MakeCellPlaceCommand(OZONE_PLACE_TICK, 5,
-                                                    {.x = 30, .y = 30, .z = PROBE_VIEW_Z, .radius = 1}, contents));
+            commands.push_back(MakeWorldPlaceCommand(OZONE_PLACE_TICK, 5, place, contents));
             commands.push_back(MakeTableCommand(SPECIES_REMOVE_TICK, 6, swapVersion));
         }
 
@@ -121,13 +126,13 @@ namespace {
     using TableByVersion = std::map<uint64_t, const BakedReactionTable*>;
 
     // 刻みごとに commands を当てて進め、S(1)〜S(TOTAL_TICKS) のハッシュを返す。差し替えの印の版の表を tables から引く
-    std::vector<save::ReplayTickHash> Run(const BakedReactionTable& initial, std::span<const ProbeCommand> commands,
+    std::vector<save::ReplayTickHash> Run(const BakedReactionTable& initial, std::span<const Command> commands,
                                           const TableByVersion& tables) {
-        ProbeReference reference(initial);
+        NewWorldReference reference(initial);
         std::vector<save::ReplayTickHash> hashes;
         for (uint64_t tick = 0; tick < TOTAL_TICKS; ++tick) {
             const BakedReactionTable* newTable = nullptr;
-            for (const ProbeCommand& command : commands) {
+            for (const Command& command : commands) {
                 if (command.targetTick != tick || command.type != WORLD_COMMAND_TYPE_TABLE)
                     continue;
 
@@ -137,8 +142,10 @@ namespace {
                     newTable = found->second;
             }
 
-            reference.Advance(tick, commands, newTable);
-            hashes.push_back({.tick = tick + 1, .hash = ProbeStateHash(reference.State(tick + 1))});
+            EXPECT(reference.Advance(tick, commands, newTable));
+            const auto summary = reference.Summary();
+            EXPECT(summary.has_value());
+            hashes.push_back({.tick = tick + 1, .hash = summary ? summary->stateHash : 0});
         }
 
         return hashes;
@@ -184,22 +191,21 @@ namespace {
         EXPECT(swapped->table.speciesNames == initial->table.speciesNames &&
                swapped->table.rates != initial->table.rates);
 
-        const std::vector<ProbeCommand> commands = MakeCommands(swapped->tableVersion, &*ozone);
+        const std::vector<Command> commands = MakeCommands(swapped->tableVersion, &*ozone);
         const TableByVersion tables = {{swapped->tableVersion, &swapped->table}, {ozone->tableVersion, &ozone->table}};
         recorded = Run(initial->table, commands, tables);
 
         // オゾンを消す差し替えが結果を変えている(消さずに進めると、消した後のハッシュが違う)
-        std::vector<ProbeCommand> withoutRemove = commands;
-        std::erase_if(withoutRemove, [](const ProbeCommand& command) {
+        std::vector<Command> withoutRemove = commands;
+        std::erase_if(withoutRemove, [](const Command& command) {
             return command.type == WORLD_COMMAND_TYPE_TABLE && command.targetTick == SPECIES_REMOVE_TICK;
         });
         const std::vector<save::ReplayTickHash> kept = Run(initial->table, withoutRemove, tables);
         EXPECT(kept[SPECIES_REMOVE_TICK - 1] == recorded[SPECIES_REMOVE_TICK - 1] && kept.back() != recorded.back());
 
         // 差し替えが結果を変えている(差し替えの印を除いて進めると、差し替えの後のハッシュが違う)
-        std::vector<ProbeCommand> withoutSwap = commands;
-        std::erase_if(withoutSwap,
-                      [](const ProbeCommand& command) { return command.type == WORLD_COMMAND_TYPE_TABLE; });
+        std::vector<Command> withoutSwap = commands;
+        std::erase_if(withoutSwap, [](const Command& command) { return command.type == WORLD_COMMAND_TYPE_TABLE; });
         const std::vector<save::ReplayTickHash> unswapped = Run(initial->table, withoutSwap, {});
         EXPECT(unswapped[SWAP_TICK - 1] == recorded[SWAP_TICK - 1] && unswapped.back() != recorded.back());
         std::printf("  表の中身 %zu バイト・%zu バイト。差し替えなし S(%llu) = %016llx\n", initial->tableBytes.size(),
@@ -207,6 +213,7 @@ namespace {
                     static_cast<unsigned long long>(unswapped.back().hash));
 
         save::ReplayRecorder recorder;
+        recorder.SetSimulation(save::ReplaySimulation::GpuWorld);
         recorder.AddCommands(commands);
         for (const save::ReplayTickHash& entry : recorded)
             recorder.AddHash(entry.tick, entry.hash);
@@ -233,6 +240,7 @@ namespace {
 
         const save::ReplayFile& file = player->File();
         EXPECT(file.tables.size() == 3 && file.FindTable(file.tableVersion) != nullptr);
+        EXPECT(file.simulation == save::ReplaySimulation::GpuWorld);
 
         std::vector<script::LoadedReactionTable> rebuilt;
         TableByVersion tables;
@@ -255,9 +263,9 @@ namespace {
 
         // 再生ファイルのコマンドを ReplayPlayer から刻みに間に合うように取り出して進め、ハッシュを突き合わせる
         const BakedReactionTable& initial = *tables.at(file.tableVersion);
-        std::vector<ProbeCommand> commands;
+        std::vector<Command> commands;
         for (uint64_t tick = 0; tick < TOTAL_TICKS; ++tick) {
-            const std::vector<ProbeCommand> taken = player->TakeCommands(tick, 64);
+            const std::vector<Command> taken = player->TakeCommands(tick, 64);
             commands.insert(commands.end(), taken.begin(), taken.end());
         }
 

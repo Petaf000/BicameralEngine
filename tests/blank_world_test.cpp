@@ -3,27 +3,27 @@
 // 確かめること:
 //   - ブランクの表(script::LoadBlankReactionTable): 物質は使わない 0 番だけ・規則 0・元素 0・読んだパッケージ 0。
 //     版は何度作っても同じで、中身(再生ファイルに残す TableBytes)から同じ版の表に作り直せる(RebuildReactionTable)
-//   - ブランクの世界(sim::MakeBlankProbeWorld)を CPU リファレンスで進めても、セル・ハッシュ・エネルギーが刻み 0 のまま。
-//     空の表でも、試験の表(法則はあるが物が無い)でも同じ
+//   - ブランクの世界(表の世界の組み立てが無い = 新しい世界の初めの箱は全部空)を新しい世界の CPU の参照(StepGpuWorldReference。
+//     tests/new_world_reference.h。T-1588 で仮の世界の ProbeReference から載せ替えた)で進めても、状態の要約(区画ごとのハッシュ)・
+//     エネルギー・液体の量が刻み 0 のまま(ブロックの見出しの区画は刻みの段取りの印を持つので比べない)・
+//     どの物質の量も 0。空の表でも、試験の表(法則はあるが物が無い)でも同じ
 //   - 再生ファイルが世界の種類(ブランク・サンプル)を持ち、読み書きで変わらない
-// GPU の刻みが同じになることは gpu_probe_blank_test。
+// GPU の刻みが同じになることは gpu_probe_blank_test(仮の世界)。
 #include <cstdio>
-#include <cstring>
-#include <span>
 #include <vector>
 
 #include "core/aliases.h"
+#include "new_world_reference.h"
 #include "reaction_test_table.h"
 #include "save/replay_session.h"
 #include "script/reaction_table_loader.h"
-#include "sim/probe_sim.h"
 
 using namespace bicameral;
-using namespace bicameral::sim;  // probe_sim.hlsli の定数(PROBE_*)
+using namespace bicameral::sim;
 
 namespace {
 
-    // CPU リファレンスは全部のセル(64³)を毎刻み計算するので debug では遅い。何も起きないことは数刻みで分かる
+    // CPU の参照は箱の全部のセル(32³)を毎刻み計算するので debug では遅い。何も起きないことは数刻みで分かる
     constexpr uint64_t STILL_TICKS = 4;
 
     int failureCount = 0;
@@ -38,8 +38,14 @@ namespace {
 
 #define EXPECT(condition) Expect((condition), #condition, __LINE__)
 
-    bool SameCells(std::span<const reaction::RxCell> left, std::span<const reaction::RxCell> right) {
-        return left.size() == right.size() && std::memcmp(left.data(), right.data(), left.size_bytes()) == 0;
+    // 表のどの物質も箱に無い
+    bool NoSpecies(const NewWorldReference& reference) {
+        for (uint32_t species = 1; species < reference.Table().species.size(); ++species) {
+            if (reference.SpeciesAmount(species) != 0)
+                return false;
+        }
+
+        return true;
     }
 
     // --- ブランクの表 ---
@@ -71,25 +77,47 @@ namespace {
 
     // --- ブランクの世界は何も起きない ---
 
+    // table は表の世界の組み立てを持たない表(初めの箱が全部空)
     void TestBlankWorldStill(const BakedReactionTable& table, const char* name) {
-        const std::vector<reaction::RxCell> blank = MakeBlankProbeWorld();
-        EXPECT(blank.size() == PROBE_CELL_COUNT);
+        EXPECT(table.worldLayout.cellRegions.empty());
 
-        ProbeReference reference(table, blank);
-        const uint64_t initialHash = ProbeStateHash(reference.State(0));
-        EXPECT(ProbeEnergySum(reference.State(0)) == 0);
+        NewWorldReference reference(table);
+        const auto initial = reference.Summary();
+        EXPECT(initial.has_value());
+        if (!initial) {
+            std::printf("  %s: 要約を作れない: %s\n", name, initial.error().c_str());
+            return;
+        }
 
+        EXPECT(initial->energy == 0 && initial->liquidAmount == 0);
+        EXPECT(NoSpecies(reference));
+
+        // ブロックの見出しの区画(blocks)は比べない: 世界の中身ではなく刻みの段取りの印(最後に活性で刻んだ刻み・最後に変わった刻み・
+        // 次に評価する刻み。common/multires.hlsli の MrBlock)を持ち、何も起きない世界でも刻みとともに変わる。
+        // ほかの区画(セル・頁・端数など = 世界の中身)は刻み 0 のまま
         bool still = true;
         for (uint64_t tick = 0; tick < STILL_TICKS; ++tick) {
             reference.Advance(tick, {});
-            const auto state = reference.State(tick + 1);
-            still = still && ProbeStateHash(state) == initialHash && ProbeEnergySum(state) == 0;
+            const auto state = reference.Summary();
+            bool same = state.has_value() && state->regionNames == initial->regionNames && state->energy == 0 &&
+                        state->liquidAmount == 0;
+            for (size_t region = 0; same && region < state->regionHashes.size(); ++region) {
+                if (state->regionNames[region] == "blocks" ||
+                    state->regionHashes[region] == initial->regionHashes[region])
+                    continue;
+
+                std::printf("  %s: 刻み %llu で区画 %s が変わった\n", name, static_cast<unsigned long long>(tick + 1),
+                            state->regionNames[region].c_str());
+                same = false;
+            }
+
+            still = still && same;
         }
 
         EXPECT(still);
-        EXPECT(SameCells(reference.State(STILL_TICKS), blank));
-        std::printf("  %s: %llu 刻み、ハッシュ %016llx のまま: %s\n", name,
-                    static_cast<unsigned long long>(STILL_TICKS), static_cast<unsigned long long>(initialHash),
+        EXPECT(NoSpecies(reference));
+        std::printf("  %s: %llu 刻み、ブロックの見出しの外の区画が刻み 0 のまま(初めのハッシュ %016llx): %s\n", name,
+                    static_cast<unsigned long long>(STILL_TICKS), static_cast<unsigned long long>(initial->stateHash),
                     still ? "OK" : "FAILED");
     }
 
@@ -124,7 +152,10 @@ int main() {
     if (const auto blank = script::LoadBlankReactionTable())
         TestBlankWorldStill(blank->table, "空の表");
 
-    if (const auto table = BakeReactionTable(MakeCombustionTestTable()))
+    // 試験の表から世界の組み立てだけを外す(法則はあるが物が無い)
+    ReactionTableDefinition lawsOnly = MakeCombustionTestTable();
+    lawsOnly.worldLayout = {};
+    if (const auto table = BakeReactionTable(lawsOnly))
         TestBlankWorldStill(*table, "試験の表(法則だけで物が無い)");
     else
         EXPECT(false);
