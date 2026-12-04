@@ -71,6 +71,8 @@ namespace bicameral::sim {
         std::array<uint32_t, 3> boxOriginCells{};
         // 見る体積の 1 辺のセルの数。0 = 箱と同じ(原点も箱)。1 以上なら世界の原点からの N³(箱はその中。窓の描画は N = 64 を読む)
         uint32_t viewCellsPerSide = 0;
+        // 見る体積の書き先に固い物の印の区画を持つ(エディタの時だけ。偽なら書き先は前と同じ大きさで、印の段も作らない。T-1441・D-733)
+        bool viewSolidMark = false;
 
         // --- 保存点(T-1512)---
         // プールのスロット(1 KiB のチャンク)の数。0 = 自動(どの保存点も全部変わっても入る数。ただし SAVE_POOL_AUTO_LIMIT_BYTES まで)。
@@ -291,7 +293,8 @@ namespace bicameral::sim {
         ComPtr<ID3D12PipelineState> m_summarizePipeline;
         ComPtr<ID3D12PipelineState> m_summarizeRegionPipeline;
         ComPtr<ID3D12PipelineState> m_extractPipeline;
-        ComPtr<ID3D12PipelineState> m_adoptPipeline;  // スナップショットの早送り(R-8b)
+        ComPtr<ID3D12PipelineState> m_extractSolidPipeline;  // 固い物の印(viewSolidMark の時だけ。T-1441)
+        ComPtr<ID3D12PipelineState> m_adoptPipeline;         // スナップショットの早送り(R-8b)
 
         // --- 枠・見る体積・コマンドのリング ---
         std::array<FrameSlot, FRAME_SLOT_COUNT> m_slots;

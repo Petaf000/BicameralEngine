@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "common/probe_region_hash.hlsli"
+#include "common/probe_surface.hlsli"
 #include "core/aliases.h"
 #include "core/log.h"
 #include "gpu/com_ptr.h"
@@ -65,6 +66,12 @@ namespace bicameral::sim {
         constexpr uint32_t LINEAR_CELL_GROUPS = PROBE_CELL_COUNT / PROBE_LINEAR_GROUP_SIZE;
         constexpr uint32_t BLOCK_GROUPS = (PROBE_BLOCK_COUNT + PROBE_LINEAR_GROUP_SIZE - 1) / PROBE_LINEAR_GROUP_SIZE;
         constexpr uint32_t EXTRACTION_BYTES = PROBE_EXTRACTION_WORDS * 4;
+        // 固い物の印の区画(viewSolidMark の時だけ抽出の後ろに足す。T-1441・D-733)
+        constexpr uint32_t SOLID_MARK_WORDS = ProbeViewSolidMarkWords(PROBE_GRID_SIZE);
+        static_assert(SOLID_MARK_WORDS == PROBE_SURFACE_WORDS);
+        // 印の段のルート署名: u0 = 世界のセル(読むだけ)・u1 = 抽出・b0 = 読む世代の先頭・印の区画の先頭(shaders/sim/probe_surface.hlsl)
+        constexpr gpu::RootSignatureLayout SOLID_MARK_ROOT_LAYOUT{.uavCount = 2, .rootConstantCount = 2};
+        constexpr uint32_t SOLID_MARK_GROUP_THREADS = 64;  // probe_surface.hlsl の SURFACE_GROUP_THREADS
 
         // 活性の一覧の見出しは D3D12_NODE_GPU_INPUT そのもの(DispatchGraph が GPU のメモリから読む。probe_sim.hlsli)
         static_assert(offsetof(D3D12_NODE_GPU_INPUT, EntrypointIndex) == size_t{PROBE_ACTIVE_LIST_ENTRYPOINT} * 4);
@@ -370,7 +377,21 @@ namespace bicameral::sim {
 
         return m_enqueuePipeline && m_applyPipeline && m_wakeDuePipeline && m_addPhysicsHeatPipeline &&
                m_finishPhysicsHeatPipeline && m_refreshTablePipeline && m_remapSpeciesPipeline && m_busyPipeline &&
-               m_hashCellsPipeline && m_flushEventsPipeline && m_extractPipeline && CreateConductGraph(device);
+               m_hashCellsPipeline && m_flushEventsPipeline && m_extractPipeline && CreateSolidMarkPipeline(device) &&
+               CreateConductGraph(device);
+    }
+
+    // 固い物の印の段(viewSolidMark の時だけ作る。ゲームの実行では作らない。T-1441・D-733)
+    bool ProbeSim::CreateSolidMarkPipeline(ID3D12Device5* device) {
+        if (!m_options.viewSolidMark)
+            return true;
+
+        m_solidMarkRootSignature = gpu::CreateRootSignature(device, SOLID_MARK_ROOT_LAYOUT);
+        if (!m_solidMarkRootSignature)
+            return false;
+
+        m_solidMarkPipeline = LoadComputePipeline(device, m_solidMarkRootSignature.Get(), "sim/probe_surface_mask.cso");
+        return m_solidMarkPipeline != nullptr;
     }
 
     // 伝導の Work Graph(WakeBlocks → ConductBlock)。compute と同じルート署名をグローバルのルート署名にする
@@ -430,7 +451,8 @@ namespace bicameral::sim {
         m_tickEvents->SetName(L"ProbeSim.tickEvents");
 
         for (uint32_t index = 0; index < PROBE_EXTRACTION_COUNT; ++index) {
-            m_extractions[index] = gpu::CreateBuffer(device, EXTRACTION_BYTES, gpu::BufferKind::UnorderedAccess);
+            const uint32_t extractionBytes = EXTRACTION_BYTES + (m_options.viewSolidMark ? SOLID_MARK_WORDS * 4 : 0);
+            m_extractions[index] = gpu::CreateBuffer(device, extractionBytes, gpu::BufferKind::UnorderedAccess);
             if (!m_extractions[index])
                 return false;
 
@@ -831,6 +853,9 @@ namespace bicameral::sim {
     void ProbeSim::RecordExtractAndHook(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick,
                                         const ProbeFrameInput& input) {
         RecordExtract(list, tick, input.extractionTarget);
+        if (input.writeSolidMark && m_solidMarkPipeline)
+            RecordSolidMark(list, tick, input.extractionTarget);
+
         if (!input.afterExtract)
             return;
 
@@ -1318,6 +1343,19 @@ namespace bicameral::sim {
         SetUnitConstants(list, tick, target);
         list->SetPipelineState(m_extractPipeline.Get());
         list->Dispatch(LINEAR_CELL_GROUPS, 1, 1);
+    }
+
+    // S(tick) の固い物の印を抽出の区画へ(抽出の段とは別の語に書くのでバリアは要らない。世界のセルは読むだけ。T-1441)。
+    // 後ろの段は自分のルート署名を結び直す(RecordUnit・RecordReadbacks。抽出の後のフックと同じ)
+    void ProbeSim::RecordSolidMark(ID3D12GraphicsCommandList10* list, uint64_t tick, uint32_t target) const {
+        const std::array<uint32_t, 2> constants = {static_cast<uint32_t>(tick & 1) * PROBE_CELL_COUNT,
+                                                   ProbeViewSolidMarkOffset(PROBE_GRID_SIZE)};
+        list->SetComputeRootSignature(m_solidMarkRootSignature.Get());
+        list->SetPipelineState(m_solidMarkPipeline.Get());
+        list->SetComputeRootUnorderedAccessView(0, m_cells->GetGPUVirtualAddress());
+        list->SetComputeRootUnorderedAccessView(1, m_extractions[target]->GetGPUVirtualAddress());
+        list->SetComputeRoot32BitConstants(SOLID_MARK_ROOT_LAYOUT.RootConstantIndex(), 2, constants.data(), 0);
+        list->Dispatch((SOLID_MARK_WORDS + SOLID_MARK_GROUP_THREADS - 1) / SOLID_MARK_GROUP_THREADS, 1, 1);
     }
 
     // イベント・デバッグの出力・ノードのカウンタ・連鎖のトレース・(ハッシュの単位があれば)ハッシュの表を、slot の読み戻しのバッファへ

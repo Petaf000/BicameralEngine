@@ -1,6 +1,6 @@
 # T-1441 見る口: 見る体積で描画・面に沿っての印を一つに(付け替えの列 R-5)
 
-- Status: Open(2026-12-03 wt2 が完了条件 1・2 を済ませた〔ブランチ t-1441-r5-rest〕。残りは面に沿っての印 = 見る体積の中身を決めてから)
+- Status: Open(2026-12-04 wt2 が完了条件 3 を D-733 で実装〔ブランチ t-1441-solid-mark-editor〕。完了条件 4 の確かめはその作業ログ)
 - 種類: 工学
 - PC: 必須
 - 見積もり: チャット 1 回分(未確認。render/probe_view・shaders/render/probe_view.hlsl の PROBE_GRID_SIZE 21 か所・sim/probe_surface)
@@ -14,7 +14,7 @@
 ## 完了条件(チェックできる形で)
 - [x] render/probe_view(.h・.cpp・constants)と shaders/render/probe_view.hlsl が格子の大きさ・原点・セルの大きさを定数バッファの値で受ける(`PROBE_GRID_SIZE` を使わない)
 - [x] render/debug_view_controller・editor/surface_pick・frame_loop の `m_viewController(sim::PROBE_GRID_SIZE, ...)`・`PickSurfaceCell(..., sim::PROBE_GRID_SIZE)` を `ViewVolume().cellsPerSide` に
-- [ ] 面に沿っての印(sim/probe_surface・shaders/sim/probe_surface.hlsl: 64³ の固い物の印)を、見る体積の相/固い物の印から作る(口のフック `afterExtract` だけを使う。`SetProbeExtractHook` から外す)
+- [x] 面に沿っての印(sim/probe_surface・shaders/sim/probe_surface.hlsl: 64³ の固い物の印)を、見る体積の相/固い物の印から作る(口のフック `afterExtract` だけを使う。`SetProbeExtractHook` から外す)(2026-12-04。D-733: 区画はエディタの時だけ)
 - [ ] **合格: image_* が同じ絵(差 0)・surface_pick の試験・window_place_* / window_hot_reload(--peek)が同じハッシュ列**
 
 ## 引き継ぎ(T-1440 の作業役から)
@@ -52,3 +52,15 @@
 ## 判断待ち(作り手から見た違い)
 - 【エンジン】見る体積に「固い物の印」の区画を足すか(上の (a))。作り手から見た違い: 筆の「面に沿って置く」が新しい世界でも動く(足さないと R-7 の世界では面に沿って置けない)。
   見る体積の 1 書き先あたり N³ / 8 バイト増える(N = 64 で 32 KiB)。
+  → **2026-12-04 ユーザーの答え D-733(Q219): 足す。ただしエディタの時だけ持つ・埋める**(ゲームの実行では区画を持たない = 費用 0)。下の作業ログ。
+
+## 作業ログ(2026-12-04 wt2・t-1441-solid-mark-editor)
+- 見る体積の並びの最後に「固い物の印」の区画(N³ / 32 語・1 セル 1 ビット・番号 x + N(y + Nz))を足した。先頭は probe_sim.hlsli の `ProbeViewSolidMarkOffset(N)` = gpu_world.hlsli の `GwViewSolidMarkOffset` = 今の並びの終わり(N = 64 で PROBE_EXTRACTION_WORDS)。
+- 口: `WorldViewVolume::solidMark`(区画を持つか)・`WorldFrameInput::writeSolidMark`(このフレームに書くか。筆が「面に沿って」の時だけ)。
+  世界を作る値 `ProbeSimOptions::viewSolidMark`・`GpuWorldOptions::viewSolidMark` が偽(既定・ゲームの実行)なら、書き先は前と同じ大きさで、印の段のパイプラインも作らない。frame_loop は `--editor` の時だけ真にする。
+- 書く側: 仮の世界は抽出の段の直後に shaders/sim/probe_surface.hlsl(区画の先頭を定数で受ける)、新しい世界は gpu_world.hlsl の `ExtractWorldSolidMark`
+  (物とみなすのは gpu_world.hlsli の `GwIsSolidCell`。仮の世界の ProbeIsSolidCell と同じしきい値 20 mol・決まった数の回しで引き算なし)。
+- 読む側: sim/view_solid_mark(`ViewSolidMarkReadback`)が口のフック `afterExtract` で区画だけを写す。どの世界でも同じ道 = 新しい世界(--new-world)でも面に沿って置ける。
+  `ProbeSurface` の GPU 部分は消し、sim/probe_surface は CPU リファレンス `BuildProbeSurfaceMask` だけ。`SetProbeExtractHook` は覗き窓だけ。
+- 試験: gpu_probe_place(区画を GPU で書き口と同じ道で読み戻した印が CPU とビット一致・抽出 +32 KiB・エディタでない仮の世界は前と同じ大きさ)、
+  gpu_world(エディタの形の世界: 箱の外・空気は 0・置いた木は 1・印は 27 セル以下。ゲームの形: 書き先は前と同じ大きさ)。

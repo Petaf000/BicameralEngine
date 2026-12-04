@@ -42,6 +42,8 @@ namespace bicameral::sim {
         static_assert(gpuworld::GwViewPeekOffset(32) == ProbeViewPeekOffset(32));
         static_assert(gpuworld::GwViewBodyOffset(32) == ProbeViewBodyOffset(32));
         static_assert(gpuworld::GwViewBodyOffset(8) == ProbeViewBodyOffset(8));
+        static_assert(gpuworld::GwViewSolidMarkOffset(32) == ProbeViewSolidMarkOffset(32));
+        static_assert(gpuworld::GwViewSolidMarkWords(32) == ProbeViewSolidMarkWords(32));
         static_assert(gpuworld::GW_VIEW_BLOCK_EDGE == PROBE_BLOCK_SIZE);
         static_assert(GpuWorld::CELL_SIZE_MM == PROBE_CELL_SIZE_MM);  // 置く形の長さ → セルの丸めを仮の世界と同じにする
         constexpr uint32_t REGION_ITEMS_PER_GROUP = gpuworld::GW_GROUP_THREADS * gpuworld::GW_REGION_ITEMS_PER_THREAD;
@@ -345,6 +347,17 @@ namespace bicameral::sim {
             !m_extractPipeline || !CreateAdoptPipeline(device))
             return false;
 
+        // 固い物の印の段はエディタの時だけ(ゲームの実行では作らない。T-1441・D-733)
+        if (m_options.viewSolidMark) {
+            const auto extractSolid = gpu::LoadShader("sim/gpu_world_extract_solid.cso");
+            if (!extractSolid)
+                return false;
+
+            m_extractSolidPipeline = gpu::CreateComputePipeline(device, root, *extractSolid);
+            if (!m_extractSolidPipeline)
+                return false;
+        }
+
         m_commandRing = gpu::CreateBuffer(device, RING_BYTES, gpu::BufferKind::UnorderedAccess);
         if (!m_commandRing)
             return false;
@@ -373,7 +386,8 @@ namespace bicameral::sim {
 
         // --- 見る体積の書き先・要約を 0 にする元・タイムスタンプ ---
         const uint32_t side = ViewCellsPerSide();
-        const uint64_t viewBytes = uint64_t{gpuworld::GwViewWords(side)} * 4;
+        const uint32_t solidMarkWords = m_options.viewSolidMark ? gpuworld::GwViewSolidMarkWords(side) : 0;
+        const uint64_t viewBytes = uint64_t{gpuworld::GwViewWords(side) + solidMarkWords} * 4;
         for (ComPtr<ID3D12Resource>& view : m_views) {
             view = gpu::CreateBuffer(device, viewBytes, gpu::BufferKind::UnorderedAccess);
             if (!view)
@@ -488,7 +502,8 @@ namespace bicameral::sim {
         return {.originMm = {.x = mm(box[0]), .y = mm(box[1]), .z = mm(box[2])},
                 .cellSizeMm = CELL_SIZE_MM,
                 .cellsPerSide = ViewCellsPerSide(),
-                .targetCount = VIEW_TARGET_COUNT};
+                .targetCount = VIEW_TARGET_COUNT,
+                .solidMark = m_options.viewSolidMark};
     }
 
     // --- フレームを記録する ---
@@ -914,11 +929,19 @@ namespace bicameral::sim {
         const uint32_t side = ViewCellsPerSide();
         const std::array<uint32_t, 3> offset = BoxOffsetInView();
         const std::array<uint32_t, gpuworld::GW_VIEW_SPECIES_COUNT>& species = m_options.viewSpecies;
+        const std::array<uint32_t, 4> external = {side | (offset[0] << 8) | (offset[1] << 16) | (offset[2] << 24),
+                                                  lab::LabPackShape(m_options.shape), species[0] | (species[1] << 16),
+                                                  species[2]};
         nest.SetExternalViews(view->GetGPUVirtualAddress(), 0);
         nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_extractPipeline.Get(),
-                                    DivideUp(side * side * side, gpuworld::GW_GROUP_THREADS),
-                                    {side | (offset[0] << 8) | (offset[1] << 16) | (offset[2] << 24),
-                                     lab::LabPackShape(m_options.shape), species[0] | (species[1] << 16), species[2]});
+                                    DivideUp(side * side * side, gpuworld::GW_GROUP_THREADS), external);
+
+        // 固い物の印(頼まれたフレームだけ。区画は別の語なので見る体積の段と並んでよい。T-1441・D-733)
+        if (input.writeSolidMark && m_extractSolidPipeline) {
+            nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_extractSolidPipeline.Get(),
+                                        DivideUp(gpuworld::GwViewSolidMarkWords(side), gpuworld::GW_GROUP_THREADS),
+                                        external);
+        }
 
         if (!input.afterExtract)
             return;

@@ -168,6 +168,7 @@ namespace bicameral::sim {
             .unitCount = input.unitCount,
             .extract = input.extract,
             .extractionTarget = input.extractionTarget,
+            .writeSolidMark = input.writeSolidMark,
             .commands = ToProbeCommands(input.commands, m_commandStorage),
             .readPhysics = input.readBodies,
             .saveTo = input.saveTo,

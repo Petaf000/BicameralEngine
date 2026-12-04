@@ -175,7 +175,8 @@ add_library(bicameral_sim STATIC
   src/sim/multires_liquid.cpp  # 多重解像度の世界の 1 段で液体を流す CPU(土台の段 2 ②。T-0717)
   src/sim/multires_gas.cpp  # 多重解像度の世界の 1 段で気体を流す CPU(土台の段 3 ②。T-0720)
   src/sim/multires_world_edges.cpp  # 世界の端を環境から作る・替える(外の柱は気体の層の基準 GasAtmosphereLayers と同じ。T-0772)
-  src/sim/probe_surface.cpp  # 筆の面に沿って置く物の印(T-0332)
+  src/sim/probe_surface.cpp  # 筆の面に沿って置く物の印の CPU リファレンス(T-0332)
+  src/sim/view_solid_mark.cpp  # 見る体積の固い物の印の読み戻し(T-1441・D-733)
   src/sim/surface_detail.cpp  # 表面の細かい形の区画・差分の 2 つの候補(研究 R-T1・T-0879)
   src/sim/face_opening.cpp  # セルの面の開き具合の欄(21 §2.7 の塞ぐ面。形から導く。T-0937)
   src/sim/probe_save_point.cpp

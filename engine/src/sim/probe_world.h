@@ -3,8 +3,8 @@
 // 中身は変えない: 包みは ProbeSim を呼ぶだけで、口の型と仮の世界の型を写し替える(下の自由関数。GPU なしで試せる)。
 // 窓の試験(window_*)のハッシュ列が変わらないことで、frame_loop を口へ組み替えた所(R-2〜R-5)を確かめる。
 // 仮の世界を退かせる時(R-13b・D-513)に、この包みごと消す。
-// 口に載らない仮の世界だけの道具(覗き窓〔D-724 で止める〕・面に沿っての印〔R-5 で見る体積へ〕・トレース・物理の突き合わせ・
-// 伝導のグラフのカウンタ)は、移る間だけ Probe() と LastProbeReadback() と SetProbeExtractHook() から使う。
+// 口に載らない仮の世界だけの道具(覗き窓〔D-724 で止める〕・トレース・物理の突き合わせ・伝導のグラフのカウンタ)は、
+// 移る間だけ Probe() と LastProbeReadback() と SetProbeExtractHook() から使う(面に沿っての印は T-1441 で見る体積の区画へ移した)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #pragma once
 
@@ -54,7 +54,7 @@ namespace bicameral::sim {
         [[nodiscard]] const ProbeSim& Probe() const { return m_sim; }
         // 最後に読んだフレームの仮の世界の読み戻しの全部(伝導のグラフのカウンタ・トレース・放射の置き場)
         [[nodiscard]] const ProbeFrameReadback& LastProbeReadback() const { return m_lastReadback; }
-        // 抽出の後に、口のフックより前に呼ぶ仮の世界のフック(世界のセルを読むもの: 覗き窓・面に沿っての印)。次の記録から効く
+        // 抽出の後に、口のフックより前に呼ぶ仮の世界のフック(世界のセルを読むもの: 覗き窓)。次の記録から効く
         void SetProbeExtractHook(
             std::function<void(ID3D12GraphicsCommandList10* list, const ProbeExtractContext& context)> hook) {
             m_probeExtractHook = std::move(hook);
@@ -85,7 +85,12 @@ namespace bicameral::sim {
             return m_sim.CheckRegionTableSwap(table);
         }
 
-        [[nodiscard]] WorldViewVolume ViewVolume() const override { return ProbeViewVolume(); }
+        // 固い物の印の区画は仮の世界を作った時の値(ProbeSimOptions::viewSolidMark。エディタの時だけ。T-1441)
+        [[nodiscard]] WorldViewVolume ViewVolume() const override {
+            WorldViewVolume volume = ProbeViewVolume();
+            volume.solidMark = m_sim.ViewSolidMark();
+            return volume;
+        }
         [[nodiscard]] ID3D12Resource* ViewTarget(uint32_t target) const override { return m_sim.Extraction(target); }
 
     private:

@@ -224,6 +224,8 @@ namespace bicameral::sim {
 
         bool extract = false;           // 単位の後ろで、刻みの境界の状態を抽出へ写すか
         uint32_t extractionTarget = 0;  // 抽出の書き先(0〜PROBE_EXTRACTION_COUNT-1)
+        // 抽出の固い物の印の区画も書くか(ProbeSimOptions::viewSolidMark で作った時だけ効く。T-1441・D-733)
+        bool writeSolidMark = false;
 
         // GPU のキューへ足す新しいコマンド(最大 PROBE_MAX_COMMANDS。約束はファイルの先頭)
         std::span<const ProbeCommand> commands;
@@ -339,6 +341,10 @@ namespace bicameral::sim {
         // 放射の段の RcSources が毎刻み全部のセルを回す(T-1228 段 1。比べる試験だけ。既定は参照の温度の形で、写しの段が持つ
         // 放つセルの一覧のセルだけ回す = 結果は同じ。1 側の形〔0 K の空〕はいつも全部)
         bool radiationSourcesAll = false;
+
+        // 抽出(見る体積)に固い物の印の区画を持つ(T-1441・D-733。エディタの時だけ。並びは probe_sim.hlsli の ProbeViewSolidMarkOffset)。
+        // 偽なら抽出は前と同じ大きさで、印の段も作らない
+        bool viewSolidMark = false;
     };
 
     // --- GPU で走らせる ---
@@ -394,6 +400,8 @@ namespace bicameral::sim {
         // 描画用の抽出(0〜PROBE_EXTRACTION_COUNT-1。全部のセルの温度と見る物質 3 つの量 + ブロックの活性の印、PROBE_EXTRACTION_WORDS 個。
         // 並びは probe_sim.hlsli)。描画は読むだけ
         [[nodiscard]] ID3D12Resource* Extraction(uint32_t target) const { return m_extractions[target].Get(); }
+        // 抽出が固い物の印の区画を持つか(ProbeSimOptions::viewSolidMark)
+        [[nodiscard]] bool ViewSolidMark() const { return m_options.viewSolidMark; }
 
         // 世界のセル(2 世代 × PROBE_CELL_COUNT × RxCell。S(t) は世代 t & 1)。テストが読み戻すだけ(フレームの間は COMMON)
         [[nodiscard]] ID3D12Resource* Cells() const { return m_cells.Get(); }
@@ -598,6 +606,8 @@ namespace bicameral::sim {
         void RecordActiveListStates(ID3D12GraphicsCommandList10* list, D3D12_RESOURCE_STATES before,
                                     D3D12_RESOURCE_STATES after) const;
         void RecordExtract(ID3D12GraphicsCommandList10* list, uint64_t tick, uint32_t target) const;
+        void RecordSolidMark(ID3D12GraphicsCommandList10* list, uint64_t tick, uint32_t target) const;
+        [[nodiscard]] bool CreateSolidMarkPipeline(ID3D12Device5* device);
         void RecordExtractAndHook(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick,
                                   const ProbeFrameInput& input);
 
@@ -654,6 +664,9 @@ namespace bicameral::sim {
         ComPtr<ID3D12PipelineState> m_hashCellsPipeline;
         ComPtr<ID3D12PipelineState> m_flushEventsPipeline;
         ComPtr<ID3D12PipelineState> m_extractPipeline;
+        // 抽出の固い物の印(viewSolidMark の時だけ。shaders/sim/probe_surface.hlsl。T-1441)
+        ComPtr<ID3D12RootSignature> m_solidMarkRootSignature;
+        ComPtr<ID3D12PipelineState> m_solidMarkPipeline;
 
         // --- 伝導の Work Graph ---
         std::unique_ptr<gpu::WorkGraph> m_conductGraph;  // 伝導(shaders/sim/probe_conduct.hlsl)
