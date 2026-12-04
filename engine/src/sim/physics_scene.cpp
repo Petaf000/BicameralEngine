@@ -239,8 +239,10 @@ namespace bicameral::sim {
 
     namespace {
 
-        // 橋の場面の共通(MakeBridgeScene・MakeBridgeBreakScene)。middle は板どうしのジョイントの強さを入れる元
-        PhysicsScene MakeBridge(std::string name, uint64_t boxMilligrams, const PhysicsSceneJoint& middle) {
+        // 橋の場面の共通(MakeBridgeScene・MakeBridgeBreakScene)。middle は板どうしのジョイントの強さを入れる元、
+        // pillar は柱と板のジョイントの行の硬さ
+        PhysicsScene MakeBridge(std::string name, uint64_t boxMilligrams, const PhysicsSceneJoint& middle,
+                                const std::array<int64_t, 6>& pillar) {
             constexpr int64_t PILLAR_HALF_X = 10 * CENTIMETER;
             constexpr int64_t PILLAR_HALF_Y = METER / 2;
             constexpr int64_t PLANK_HALF_X = METER / 2;
@@ -281,7 +283,7 @@ namespace bicameral::sim {
                                     .bodyB = 3,
                                     .localA = {PILLAR_HALF_X, pillarTopToDeck, 0},
                                     .localB = {-PLANK_HALF_X, 0, 0},
-                                    .stiffness = WELD_JOINT});
+                                    .stiffness = pillar});
             PhysicsSceneJoint joint = middle;
             joint.bodyA = 3;
             joint.bodyB = 4;
@@ -293,7 +295,7 @@ namespace bicameral::sim {
                                     .bodyB = 2,
                                     .localA = {PLANK_HALF_X, 0, 0},
                                     .localB = {-PILLAR_HALF_X, pillarTopToDeck, 0},
-                                    .stiffness = WELD_JOINT});
+                                    .stiffness = pillar});
 
             return scene;
         }
@@ -301,12 +303,16 @@ namespace bicameral::sim {
     }  // namespace
 
     PhysicsScene MakeBridgeScene() {
-        return MakeBridge("bridge", 30 * MILLIGRAMS_PER_KG, {});
+        return MakeBridge("bridge", 30 * MILLIGRAMS_PER_KG, {}, WELD_JOINT);
     }
 
-    // 板どうしの曲げの強さ 100 N·m(板 2 枚の重さだけでは約 33 N·m・力の比 0.33 < θ 0.5。100 kg の箱が載ると超える。T-1570)
+    // 柱と板は z の回り(縦の面の曲げ)だけ自由な蝶番。板どうしのジョイントが曲げを受け持つ(柱を固めると板 2 枚がそれぞれ
+    // 片持ちの梁になり、真ん中はほとんど力を受けない)。曲げの強さ 400 N·m: 板 2 枚の重さだけで真ん中の曲げ wL²/8 ≈ 98 N·m
+    // (力の比 0.25 < θ 0.5)、200 kg の箱が x = 0.25 m に載ると約 0.375 × 1960 + 98 ≈ 830 N·m(2 倍)。T-1570
     PhysicsScene MakeBridgeBreakScene() {
-        return MakeBridge("bridge_break", 100 * MILLIGRAMS_PER_KG, {.breakTorque = (int64_t)100 << 16});
+        constexpr std::array<int64_t, 6> HINGE_Z = {SCENE_JOINT_HARD, SCENE_JOINT_HARD, SCENE_JOINT_HARD,
+                                                    SCENE_JOINT_HARD, SCENE_JOINT_HARD, 0};
+        return MakeBridge("bridge_break", 200 * MILLIGRAMS_PER_KG, {.breakTorque = (int64_t)400 << 16}, HINGE_Z);
     }
 
     PhysicsScene MakeWallScene() {

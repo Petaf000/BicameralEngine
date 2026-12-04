@@ -90,8 +90,8 @@ namespace bicameral::sim {
     // 1 s で 30 kg の箱を真ん中の近くに落とす。10 s
     [[nodiscard]] PhysicsScene MakeBridgeScene();
 
-    // 切れる橋(T-1570): 橋と同じ形で、板どうしのジョイントに曲げの強さ 100 N·m。1 s で 100 kg の箱を落とすと切れ、
-    // 切れた後は板どうしが当たりを取る(D-739)。10 s
+    // 切れる橋(T-1570): 橋と同じ形で、柱と板は縦の面で回る蝶番・板どうしのジョイントに曲げの強さ 400 N·m。
+    // 1 s で 200 kg の箱を落とすと切れ、切れた後は板どうしが当たりを取る(D-739)。10 s
     [[nodiscard]] PhysicsScene MakeBridgeBreakScene();
 
 }  // namespace bicameral::sim
