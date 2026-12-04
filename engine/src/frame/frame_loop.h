@@ -48,6 +48,9 @@ namespace bicameral::frame {
         uint32_t maxFrameLatency = 2;    // CPU が GPU より先に進めるフレームの数(2〜3)
         uint32_t targetFps = 60;         // 重いときに描画が保つ fps(ADR-0011。30 以上)
         bool renderHighPriority = true;  // 描画のキューの優先度を HIGH にする
+        // 静かなフレームにシミュを現実の時間より先に進めてよいティックの数(--sim-lead。0〜2・既定 2。描画はティックの間を補間する。
+        // 先に進めた分は入力の遅れになる。世界の結果は変えない。T-1575・D-745・ADR-0621)
+        uint32_t simLeadTicks = 2;
 
         // --- 世界の時間の速さ(作り手が決める。T-1578・D-754・frame/world_speed.h)---
         // 起動の時の速さ(--world-speed。0 = 止める・< 1 = スロー・> 1 = 早送り)。世界の結果は変えない(ティックの中身は同じ)

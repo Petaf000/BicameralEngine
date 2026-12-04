@@ -3,8 +3,10 @@
 // 色分けする量は 4 通り(T-0089): 温度と、抽出に写す物質の枠 1〜3(抽出の 4 語。common/view_volume.hlsli。どの物質か・色が 1 になる量・
 // 幅からの減りを塗るかはパッケージの view_quantities。T-0399)。
 //
-// データの流れ: シミュ(compute キュー)が抽出の 3 組のどれかに全部のセルと活性の印を書く → 描画(direct キュー)がフェンスを待ってから、
+// データの流れ: シミュ(compute キュー)が抽出の 5 組のどれかに全部のセルと活性の印を書く → 描画(direct キュー)がフェンスを待ってから、
 // フレームの定数(frame。CPU がフレームごとに書く。engine/src/render/debug_view_constants.h と同じ並び)が指す組を読む(06 §4)。
+// ティックの間の補間(T-1575・ADR-0621): 定数が「表示する時刻」を挟む古い方の組と重みを持てば、連続の量(セルの温度と量・物の位置と回転)を
+// 2 組から混ぜる。離散の量(活性の印)は新しい方。
 // 画面いっぱいの三角形 1 枚で、画素ごとにカメラの光線を作り(engine/src/render/debug_camera.h と同じ式)、格子をセルごとに辿る(DDA)。
 // 表示は 3 通り: 吸収と発光・光線の上の最大値・断面。重ね書き: 格子の枠・断面の枠(クリックがつつく面)・活性なブロック・色の凡例。
 // 物(T-0098): 抽出の物の欄の動く物を、回った箱として描く(立体では不透明な面と辺、断面では切り口)。物理の座標も格子の座標も y が上なので、
@@ -15,7 +17,9 @@
 StructuredBuffer<uint32_t> extraction0 : register(t0);
 StructuredBuffer<uint32_t> extraction1 : register(t1);
 StructuredBuffer<uint32_t> extraction2 : register(t2);
-ByteAddressBuffer frame : register(t3);  // DebugViewConstants(140 バイト)
+StructuredBuffer<uint32_t> extraction3 : register(t3);
+StructuredBuffer<uint32_t> extraction4 : register(t4);
+ByteAddressBuffer frame : register(t5);  // DebugViewConstants(148 バイト)
 
 // --- 表示の仕方と重ね書き(render/debug_view_constants.h の DebugViewMode・VIEW_FLAG_*)---
 static const uint32_t VIEW_MODE_VOLUME = 0;
@@ -58,10 +62,10 @@ static const float OPAQUE_ENOUGH = 0.995;
 // 格子の枠の線の太さ(画素)
 static const float LINE_WIDTH_PIXELS = 1.2;
 
-// フレームの定数(render/debug_view_constants.h の DebugViewConstants と同じ並び。140 バイト)
+// フレームの定数(render/debug_view_constants.h の DebugViewConstants と同じ並び。148 バイト)
 struct ViewConstants {
     // --- 何をどこに描くか ---
-    uint32_t extraction;  // 読む抽出(0〜2)
+    uint32_t extraction;  // 読む抽出(0〜4。補間する時は新しい方)
     float2 viewport;      // 描く大きさ(画素)
     uint32_t flags;       // VIEW_FLAG_* の組み合わせ
 
@@ -79,6 +83,10 @@ struct ViewConstants {
 
     // --- 物質の枠 1〜3 の色が 1 になる量(µmol。0 = 塗らない。T-0399)---
     float3 speciesSpans;
+
+    // --- ティックの間の補間(バイト 140〜147。T-1575)---
+    uint32_t previousExtraction;  // 表示する時刻を挟む古い方の抽出
+    float previousWeight;         // その重み(0 = 新しい方だけ)
 
     // 見る体積(バイト 112〜139)は、引数に constants を持たない関数からも読むので ViewCellsPerSide などで直接読む
 };
@@ -133,6 +141,9 @@ ViewConstants LoadConstants() {
     constants.right = asfloat(frame.Load3(64));
     constants.up = asfloat(frame.Load3(80));
     constants.speciesSpans = asfloat(frame.Load3(96));
+    const uint2 blend = frame.Load2(140);
+    constants.previousExtraction = blend.x;
+    constants.previousWeight = saturate(asfloat(blend.y));
 
     return constants;
 }
@@ -144,7 +155,13 @@ uint32_t LoadExtraction(uint32_t extraction, uint32_t index) {
     if (extraction == 1)
         return extraction1[index];
 
-    return extraction2[index];
+    if (extraction == 2)
+        return extraction2[index];
+
+    if (extraction == 3)
+        return extraction3[index];
+
+    return extraction4[index];
 }
 
 // 世界のセルの 4 語の始まり
@@ -176,7 +193,12 @@ float Normalized(float value, float span, uint32_t flags) {
 // セル(4 語が wordBase から)の色分けする量を 0〜1 に(flags が選ぶ量)
 float WordsAmount(ViewConstants constants, uint32_t wordBase) {
     const uint32_t quantity = (constants.flags >> VIEW_QUANTITY_SHIFT) & 3;
-    const float value = (float)LoadExtraction(constants.extraction, wordBase + quantity);
+    float value = (float)LoadExtraction(constants.extraction, wordBase + quantity);
+    // 世界のセル(区画の先頭より前)だけ、表示する時刻を挟む古い方の抽出と混ぜる
+    if (constants.previousWeight > 0.0 && wordBase < ViewBlockFlagsOffset()) {
+        const float previous = (float)LoadExtraction(constants.previousExtraction, wordBase + quantity);
+        value = lerp(value, previous, constants.previousWeight);
+    }
     if (quantity == VIEW_QUANTITY_TEMPERATURE)
         return Normalized(max(value * 0.001 - AMBIENT_KELVIN, 0.0), HOT_KELVIN_SPAN, constants.flags);
 
@@ -271,16 +293,47 @@ float LoadExtractionInt64(uint32_t extraction, uint32_t index) {
     return (float)high * 4294967296.0 + (float)low;
 }
 
-BodyView LoadBodyView(uint32_t extraction, uint32_t index) {
-    const uint32_t base = ViewBodyOffset() + VIEW_VOLUME_BODY_HEADER_WORDS + index * VIEW_VOLUME_BODY_WORDS;
+uint32_t BodyViewBase(uint32_t index) {
+    return ViewBodyOffset() + VIEW_VOLUME_BODY_HEADER_WORDS + index * VIEW_VOLUME_BODY_WORDS;
+}
+
+// 物の中心(格子の座標)
+float3 LoadBodyCenter(uint32_t extraction, uint32_t base) {
+    return float3(LoadExtractionInt64(extraction, base), LoadExtractionInt64(extraction, base + 2),
+                  LoadExtractionInt64(extraction, base + 4)) *
+               ViewCellsPerPhysicsUnit() -
+           ViewPhysicsOriginCells();
+}
+
+// 物の回転(単位の四元数。物理の 2^-30 の固定小数点)
+float4 LoadBodyRotation(uint32_t extraction, uint32_t base) {
+    return float4(asint(LoadExtraction(extraction, base + 6)), asint(LoadExtraction(extraction, base + 7)),
+                  asint(LoadExtraction(extraction, base + 8)), asint(LoadExtraction(extraction, base + 9))) /
+           1073741824.0;
+}
+
+uint32_t BodyViewCount(uint32_t extraction) {
+    return min(LoadExtraction(extraction, ViewBodyOffset()), VIEW_VOLUME_MAX_BODIES);
+}
+
+// 物 index の見た目。表示する時刻を挟む古い方の抽出があれば、位置は線形・回転は nlerp(向きを揃えてから)で混ぜる(T-1575)。
+// 物の並びは組どうしで同じ番号 = 同じ物(物の数が違う組は混ぜない)
+BodyView LoadBodyView(ViewConstants constants, uint32_t index) {
+    const uint32_t extraction = constants.extraction;
+    const uint32_t base = BodyViewBase(index);
     const float cellsPerUnit = ViewCellsPerPhysicsUnit();
-    const float3 position = float3(LoadExtractionInt64(extraction, base), LoadExtractionInt64(extraction, base + 2),
-                                   LoadExtractionInt64(extraction, base + 4)) *
-                                cellsPerUnit -
-                            ViewPhysicsOriginCells();
-    const float4 q = float4(asint(LoadExtraction(extraction, base + 6)), asint(LoadExtraction(extraction, base + 7)),
-                            asint(LoadExtraction(extraction, base + 8)), asint(LoadExtraction(extraction, base + 9))) /
-                     1073741824.0;
+    float3 position = LoadBodyCenter(extraction, base);
+    float4 q = LoadBodyRotation(extraction, base);
+    const uint32_t previous = constants.previousExtraction;
+    if (constants.previousWeight > 0.0 && BodyViewCount(previous) == BodyViewCount(extraction)) {
+        const float4 previousQ = LoadBodyRotation(previous, base);
+        position = lerp(position, LoadBodyCenter(previous, base), constants.previousWeight);
+        const float4 mixed = lerp(q, dot(q, previousQ) < 0.0 ? -previousQ : previousQ, constants.previousWeight);
+        const float length2 = dot(mixed, mixed);
+        if (length2 > 0.0)
+            q = mixed * rsqrt(length2);
+    }
+
     const uint32_t flags = LoadExtraction(extraction, base + 13);
 
     // 物理の回転の行列(行 i・列 j)。格子と物理は同じ向きなので、そのまま局所 → 格子
@@ -299,10 +352,6 @@ BodyView LoadBodyView(uint32_t extraction, uint32_t index) {
                    (VIEW_VOLUME_BODY_DYNAMIC | VIEW_VOLUME_BODY_ACTIVE);
 
     return body;
-}
-
-uint32_t BodyViewCount(uint32_t extraction) {
-    return min(LoadExtraction(extraction, ViewBodyOffset()), VIEW_VOLUME_MAX_BODIES);
 }
 
 // 格子の点を物の局所座標へ(回転は直交なので逆は転置)
@@ -328,7 +377,7 @@ BodyHit IntersectBodies(ViewConstants constants, Ray ray) {
     best.halfExtent = 0;
     const uint32_t count = BodyViewCount(constants.extraction);
     for (uint32_t index = 0; index < count; ++index) {
-        const BodyView body = LoadBodyView(constants.extraction, index);
+        const BodyView body = LoadBodyView(constants, index);
         if (!body.visible)
             continue;
 
@@ -372,7 +421,7 @@ bool BodySliceColor(ViewConstants constants, float3 location, float width, out f
     color = 0;
     const uint32_t count = BodyViewCount(constants.extraction);
     for (uint32_t index = 0; index < count; ++index) {
-        const BodyView body = LoadBodyView(constants.extraction, index);
+        const BodyView body = LoadBodyView(constants, index);
         if (!body.visible)
             continue;
 

@@ -11,8 +11,8 @@
 namespace bicameral::render {
     namespace {
 
-        // t0〜t2 抽出の 3 組・t3 フレームの定数(debug_view.hlsl)
-        constexpr gpu::RootSignatureLayout ROOT_LAYOUT{.srvCount = 4};
+        // t0〜t4 抽出の 5 組・t5 フレームの定数(debug_view.hlsl)
+        constexpr gpu::RootSignatureLayout ROOT_LAYOUT{.srvCount = DEBUG_VIEW_EXTRACTION_COUNT + 1};
         constexpr std::array<float, 4> CLEAR_COLOR = {0.02f, 0.02f, 0.03f, 1.0f};
 
     }  // namespace
@@ -70,10 +70,10 @@ namespace bicameral::render {
         list->RSSetViewports(1, &viewport);
         list->RSSetScissorRects(1, &scissor);
         list->SetGraphicsRootSignature(m_rootSignature.Get());
-        list->SetGraphicsRootShaderResourceView(ROOT_LAYOUT.SrvIndex(0), inputs.extraction0);
-        list->SetGraphicsRootShaderResourceView(ROOT_LAYOUT.SrvIndex(1), inputs.extraction1);
-        list->SetGraphicsRootShaderResourceView(ROOT_LAYOUT.SrvIndex(2), inputs.extraction2);
-        list->SetGraphicsRootShaderResourceView(ROOT_LAYOUT.SrvIndex(3), inputs.constants);
+        for (uint32_t index = 0; index < DEBUG_VIEW_EXTRACTION_COUNT; ++index)
+            list->SetGraphicsRootShaderResourceView(ROOT_LAYOUT.SrvIndex(index), inputs.extractions[index]);
+
+        list->SetGraphicsRootShaderResourceView(ROOT_LAYOUT.SrvIndex(DEBUG_VIEW_EXTRACTION_COUNT), inputs.constants);
         list->SetPipelineState(m_pipeline.Get());
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);

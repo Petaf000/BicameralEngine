@@ -59,6 +59,15 @@ namespace bicameral::frame {
         return measured > 0.0 ? measured : budgetMilliseconds;
     }
 
+    // 1 ティックの全部の単位の見積もり(先に進めるティックが丸ごと予算に入るか。T-1575)
+    double SimScheduler::EstimateTickMilliseconds(double budgetMilliseconds) const {
+        double sum = 0.0;
+        for (uint32_t unit = 0; unit < m_unitsPerTick; ++unit)
+            sum += EstimateMilliseconds(unit, budgetMilliseconds);
+
+        return sum;
+    }
+
     uint32_t SimScheduler::TakeUnits() {
         const double budget = BudgetMilliseconds();
         double used = 0.0;
@@ -74,8 +83,8 @@ namespace bicameral::frame {
                 break;
 
             const bool catchingUp = CatchingUp() || BeforeHold();
-            // 現実の時間より先へは進めない(流し直して追いつく間は別)
-            if (startsTick && !catchingUp && m_pendingTicks < 1.0)
+            // 現実の時間より先へは m_leadTicks までしか進めない(流し直して追いつく間は別)
+            if (startsTick && !catchingUp && m_pendingTicks < 1.0 - static_cast<double>(m_leadTicks))
                 break;
 
             // 止まる刻みに着いた(--screenshot-tick)
@@ -88,6 +97,12 @@ namespace bicameral::frame {
 
             const double estimate = EstimateMilliseconds(m_cursor.unit, budget);
             if (count > 0 && used + estimate > budget)
+                break;
+
+            // 先に進めるティック(現実の時間ではまだ始めなくてよい)は、ティックの全部の単位が予算の余りに収まる静かなフレームだけ
+            // (まだ測っていない単位は予算いっぱいと見なす = 測るまでは先に進めない。T-1575)
+            const bool ahead = startsTick && !catchingUp && m_pendingTicks < 1.0;
+            if (ahead && used + EstimateTickMilliseconds(budget) > budget)
                 break;
 
             if (startsTick && !catchingUp)

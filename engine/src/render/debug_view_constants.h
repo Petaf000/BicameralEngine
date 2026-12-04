@@ -34,7 +34,7 @@ namespace bicameral::render {
     // 並びは debug_view.hlsl の LoadConstants と同じにする(16 バイトずつ読む)
     struct DebugViewConstants {
         // --- 何をどこに描くか ---
-        uint32_t extractionIndex = 0;  // 読む抽出(0〜2)
+        uint32_t extractionIndex = 0;  // 読む抽出(0〜DEBUG_VIEW_EXTRACTION_COUNT-1。補間する時は新しい方)
         uint32_t width = 0;            // 描く大きさ(画素)
         uint32_t height = 0;
         uint32_t flags = 0;  // VIEW_FLAG_* の組み合わせ
@@ -61,8 +61,17 @@ namespace bicameral::render {
         // 物理の座標(2^-20 m)→ セル: 物理 × cellsPerPhysicsUnit − physicsOriginCells(原点の mm ÷ セルの大きさ)
         std::array<float, 3> physicsOriginCells{};
         float cellsPerPhysicsUnit = 0.0f;
+
+        // --- ティックの間の補間(T-1575・ADR-0621。バイト 140〜147)---
+        // 表示する時刻を挟む古い方の抽出と、その重み(0 = 新しい方だけ・1 = 古い方だけ)。連続の量(セルの温度と量・物の姿勢)だけ混ぜ、
+        // 離散の量(活性の印)は新しい方を見せる
+        uint32_t previousExtractionIndex = 0;
+        float previousWeight = 0.0f;
     };
 
-    static_assert(sizeof(DebugViewConstants) == 140, "debug_view.hlsl の読み方と合わせる");
+    // 抽出の組の数(debug_view.hlsl の extraction0〜4。世界の見る体積の書き先の数と同じ。frame/frame_loop が確かめる)
+    inline constexpr uint32_t DEBUG_VIEW_EXTRACTION_COUNT = 5;
+
+    static_assert(sizeof(DebugViewConstants) == 148, "debug_view.hlsl の読み方と合わせる");
 
 }  // namespace bicameral::render

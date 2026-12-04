@@ -12,6 +12,8 @@
 //   --no-vsync                       垂直同期を待たずに Present する
 //   --latency <2|3>                  CPU が GPU より先に進めるフレームの数(既定 2)
 //   --target-fps <f>                 重いときに描画が保つ fps(ADR-0011。30〜1000、既定 60)。予算 = 1000 / f − 描画 − 余裕
+//   --sim-lead <n>                   静かなフレームにシミュを現実の時間より n ティック先まで進める(0〜2、既定 2。描画はティックの間を
+//                                    補間する。先に進めた分は入力の遅れになる。結果は変えない。T-1575・D-745)
 //   --sim-load <n>                   重さの試験: 刻みに結果に入らない計算を n 回足す(世界が遅くなるのを見る。D-202)
 //   --sim-split <k>                  重さの試験を k 個の単位に分ける(1 フレームに予算ぶんの単位だけ投げる。既定 1)
 //   --render-normal                  描画のキューの優先度を NORMAL にする(既定 HIGH。比較用)
@@ -115,6 +117,7 @@
 #include "core/unicode.h"
 #include "frame/frame_loop.h"
 #include "frame/play_metric_cli.h"
+#include "frame/sim_scheduler.h"
 #include "frame/slope_gauge_cli.h"
 #include "frame/world_speed.h"
 #include "platform/caps.h"
@@ -293,11 +296,12 @@ namespace {
     constexpr uint32_t MIN_TARGET_FPS = 30;
     constexpr uint32_t MAX_TARGET_FPS = 1000;
 
-    // フレームのループの値つきの引数(--frames・--latency・--target-fps・--sim-load・--sim-split・--screenshot-tick)
+    // フレームのループの値つきの引数(--frames・--latency・--target-fps・--sim-lead・--sim-load・--sim-split・--screenshot-tick)
     std::expected<void, std::string> ParseFrameLoopCount(std::wstring_view argument, std::wstring_view text,
                                                          frame::FrameLoopOptions& loop) {
         const uint32_t maximum = argument == L"--latency"      ? 3u
                                  : argument == L"--target-fps" ? MAX_TARGET_FPS
+                                 : argument == L"--sim-lead"   ? frame::MAX_LEAD_TICKS
                                  : argument == L"--sim-load"   ? sim::PROBE_BUSY_ITERATIONS_LIMIT
                                  : argument == L"--sim-split"  ? sim::PROBE_MAX_BUSY_PIECES
                                                                : UINT32_MAX;
@@ -316,6 +320,9 @@ namespace {
 
         if (argument == L"--target-fps")
             loop.targetFps = *value;
+
+        if (argument == L"--sim-lead")
+            loop.simLeadTicks = *value;
 
         if (argument == L"--sim-load")
             loop.simLoad = *value;
@@ -425,8 +432,9 @@ namespace {
             else if (ParseFrameLoopFlag(argument, options.frameLoop))
                 continue;
             else if ((argument == L"--frames" || argument == L"--latency" || argument == L"--target-fps" ||
-                      argument == L"--sim-load" || argument == L"--sim-split" || argument == L"--screenshot-tick" ||
-                      argument == L"--save-points" || argument == L"--save-interval") &&
+                      argument == L"--sim-lead" || argument == L"--sim-load" || argument == L"--sim-split" ||
+                      argument == L"--screenshot-tick" || argument == L"--save-points" ||
+                      argument == L"--save-interval") &&
                      hasValue) {
                 const auto parsed = ParseFrameLoopCount(argument, arguments[++i], options.frameLoop);
                 if (!parsed)

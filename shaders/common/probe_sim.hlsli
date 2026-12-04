@@ -71,9 +71,10 @@ PROBE_CONST uint32_t PROBE_WORLD_SEED_LOW = 0x0B1CA3E7u;  // 反応の端数を�
 PROBE_CONST uint32_t PROBE_WORLD_SEED_HIGH = 0x0000C0DEu;
 
 // --- 描画用の抽出の組の数(06 §4)---
-// 抽出は 1 フレームに 1 回まで、投げた単位の後ろで刻みの境界の状態を写す。描画は終わっている最新を読む。
-// 抽出 n は組 n % 3 に書き、終わっている抽出が n − 2 以上のときだけ投げる(frame/frame_loop.cpp)→ 描画が読む組と重ならない
-PROBE_CONST uint32_t PROBE_EXTRACTION_COUNT = 3;
+// 抽出は 1 フレームに 1 回まで、投げた単位の後ろで刻みの境界の状態を写す。描画は終わっている抽出のうち「表示する時刻」を挟む 2 組を
+// 読んで補間する(T-1575・ADR-0621)。抽出 n は組 n % 5 に書き、終わっている抽出が n − 2 以上のときだけ投げる(frame/frame_loop.cpp)
+// → 書いている 2 組と、描画が読む組(終わっている残りの 3 組から選ぶ)は重ならない
+PROBE_CONST uint32_t PROBE_EXTRACTION_COUNT = 5;
 // 抽出の中身 = 見る体積の並び(common/view_volume.hlsli)を 1 辺 PROBE_GRID_SIZE で書いたもの。
 //   見る物質 3 つはフレームの入力の見出しの PROBE_HEADER_VIEW_SPECIES。物の欄は物理を入れたときだけ中身がある
 //   (C++ の static_assert が view_volume.hlsli の区画の先頭と同じかを確かめる)

@@ -9,11 +9,12 @@
 //   → --editor ならパネル(editor/editor_overlay)を作って重ね、押された時間の操作を TimeControl へ(次のフレームから効く)→ Present
 // 時間の操作(止める・1 刻み・速さ。editor/time_control)は「現実の時間から始めてよい刻みの数」だけを変え、世界には入らない(ADR-0035)。
 //
-// 抽出の 3 組の約束(06 §4): 抽出は 1 フレームに 1 回まで、そのフレームに投げた単位の後ろで刻みの境界の状態を写す。
-//   抽出 n は組 n % 3 に書き、CPU から見て終わっている抽出が n − 2 以上のときだけ投げる(でなければそのフレームは写さない)。
-//   描画は終わっている最新の抽出 d(≥ n − 2、< n)を読むので、書いている組と重ならない。
-//   さらに抽出 n の前に、組 n % 3 を最後に読んだ描画のフェンスを compute キューに GPU の上で待たせる(m_lastRenderReading)。
-//   描画がシミュを待つことは無い(D-201)。
+// 抽出の 5 組の約束(06 §4・T-1575・ADR-0621): 抽出は 1 フレームに 1 回まで、そのフレームに投げた単位の後ろで刻みの境界の状態を写す。
+//   抽出 n は組 n % 5 に書き、CPU から見て終わっている抽出が n − 2 以上のときだけ投げる(でなければそのフレームは写さない)。
+//   = 書いている(GPU にある)組は 2 つまで。描画は終わっている組(最新を含む残りの 3 組)から「表示する時刻」(現実の時間のティック − 1)を
+//   挟む 2 組を選んで補間する(ChooseViewBlend)ので、書いている組と重ならない。時間が止まっている時は最新を見せる(今までどおり)。
+//   さらに抽出 n の前に、組 n % 5 を最後に読んだ描画のフェンスを compute キューに GPU の上で待たせる(m_lastRenderReading)。
+//   描画がシミュを待つことは無い(D-201)。シミュは静かなフレームに最大 2 ティック先まで進める(SimScheduler::SetLeadTicks・D-745)。
 #include "frame/frame_loop.h"
 #include "frame/auto_reload.h"
 
@@ -73,8 +74,10 @@ namespace bicameral::frame {
         constexpr uint32_t FRAME_SLOT_COUNT = gpu::SwapChain::BUFFER_COUNT;
         // 同時に GPU にあってよいシミュのリストの数の上限(世界の FrameSlotCount() はこれ以下。CreateWorldParts が確かめる)
         constexpr uint32_t MAX_SIM_SLOT_COUNT = 4;
-        // 見る体積の書き先の数 = 抽出の 3 組の約束(ファイルの先頭。世界の ViewVolume().targetCount と同じ。CreateWorldParts が確かめる)
-        constexpr uint32_t VIEW_TARGET_COUNT = 3;
+        // 見る体積の書き先の数 = 抽出の 5 組の約束(ファイルの先頭。世界の ViewVolume().targetCount と同じ。CreateWorldParts が確かめる)
+        constexpr uint32_t VIEW_TARGET_COUNT = render::DEBUG_VIEW_EXTRACTION_COUNT;
+        // 表示する時刻 = 現実の時間のティック − これ(補間する 2 組が終わっているように、1 ティック遅らせて見せる。T-1575)
+        constexpr double DISPLAY_DELAY_TICKS = 1.0;
         // 新しい世界(--new-world。T-1500): 箱 32³ セル(16 m 角。今の箱の上限 = 1 軸 4 根)を、世界のセル 16〜47(仮の世界の 64³ の
         // 真ん中と同じ世界の場所)に置く。見る体積は箱そのもの(N = 32・原点は箱の角。T-1501・ADR-0579。描画は N を定数から読む = T-1441)。
         // サンプルの世界の木箱(中央 8³)は箱に入る
@@ -246,6 +249,15 @@ namespace bicameral::frame {
             bool read = true;
         };
 
+        // 描画が読む抽出の組と混ぜ方(SubmitRender。T-1575)
+        struct ViewBlend {
+            uint32_t current = 0;         // 新しい方の組
+            uint32_t previous = 0;        // 古い方の組(混ぜない時は current と同じ)
+            float previousWeight = 0.0f;  // 古い方の重み(0 = 新しい方だけ)
+            double shownTick = 0.0;       // 見せている世界の時刻(ティック。端数つき。入力の遅れの計器)
+            bool blended = false;         // ティックの間を混ぜた
+        };
+
         // 描画が見せる抽出(CPU から見て終わっている最新)
         struct CompletedExtraction {
             uint64_t number = 0;  // 0 = まだ無い(組 0 は 0 のまま)
@@ -274,7 +286,16 @@ namespace bicameral::frame {
             uint64_t units = 0;
             uint64_t events = 0;
             uint64_t skippedSubmissions = 0;  // シミュの枠が空いていないので投げなかったフレーム
-            uint64_t skippedExtractions = 0;  // 抽出の 3 組の約束で写さなかったフレーム
+            uint64_t skippedExtractions = 0;  // 抽出の 5 組の約束で写さなかったフレーム
+
+            // --- 先に進める・補間(T-1575・D-745。時間が流れているフレームだけ数える)---
+            uint64_t flowingFrames = 0;
+            double aheadTicks = 0.0;  // シミュが現実の時間より先に始めていたティック(和・最大)
+            double aheadMaxTicks = 0.0;
+            // 入力の遅れ: 今投げたコマンドが当たるティック − 見せている時刻(和・最大)。先に進めた分と補間の遅れを含む
+            double inputDelayTicks = 0.0;
+            double inputDelayMaxTicks = 0.0;
+            uint64_t blendedFrames = 0;  // ティックの間を混ぜて描いたフレーム
 
             // --- GPU の時間 ---
             double simGpuMilliseconds = 0.0;  // シミュのリスト全体(抽出と読み戻しを含む)
@@ -288,6 +309,15 @@ namespace bicameral::frame {
             // 刻みの中の単位ごとの GPU 時間の合計(番号 = 刻みの中の単位。エディタの性能のパネル。T-0143)
             std::vector<double> unitGpuMilliseconds;
         };
+
+        // 見る体積の書き先の GPU のアドレス(描画のリストが組ごとに持つ。T-1575)
+        std::array<D3D12_GPU_VIRTUAL_ADDRESS, VIEW_TARGET_COUNT> ViewTargetAddresses(const sim::World& world) {
+            std::array<D3D12_GPU_VIRTUAL_ADDRESS, VIEW_TARGET_COUNT> addresses{};
+            for (uint32_t target = 0; target < VIEW_TARGET_COUNT; ++target)
+                addresses[target] = world.ViewTarget(target)->GetGPUVirtualAddress();
+
+            return addresses;
+        }
 
         // --- 世界の選び方(T-0371・D-455・D-456)---
 
@@ -468,6 +498,9 @@ namespace bicameral::frame {
             [[nodiscard]] bool SubmitScreenshot();
             [[nodiscard]] bool WriteScreenshot();
             [[nodiscard]] bool NeedsStopExtraction() const;
+            [[nodiscard]] bool TimeFlows() const;
+            [[nodiscard]] ViewBlend ChooseViewBlend() const;
+            void CountViewBlend(const ViewBlend& blend);
 
             // --- シミュの読み戻し ---
             void CollectSimSubmissions();
@@ -623,6 +656,10 @@ namespace bicameral::frame {
 
             // 抽出の組ごとに、最後にそれを読んだ描画のフェンスの値
             std::array<uint64_t, VIEW_TARGET_COUNT> m_lastRenderReading{};
+            // 抽出の組ごとに、最後に投げた抽出の番号と、それが写す状態の刻み(補間の 2 組を選ぶ。T-1575)
+            std::array<uint64_t, VIEW_TARGET_COUNT> m_targetExtraction{};
+            std::array<uint64_t, VIEW_TARGET_COUNT> m_targetTick{};
+            uint64_t m_extractionEpoch = 0;      // 補間に使ってよい最初の抽出の番号(戻した後は前の流れの組を混ぜない)
             sim::WorldTickSummary m_latestHash;  // 最後に読み戻した刻みの状態の要約
 
             // --- CPU の物理との突き合わせ(--check-physics。T-0098)---
@@ -964,7 +1001,7 @@ namespace bicameral::frame {
             std::unique_ptr<sim::World> world = std::move(created->world);
             if (world->FrameSlotCount() > MAX_SIM_SLOT_COUNT || world->ViewVolume().targetCount != VIEW_TARGET_COUNT) {
                 return std::unexpected(std::format(
-                    "世界のリストの枠 {}(上限 {})か見る体積の書き先 {}(抽出の 3 組の約束は {})が窓に合わない",
+                    "世界のリストの枠 {}(上限 {})か見る体積の書き先 {}(抽出の 5 組の約束は {})が窓に合わない",
                     world->FrameSlotCount(), MAX_SIM_SLOT_COUNT, world->ViewVolume().targetCount, VIEW_TARGET_COUNT));
             }
 
@@ -1106,9 +1143,7 @@ namespace bicameral::frame {
                                .renderTargetView = m_swapChain.RenderTargetView(index),
                                .width = m_swapChain.Width(),
                                .height = m_swapChain.Height()},
-                              {.extraction0 = m_world->ViewTarget(0)->GetGPUVirtualAddress(),
-                               .extraction1 = m_world->ViewTarget(1)->GetGPUVirtualAddress(),
-                               .extraction2 = m_world->ViewTarget(2)->GetGPUVirtualAddress(),
+                              {.extractions = ViewTargetAddresses(*m_world),
                                .constants = slot.constants->GetGPUVirtualAddress()});
 
                 list->EndQuery(m_renderTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + 1);
@@ -1678,6 +1713,8 @@ namespace bicameral::frame {
             const bool initializeOnly = m_simSubmissionCount == 0 && start == SimCursor{} &&
                                         (m_savePointCount > 0 || m_timeControl.Editing());
             UpdateEditHold();  // 編集の状態: 時間を進めずに置く(戻した後のカーソルで決める。T-0509)
+            // 時間が流れている間だけ、静かなフレームに先に進める(T-1575・D-745。いつ投げるかだけ = 世界の結果は変えない)
+            m_scheduler.SetLeadTicks(TimeFlows() ? m_options.simLeadTicks : 0);
             const uint32_t unitCount = initializeOnly ? 0 : m_scheduler.TakeUnits();
             // プレイを始めた刻み(T-0497): プレイを押した後、最初に単位を投げる刻みの境界。その状態をプレイを始めた保存点へ写す
             // (SaveSlotFor)。やめると、ここへ戻る
@@ -1694,7 +1731,7 @@ namespace bicameral::frame {
                 return true;
 
             const uint64_t extraction = m_lastExtraction + 1;
-            const bool extract = m_completedExtraction.number + 2 >= extraction;  // 抽出の 3 組の約束(ファイルの先頭)
+            const bool extract = m_completedExtraction.number + 2 >= extraction;  // 抽出の 5 組の約束(ファイルの先頭)
             if (extractOnly && !extract && !restoring)
                 return true;  // 描画が抽出を読み終えるのを待つ(次のフレームでもう一度)
 
@@ -1747,7 +1784,11 @@ namespace bicameral::frame {
                 m_compute.GpuWait(m_direct, m_lastRenderReading[extractionTarget]);
                 m_lastExtraction = extraction;
                 m_lastExtractionTick = extractionTick;
-                m_extractAfterRewind = false;  // 戻した後の流れの状態を見せた
+                m_targetExtraction[extractionTarget] = extraction;
+                m_targetTick[extractionTarget] = extractionTick;
+                if (restoring)
+                    m_extractionEpoch = extraction;  // 戻した流れの組だけを補間に使う
+                m_extractAfterRewind = false;        // 戻した後の流れの状態を見せた
             } else if (m_timeControl.Editing() && unitCount > 0) {
                 m_extractAfterRewind =
                     true;  // 編集の状態で置いたものを当てた状態を、まだ見せていない(T-0509。刻みの番号は同じ)
@@ -1769,21 +1810,101 @@ namespace bicameral::frame {
             CollectFrameSlot(index);
             FrameSlot& slot = m_frames[index];
 
-            // 見せる抽出: CPU から見て終わっている最新(シミュを待たない。抽出の 3 組の約束。ファイルの先頭)
-            const auto extraction = static_cast<uint32_t>(m_completedExtraction.number % VIEW_TARGET_COUNT);
+            // 見せる抽出: CPU から見て終わっている組から、表示する時刻を挟む 2 組(シミュを待たない。抽出の 5 組の約束。ファイルの先頭)
+            const ViewBlend blend = ChooseViewBlend();
+            CountViewBlend(blend);
             const uint64_t tableVersion = m_tableReload.AppliedVersion();
             if (m_viewController.SpeciesScalesVersion() != tableVersion) {
                 if (const auto loaded = m_tableReload.Find(tableVersion); loaded != nullptr)
                     m_viewController.UseSpeciesScales(tableVersion, SpeciesScales(loaded->table));
             }
 
-            render::DebugViewConstants constants = m_viewController.Constants(extraction, m_swapChain.Width(),
+            render::DebugViewConstants constants = m_viewController.Constants(blend.current, m_swapChain.Width(),
                                                                               m_swapChain.Height());
             SetViewVolume(constants, m_world->ViewVolume());
+            constants.previousExtractionIndex = blend.previous;
+            constants.previousWeight = blend.previousWeight;
             *slot.mappedConstants = constants;
             m_direct.GpuWait(m_compute, m_completedExtraction.fence);
             slot.renderFence = m_direct.Submit(slot.list.Get());
-            m_lastRenderReading[extraction] = slot.renderFence;
+            m_lastRenderReading[blend.current] = slot.renderFence;
+            m_lastRenderReading[blend.previous] = slot.renderFence;
+        }
+
+        // 時間が流れている(止めていない・編集の状態でない・流し直しでも止まる場所でもない)。この間だけシミュを先に進め、描画は補間する
+        bool FrameLoop::TimeFlows() const {
+            return !m_timeControl.Paused() && !m_timeControl.Editing() && m_worldSpeed > 0.0 &&
+                   !m_scheduler.ReachedStopTick() && !m_scheduler.CatchingUp() && !m_scheduler.Hold();
+        }
+
+        // 描画が読む 2 組(T-1575・ADR-0621): 終わっている組(今の流れの、書いていない組)のうち、表示する時刻 d(現実の時間のティック − 1)
+        // 以下で一番新しい組 A と、d より後で一番古い組 B を混ぜる(重み = (B − d) ÷ (B − A)。抽出を飛ばしたフレームがあれば B − A > 1)。
+        // 時間が止まっている・挟めない時は 1 組だけ(A が無ければ B・B が無ければ最新)。同じ刻みの組が 2 つあれば新しい番号(置いた後の状態)
+        ViewBlend FrameLoop::ChooseViewBlend() const {
+            const auto newest = static_cast<uint32_t>(m_completedExtraction.number % VIEW_TARGET_COUNT);
+            const ViewBlend latest{
+                .current = newest, .previous = newest, .shownTick = static_cast<double>(m_completedExtraction.tick)};
+            if (m_completedExtraction.number == 0 || !TimeFlows())
+                return latest;
+
+            const double display = m_scheduler.RealTimeTick() - DISPLAY_DELAY_TICKS;
+            std::optional<uint32_t> below;
+            std::optional<uint32_t> above;
+            const auto newer = [&](uint32_t target, std::optional<uint32_t> other, bool older) {
+                if (!other)
+                    return true;
+
+                if (m_targetTick[target] != m_targetTick[*other])
+                    return older ? m_targetTick[target] < m_targetTick[*other]
+                                 : m_targetTick[target] > m_targetTick[*other];
+
+                return m_targetExtraction[target] > m_targetExtraction[*other];
+            };
+
+            for (uint32_t target = 0; target < VIEW_TARGET_COUNT; ++target) {
+                const uint64_t number = m_targetExtraction[target];
+                if (number == 0 || number < m_extractionEpoch || number > m_completedExtraction.number)
+                    continue;  // まだ無い・戻す前の流れ・書いている
+
+                const bool atOrBelow = static_cast<double>(m_targetTick[target]) <= display;
+                std::optional<uint32_t>& side = atOrBelow ? below : above;
+                if (newer(target, side, !atOrBelow))
+                    side = target;
+            }
+
+            if (!above)
+                return latest;  // 表示する時刻が最新の組を越えた(シミュが遅れた): 最新を見せる
+
+            if (!below) {
+                return {.current = *above, .previous = *above, .shownTick = static_cast<double>(m_targetTick[*above])};
+            }
+
+            const auto belowTick = static_cast<double>(m_targetTick[*below]);
+            const auto aboveTick = static_cast<double>(m_targetTick[*above]);
+
+            return {.current = *above,
+                    .previous = *below,
+                    .previousWeight = static_cast<float>((aboveTick - display) / (aboveTick - belowTick)),
+                    .shownTick = display,
+                    .blended = true};
+        }
+
+        // 先に進めた分と入力の遅れを数える(時間が流れているフレームだけ。終わりの要約と 1 秒ごとのログ。T-1575)
+        void FrameLoop::CountViewBlend(const ViewBlend& blend) {
+            if (!TimeFlows() || m_completedExtraction.number == 0)
+                return;
+
+            const SimCursor cursor = m_scheduler.Cursor();
+            const double applyTick = static_cast<double>(m_world->NextApplyTick(cursor.tick, cursor.unit));
+            const double delay = std::max(applyTick - blend.shownTick, 0.0);
+            const double ahead = m_scheduler.AheadTicks();
+            ++m_interval.flowingFrames;
+            m_interval.aheadTicks += ahead;
+            m_interval.aheadMaxTicks = std::max(m_interval.aheadMaxTicks, ahead);
+            m_interval.inputDelayTicks += delay;
+            m_interval.inputDelayMaxTicks = std::max(m_interval.inputDelayMaxTicks, delay);
+            if (blend.blended)
+                ++m_interval.blendedFrames;
         }
 
         // 止まる刻み(--screenshot-tick)に着いたが、その状態 S(刻み) をまだ抽出していない
@@ -3065,6 +3186,12 @@ namespace bicameral::frame {
             m_total.cpuWaits += frame.cpuWaits;
             m_total.skippedSubmissions += frame.skippedSubmissions;
             m_total.skippedExtractions += frame.skippedExtractions;
+            m_total.flowingFrames += frame.flowingFrames;
+            m_total.aheadTicks += frame.aheadTicks;
+            m_total.aheadMaxTicks = std::max(m_total.aheadMaxTicks, frame.aheadMaxTicks);
+            m_total.inputDelayTicks += frame.inputDelayTicks;
+            m_total.inputDelayMaxTicks = std::max(m_total.inputDelayMaxTicks, frame.inputDelayMaxTicks);
+            m_total.blendedFrames += frame.blendedFrames;
             m_total.events += frame.events;
             gpu::AccumulateGraphStats(m_total.conductGraph, frame.conductGraph);
         }
@@ -3094,6 +3221,17 @@ namespace bicameral::frame {
                 average(stats.renderGpuMilliseconds, stats.renderFramesMeasured), m_scheduler.DroppedTicks(),
                 stats.skippedSubmissions, stats.skippedExtractions, stats.cpuWaits, stats.events, m_latestHash.tick,
                 m_latestHash.cellHash, static_cast<int64_t>(m_latestHash.energy), m_latestHash.scheduledBlocks);
+
+            // 先に進める・補間(T-1575・D-745): 入力の遅れ = コマンドが当たるティック − 見せている時刻(先に進めた分と補間の 1 ティックを含む)
+            if (stats.flowingFrames > 0) {
+                Log(Channel::Core, Level::Info,
+                    "{}: シミュの先行 平均 {:.2f}・最大 {:.2f} ティック(上限 {})  入力の遅れ 平均 {:.2f}・最大 {:.2f} "
+                    "ティック  "
+                    "補間したフレーム {} / {}",
+                    label, average(stats.aheadTicks, stats.flowingFrames), stats.aheadMaxTicks, m_options.simLeadTicks,
+                    average(stats.inputDelayTicks, stats.flowingFrames), stats.inputDelayMaxTicks, stats.blendedFrames,
+                    stats.flowingFrames);
+            }
 
             if (m_probe != nullptr && !stats.conductGraph.nodes.empty()) {
                 Log(Channel::WorkGraph, Level::Info, "{}: {}", label,
@@ -3289,7 +3427,8 @@ namespace bicameral::frame {
             AddStats(m_interval);
             LogStats(m_total, Clock::now() - start, "全体");
             ReportWeightWatch();
-            Log(Channel::Sim, Level::Info, "重さの見張り: 測った刻み {}・等速の予算を超えた刻み {}(D-468)",
+            Log(Channel::Sim, Level::Info,
+                "重さの見張り: 測った刻み {}・予算(1 ティックの予算 ÷ 世界の速さ)を超えた刻み {}(D-468・T-1578)",
                 m_weightWatch.MeasuredTicks(), m_weightWatch.OverTicks());
             const bool replayPassed = FinishReplay();
             if (!FinishTrace())
