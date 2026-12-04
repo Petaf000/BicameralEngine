@@ -33,8 +33,8 @@
 - 根が立方体に並ばない箱(T-1558)は main に入ってから rebase で合わせる(この枝は立方体のまま。lab_world_session.h の頭のコメントの
   「まだの所」は rebase の時に直す)。T-1558 の残り(世界の長さのコマンドの CPU の参照 ApplyBoxCellCommand の立方体でない形の試験)は
   この枝に T-1558 のコードが無いので、まだ。
-- 断面の絵(lab_world_panel の BuildWorldSlice)は細かくした所を「細かい断面の左下の葉」で描く(仮の世界の実験室のような細かい断面の
-  選び・細かいセルを選んで置く UI はまだ)。細かいセルへの置く操作は LabWorldSession::Place(level 付きの LabCellPosition)で通る。
+- 細かくなるのは八分の一(箱のセル 4³)ごと(仮の世界の実験室と同じ LabRefineRounds)。箱のセルの範囲が八分の一の境をまたぐと、
+  根 1 の箱ではほぼ全部が細かくなる(隅のセルも覆われる。--auto-lab の隅の窒素は隅を含む葉で見るようにした)。
 - T-1542 から持ち越しの確かめ(眠ったブロックが表の差し替えで起きないか・相が変わる表・見る物質を名前で追う試験・BLAB 版 6 の扱い)はまだ。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
@@ -43,3 +43,8 @@
   見る体積・固い物の印は覆われたセルを葉の体積の平均で(GwLoadViewValues)。LabWorldSession::Refine・CPU との比べに細かいブロック・
   パネルに細かくできる箱 2 つと「n 段細かく」。release 警告 0。RTX 3070 Ti で gpu_world(細かくする場面: 穴なし・窒素が同じ・固い物の印・
   2 回同じ)・gpu_lab_world(細かくしたブロック 16 個・CPU との差 0・再生が同じ)ほか(下の判断の後ろ)が通った。
+- 同日 続き: パネルで細かいセルを選んで置く・細かい断面の z(仮の世界の実験室と同じ選び方)・選んだセルは葉を見せる。
+  --auto-lab --new-world に「4 m 角・細かくできる」(火を付けたティックに木の周りを 2 段細かく → CPU と許容の内・記録から同じ)。
+  gpu_world の細かくする場面は八分の一 1 つ(細かくした空気と細かくしない角の窒素が同じ)。通った試験: dxil_alloca_check・
+  float_check 系 5 本・world_port・lab_box・gpu_lab_box・gpu_world・gpu_world_reference・gpu_lab_world・gpu_world_copy・gpu_play_metric・
+  window_lab* 6 本・window_newworld_* 9 本・archmap --check。
