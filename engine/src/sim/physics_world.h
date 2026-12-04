@@ -22,12 +22,15 @@ namespace bicameral::sim {
     using PhysicsBody = physics::PxBody;
     using PhysicsContactPoint = physics::PxContactPoint;
     using PhysicsManifold = physics::PxManifold;
+    using PhysicsJoint = physics::PxJoint;
 
     // HLSL の構造化バッファと同じ並び(physics_step.hlsli の約束。変えたら GPU のテストも確かめる)
     static_assert(sizeof(PhysicsBody) == 472);
     static_assert(sizeof(PhysicsContactPoint) == 560);  // 行 5 本(転がり 2 本。T-1555)
     static_assert(sizeof(PhysicsManifold) == 4552);
     static_assert(sizeof(physics::PxParameters) == 104);
+    static_assert(sizeof(PhysicsJoint) == 800);  // 行 6 本 + 初めの誤差 6 つ(T-1556)
+    static_assert(SCENE_JOINT_HARD == physics::PX_JOINT_HARD);
     static_assert(sizeof(physics::PxHeatEntry) == 40);
     static_assert(sizeof(physics::PxHeatLedger) == 32);
     // 標準の重力の換算は前の定数 PX_GRAVITY と同じ値(ADR-0171。世界のハッシュを変えない。9806650 µm/s² は換算を確かめる値で、
@@ -36,6 +39,9 @@ namespace bicameral::sim {
 
     // 場面の 1 つの物から、刻みを始める前の物を作る
     [[nodiscard]] PhysicsBody MakePhysicsBody(const PhysicsSceneBody& source, int64_t rate);
+
+    // 場面の 1 つのジョイントから、刻みを始める前のジョイントを作る(bodies は MakePhysicsBody で作った物。休む時の向きの差を入れる)
+    [[nodiscard]] PhysicsJoint MakePhysicsJoint(const PhysicsSceneJoint& source, std::span<const PhysicsBody> bodies);
 
     // 刻みごとの量と、値の幅の記録(研究 R-PHYS-1: 各量の最大のビット数)
     struct PhysicsStepStats {
@@ -83,6 +89,7 @@ namespace bicameral::sim {
         [[nodiscard]] const std::map<std::pair<uint32_t, uint32_t>, PhysicsManifold>& Manifolds() const {
             return m_manifolds;
         }
+        [[nodiscard]] const std::vector<PhysicsJoint>& Joints() const { return m_joints; }
         [[nodiscard]] uint64_t Tick() const { return m_tick; }
 
         // 直近の Step の熱の入口(接触点ごと・小刻みごと。milliJoules が世界へ返す熱。T-0542・common/physics_heat.hlsli)。
@@ -103,6 +110,9 @@ namespace bicameral::sim {
         void WarmStart();
         void InitializeBodies();
         void Linearize();
+        void PrepareJoints();
+        [[nodiscard]] bool IsJoined(uint32_t a, uint32_t b) const;
+        [[nodiscard]] bool IsJointLive(const PhysicsJoint& joint) const;
         void ColorBodies();
         [[nodiscard]] std::vector<std::vector<uint32_t>> DynamicNeighbors() const;
         [[nodiscard]] std::vector<int32_t> PeelBodies(const std::vector<std::vector<uint32_t>>& neighbors) const;
@@ -115,6 +125,7 @@ namespace bicameral::sim {
         void RecordSystemBits(const physics::PxBodySystem& system);
         void UpdateDuals(int64_t alphaQ16);
         void RecordPointBits(const PhysicsContactPoint& point);
+        void RecordRowBits(const physics::PxRow& row);
         void UpdateVelocities();
         void Finish();
         void CollectHeatEntries();
@@ -126,7 +137,10 @@ namespace bicameral::sim {
         std::vector<PhysicsBody> m_bodies;
         std::map<std::pair<uint32_t, uint32_t>, PhysicsManifold> m_manifolds;
         std::vector<std::vector<std::pair<const PhysicsManifold*, bool>>>
-            m_bodyManifolds;  // 物ごとの接触(true = 物が A)
+            m_bodyManifolds;                 // 物ごとの接触(true = 物が A)
+        std::vector<PhysicsJoint> m_joints;  // T-1556
+        std::vector<std::vector<std::pair<uint32_t, bool>>>
+            m_bodyJoints;  // 物ごとのジョイント(番号, true = 物が A)。切れたジョイントも残し、読む側が飛ばす
         int32_t m_colorCount = 0;
         uint64_t m_tick = 0;
         PhysicsStepStats m_stats;

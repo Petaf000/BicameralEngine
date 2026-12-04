@@ -57,7 +57,8 @@ namespace bicameral::sim {
         uint32_t contactCount = 0;
         uint32_t colorCount = 0;
         uint32_t solveFailures = 0;
-        uint32_t overflow = 0;  // 1 枠 / 2 一覧 / 4 塗れなかった物 / 8 色が多すぎる。0 でなければ結果は信用できない
+        uint32_t overflow =
+            0;  // 1 枠 / 2 一覧 / 4 塗れなかった物 / 8 色が多すぎる / 16 ジョイントの一覧。0 でなければ結果は信用できない
     };
     static_assert(sizeof(GpuPhysicsStats) == 24);
 
@@ -106,7 +107,7 @@ namespace bicameral::sim {
         [[nodiscard]] ID3D12Resource* Bodies() const { return m_uavs[0].Get(); }
 
         // --- 巻き戻し(T-0143。sim/probe_save_point.cpp)---
-        // 刻みをまたいで残る GPU の状態(u0〜u15。一時的なものも含めて全部写す。リストの間は COMMON)
+        // 刻みをまたいで残る GPU の状態(u0〜u17。一時的なものも含めて全部写す。リストの間は COMMON)
         [[nodiscard]] std::span<const ComPtr<ID3D12Resource>> StateBuffers() const { return m_uavs; }
         [[nodiscard]] GpuPhysicsCursor Cursor() const {
             return {.tick = m_tick, .currentHalf = m_half, .gravity = m_gravity};
@@ -152,6 +153,7 @@ namespace bicameral::sim {
             HeatShare,
             HeatFinish,
             PeelRound,        // 彩色の優先度を決める剥がし(T-1524)
+            BuildJointLists,  // 物ごとのジョイントの一覧(初めに 1 回。T-1556)
             BroadphaseGraph,  // Work Graph(Pipeline は無い。m_graph)
             SolveColorGraph,  // Work Graph(GpuPhysicsSolver::Graph)
             Count,
@@ -175,6 +177,7 @@ namespace bicameral::sim {
             uint32_t colorBodiesHigh = 0;
             uint32_t gravityLow = 0;  // 今の重力(T-0444)
             uint32_t gravityHigh = 0;
+            uint32_t jointCount = 0;  // T-1556
         };
 
         [[nodiscard]] std::expected<void, std::string> CreatePipelines(ID3D12Device5* device);
@@ -208,6 +211,7 @@ namespace bicameral::sim {
         physics::PxParameters m_parameters{};
         GpuPhysicsOptions m_options;
         uint32_t m_bodyCount = 0;
+        uint32_t m_jointCount = 0;
         uint32_t m_frictionQ16 = 0;
         uint64_t m_tick = 0;
         uint32_t m_half = 1;    // 今の小刻みの組の枠(小刻みの初めに入れ替える)
@@ -220,8 +224,8 @@ namespace bicameral::sim {
         uint32_t m_solveEntry = 0;
         bool m_graphInitialized = false;                // 裏のメモリを初期化する SetProgram を記録したか
         bool m_graphProgramSet = false;                 // 今のリストの状態がグラフか(Compute のパスが PSO に戻す)
-        std::array<ComPtr<ID3D12Resource>, 16> m_uavs;  // u0〜u15(physics_bindings.hlsli の結び付け)
-        std::array<ComPtr<ID3D12Resource>, 2> m_srvs;   // t0 パラメータ・t1 初めの物
+        std::array<ComPtr<ID3D12Resource>, 18> m_uavs;  // u0〜u17(physics_bindings.hlsli の結び付け)
+        std::array<ComPtr<ID3D12Resource>, 3> m_srvs;   // t0 パラメータ・t1 初めの物・t2 初めのジョイント
         ComPtr<ID3D12Resource> m_bodiesReadback;
         ComPtr<ID3D12Resource> m_heatEntriesReadback;
         ComPtr<ID3D12Resource> m_heatReadback;

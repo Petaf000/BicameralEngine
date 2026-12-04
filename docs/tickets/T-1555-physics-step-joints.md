@@ -13,14 +13,15 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
 
 ## 完了条件(チェックできる形で)
 - [x] 本 1: 転がりの抵抗を材料の値で(係数 0 = 前の版とビット一致・係数 > 0 で CPU と GPU がビット一致・傾けた柱の試験)
-- [ ] 本 2〜7(下の表)
+- [x] 本 2(T-1556 = docs/tickets/T-1556-joint-rows.md・ADR-0609。ブランチ t-1556-joint-rows)
+- [ ] 本 3〜7(下の表)
 - [ ] どの本も: 既定の値で前の版と同じハッシュ(gpu_physics_*・physics_*・gpu_probe_physics*)・CPU と GPU がビット一致(D-709 の後も、この票の間は保つ。**本 4b の丸めた凸の当たりは float の当たりの式〔D-749〕なので許容誤差つき**)・release で警告 0・dxil_alloca_check・float_check
 
 ## 本の分け方(1 本 2 時間まで。順に)
 | 本 | 中身 | 合格 | 置き場(ADR-0605) |
 |---|---|---|---|
 | **1(済)** | 転がりの抵抗(D-740・gaps D-5): 塊の材料の値 + 接触点ごとに転がりの行 2 本 | 係数 0 でハッシュが変わらない・pile + 係数 0.1 で GPU = CPU・傾けた柱が係数 0 で倒れ 0.5 で立つ | PxBody.rollingResistanceQ16(材料の表まで)・PxManifold.rollingQ16 |
-| 2 | ジョイント(gaps D-1 の半分): 池・塊ごとの一覧・6 行(留める点 3 + 回り 3。AVBD の有限の硬さ)を物ごとの 6×6 に足す・λ と硬さの更新・彩色の隣・D-739(直接つながった組の接触を作らない) | 振り子・鎖 10 個・板 2 枚の橋で GPU = CPU・2 回の実行で一致・ジョイント 0 の場面のハッシュが変わらない | ジョイントの池(96 B 目安)+ 塊ごとの一覧(incident と同じ形)|
+| **2(T-1556)** | ジョイント(gaps D-1 の半分): 池・塊ごとの一覧・6 行(留める点 3 + 回り 3。AVBD の有限の硬さ)を物ごとの 6×6 に足す・λ と硬さの更新・彩色の隣・D-739(直接つながった組の接触を作らない) | 振り子・鎖 10 個・板 2 枚の橋で GPU = CPU・2 回の実行で一致・ジョイント 0 の場面のハッシュが変わらない | ジョイントの池(96 B 目安)+ 塊ごとの一覧(incident と同じ形)|
 | 3 | ジョイントの強さと切れ: 傷み u16・最後の力と回る力・強さを超えたら切る(切れた組は次のティックから接触を作る) | 橋に重りで切れる・切れた後に当たる | ジョイントの池の中 |
 | 4 | 物の表(gaps D-3)と物の連立の CPU の手本: 物の見出しに 3 つ・作業の語の一時の池・(B2)(分解 1 回 + 反復ごとの代入・増えは小刻みの終わり)を PhysicsWorld に | physics_lab の `--refactor-every 0 --defer-penalty 1` と同じ止まり方(許容誤差つき。D-709)・物 0 の場面のハッシュが変わらない | 物の見出し 64 B・作業の語の池 |
 | **4b**(2026-12-04 本体が足した。本 4 の後・本 5〜7 との順は司令塔) | **当たりの形を丸めた凸に**(D-748・gaps D-4): 塊の当たりの形 = ボクセルの中心の凸包をボクセルの半分で丸めた形(physics_lab の roundedpc を元に)・凸の数 u8・凸包の池の始まり u32・丸め(gaps D-4 の欄)。**当たりの式は 32bit float**(D-749)= 式を新しいファイル(例 `shaders/common/physics_convex_contact.hlsli`。CPU の手本と GPU で共通)に分け、**そのファイルを作る時に shaders/CMakeLists.txt の BICAMERAL_FLOAT_ALLOWED に足す**(source_float_check の --allow もそこから作られる。同じ所のコメント「液体の圧の解きより広げない」も D-749 に直す・CLAUDE.md §4 の一覧と合わせる)。それ以外の物の解き(AVBD)は整数のまま。**転がりの行は丸めの部分の接触だけに付ける**(D-748。箱どうし・平らな面の接触には付けない) | 7 場面(physics_lab の impact と同じ)で割れた直後の重なりが箱の約 1/4・同じ機械で 2 回の実行が一致・箱だけの場面のハッシュが変わらない・CPU の手本と GPU は許容誤差つき(float の当たりなので当たりの有無の差 1 % 未満・D-709)・float_check(例外のファイル以外は今のまま落ちる) | 塊の中 8 B(gaps D-4)+ 凸包の池 |
@@ -54,3 +55,7 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
 - 2026-12-04(wt4・t-1555-physics-step-joints): 起票。置き場と順を ADR-0605(Proposed)に。本 1 = 転がりの抵抗(PxBody.rollingResistanceQ16・PxManifold.rollingQ16・接触点の行 5 本・PxRollingArm・PxLinearizeRollingRow・PxRowBoundsOf)。
   試験 physics_rolling(CPU)・gpu_physics_pile_rolling(GPU = CPU)を足した。
 - 2026-12-04(同): FX_UNROLL(alloca が減った)・結果(pile 係数 0.1 で +0.49 ms)を perf.md に。rebase main の後に release 警告 0・dxil_alloca_check・float_check_*・physics_lab_impact(_convex)・physics_*・gpu_physics_*(12 本)・gpu_world(_copy・_reference)・gpu_probe_physics(_compute)が通った。次は本 2(ジョイント)。
+- 2026-12-04(wt4・t-1556-joint-rows): 本 2 = T-1556(ジョイント。ADR-0609)。2 時間を超えたので本 3 は次の作業役へ。
+  本 3 の引き継ぎ: PxJoint に flags(PX_JOINT_BROKEN)と damage(u32。今は 0)の欄・IsJoined / IsJoinedPair / IsJointLive / NeighborOf が切れたジョイントを飛ばす所までは入れてある。
+  残り = 最後の力(硬い行は λ、有限の行は k C を UpdateVelocity の前の反復の値で)を池に足す・傷みと切れを刻みの終わりに(試作 avbd_joints.cpp の LoadRatio・UpdateJointDamage を整数に)・
+  強さ(断面積・断面係数・強さ)の欄・切れた組が次のティックから接触を作る試験(橋に重り)。池が 800 B を超えるので static_assert と GPU の u16 の大きさを直す。

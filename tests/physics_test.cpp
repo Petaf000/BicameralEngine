@@ -2,6 +2,7 @@
 //   math: 128bit の平方根が厳密 / 6×6 の解(2 の冪の対称スケーリング + Q62 の Cholesky)が、値の幅の広い行列でも
 //         double の解と 1e-6 以内(硬さ M/h²〜M/h² × 2^20 と質量の項が混ざる行列を真似る)
 //   energy: 散逸の帳簿(T-0519)。落とした物・滑る物で、失った力学的エネルギーと帳簿の散逸がビット単位で同じで、量が m g h・½ m v² と合う
+//   joints: ジョイント(T-1556)。振り子・鎖 10 本・板 2 枚の橋で、留める点が離れない・振れる・橋が箱を支えて止まる・2 回の実行で一致
 //   scene <名前>: 場面(stack・mass_ratio・pile)を整数で走らせ、チケットの基準を判定する。
 //         同じ場面をもう 1 回(最初の 600 刻み)走らせて、60 刻みごとの状態のハッシュが一致する(決定性)
 // 判定のための量(エネルギー・速さ・傾き)は double で計算する(テストだけ。シミュは整数)。
@@ -612,6 +613,115 @@ namespace {
         Expect(RunTiltedColumn(32768).first == heldRotation, "転がりの抵抗: 2 回目の実行が食い違った");
     }
 
+    // --- ジョイント(T-1556)---
+    // 物の局所の点を世界の点へ(m。テストだけ double)
+    std::array<double, 3> WorldPoint(const sim::PhysicsBody& body, const PxVec3& local) {
+        const double unit = (double)(1 << 30);
+        const double x = (double)body.rotation.x / unit;
+        const double y = (double)body.rotation.y / unit;
+        const double z = (double)body.rotation.z / unit;
+        const double w = (double)body.rotation.w / unit;
+        const std::array<double, 3> v = {Meters(local.x), Meters(local.y), Meters(local.z)};
+        const std::array<std::array<double, 3>, 3> r = {{
+            {1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)},
+            {2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)},
+            {2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)},
+        }};
+        const std::array<double, 3> center = {Meters(body.position.x), Meters(body.position.y),
+                                              Meters(body.position.z)};
+        std::array<double, 3> point{};
+        for (size_t i = 0; i < 3; ++i)
+            point[i] = center[i] + r[i][0] * v[0] + r[i][1] * v[1] + r[i][2] * v[2];
+
+        return point;
+    }
+
+    // 全部のジョイントの留める点の間の最大の距離(m)
+    double MaxJointGap(const sim::PhysicsWorld& world) {
+        double gap = 0;
+        for (const sim::PhysicsJoint& joint : world.Joints()) {
+            const auto a = WorldPoint(world.Bodies()[joint.bodyA], joint.localA);
+            const auto b = WorldPoint(world.Bodies()[joint.bodyB], joint.localB);
+            gap = std::max(gap, std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]));
+        }
+
+        return gap;
+    }
+
+    struct JointRun {
+        double maxGap = 0;       // 全部の刻みのジョイントの留める点の最大の距離(m)
+        double lateGap = 0;      // 最後の 2 s
+        double maxSpeed = 0;     // m/s
+        double lateSpeed = 0;    // 最後の 2 s
+        double minX = 0;         // 最後の物の x の最小(m。振り子が反対へ振れたか)
+        double lateMaxY = -1e9;  // 2 s 以降の最後の物の高さの最大(m。振り子のエネルギーが増えないか)
+        double lastY = 0;        // 最後の物の終わりの高さ(m)
+        uint64_t hash = 0;
+    };
+
+    JointRun RunJointScene(const sim::PhysicsScene& scene) {
+        sim::PhysicsWorld world(scene, sim::PhysicsParametersFor(sim::StandardWorldPhysics()));
+        JointRun run;
+        run.minX = 1e9;
+        const uint64_t lateStart = scene.tickCount - 2 * 60;
+        for (uint64_t tick = 0; tick < scene.tickCount; ++tick) {
+            world.Step();
+            const double gap = MaxJointGap(world);
+            double speed = 0;
+            for (const sim::PhysicsBody& body : world.Bodies()) {
+                if (physics::PxIsDynamic(body) && body.active != 0)
+                    speed = std::max(speed, SpeedOf(body));
+            }
+
+            const sim::PhysicsBody& last = world.Bodies().back();
+            run.maxGap = std::max(run.maxGap, gap);
+            run.maxSpeed = std::max(run.maxSpeed, speed);
+            run.minX = std::min(run.minX, Meters(last.position.x));
+            if (tick >= 120)
+                run.lateMaxY = std::max(run.lateMaxY, Meters(last.position.y));
+
+            if (tick >= lateStart) {
+                run.lateGap = std::max(run.lateGap, gap);
+                run.lateSpeed = std::max(run.lateSpeed, speed);
+            }
+        }
+
+        run.lastY = Meters(world.Bodies().back().position.y);
+        run.hash = world.StateHash();
+        Log(Channel::Physics, Level::Info,
+            "{}: 留める点の離れ 最大 {:.2f} mm(最後の 2 s {:.2f} mm)/ 速さ 最大 {:.3f} m/s(最後の 2 s {:.4f})/ "
+            "最後の物 x の最小 {:.3f} m・2 s 以降の高さの最大 {:.4f} m・終わりの高さ {:.4f} m / 色 {}・ハッシュ "
+            "{:016x}",
+            scene.name, run.maxGap * 1000, run.lateGap * 1000, run.maxSpeed, run.lateSpeed, run.minX, run.lateMaxY,
+            run.lastY, world.Stats().colorCount, run.hash);
+        return run;
+    }
+
+    void TestJoints() {
+        // 振り子: 留める点が 5 mm 以内・反対側(x < -0.5 m)まで振れる・最初の高さ(3 m)を 1 cm 超えて上がらない
+        const sim::PhysicsScene pendulum = sim::MakePendulumScene();
+        const JointRun swing = RunJointScene(pendulum);
+        Expect(swing.maxGap < 0.005, "振り子: 留める点が 5 mm 以上離れた");
+        Expect(swing.minX < -0.5, "振り子: 反対側まで振れない");
+        Expect(swing.lateMaxY < 3.01, "振り子: 最初の高さより上がった(エネルギーが増えた)");
+        Expect(RunJointScene(pendulum).hash == swing.hash, "振り子: 2 回目の実行が食い違った");
+
+        // 鎖: 留める点が 2 cm 以内・発散しない
+        const sim::PhysicsScene chain = sim::MakeChainScene();
+        const JointRun hang = RunJointScene(chain);
+        Expect(hang.maxGap < 0.02, "鎖: 留める点が 2 cm 以上離れた");
+        Expect(hang.maxSpeed < 20, "鎖: 速さが 20 m/s を超えた(発散)");
+        Expect(RunJointScene(chain).hash == hang.hash, "鎖: 2 回目の実行が食い違った");
+
+        // 橋: 留める点が 5 mm 以内・箱が板の上で止まる(箱の真ん中 = 板の上の面 1.05 m + 0.15 m の近く)
+        const sim::PhysicsScene bridge = sim::MakeBridgeScene();
+        const JointRun hold = RunJointScene(bridge);
+        Expect(hold.maxGap < 0.005, "橋: 留める点が 5 mm 以上離れた");
+        Expect(hold.lateSpeed < 0.01, "橋: 最後の 2 s に 1 cm/s 以上で動いている");
+        Expect(hold.lastY > 1.15 && hold.lastY < 1.25, "橋: 箱が板の上に載っていない");
+        Expect(RunJointScene(bridge).hash == hold.hash, "橋: 2 回目の実行が食い違った");
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -627,9 +737,11 @@ int main(int argc, char** argv) {
         TestEnergy();
     else if (mode == "rolling")
         TestRolling();
+    else if (mode == "joints")
+        TestJoints();
     else {
         Log(Channel::Physics, Level::Error,
-            "使い方: physics_test math | gravity | energy | rolling | scene stack|mass_ratio|pile [--full]");
+            "使い方: physics_test math | gravity | energy | rolling | joints | scene stack|mass_ratio|pile [--full]");
         failureCount = 1;
     }
 

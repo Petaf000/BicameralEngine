@@ -472,6 +472,8 @@ views:
           code: "shaders/common/physics_collision.hlsli::PxCollideBoxes", ticket: T-0016, doc: docs/design/08-bodies-physics.md }
       - { id: physicssolverhlsl, group: shared, label: "physics_solver.hlsli<br/>拘束の行・物ごとの 6×6 の組み立て",
           code: "shaders/common/physics_solver.hlsli::PxConstraintValue", ticket: T-0016, doc: docs/design/08-bodies-physics.md }
+      - { id: physicsjoint, group: shared, label: "PxJoint<br/>ジョイントの 6 行(小刻みの初めと途中で線形化)",
+          code: "shaders/common/physics_step.hlsli::PxPrepareJoint", ticket: T-1556, doc: docs/decisions/ADR-0609-joint-rows-linearized.md }
       - { id: physicssolve, group: shared, label: "PxSolveSymmetric6<br/>2 の冪の対称スケーリング + Q62 の Cholesky",
           code: "shaders/common/physics_math.hlsli::PxSolveSymmetric6", ticket: T-0016, doc: docs/decisions/ADR-0014-integer-avbd.md,
           note: "対角を [2^60, 2^62) に揃えると |L| ≤ 1 で溢れない。硬さの上限 = 軽い方の M/h² × 2^20 で条件数を抑える" }

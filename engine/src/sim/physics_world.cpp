@@ -41,6 +41,19 @@ namespace bicameral::sim {
         return body;
     }
 
+    PhysicsJoint MakePhysicsJoint(const PhysicsSceneJoint& source, std::span<const PhysicsBody> bodies) {
+        PhysicsJoint joint{};
+        joint.bodyA = source.bodyA;
+        joint.bodyB = source.bodyB;
+        joint.localA = PxMakeVec3(source.localA[0], source.localA[1], source.localA[2]);
+        joint.localB = PxMakeVec3(source.localB[0], source.localB[1], source.localB[2]);
+        joint.restRelative = PxJointRestRelative(bodies[source.bodyA].rotation, bodies[source.bodyB].rotation);
+        for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r)
+            joint.stiffness[r] = source.stiffness[r];
+
+        return joint;
+    }
+
     PhysicsEnergyLedger SumPhysicsEnergy(std::span<const PhysicsBody> bodies) {
         PhysicsEnergyLedger ledger;
         for (const PhysicsBody& body : bodies) {
@@ -58,6 +71,13 @@ namespace bicameral::sim {
             m_bodies.push_back(MakePhysicsBody(source, m_rate));
 
         m_bodyManifolds.resize(m_bodies.size());
+        m_bodyJoints.resize(m_bodies.size());
+        for (const PhysicsSceneJoint& source : scene.joints) {
+            const auto index = (uint32_t)m_joints.size();
+            m_joints.push_back(MakePhysicsJoint(source, m_bodies));
+            m_bodyJoints[source.bodyA].emplace_back(index, true);
+            m_bodyJoints[source.bodyB].emplace_back(index, false);
+        }
     }
 
     void PhysicsWorld::Step() {
@@ -114,7 +134,7 @@ namespace bicameral::sim {
                 const PhysicsBody& bodyA = m_bodies[a];
                 const PhysicsBody& bodyB = m_bodies[b];
                 const int64_t margin = PxPairMargin(bodyA, bodyB, m_parameters, m_rate);
-                if (margin < 0)
+                if (margin < 0 || IsJoined(a, b))  // D-739: 直接ジョイントでつながった組は当たりを取らない
                     continue;
 
                 const PxContactGeometry geometry = PxCollideBoxes(PxShapeOf(bodyA), PxShapeOf(bodyB), margin);
@@ -175,6 +195,29 @@ namespace bicameral::sim {
     void PhysicsWorld::Linearize() {
         for (auto& [key, manifold] : m_manifolds)
             manifold = PxLinearizeManifold(manifold, m_bodies[manifold.bodyA], m_bodies[manifold.bodyB]);
+
+        PrepareJoints();
+    }
+
+    // ジョイントの硬さの引き継ぎと線形化(物の初期化の後。GPU は PrepareManifolds の後ろのスレッド)
+    void PhysicsWorld::PrepareJoints() {
+        for (PhysicsJoint& joint : m_joints) {
+            if (IsJointLive(joint))
+                joint = PxPrepareJoint(joint, m_bodies[joint.bodyA], m_bodies[joint.bodyB], m_parameters, m_rate);
+        }
+    }
+
+    bool PhysicsWorld::IsJointLive(const PhysicsJoint& joint) const {
+        return PxJointIsLive(joint.flags, m_bodies[joint.bodyA], m_bodies[joint.bodyB]);
+    }
+
+    // a と b が切れていないジョイントで直接つながっているか(D-739)
+    bool PhysicsWorld::IsJoined(uint32_t a, uint32_t b) const {
+        return std::ranges::any_of(m_bodyJoints[a], [&](const std::pair<uint32_t, bool>& entry) {
+            const PhysicsJoint& joint = m_joints[entry.first];
+            const uint32_t partner = entry.second ? joint.bodyB : joint.bodyA;
+            return partner == b && (joint.flags & PX_JOINT_BROKEN) == 0;
+        });
     }
 
     // 拘束でつながる物どうしが違う色になるように塗る(Jones-Plassmann: 剥がした回〔smallest-last〕と番号のハッシュを優先度に。
@@ -199,7 +242,7 @@ namespace bicameral::sim {
         m_stats.colorRounds = std::max(m_stats.colorRounds, rounds);
     }
 
-    // 動く物どうしの接触でつながる隣
+    // 動く物どうしの接触とジョイントでつながる隣(ジョイント 1 つ = 隣 1 つ。GPU の一覧の数え方と同じ)
     std::vector<std::vector<uint32_t>> PhysicsWorld::DynamicNeighbors() const {
         std::vector<std::vector<uint32_t>> neighbors(m_bodies.size());
         for (const auto& [key, manifold] : m_manifolds) {
@@ -208,6 +251,14 @@ namespace bicameral::sim {
 
             neighbors[manifold.bodyA].push_back(manifold.bodyB);
             neighbors[manifold.bodyB].push_back(manifold.bodyA);
+        }
+
+        for (const PhysicsJoint& joint : m_joints) {
+            if (!IsJointLive(joint) || !PxIsDynamic(m_bodies[joint.bodyA]) || !PxIsDynamic(m_bodies[joint.bodyB]))
+                continue;
+
+            neighbors[joint.bodyA].push_back(joint.bodyB);
+            neighbors[joint.bodyB].push_back(joint.bodyA);
         }
 
         return neighbors;
@@ -281,6 +332,12 @@ namespace bicameral::sim {
             manifold = PxRecollideManifold(manifold, m_bodies[manifold.bodyA], m_bodies[manifold.bodyB], m_parameters);
             m_stats.contactCount += manifold.count - before;
         }
+
+        // ジョイントは今の推定の姿勢で線形化し直す(T-1556・ADR-0609)
+        for (PhysicsJoint& joint : m_joints) {
+            if (IsJointLive(joint))
+                joint = PxRelinearizeJoint(joint, m_bodies[joint.bodyA], m_bodies[joint.bodyB]);
+        }
     }
 
     // 同じ色の物は拘束を共有しないので、どの順に解いても結果は同じ(GPU では並列に解く)
@@ -302,6 +359,17 @@ namespace bicameral::sim {
                                         (int64_t)manifold->rollingQ16, isA, alphaQ16, m_parameters.gapSlop,
                                         a.deltaLinear, a.deltaAngular, b.deltaLinear, b.deltaAngular);
             }
+        }
+
+        for (const auto& [jointIndex, isA] : m_bodyJoints[index]) {
+            const PhysicsJoint& joint = m_joints[jointIndex];
+            if (!IsJointLive(joint))
+                continue;
+
+            const PhysicsBody& a = m_bodies[joint.bodyA];
+            const PhysicsBody& b = m_bodies[joint.bodyB];
+            system = PxAddJointRows(system, joint, isA, alphaQ16, a.deltaLinear, a.deltaAngular, b.deltaLinear,
+                                    b.deltaAngular);
         }
 
         RecordSystemBits(system);
@@ -336,13 +404,27 @@ namespace bicameral::sim {
                 RecordPointBits(contactPoint);
             }
         }
+
+        for (PhysicsJoint& joint : m_joints) {
+            if (!IsJointLive(joint))
+                continue;
+
+            const PhysicsBody& a = m_bodies[joint.bodyA];
+            const PhysicsBody& b = m_bodies[joint.bodyB];
+            joint = PxUpdateJointDuals(joint, alphaQ16, a.deltaLinear, a.deltaAngular, b.deltaLinear, b.deltaAngular);
+            for (const PxRow& row : joint.rows)
+                RecordRowBits(row);
+        }
     }
 
     void PhysicsWorld::RecordPointBits(const PhysicsContactPoint& contactPoint) {
-        for (const PxRow& row : contactPoint.rows) {
-            m_stats.penaltyBits = std::max(m_stats.penaltyBits, BitsOf(row.penalty));
-            m_stats.lambdaBits = std::max(m_stats.lambdaBits, BitsOf(row.lambda));
-        }
+        for (const PxRow& row : contactPoint.rows)
+            RecordRowBits(row);
+    }
+
+    void PhysicsWorld::RecordRowBits(const PxRow& row) {
+        m_stats.penaltyBits = std::max(m_stats.penaltyBits, BitsOf(row.penalty));
+        m_stats.lambdaBits = std::max(m_stats.lambdaBits, BitsOf(row.lambda));
     }
 
     void PhysicsWorld::UpdateVelocities() {

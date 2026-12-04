@@ -13,30 +13,31 @@ namespace bicameral::sim {
         using namespace bicameral::physics;
 
         constexpr uint32_t THREADS_PER_GROUP = 64;  // physics_step.hlsl の numthreads
-        constexpr uint32_t ROOT_CONSTANT_COUNT = 16;
+        constexpr uint32_t ROOT_CONSTANT_COUNT = 17;
         constexpr uint32_t STATS_BYTES = sizeof(GpuPhysicsStats);
 
-        // u0〜u15 / b0 / デバッグのリング / t0〜t1(ルート署名の大きさ 52 / 64 語)
+        // u0〜u17 / b0 / デバッグのリング / t0〜t2(ルート署名の大きさ 36 + 17 + 2 + 6 = 61 / 64 語。T-1556)
         constexpr gpu::RootSignatureLayout ROOT_LAYOUT{
-            .uavCount = 16, .rootConstantCount = ROOT_CONSTANT_COUNT, .debugRing = true, .srvCount = 2};
+            .uavCount = 18, .rootConstantCount = ROOT_CONSTANT_COUNT, .debugRing = true, .srvCount = 3};
 
         constexpr uint32_t COLOR_PREDICATE_UAV = 13;  // u13 色ごとの「その色の物がいる」(述語。T-0094)
 
         // shaders/CMakeLists.txt で入口ごとに作る .cso(Pass の順)
-        constexpr std::array<const char*, 18> SHADER_NAMES = {
-            "sim/physics_initialize.cso",      "sim/physics_begin_substep.cso",     "sim/physics_broadphase.cso",
-            "sim/physics_narrowphase.cso",     "sim/physics_prepare_manifolds.cso", "sim/physics_color_round.cso",
-            "sim/physics_finish_coloring.cso", "sim/physics_recollide.cso",         "sim/physics_solve_color.cso",
-            "sim/physics_update_duals.cso",    "sim/physics_update_velocity.cso",   "sim/physics_finish.cso",
-            "sim/physics_build_manifolds.cso", "sim/physics_collect_heat.cso",      "sim/physics_heat_sum.cso",
-            "sim/physics_heat_share.cso",      "sim/physics_heat_finish.cso",       "sim/physics_peel_round.cso"};
+        constexpr std::array<const char*, 19> SHADER_NAMES = {
+            "sim/physics_initialize.cso",       "sim/physics_begin_substep.cso",     "sim/physics_broadphase.cso",
+            "sim/physics_narrowphase.cso",      "sim/physics_prepare_manifolds.cso", "sim/physics_color_round.cso",
+            "sim/physics_finish_coloring.cso",  "sim/physics_recollide.cso",         "sim/physics_solve_color.cso",
+            "sim/physics_update_duals.cso",     "sim/physics_update_velocity.cso",   "sim/physics_finish.cso",
+            "sim/physics_build_manifolds.cso",  "sim/physics_collect_heat.cso",      "sim/physics_heat_sum.cso",
+            "sim/physics_heat_share.cso",       "sim/physics_heat_finish.cso",       "sim/physics_peel_round.cso",
+            "sim/physics_build_joint_lists.cso"};
 
         // 計測の表示名(Pass の順)
-        constexpr std::array<const char*, 20> PASS_NAMES = {
-            "Initialize",     "BeginSubstep",   "Broadphase",     "Narrowphase",     "PrepareManifolds",
-            "ColorRound",     "FinishColoring", "Recollide",      "SolveColor",      "UpdateDuals",
-            "UpdateVelocity", "Finish",         "BuildManifolds", "CollectHeat",     "HeatSum",
-            "HeatShare",      "HeatFinish",     "PeelRound",      "BroadphaseGraph", "SolveColorGraph"};
+        constexpr std::array<const char*, 21> PASS_NAMES = {
+            "Initialize",      "BeginSubstep",    "Broadphase",     "Narrowphase", "PrepareManifolds", "ColorRound",
+            "FinishColoring",  "Recollide",       "SolveColor",     "UpdateDuals", "UpdateVelocity",   "Finish",
+            "BuildManifolds",  "CollectHeat",     "HeatSum",        "HeatShare",   "HeatFinish",       "PeelRound",
+            "BuildJointLists", "BroadphaseGraph", "SolveColorGraph"};
 
         // physics_bindings.hlsli の HEAT_BUFFER_BYTES(熱の帳簿 + 刻みの中の和。T-0542)
         constexpr uint64_t HEAT_BUFFER_BYTES = 56;
@@ -85,6 +86,7 @@ namespace bicameral::sim {
         result.m_gravity = parameters.gravity;
         result.m_options = options;
         result.m_bodyCount = (uint32_t)scene.bodies.size();
+        result.m_jointCount = (uint32_t)scene.joints.size();
         result.m_frictionQ16 = scene.frictionQ16;
 
         if (options.slotsPerBody > PX_GPU_MAX_SLOTS_PER_BODY)
@@ -142,7 +144,8 @@ namespace bicameral::sim {
         const uint64_t n = m_bodyCount;
         const uint64_t slots = n * m_options.slotsPerBody;
         const uint64_t heatEntries = (uint64_t)m_parameters.substeps * slots * PX_MANIFOLD_POINTS;
-        const std::array<uint64_t, 16> uavBytes = {
+        const uint64_t jointSlots = std::max<uint64_t>(1, m_jointCount);  // 0 個でも 1 個ぶん(空のバッファは作れない)
+        const std::array<uint64_t, 18> uavBytes = {
             n * sizeof(PhysicsBody),                           // u0 物
             2 * slots * MANIFOLD_HEADER_BYTES,                 // u1 組の見出し
             2 * n * sizeof(uint32_t),                          // u2 持ち主の枠の数
@@ -154,11 +157,13 @@ namespace bicameral::sim {
             STATS_BYTES,                    // u8 統計
             2 * slots * PX_MANIFOLD_POINTS * sizeof(PhysicsContactPoint),  // u9 組の点
             slots * sizeof(PxContactGeometry),  // u10 接触の幾何(GPU だけが読み書き。HLSL の間隔は C++ の大きさ以下)
-            COLOR_COUNT * sizeof(D3D12_NODE_GPU_INPUT),  // u11 色ごとの GPU の入力
-            COLOR_COUNT * n * sizeof(uint32_t),          // u12 色ごとの物の一覧
-            COLOR_COUNT * sizeof(uint64_t),              // u13 その色の物がいる(述語)
-            heatEntries * sizeof(PxHeatEntry),           // u14 熱の入口(T-0542)
-            HEAT_BUFFER_BYTES};                          // u15 熱の帳簿
+            COLOR_COUNT * sizeof(D3D12_NODE_GPU_INPUT),                // u11 色ごとの GPU の入力
+            COLOR_COUNT * n * sizeof(uint32_t),                        // u12 色ごとの物の一覧
+            COLOR_COUNT * sizeof(uint64_t),                            // u13 その色の物がいる(述語)
+            heatEntries * sizeof(PxHeatEntry),                         // u14 熱の入口(T-0542)
+            HEAT_BUFFER_BYTES,                                         // u15 熱の帳簿
+            jointSlots * sizeof(PhysicsJoint),                         // u16 ジョイント(T-1556)
+            n * (1 + PX_GPU_MAX_JOINTS_PER_BODY) * sizeof(uint32_t)};  // u17 物ごとのジョイントの一覧
         for (size_t i = 0; i < uavBytes.size(); ++i) {
             m_uavs[i] = gpu::CreateBuffer(device, uavBytes[i], gpu::BufferKind::UnorderedAccess);
             if (!m_uavs[i])
@@ -171,14 +176,19 @@ namespace bicameral::sim {
         for (const PhysicsSceneBody& source : scene.bodies)
             initialBodies.push_back(MakePhysicsBody(source, rate));
 
+        std::vector<PhysicsJoint> initialJoints(jointSlots);
+        for (size_t index = 0; index < scene.joints.size(); ++index)
+            initialJoints[index] = MakePhysicsJoint(scene.joints[index], initialBodies);
+
         const std::array<PxParameters, 1> parameterArray = {m_parameters};
         m_srvs = {CreateUploadBuffer(device, std::span<const PxParameters>(parameterArray)),
-                  CreateUploadBuffer(device, std::span<const PhysicsBody>(initialBodies))};
+                  CreateUploadBuffer(device, std::span<const PhysicsBody>(initialBodies)),
+                  CreateUploadBuffer(device, std::span<const PhysicsJoint>(initialJoints))};
         m_bodiesReadback = gpu::CreateBuffer(device, uavBytes[0], gpu::BufferKind::Readback);
         m_statsReadback = gpu::CreateBuffer(device, STATS_BYTES, gpu::BufferKind::Readback);
         m_heatEntriesReadback = gpu::CreateBuffer(device, uavBytes[14], gpu::BufferKind::Readback);
         m_heatReadback = gpu::CreateBuffer(device, HEAT_BUFFER_BYTES, gpu::BufferKind::Readback);
-        if (!m_srvs[0] || !m_srvs[1] || !m_bodiesReadback || !m_statsReadback || !m_heatEntriesReadback ||
+        if (!m_srvs[0] || !m_srvs[1] || !m_srvs[2] || !m_bodiesReadback || !m_statsReadback || !m_heatEntriesReadback ||
             !m_heatReadback)
             return std::unexpected("物理のアップロード・読み戻しのバッファを作れない");
 
@@ -197,7 +207,8 @@ namespace bicameral::sim {
                 .colorBodiesLow = (uint32_t)m_uavs[12]->GetGPUVirtualAddress(),
                 .colorBodiesHigh = (uint32_t)(m_uavs[12]->GetGPUVirtualAddress() >> 32),
                 .gravityLow = (uint32_t)(uint64_t)m_gravity,
-                .gravityHigh = (uint32_t)((uint64_t)m_gravity >> 32)};
+                .gravityHigh = (uint32_t)((uint64_t)m_gravity >> 32),
+                .jointCount = m_jointCount};
     }
 
     // 1 つのパスを投げ、全部の UAV の書き込みを次のパスより前に終わらせる
@@ -267,7 +278,7 @@ namespace bicameral::sim {
         m_graphProgramSet = true;
     }
 
-    // ルートの引数(u0〜u13・b0・デバッグのリング・t0〜t1)
+    // ルートの引数(u0〜u17・b0・デバッグのリング・t0〜t2)
     void GpuPhysics::BindRoot(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                               const Constants& constants) const {
         static_assert(sizeof(Constants) == ROOT_CONSTANT_COUNT * sizeof(uint32_t));
@@ -347,7 +358,9 @@ namespace bicameral::sim {
         m_tick = 0;
         m_half = 1;
         m_gravity = m_parameters.gravity;  // 作った時の重力から(T-0444)
-        RecordPass(list, debugRing, Pass::Initialize, BaseConstants(), m_bodyCount);
+        RecordPass(list, debugRing, Pass::Initialize, BaseConstants(), std::max(m_bodyCount, m_jointCount));
+        if (m_jointCount > 0)
+            RecordPass(list, debugRing, Pass::BuildJointLists, BaseConstants(), m_jointCount);
     }
 
     void GpuPhysics::RecordStep(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing) {
@@ -378,7 +391,7 @@ namespace bicameral::sim {
             RecordPass(list, debugRing, Pass::Narrowphase, constants, slotCount);
         }
 
-        RecordPass(list, debugRing, Pass::PrepareManifolds, constants, slotCount);
+        RecordPass(list, debugRing, Pass::PrepareManifolds, constants, slotCount + m_jointCount);  // 後ろはジョイント
         RecordColoring(list, debugRing, constants);
         if (SkipsEmptyColors())
             RecordColorPredicateStates(list, true);  // FinishColoring が書いた「その色の物がいる」を述語に
@@ -418,13 +431,14 @@ namespace bicameral::sim {
 
         for (uint32_t iteration = 0; iteration <= iterations; ++iteration) {
             if (iteration == m_parameters.recollideIteration)
-                RecordPass(list, debugRing, Pass::Recollide, constants, slotCount);
+                RecordPass(list, debugRing, Pass::Recollide, constants, slotCount + m_jointCount);  // 後ろはジョイント
 
             constants.alphaQ16 = iteration < iterations ? (uint32_t)PX_ALPHA_ONE_Q16 : 0;
             RecordSolveColors(list, debugRing, constants);
 
             if (iteration < iterations)
-                RecordPass(list, debugRing, Pass::UpdateDuals, constants, slotCount);
+                RecordPass(list, debugRing, Pass::UpdateDuals, constants,
+                           slotCount + m_jointCount);  // 後ろはジョイント
 
             if (iteration + 1 == iterations) {
                 Constants heat = constants;

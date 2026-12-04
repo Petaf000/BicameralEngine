@@ -32,9 +32,24 @@ namespace bicameral::sim {
         uint32_t rollingResistanceQ16 = 0;  // 転がりの抵抗の係数(Q16.16。0 = 抵抗しない)
     };
 
+    // ジョイントの行の硬さの「硬い」(physics::PX_JOINT_HARD と同じ値。physics_world.h の static_assert)
+    constexpr int64_t SCENE_JOINT_HARD = -1;
+
+    // ジョイント 1 つ(T-1556・ADR-0605・ADR-0609)。2 つの物の留める点をつなぐ。休む時の向きの差は場面の初めの向きから
+    struct PhysicsSceneJoint {
+        uint32_t bodyA = 0;
+        uint32_t bodyB = 0;
+        std::array<int64_t, 3> localA{};  // A の局所座標の留める点(2^-20 m)
+        std::array<int64_t, 3> localB{};
+        // 行の硬さ(0〜2 = 留める点のずれ・A の x/y/z。3〜5 = 回りの差・A の x/y/z の回り)。
+        // 0 = 自由 / SCENE_JOINT_HARD = 硬い / 正 = 有限の硬さ(位置は 2^-8 N/m、回りは 2^-8 N·m/rad)
+        std::array<int64_t, 6> stiffness{};
+    };
+
     struct PhysicsScene {
         std::string name;
         std::vector<PhysicsSceneBody> bodies;
+        std::vector<PhysicsSceneJoint> joints;  // T-1556(無ければ前の版と同じ)
 
         uint64_t tickCount = 0;
         uint32_t frictionQ16 = 1u << 15;  // 摩擦係数(Q16.16。全部の組で同じ)
@@ -56,5 +71,16 @@ namespace bicameral::sim {
 
     // 大きな島(T-0094): 地面の上にれんが(1 × 0.5 × 1 m・500 kg)を 20 個 × 15 段、段ごとに半分ずらして積んだ壁。300 個が全部つながる。5 s
     [[nodiscard]] PhysicsScene MakeWallScene();
+
+    // --- ジョイントの場面(T-1556)---
+    // 振り子: 動かない留め具(0.1 m)から 1 m 横に、0.2 m・10 kg の箱を玉のジョイント(位置の 3 行だけ硬い)で吊って放す。10 s
+    [[nodiscard]] PhysicsScene MakePendulumScene();
+
+    // 鎖: 留め具から横に、0.3 m の棒 10 本(2 kg)を端どうし玉のジョイントでつないで放す(隣どうしは触れて置くが当たりを取らない。D-739)。10 s
+    [[nodiscard]] PhysicsScene MakeChainScene();
+
+    // 橋: 2 本の柱の間に 1 m の板 2 枚。柱と板は固める(6 行とも硬い)、板どうしは位置とねじれが硬く曲げが有限の硬さ。
+    // 1 s で 30 kg の箱を真ん中の近くに落とす。10 s
+    [[nodiscard]] PhysicsScene MakeBridgeScene();
 
 }  // namespace bicameral::sim

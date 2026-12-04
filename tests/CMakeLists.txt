@@ -600,6 +600,7 @@ add_test(NAME physics_math COMMAND physics_test math)
 add_test(NAME physics_gravity COMMAND physics_test gravity)  # 重力を変えた世界(無重力・月・上限。T-0423)
 add_test(NAME physics_energy COMMAND physics_test energy)  # 物理で失った運動エネルギーの帳簿(T-0519)
 add_test(NAME physics_rolling COMMAND physics_test rolling)  # 転がりの抵抗(T-1555・D-740): 傾けた柱が倒れる / 立ったまま
+add_test(NAME physics_joints COMMAND physics_test joints)  # ジョイント(T-1556): 振り子・鎖・橋が離れない・2 回の実行で一致
 foreach(_scene IN ITEMS stack mass_ratio pile wall)
   add_test(NAME physics_${_scene} COMMAND physics_test scene ${_scene})
   set_tests_properties(physics_${_scene} PROPERTIES TIMEOUT 600)
@@ -872,6 +873,10 @@ bicameral_add_gpu_test_case(gpu_physics_stack_zero_gravity gpu_physics_test gpu 
 bicameral_add_gpu_test_case(gpu_physics_pile_moon gpu_physics_test gpu --scene pile --gravity 1620000)
 # 転がりの抵抗(T-1555・D-740): 全部の物に係数 0.1(Q16 6554)で、転がりの行を入れても GPU と CPU がビット一致
 bicameral_add_gpu_test_case(gpu_physics_pile_rolling gpu_physics_test gpu --scene pile --rolling 6554)
+# ジョイント(T-1556・D-739): 振り子・鎖 10 本・板 2 枚の橋(箱を落とす)で GPU と CPU がビット一致
+foreach(_scene IN ITEMS pendulum chain bridge)
+  bicameral_add_gpu_test_case(gpu_physics_${_scene} gpu_physics_test gpu --scene ${_scene})
+endforeach()
 # 環境の値のホットリロード(T-0444): 落ちている途中で無重力 → 月 → 上限 100 m/s² に替えても GPU と CPU がビット一致
 bicameral_add_gpu_test_case(gpu_physics_pile_gravity_change gpu_physics_test gpu --scene pile
                             --gravity-change 40:0,80:1620000,120:100000000 --ticks 180)
