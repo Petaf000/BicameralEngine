@@ -41,6 +41,9 @@
         g_colorPredicates.Store<uint64_t>(i * 8, 0);        // その色の物がいる(T-0094)
     }
 
+    if (i < 3)
+        g_colors[PeelMinSlot(i)] = PEEL_NO_DEGREE;  // 剥がしの残りの隣の数の最小(T-1524)
+
     if (i >= g_bodyCount)
         return;
 
@@ -50,7 +53,8 @@
     g_bodies[i] = body;
     g_touchMass[i] = PxTouchMass(body);
     g_incidentCounts[i] = 0;
-    g_colors[i] = PX_NO_COLOR;  // 彩色の最初の回は 0 の組から読む
+    g_colors[i] = PX_NO_COLOR;                // 彩色の最初の回は 0 の組から読む
+    g_colors[PeelBase(0) + i] = PX_NO_COLOR;  // 剥がしの最初のパスも 0 の組から読む(T-1524)
 }
 
 // --- 広域の選別: 持ち主の物ごとに、近い相手を番号の昇順に枠へ ------------------------------------------
@@ -114,8 +118,17 @@
     }
 }
 
-// --- 彩色の 1 回(Jones-Plassmann): 前の回の色だけを読み、次の組に書く(NextColor は physics_bindings.hlsli)--------------
-[numthreads(64, 1, 1)] void ColorRound(uint3 id : SV_DispatchThreadID) {
+// --- 彩色の優先度を決める剥がしの 1 パス(smallest-last。g_colorIn = パスの番号。PeelBody は physics_bindings.hlsli。T-1524)---
+[numthreads(64, 1, 1)] void PeelRound(uint3 id : SV_DispatchThreadID) {
+    const uint32_t i = id.x;
+    if (i >= g_bodyCount)
+        return;
+
+    PeelBody(i, g_colorIn);
+}
+
+    // --- 彩色の 1 回(Jones-Plassmann): 前の回の色だけを読み、次の組に書く(NextColor は physics_bindings.hlsli)--------------
+    [numthreads(64, 1, 1)] void ColorRound(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -123,8 +136,8 @@
     g_colors[(1 - g_colorIn) * g_bodyCount + i] = NextColor(i, g_colorIn * g_bodyCount);
 }
 
-    // 最後の回の色を物に移す。塗れなかった物・色が多すぎるのは印
-    [numthreads(64, 1, 1)] void FinishColoring(uint3 id : SV_DispatchThreadID) {
+// 最後の回の色を物に移す。塗れなかった物・色が多すぎるのは印
+[numthreads(64, 1, 1)] void FinishColoring(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -152,16 +165,15 @@
     g_colorBodies[color * g_bodyCount + position] = i;
 }
 
-// --- 反復の途中の探し直し(組ごと)----------------------------------------------------------------
-[numthreads(64, 1, 1)] void Recollide(uint3 id : SV_DispatchThreadID) {
+    // --- 反復の途中の探し直し(組ごと)----------------------------------------------------------------
+    [numthreads(64, 1, 1)] void Recollide(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     if (IsLiveSlot(slot))
         RecollideSlot(slot);  // physics_bindings.hlsli
 }
 
-    // --- 1 つの色の物を解く(1 グループ = 1 物。同じ色の物は拘束を共有しないので並列に解ける。T-0092)--------------------------------------------------------
-    [numthreads(SOLVE_GROUP_THREADS, 1, 1)] void SolveColor(uint3 groupId : SV_GroupID,
-                                                            uint32_t thread : SV_GroupIndex) {
+// --- 1 つの色の物を解く(1 グループ = 1 物。同じ色の物は拘束を共有しないので並列に解ける。T-0092)--------------------------------------------------------
+[numthreads(SOLVE_GROUP_THREADS, 1, 1)] void SolveColor(uint3 groupId : SV_GroupID, uint32_t thread : SV_GroupIndex) {
     const uint32_t i = groupId.x;
     if (i >= g_bodyCount || g_bodies[i].color != g_color)  // グループで一様(1 グループ = 1 物)
         return;
@@ -169,15 +181,15 @@
     SolveBodyInGroup(i, thread);
 }
 
-// --- λ と硬さの更新(組ごと)-------------------------------------------------------------------------
-[numthreads(64, 1, 1)] void UpdateDuals(uint3 id : SV_DispatchThreadID) {
+    // --- λ と硬さの更新(組ごと)-------------------------------------------------------------------------
+    [numthreads(64, 1, 1)] void UpdateDuals(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     if (IsLiveSlot(slot))
         UpdateDualsSlot(slot, (int64_t)g_alphaQ16);
 }
 
-    // --- 刻みの終わり(物ごと)--------------------------------------------------------------------------
-    [numthreads(64, 1, 1)] void UpdateVelocity(uint3 id : SV_DispatchThreadID) {
+// --- 刻みの終わり(物ごと)--------------------------------------------------------------------------
+[numthreads(64, 1, 1)] void UpdateVelocity(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -185,7 +197,7 @@
     g_bodies[i] = PxUpdateVelocity(g_bodies[i], PxStepRate(g_parameters[0]));
 }
 
-[numthreads(64, 1, 1)] void Finish(uint3 id : SV_DispatchThreadID) {
+    [numthreads(64, 1, 1)] void Finish(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -193,9 +205,9 @@
     g_bodies[i] = PxFinishBody(g_bodies[i], CurrentGravity());
 }
 
-    // --- 熱を世界へ返す(T-0542・common/physics_heat.hlsli。CPU の PhysicsWorld::CollectHeatEntries・ReturnHeat と同じ)----------
-    // 小刻みごと(最後の本反復の後・UpdateVelocity の前。組ごと): 枠の全部の点の入口を書く(点の無い所は重み 0)。g_color = 小刻みの番号
-    [numthreads(64, 1, 1)] void CollectHeat(uint3 id : SV_DispatchThreadID) {
+// --- 熱を世界へ返す(T-0542・common/physics_heat.hlsli。CPU の PhysicsWorld::CollectHeatEntries・ReturnHeat と同じ)----------
+// 小刻みごと(最後の本反復の後・UpdateVelocity の前。組ごと): 枠の全部の点の入口を書く(点の無い所は重み 0)。g_color = 小刻みの番号
+[numthreads(64, 1, 1)] void CollectHeat(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     if (slot >= g_bodyCount * g_slotsPerBody)
         return;
@@ -220,8 +232,8 @@
     }
 }
 
-// 刻みの終わり 1: Σ 物の dissipatedEnergy(物ごと)
-[numthreads(64, 1, 1)] void HeatSum(uint3 id : SV_DispatchThreadID) {
+    // 刻みの終わり 1: Σ 物の dissipatedEnergy(物ごと)
+    [numthreads(64, 1, 1)] void HeatSum(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -233,8 +245,8 @@
     }
 }
 
-    // 刻みの終わり 2: 入口ごとに返す熱を分ける(入口の全部の小刻み)
-    [numthreads(64, 1, 1)] void HeatShare(uint3 id : SV_DispatchThreadID) {
+// 刻みの終わり 2: 入口ごとに返す熱を分ける(入口の全部の小刻み)
+[numthreads(64, 1, 1)] void HeatShare(uint3 id : SV_DispatchThreadID) {
     const uint32_t entryIndex = id.x;
     if (entryIndex >= g_parameters[0].substeps * g_bodyCount * g_slotsPerBody * PX_MANIFOLD_POINTS)
         return;
@@ -251,8 +263,8 @@
     }
 }
 
-// 刻みの終わり 3(1 スレッド): 帳簿を進め、刻みの中の和を 0 に戻す
-[numthreads(1, 1, 1)] void HeatFinish(uint3 id : SV_DispatchThreadID) {
+    // 刻みの終わり 3(1 スレッド): 帳簿を進め、刻みの中の和を 0 に戻す
+    [numthreads(1, 1, 1)] void HeatFinish(uint3 id : SV_DispatchThreadID) {
     const int64_t dissipated = (int64_t)g_heat.Load<uint64_t>(HEAT_SUM_DISSIPATED);
     const int64_t tickMilliJoules = (int64_t)g_heat.Load<uint64_t>(HEAT_SUM_RETURNED);
     const int64_t returned = (int64_t)g_heat.Load<uint64_t>(HEAT_LEDGER_RETURNED) + tickMilliJoules;

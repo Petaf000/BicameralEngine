@@ -23,20 +23,20 @@ namespace bicameral::sim {
         constexpr uint32_t COLOR_PREDICATE_UAV = 13;  // u13 色ごとの「その色の物がいる」(述語。T-0094)
 
         // shaders/CMakeLists.txt で入口ごとに作る .cso(Pass の順)
-        constexpr std::array<const char*, 17> SHADER_NAMES = {
+        constexpr std::array<const char*, 18> SHADER_NAMES = {
             "sim/physics_initialize.cso",      "sim/physics_begin_substep.cso",     "sim/physics_broadphase.cso",
             "sim/physics_narrowphase.cso",     "sim/physics_prepare_manifolds.cso", "sim/physics_color_round.cso",
             "sim/physics_finish_coloring.cso", "sim/physics_recollide.cso",         "sim/physics_solve_color.cso",
             "sim/physics_update_duals.cso",    "sim/physics_update_velocity.cso",   "sim/physics_finish.cso",
             "sim/physics_build_manifolds.cso", "sim/physics_collect_heat.cso",      "sim/physics_heat_sum.cso",
-            "sim/physics_heat_share.cso",      "sim/physics_heat_finish.cso"};
+            "sim/physics_heat_share.cso",      "sim/physics_heat_finish.cso",       "sim/physics_peel_round.cso"};
 
         // 計測の表示名(Pass の順)
-        constexpr std::array<const char*, 19> PASS_NAMES = {
-            "Initialize",     "BeginSubstep",   "Broadphase",      "Narrowphase",    "PrepareManifolds",
-            "ColorRound",     "FinishColoring", "Recollide",       "SolveColor",     "UpdateDuals",
-            "UpdateVelocity", "Finish",         "BuildManifolds",  "CollectHeat",    "HeatSum",
-            "HeatShare",      "HeatFinish",     "BroadphaseGraph", "SolveColorGraph"};
+        constexpr std::array<const char*, 20> PASS_NAMES = {
+            "Initialize",     "BeginSubstep",   "Broadphase",     "Narrowphase",     "PrepareManifolds",
+            "ColorRound",     "FinishColoring", "Recollide",      "SolveColor",      "UpdateDuals",
+            "UpdateVelocity", "Finish",         "BuildManifolds", "CollectHeat",     "HeatSum",
+            "HeatShare",      "HeatFinish",     "PeelRound",      "BroadphaseGraph", "SolveColorGraph"};
 
         // physics_bindings.hlsli の HEAT_BUFFER_BYTES(熱の帳簿 + 刻みの中の和。T-0542)
         constexpr uint64_t HEAT_BUFFER_BYTES = 56;
@@ -143,15 +143,15 @@ namespace bicameral::sim {
         const uint64_t slots = n * m_options.slotsPerBody;
         const uint64_t heatEntries = (uint64_t)m_parameters.substeps * slots * PX_MANIFOLD_POINTS;
         const std::array<uint64_t, 16> uavBytes = {
-            n * sizeof(PhysicsBody),                                       // u0 物
-            2 * slots * MANIFOLD_HEADER_BYTES,                             // u1 組の見出し
-            2 * n * sizeof(uint32_t),                                      // u2 持ち主の枠の数
-            slots * sizeof(uint32_t),                                      // u3 枠の相手
-            n * m_options.incidentPerBody * sizeof(uint32_t),              // u4 物の組の一覧
-            n * sizeof(uint32_t),                                          // u5 一覧の数
-            n * sizeof(uint64_t),                                          // u6 触れている質量
-            2 * n * sizeof(int32_t),                                       // u7 彩色の回ごとの色
-            STATS_BYTES,                                                   // u8 統計
+            n * sizeof(PhysicsBody),                           // u0 物
+            2 * slots * MANIFOLD_HEADER_BYTES,                 // u1 組の見出し
+            2 * n * sizeof(uint32_t),                          // u2 持ち主の枠の数
+            slots * sizeof(uint32_t),                          // u3 枠の相手
+            n * m_options.incidentPerBody * sizeof(uint32_t),  // u4 物の組の一覧
+            n * sizeof(uint32_t),                              // u5 一覧の数
+            n * sizeof(uint64_t),                              // u6 触れている質量
+            (4 * n + 3) * sizeof(int32_t),  // u7 彩色の回ごとの色・剥がした回・残りの隣の数の最小(T-1524)
+            STATS_BYTES,                    // u8 統計
             2 * slots * PX_MANIFOLD_POINTS * sizeof(PhysicsContactPoint),  // u9 組の点
             slots * sizeof(PxContactGeometry),  // u10 接触の幾何(GPU だけが読み書き。HLSL の間隔は C++ の大きさ以下)
             COLOR_COUNT * sizeof(D3D12_NODE_GPU_INPUT),  // u11 色ごとの GPU の入力
@@ -390,9 +390,14 @@ namespace bicameral::sim {
         RecordPass(list, debugRing, Pass::Finish, constants, m_bodyCount);
     }
 
-    // 彩色: 回ごとに色の組を入れ替え、最後の回の結果を物に移す
+    // 彩色: 優先度を決める剥がし(PX_COLOR_PEEL_ROUNDS + 1 パス。T-1524)→ 回ごとに色の組を入れ替え、最後の回の結果を物に移す
     void GpuPhysics::RecordColoring(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                     Constants constants) {
+        for (uint32_t pass = 0; pass <= (uint32_t)PX_COLOR_PEEL_ROUNDS; ++pass) {
+            constants.colorIn = pass;
+            RecordPass(list, debugRing, Pass::PeelRound, constants, m_bodyCount);
+        }
+
         for (uint32_t colorRound = 0; colorRound < m_options.colorRounds; ++colorRound) {
             constants.colorIn = colorRound % 2;
             RecordPass(list, debugRing, Pass::ColorRound, constants, m_bodyCount);
