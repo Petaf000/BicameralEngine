@@ -15,6 +15,8 @@
 //     細かい側と粗い側の両方から同じ数だけ見つける
 //   - T-1544: レベルをまたぐ面を式に入れた。2 レベルの静水(粗いレベルが右 / 左)が止まったまま(面の速さ < 1e-4 m/s)・
 //     量(細かい単位 = 細かいセル + 粗いセル × 8 + 端数)が毎秒厳密・η_run が両方のレベルで CPU の参照と合う・水位の差が境目を流れても厳密
+// 測り(--channel。T-1545): W-2 の水路をページの上で(上流 0.5 m・下流 1 m)。境目の跳ね返り ÷ 入った波を gpu_liquid_levels_bench --fine の
+//   細かい単位の行(T-1478)と並べる。合格 ±0.5 点・打ち切りの線 5 %。量は毎ティック厳密
 // 測り(--measure): 液体 約 39 万セル(22×2×22 ページ)の ms/ティック(中央値 30 ティック)。--int で解きの数の形 (b) も。
 // 走らせ方: `job.py test -Filter gpu_liquid_pages` / `job.py run -Preset release -Exe gpu_liquid_pages_test -- --measure [--int]`
 #include <algorithm>
@@ -2069,6 +2071,166 @@ namespace {
         return {};
     }
 
+    // ===== T-1545: W-2 の水路をページの上で(gpu_liquid_levels_bench の RunChannel と同じ場面・差の方法)=====
+    // 96 m × 4 m(奥行き 8 m・z に一様)。cross = 上流 64 m をレベル 0(0.5 m)・下流 32 m をレベル 1(1 m)/ そうでなければ全部 0.5 m。
+    // 左端に高さ 0.2 m・幅 λ/2 の cos の山。水位計 A 56 m(細かい)・B 72 m。跳ね返り = 一様 0.5 m との A の水位の差の最大 ÷ 入った波
+    constexpr double CHANNEL_BOUNDARY = 64.0;
+    constexpr double CHANNEL_OFFSET = 8.0;
+    constexpr double CHANNEL_HUMP = 0.2;
+
+    Scene ChannelScene(bool cross, double depth, double wavelength) {
+        Scene scene{.pagesX = 24, .pagesY = 1, .pagesZ = 2, .dx = 0.5, .frictionShift = 14, .listStride = 1};
+        scene.coarseFromPageX = cross ? 16 : 0;
+        const double half = wavelength / 2.0;
+        const auto height = [=](double x) {
+            return depth + (x < half ? CHANNEL_HUMP * 0.5 * (1.0 + std::cos(PI * x / half)) : 0.0);
+        };
+        FillScene(scene, [&](double x, double) { return !cross || x < CHANNEL_BOUNDARY ? height(x) : 0.0; });
+        if (!cross)
+            return scene;
+
+        const uint32_t sideX = scene.CoarseX() * 8;
+        const uint32_t sideY = scene.CoarseY() * 8;
+        const uint32_t sideZ = scene.CoarseZ() * 8;
+        scene.coarseAmounts.assign(uint64_t{sideX} * sideY * sideZ, 0);
+        for (uint32_t z = 0; z < sideZ; ++z) {
+            for (uint32_t x = static_cast<uint32_t>(CHANNEL_BOUNDARY); x < sideX; ++x) {
+                for (uint32_t y = 0; y < sideY; ++y) {
+                    const double fill = std::clamp(height(x + 0.5) - y, 0.0, 1.0);
+                    scene.coarseAmounts[scene.CoarseIndex(x, y, z)] = static_cast<uint32_t>(std::lround(fill * FULL));
+                }
+            }
+        }
+
+        return scene;
+    }
+
+    struct ChannelGauge {
+        double height = 0;  // 柱の水の高さ(m)
+        double flow = 0;    // 単位幅の流量(m²/s。左の面の速さ × 両側の満ち具合の平均 × 辺 = bench の ReadGauge)
+    };
+
+    // 柱 x(z = 0)の水位計。coarse = レベル 1 の柱(辺 1 m・端数は細かい単位の 1/8 未満なので入れない)
+    ChannelGauge ReadChannelGauge(const Scene& scene, const Snapshot& snapshot, uint32_t x, bool coarse) {
+        const double edge = coarse ? scene.dx * 2 : scene.dx;
+        const uint32_t rows = coarse ? scene.CoarseY() * 8 : scene.Y();
+        const auto amountAt = [&](uint32_t column, uint32_t y) {
+            return coarse ? snapshot.coarseAmounts[scene.CoarseIndex(column, y, 0)]
+                          : snapshot.amounts[scene.Index(column, y, 0)];
+        };
+        const auto speedAt = [&](uint32_t column, uint32_t y) {
+            const uint64_t address = coarse ? scene.CoarseAddress(column, y, 0, PLANE_E, 8)
+                                            : scene.Address(column, y, 0, PLANE_E, 8);
+            return static_cast<double>(HalfToFloat(LoadAt<uint16_t>(snapshot.pages, address)));
+        };
+        ChannelGauge gauge;
+        for (uint32_t y = 0; y < rows; ++y) {
+            const double fillLeft = static_cast<double>(amountAt(x - 1, y)) / FULL;
+            const double fill = static_cast<double>(amountAt(x, y)) / FULL;
+            gauge.height += fill * edge;
+            gauge.flow += speedAt(x - 1, y) * std::clamp(0.5 * (fillLeft + fill), 0.0, 1.0) * edge;
+        }
+
+        return gauge;
+    }
+
+    struct ChannelResult {
+        std::vector<double> etaA;
+        double incoming = 0;
+        double transmitted = 0;
+        bool conserved = true;
+    };
+
+    std::expected<ChannelResult, std::string> RunChannel(Context& context, bool cross, double depth,
+                                                         double wavelength) {
+        const Scene scene = ChannelScene(cross, depth, wavelength);
+        auto world = CreateWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+        if (!InitWorld(context, *world, Solve::Float32))
+            return std::unexpected("初めの段に失敗");
+
+        const double speed = std::sqrt(GRAVITY * depth);
+        const auto ticks = static_cast<uint32_t>(1.1 * (CHANNEL_BOUNDARY + CHANNEL_OFFSET + wavelength / 2.0) / speed /
+                                                 TICK_SECONDS);
+        const auto gaugeA = static_cast<uint32_t>((CHANNEL_BOUNDARY - CHANNEL_OFFSET) / scene.dx);
+        const auto gaugeB = static_cast<uint32_t>((CHANNEL_BOUNDARY + CHANNEL_OFFSET) /
+                                                  (cross ? scene.dx * 2 : scene.dx));
+        ChannelResult result;
+        uint64_t start = 0;
+        for (uint32_t tick = 0; tick <= ticks; ++tick) {
+            if (tick > 0) {
+                if (auto run = RunTicks(context, *world, Solve::Float32, 1, false); !run)
+                    return std::unexpected(run.error());
+            }
+
+            auto snapshot = ReadWorld(context, *world, false);
+            if (!snapshot)
+                return std::unexpected(snapshot.error());
+
+            const uint64_t total = FineUnitsTotal(*snapshot);
+            start = tick == 0 ? total : start;
+            result.conserved = result.conserved && total == start && snapshot->missingFields == 0;
+            if (tick == 0)
+                continue;
+
+            const ChannelGauge a = ReadChannelGauge(scene, *snapshot, gaugeA, false);
+            const ChannelGauge b = ReadChannelGauge(scene, *snapshot, gaugeB, cross);
+            const double etaA = a.height - depth;
+            result.etaA.push_back(etaA);
+            result.incoming = std::max(result.incoming, (etaA + a.flow / speed) / 2.0);
+            result.transmitted = std::max(result.transmitted, (b.height - depth + b.flow / speed) / 2.0);
+        }
+
+        return result;
+    }
+
+    std::expected<void, std::string> MeasureChannel(Context& context) {
+        // gpu_liquid_levels_bench --fine の「縦 8・8 回・細かい単位」の行(T-1478・ADR-0590。% = 跳ね返り ÷ 入った波)
+        constexpr double BENCH[3][2] = {{1.3, 0.8}, {1.1, 1.8}, {0.6, 0.3}};
+        constexpr double DEPTHS[3] = {2.0, 2.25, 2.5};
+        constexpr double TOLERANCE_POINTS = 0.5;
+        constexpr double CUTOFF_PERCENT = 5.0;
+        Log(Channel::Gpu, Level::Info,
+            "| 深さ | λ | 入った波 | 跳ね返り(差)| **÷ 入った波** | bench --fine | 差 | 通った波 境目 / 一様 | 量 |");
+        Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|---|");
+        for (uint32_t row = 0; row < 3; ++row) {
+            for (uint32_t column = 0; column < 2; ++column) {
+                const double depth = DEPTHS[row];
+                const double wavelength = column == 0 ? 4.0 : 8.0;
+                auto uniform = RunChannel(context, false, depth, wavelength);
+                auto cross = RunChannel(context, true, depth, wavelength);
+                if (!uniform || !cross)
+                    return std::unexpected(!uniform ? uniform.error() : cross.error());
+
+                double difference = 0;
+                for (size_t tick = 0; tick < std::min(uniform->etaA.size(), cross->etaA.size()); ++tick)
+                    difference = std::max(difference, std::abs(uniform->etaA[tick] - cross->etaA[tick]));
+
+                const double percent = 100.0 * difference / uniform->incoming;
+                const double gap = percent - BENCH[row][column];
+                const bool conserved = uniform->conserved && cross->conserved;
+                Log(Channel::Gpu, Level::Info,
+                    "| {} | {:.0f} m | {:.1f} mm | {:.2f} mm | **{:.1f} %** | {:.1f} % | {:+.1f} 点 | {:.0f} % / "
+                    "{:.0f} % | {} |",
+                    depth, wavelength, uniform->incoming * 1e3, difference * 1e3, percent, BENCH[row][column], gap,
+                    100.0 * cross->transmitted / uniform->incoming, 100.0 * uniform->transmitted / uniform->incoming,
+                    conserved ? "厳密" : "ずれ");
+                Expect(conserved,
+                       std::format("W-2 の水路(深さ {}・λ {:.0f} m)の量が毎ティック厳密", depth, wavelength));
+                Expect(percent <= CUTOFF_PERCENT,
+                       std::format("W-2 の水路(深さ {}・λ {:.0f} m)の跳ね返り {:.1f} % ≤ 打ち切りの線 {:.0f} %", depth,
+                                   wavelength, percent, CUTOFF_PERCENT));
+                Expect(std::abs(gap) <= TOLERANCE_POINTS,
+                       std::format("W-2 の水路(深さ {}・λ {:.0f} m)の跳ね返り {:.1f} % が bench --fine の {:.1f} % と "
+                                   "±{:.1f} 点({:+.1f} 点)",
+                                   depth, wavelength, percent, BENCH[row][column], TOLERANCE_POINTS, gap));
+            }
+        }
+
+        return {};
+    }
+
     std::expected<void, std::string> CheckLocalHeight(Context& context, Solve solve) {
         const std::string name = SolveName(solve);
         const uint32_t flags = context.flags;
@@ -2211,6 +2373,7 @@ namespace {
     struct Arguments {
         bool measure = false;
         bool withInt = false;
+        bool channel = false;  // T-1545 の W-2 の水路だけを測る
     };
 
     Arguments TakeArguments(std::vector<char*>& arguments) {
@@ -2221,6 +2384,8 @@ namespace {
                 taken.measure = true;
             else if (name == "--int")
                 taken.withInt = true;
+            else if (name == "--channel")
+                taken.channel = true;
             else
                 return false;
 
@@ -2230,6 +2395,9 @@ namespace {
     }
 
     std::expected<void, std::string> RunAll(Context& context, const Arguments& arguments) {
+        if (arguments.channel)
+            return MeasureChannel(context);
+
         Expect(LayoutMatches(), "面 C の液体の P の暖めた始まり(f16)= 登録の計算で C の 2 B 目・ページ 24 KB");
         if (auto height = CheckHeightReference(context, Solve::Float32); !height)
             return height;
@@ -2284,7 +2452,8 @@ namespace {
         const auto options = test::ParseGpuTestOptions(std::span(arguments));
         if (!options) {
             Log(Channel::Gpu, Level::Error,
-                "使い方: gpu_liquid_pages_test [--warp] [--queue direct|compute] [--no-gbv] [--measure] [--int]");
+                "使い方: gpu_liquid_pages_test [--warp] [--queue direct|compute] [--no-gbv] [--measure] [--int] "
+                "[--channel]");
             return 2;
         }
 
