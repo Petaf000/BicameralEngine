@@ -241,8 +241,17 @@
         UpdateJointDualsOf(joint, (int64_t)g_alphaQ16);
 }
 
-    // --- 刻みの終わり(物ごと)--------------------------------------------------------------------------
-    [numthreads(64, 1, 1)] void UpdateVelocity(uint3 id : SV_DispatchThreadID) {
+    // --- ジョイントの傷みと切れ(刻みの終わり・ジョイントごと。PhysicsWorld::UpdateJointDamage と同じ。T-1570)-------------
+    [numthreads(64, 1, 1)] void UpdateJointDamage(uint3 id : SV_DispatchThreadID) {
+    const uint32_t joint = id.x;
+    if (joint >= g_jointCount || !IsJointLive(joint))
+        return;
+
+    g_joints[joint] = PxJointDamageStep(g_joints[joint]);
+}
+
+// --- 刻みの終わり(物ごと)--------------------------------------------------------------------------
+[numthreads(64, 1, 1)] void UpdateVelocity(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -250,7 +259,7 @@
     g_bodies[i] = PxUpdateVelocity(g_bodies[i], PxStepRate(g_parameters[0]));
 }
 
-[numthreads(64, 1, 1)] void Finish(uint3 id : SV_DispatchThreadID) {
+    [numthreads(64, 1, 1)] void Finish(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -258,9 +267,9 @@
     g_bodies[i] = PxFinishBody(g_bodies[i], CurrentGravity());
 }
 
-    // --- 熱を世界へ返す(T-0542・common/physics_heat.hlsli。CPU の PhysicsWorld::CollectHeatEntries・ReturnHeat と同じ)----------
-    // 小刻みごと(最後の本反復の後・UpdateVelocity の前。組ごと): 枠の全部の点の入口を書く(点の無い所は重み 0)。g_color = 小刻みの番号
-    [numthreads(64, 1, 1)] void CollectHeat(uint3 id : SV_DispatchThreadID) {
+// --- 熱を世界へ返す(T-0542・common/physics_heat.hlsli。CPU の PhysicsWorld::CollectHeatEntries・ReturnHeat と同じ)----------
+// 小刻みごと(最後の本反復の後・UpdateVelocity の前。組ごと): 枠の全部の点の入口を書く(点の無い所は重み 0)。g_color = 小刻みの番号
+[numthreads(64, 1, 1)] void CollectHeat(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     if (slot >= g_bodyCount * g_slotsPerBody)
         return;
@@ -285,8 +294,8 @@
     }
 }
 
-// 刻みの終わり 1: Σ 物の dissipatedEnergy(物ごと)
-[numthreads(64, 1, 1)] void HeatSum(uint3 id : SV_DispatchThreadID) {
+    // 刻みの終わり 1: Σ 物の dissipatedEnergy(物ごと)
+    [numthreads(64, 1, 1)] void HeatSum(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -298,8 +307,8 @@
     }
 }
 
-    // 刻みの終わり 2: 入口ごとに返す熱を分ける(入口の全部の小刻み)
-    [numthreads(64, 1, 1)] void HeatShare(uint3 id : SV_DispatchThreadID) {
+// 刻みの終わり 2: 入口ごとに返す熱を分ける(入口の全部の小刻み)
+[numthreads(64, 1, 1)] void HeatShare(uint3 id : SV_DispatchThreadID) {
     const uint32_t entryIndex = id.x;
     if (entryIndex >= g_parameters[0].substeps * g_bodyCount * g_slotsPerBody * PX_MANIFOLD_POINTS)
         return;
@@ -316,8 +325,8 @@
     }
 }
 
-// 刻みの終わり 3(1 スレッド): 帳簿を進め、刻みの中の和を 0 に戻す
-[numthreads(1, 1, 1)] void HeatFinish(uint3 id : SV_DispatchThreadID) {
+    // 刻みの終わり 3(1 スレッド): 帳簿を進め、刻みの中の和を 0 に戻す
+    [numthreads(1, 1, 1)] void HeatFinish(uint3 id : SV_DispatchThreadID) {
     const int64_t dissipated = (int64_t)g_heat.Load<uint64_t>(HEAT_SUM_DISSIPATED);
     const int64_t tickMilliJoules = (int64_t)g_heat.Load<uint64_t>(HEAT_SUM_RETURNED);
     const int64_t returned = (int64_t)g_heat.Load<uint64_t>(HEAT_LEDGER_RETURNED) + tickMilliJoules;

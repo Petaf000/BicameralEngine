@@ -3,6 +3,8 @@
 //         double の解と 1e-6 以内(硬さ M/h²〜M/h² × 2^20 と質量の項が混ざる行列を真似る)
 //   energy: 散逸の帳簿(T-0519)。落とした物・滑る物で、失った力学的エネルギーと帳簿の散逸がビット単位で同じで、量が m g h・½ m v² と合う
 //   joints: ジョイント(T-1556)。振り子・鎖 10 本・板 2 枚の橋で、留める点が離れない・振れる・橋が箱を支えて止まる・2 回の実行で一致
+//   joint_break: ジョイントの傷みと切れ(T-1570)。力の比が θ を超えると傷みが進んで後から切れる・強さ以上ですぐ切れる・
+//         切れる橋(100 kg の箱)で板どうしのジョイントが箱で切れ、切れる前は板どうしの接触が無く、切れた後にできる
 //   scene <名前>: 場面(stack・mass_ratio・pile)を整数で走らせ、チケットの基準を判定する。
 //         同じ場面をもう 1 回(最初の 600 刻み)走らせて、60 刻みごとの状態のハッシュが一致する(決定性)
 // 判定のための量(エネルギー・速さ・傾き)は double で計算する(テストだけ。シミュは整数)。
@@ -722,6 +724,122 @@ namespace {
         Expect(RunJointScene(bridge).hash == hold.hash, "橋: 2 回目の実行が食い違った");
     }
 
+    // --- ジョイントの傷みと切れ(T-1570)---
+    constexpr int64_t NEWTON = (int64_t)1 << 16;  // 力の単位(2^-16 N)
+
+    // 刻みの終わりの傷みの進みを、決めた力で回す(解きは通さない)。切れた刻みの番号(切れなければ ticks)
+    uint64_t TicksUntilBreak(physics::PxJoint joint, uint64_t ticks, std::vector<uint32_t>* ratios) {
+        for (uint64_t tick = 0; tick < ticks; ++tick) {
+            const physics::PxJoint before = joint;
+            joint = physics::PxJointDamageStep(joint);
+            if (ratios != nullptr)
+                ratios->push_back(joint.loadRatioQ16);
+
+            if ((joint.flags & physics::PX_JOINT_BROKEN) != 0)
+                return tick;
+
+            std::ranges::copy(before.force, joint.force);  // 同じ力をかけ続ける
+        }
+
+        return ticks;
+    }
+
+    void TestJointDamageStep() {
+        physics::PxJoint joint{};
+        joint.breakForce = 1000 * NEWTON;
+        joint.breakTorque = 100 * NEWTON;
+        joint.damageThresholdQ16 = 1u << 15;  // θ 0.5
+        joint.damageRateQ16 = 1u << 16;       // 1/s
+        joint.lever = (int64_t)1 << 19;       // 0.5 m
+
+        // θ より下(0.4)は傷まない
+        physics::PxJoint low = joint;
+        low.force[0] = 400 * NEWTON;
+        Expect(TicksUntilBreak(low, 600, nullptr) == 600, "力の比 0.4 で切れた");
+        Expect(physics::PxJointDamageStep(low).damage == 0, "力の比 0.4 で傷んだ");
+
+        // 0.75: 傷みが進み、力の比が上がってから切れる(dd/dt = 0.75/(1 − d) − 0.5。約 0.7 s。前触れの秒)
+        physics::PxJoint middle = joint;
+        middle.force[0] = 750 * NEWTON;
+        std::vector<uint32_t> ratios;
+        const uint64_t breakTick = TicksUntilBreak(middle, 600, &ratios);
+        Log(Channel::Physics, Level::Info, "傷み: 力の比 0.75 で {} 刻み目に切れた(力の比 {:.3f} → {:.3f})", breakTick,
+            ratios.front() / 65536.0, ratios.size() > 1 ? ratios[ratios.size() - 2] / 65536.0 : 0.0);
+        Expect(breakTick >= 30 && breakTick <= 90, "力の比 0.75 で 0.5〜1.5 s の間に切れない");
+        Expect(std::ranges::is_sorted(ratios), "傷みで力の比が上がっていかない");
+
+        // 強さ以上はその刻みで切れ、λ と最後の力を 0 に
+        physics::PxJoint over = joint;
+        over.force[0] = 1000 * NEWTON;
+        over.rows[0].lambda = 1000 * NEWTON;
+        const physics::PxJoint broken = physics::PxJointDamageStep(over);
+        Expect((broken.flags & physics::PX_JOINT_BROKEN) != 0, "強さ以上の力で切れない");
+        Expect(broken.rows[0].lambda == 0 && broken.force[0] == 0, "切れた後に λ か最後の力が残った");
+
+        // 曲げ: 腕の位置の力 × lever。300 N × 0.5 m = 150 N·m > 100 で切れ、100 N × 0.5 m = 50 N·m(0.5)では傷まない
+        physics::PxJoint bend = joint;
+        bend.force[4] = 300 * NEWTON;
+        Expect((physics::PxJointDamageStep(bend).flags & physics::PX_JOINT_BROKEN) != 0, "曲げが強さを超えて切れない");
+        bend.force[4] = 60 * NEWTON;
+        bend.force[5] = 80 * NEWTON;  // 大きさ 100 N
+        const physics::PxJoint bent = physics::PxJointDamageStep(bend);
+        Expect(bent.loadRatioQ16 == 1u << 15 && bent.damage == 0, "曲げ 50 N·m の力の比が 0.5 でない");
+
+        // 傷みで柔らかく: 硬さ × (1 − d)²
+        Expect(physics::PxJointDamagedStiffness(4000, 1u << 15) == 1000, "傷み 0.5 で有限の硬さが 1/4 にならない");
+        Expect(physics::PxJointDamagedStiffness(4000, 0) == 4000, "傷み 0 で硬さが変わった");
+    }
+
+    bool HasManifold(const sim::PhysicsWorld& world, uint32_t a, uint32_t b) {
+        return world.Manifolds().contains({a, b}) || world.Manifolds().contains({b, a});
+    }
+
+    void TestBridgeBreak() {
+        const sim::PhysicsScene scene = sim::MakeBridgeBreakScene();
+        auto run = [&scene]() {
+            sim::PhysicsWorld world(scene, sim::PhysicsParametersFor(sim::StandardWorldPhysics()));
+            uint64_t breakTick = scene.tickCount;
+            uint32_t ratioBeforeBox = 0;
+            bool contactWhileJoined = false;
+            bool contactAfterBreak = false;
+            double maxSpeed = 0;
+            for (uint64_t tick = 0; tick < scene.tickCount; ++tick) {
+                world.Step();
+                const sim::PhysicsJoint& middle = world.Joints()[1];
+                const bool broken = (middle.flags & physics::PX_JOINT_BROKEN) != 0;
+                if (tick < TICKS_PER_SECOND)
+                    ratioBeforeBox = std::max(ratioBeforeBox, middle.loadRatioQ16);
+
+                if (broken && breakTick == scene.tickCount)
+                    breakTick = tick;
+
+                // 接触は刻みの初めに作る: 切れた刻みの次の刻みから
+                const bool touching = HasManifold(world, 3, 4);
+                contactWhileJoined = contactWhileJoined || (touching && breakTick + 1 > tick);
+                contactAfterBreak = contactAfterBreak || (touching && breakTick < tick);
+                for (const sim::PhysicsBody& body : world.Bodies()) {
+                    if (physics::PxIsDynamic(body) && body.active != 0)
+                        maxSpeed = std::max(maxSpeed, SpeedOf(body));
+                }
+            }
+
+            Log(Channel::Physics, Level::Info,
+                "切れる橋: 箱の前の力の比の最大 {:.3f}・{} 刻み目に切れた・切れる前の板どうしの接触 {}・切れた後 {}・"
+                "速さ 最大 {:.3f} m/s・ハッシュ {:016x}",
+                ratioBeforeBox / 65536.0, breakTick, contactWhileJoined, contactAfterBreak, maxSpeed,
+                world.StateHash());
+            Expect(ratioBeforeBox < 1u << 15, "切れる橋: 箱が載る前に力の比が θ(0.5)を超えた");
+            Expect(breakTick >= TICKS_PER_SECOND && breakTick < 3 * TICKS_PER_SECOND,
+                   "切れる橋: 箱が載ってから 2 s の間に切れない");
+            Expect(!contactWhileJoined, "切れる橋: つながっている間に板どうしの接触ができた(D-739)");
+            Expect(contactAfterBreak, "切れる橋: 切れた後に板どうしの接触ができない");
+            Expect(maxSpeed < 20, "切れる橋: 速さが 20 m/s を超えた(発散)");
+            return world.StateHash();
+        };
+
+        Expect(run() == run(), "切れる橋: 2 回目の実行が食い違った");
+    }
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -739,9 +857,13 @@ int main(int argc, char** argv) {
         TestRolling();
     else if (mode == "joints")
         TestJoints();
-    else {
+    else if (mode == "joint_break") {
+        TestJointDamageStep();
+        TestBridgeBreak();
+    } else {
         Log(Channel::Physics, Level::Error,
-            "使い方: physics_test math | gravity | energy | rolling | joints | scene stack|mass_ratio|pile [--full]");
+            "使い方: physics_test math | gravity | energy | rolling | joints | joint_break | scene "
+            "stack|mass_ratio|pile [--full]");
         failureCount = 1;
     }
 

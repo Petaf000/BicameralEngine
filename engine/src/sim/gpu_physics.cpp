@@ -23,21 +23,22 @@ namespace bicameral::sim {
         constexpr uint32_t COLOR_PREDICATE_UAV = 13;  // u13 色ごとの「その色の物がいる」(述語。T-0094)
 
         // shaders/CMakeLists.txt で入口ごとに作る .cso(Pass の順)
-        constexpr std::array<const char*, 19> SHADER_NAMES = {
-            "sim/physics_initialize.cso",       "sim/physics_begin_substep.cso",     "sim/physics_broadphase.cso",
-            "sim/physics_narrowphase.cso",      "sim/physics_prepare_manifolds.cso", "sim/physics_color_round.cso",
-            "sim/physics_finish_coloring.cso",  "sim/physics_recollide.cso",         "sim/physics_solve_color.cso",
-            "sim/physics_update_duals.cso",     "sim/physics_update_velocity.cso",   "sim/physics_finish.cso",
-            "sim/physics_build_manifolds.cso",  "sim/physics_collect_heat.cso",      "sim/physics_heat_sum.cso",
-            "sim/physics_heat_share.cso",       "sim/physics_heat_finish.cso",       "sim/physics_peel_round.cso",
-            "sim/physics_build_joint_lists.cso"};
+        constexpr std::array<const char*, 20> SHADER_NAMES = {
+            "sim/physics_initialize.cso",        "sim/physics_begin_substep.cso",      "sim/physics_broadphase.cso",
+            "sim/physics_narrowphase.cso",       "sim/physics_prepare_manifolds.cso",  "sim/physics_color_round.cso",
+            "sim/physics_finish_coloring.cso",   "sim/physics_recollide.cso",          "sim/physics_solve_color.cso",
+            "sim/physics_update_duals.cso",      "sim/physics_update_velocity.cso",    "sim/physics_finish.cso",
+            "sim/physics_build_manifolds.cso",   "sim/physics_collect_heat.cso",       "sim/physics_heat_sum.cso",
+            "sim/physics_heat_share.cso",        "sim/physics_heat_finish.cso",        "sim/physics_peel_round.cso",
+            "sim/physics_build_joint_lists.cso", "sim/physics_update_joint_damage.cso"};
 
         // 計測の表示名(Pass の順)
-        constexpr std::array<const char*, 21> PASS_NAMES = {
-            "Initialize",      "BeginSubstep",    "Broadphase",     "Narrowphase", "PrepareManifolds", "ColorRound",
-            "FinishColoring",  "Recollide",       "SolveColor",     "UpdateDuals", "UpdateVelocity",   "Finish",
-            "BuildManifolds",  "CollectHeat",     "HeatSum",        "HeatShare",   "HeatFinish",       "PeelRound",
-            "BuildJointLists", "BroadphaseGraph", "SolveColorGraph"};
+        constexpr std::array<const char*, 22> PASS_NAMES = {
+            "Initialize",      "BeginSubstep",   "Broadphase",     "Narrowphase",     "PrepareManifolds",
+            "ColorRound",      "FinishColoring", "Recollide",      "SolveColor",      "UpdateDuals",
+            "UpdateVelocity",  "Finish",         "BuildManifolds", "CollectHeat",     "HeatSum",
+            "HeatShare",       "HeatFinish",     "PeelRound",      "BuildJointLists", "UpdateJointDamage",
+            "BroadphaseGraph", "SolveColorGraph"};
 
         // physics_bindings.hlsli の HEAT_BUFFER_BYTES(熱の帳簿 + 刻みの中の和。T-0542)
         constexpr uint64_t HEAT_BUFFER_BYTES = 56;
@@ -367,6 +368,9 @@ namespace bicameral::sim {
         m_graphProgramSet = false;  // リストが変わったかもしれない
         for (uint32_t substep = 0; substep < m_parameters.substeps; ++substep)
             RecordSubstep(list, debugRing, substep);
+
+        if (m_jointCount > 0)  // ジョイントの傷みと切れ(T-1570。ジョイントの無い場面はパスを足さない)
+            RecordPass(list, debugRing, Pass::UpdateJointDamage, BaseConstants(), m_jointCount);
 
         RecordReturnHeat(list, debugRing);
         ++m_tick;

@@ -680,7 +680,7 @@ void UpdateDualsSlot(uint32_t slot, int64_t alphaQ16) {
     }
 }
 
-// ジョイントの λ と硬さの更新(行ごとにバッファの上で。ジョイント〔752 B〕を局所に写さない)
+// ジョイントの λ と硬さの更新と最後の力(行ごとにバッファの上で。ジョイント〔888 B〕を局所に写さない)
 void UpdateJointDualsOf(uint32_t joint, int64_t alphaQ16) {
     const uint32_t a = g_joints[joint].bodyA;
     const uint32_t b = g_joints[joint].bodyB;
@@ -695,6 +695,9 @@ void UpdateJointDualsOf(uint32_t joint, int64_t alphaQ16) {
         g_joints[joint].rows[r] = PxUpdateJointRowDual(g_joints[joint].rows[r], g_joints[joint].stiffness[r],
                                                        g_joints[joint].startError[r], beta, maxPenalty, alphaQ16,
                                                        linearA, angularA, linearB, angularB);
+        g_joints[joint].force[r] = PxJointRowLastForce(g_joints[joint].rows[r], g_joints[joint].stiffness[r],
+                                                       g_joints[joint].startError[r], alphaQ16, linearA, angularA,
+                                                       linearB, angularB);  // T-1570
     }
 }
 

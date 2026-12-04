@@ -51,6 +51,12 @@ namespace bicameral::sim {
         for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r)
             joint.stiffness[r] = source.stiffness[r];
 
+        joint.breakForce = source.breakForce;
+        joint.breakShear = source.breakShear;
+        joint.breakTorque = source.breakTorque;
+        joint.damageThresholdQ16 = source.damageThresholdQ16;
+        joint.damageRateQ16 = source.damageRateQ16;
+
         return joint;
     }
 
@@ -87,6 +93,7 @@ namespace bicameral::sim {
         for (uint32_t i = 0; i < m_parameters.substeps; ++i)
             Substep();
 
+        UpdateJointDamage();
         ReturnHeat();
         ++m_tick;
     }
@@ -425,6 +432,14 @@ namespace bicameral::sim {
     void PhysicsWorld::RecordRowBits(const PxRow& row) {
         m_stats.penaltyBits = std::max(m_stats.penaltyBits, BitsOf(row.penalty));
         m_stats.lambdaBits = std::max(m_stats.lambdaBits, BitsOf(row.lambda));
+    }
+
+    // 刻みの終わり: 最後の力で傷みを進め、強さを超えたら切る(T-1570。GPU の UpdateJointDamage と同じ。切れた組は次の刻みから当たりを取る)
+    void PhysicsWorld::UpdateJointDamage() {
+        for (PhysicsJoint& joint : m_joints) {
+            if (IsJointLive(joint))
+                joint = PxJointDamageStep(joint);
+        }
     }
 
     void PhysicsWorld::UpdateVelocities() {
