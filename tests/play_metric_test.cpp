@@ -262,6 +262,63 @@ namespace {
         EXPECT(!observer.Value(false, 35).measured);  // 読み戻していない刻み
     }
 
+    // --- CPU リファレンスとの許容誤差(T-1538・D-709)---
+
+    void TestTolerance() {
+        constexpr uint64_t CELL_MM3 = 125000000;
+        const PlayMetric volume{.key = "fire",
+                                .label = "fire",
+                                .maxTicks = 60,
+                                .sampleIntervalTicks = 10,
+                                .quantity = PlayMetricQuantity::VolumeAtOrAbove,
+                                .temperatureMillikelvin = 600000,
+                                .stop = PlayMetricStop::AtMost,
+                                .threshold = 0};
+        const PlayMetricValue cpu{.key = "fire",
+                                  .label = "fire",
+                                  .measured = true,
+                                  .reached = true,
+                                  .ticks = 40,
+                                  .quantity = 0,
+                                  .samples = {{0, 0}, {10, 0}, {20, 20 * CELL_MM3}, {30, CELL_MM3}, {40, 0}}};
+        EXPECT(!CheckPlayMetricTolerance(volume, cpu, cpu));
+
+        // --- 量: セル 1 個(絶対)か 1 %(割合)の大きい方まで ---
+        PlayMetricValue gpu = cpu;
+        gpu.samples[3].second = 2 * CELL_MM3;  // セル 1 個の差
+        EXPECT(!CheckPlayMetricTolerance(volume, cpu, gpu));
+        gpu.samples[3].second = 3 * CELL_MM3;  // セル 2 個の差(値の 1 % より大きい)
+        const auto sampleOutside = CheckPlayMetricTolerance(volume, cpu, gpu);
+        EXPECT(sampleOutside && Contains(*sampleOutside, "刻み 30"));
+
+        // --- 止めた刻み: 読み戻し 1 回分(10 刻み)まで。道のりは同じ刻みどうし(長い方の残りは比べない)---
+        gpu = cpu;
+        gpu.ticks = 50;
+        gpu.samples.emplace_back(50, 0);
+        EXPECT(!CheckPlayMetricTolerance(volume, cpu, gpu));
+        gpu.ticks = 60;
+        gpu.samples.emplace_back(60, 0);
+        EXPECT(CheckPlayMetricTolerance(volume, cpu, gpu).has_value());
+
+        // --- 着いたが違えば外・読み戻しの刻みがずれたら外 ---
+        gpu = cpu;
+        gpu.reached = false;
+        EXPECT(CheckPlayMetricTolerance(volume, cpu, gpu).has_value());
+        gpu = cpu;
+        gpu.samples[1].first = 11;
+        EXPECT(CheckPlayMetricTolerance(volume, cpu, gpu).has_value());
+
+        // --- 最高温度は 1 K か 1 % ---
+        PlayMetric peak = volume;
+        peak.quantity = PlayMetricQuantity::MaxTemperature;
+        const PlayMetricValue hot{.key = "fire", .label = "fire", .measured = true, .ticks = 60, .quantity = 300000};
+        PlayMetricValue warmer = hot;
+        warmer.quantity = 303000;  // 1 % = 3000 mK
+        EXPECT(!CheckPlayMetricTolerance(peak, hot, warmer));
+        warmer.quantity = 304000;  // 4000 mK > 大きい方の 1 %(3040 mK)
+        EXPECT(CheckPlayMetricTolerance(peak, hot, warmer).has_value());
+    }
+
     // --- 前の版との差・値のファイル ---
 
     PlayMetricValue Value(std::string key, bool reached, uint64_t ticks, uint64_t quantity) {
@@ -310,6 +367,7 @@ int main() {
     TestBake();
     TestRegion();
     TestObserver();
+    TestTolerance();
     TestCompare();
     if (failureCount != 0) {
         std::printf("play_metric_test: %d 件失敗\n", failureCount);

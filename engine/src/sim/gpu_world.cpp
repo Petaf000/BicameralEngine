@@ -572,7 +572,7 @@ namespace bicameral::sim {
             }
 
             // --- 世界の長さのコマンドは箱のセルの形へ(箱の外・押すは当てない = リングへ足さない。T-1500)---
-            const std::optional<Command> boxCommand = ToBoxCommand(command);
+            const std::optional<Command> boxCommand = ToGpuWorldBoxCommand(command, m_options);
             if (!boxCommand)
                 continue;
 
@@ -593,14 +593,15 @@ namespace bicameral::sim {
         return true;
     }
 
-    std::optional<Command> GpuWorld::ToBoxCommand(const Command& command) const {
+    std::optional<Command> ToGpuWorldBoxCommand(const Command& command, const GpuWorldOptions& options) {
         // 世界の点 → 箱のセル(箱の外は無し)
-        const int64_t boxSide = BoxCellsPerSide();
+        constexpr uint32_t CELL_SIZE_MM = GpuWorld::CELL_SIZE_MM;
+        const int64_t boxSide = int64_t{LAB_BOX_EDGE} * options.shape.rootsX;
         const auto boxCellOf = [&](const WorldPointMm& point) -> std::optional<std::array<uint32_t, 3>> {
             const std::array<int64_t, 3> mm = {point.x, point.y, point.z};
             std::array<uint32_t, 3> cell{};
             for (size_t axis = 0; axis < 3; ++axis) {
-                const int64_t relative = mm[axis] - (int64_t{m_options.boxOriginCells[axis]} * CELL_SIZE_MM);
+                const int64_t relative = mm[axis] - (int64_t{options.boxOriginCells[axis]} * CELL_SIZE_MM);
                 if (relative < 0 || relative / CELL_SIZE_MM >= boxSide)
                     return std::nullopt;
 
@@ -1093,24 +1094,31 @@ namespace bicameral::sim {
         return result;
     }
 
-    // 読み戻した木の箱のセル(レベル 0。細かくする枠を持たない箱)を世界の mm で足す。温度はセルから(RxComputeThermal)
+    // 読み戻した木の箱のセル(レベル 0。細かくする枠を持たない箱)を世界の mm で足す(AnswerGpuWorldQueries)
     std::vector<uint64_t> GpuWorld::AnswerQueries(std::span<const WorldQuery> queries) {
         if (!m_box.Read(m_queryNest)) {
             Log(Channel::Sim, Level::Error, "GpuWorld の問い合わせ: 木を読み戻せない");
             return std::vector<uint64_t>(queries.size(), 0);
         }
 
+        return AnswerGpuWorldQueries(m_queryNest, m_table, m_options, queries);
+    }
+
+    // 箱のセル(レベル 0)を世界の mm で足す。温度はセルから(RxComputeThermal)
+    std::vector<uint64_t> AnswerGpuWorldQueries(const MultiresNest& nest, const BakedReactionTable& table,
+                                                const GpuWorldOptions& options, std::span<const WorldQuery> queries) {
+        constexpr uint32_t CELL_SIZE_MM = GpuWorld::CELL_SIZE_MM;
         WorldQueryAccumulator answers(queries);
-        const auto view = m_table.View();
-        const uint32_t side = BoxCellsPerSide();
-        const std::array<uint32_t, 3>& box = m_options.boxOriginCells;
+        const auto view = table.View();
+        const uint32_t side = LAB_BOX_EDGE * options.shape.rootsX;
+        const std::array<uint32_t, 3>& box = options.boxOriginCells;
         const auto center = [](uint32_t originCell, uint32_t cell) {
             return (int64_t{originCell + cell} * CELL_SIZE_MM) + (CELL_SIZE_MM / 2);
         };
         for (uint32_t z = 0; z < side; ++z) {
             for (uint32_t y = 0; y < side; ++y) {
                 for (uint32_t x = 0; x < side; ++x) {
-                    const reaction::RxCell cell = LabBoxCell(m_queryNest, lab::LabCellIndex(x, y, z), m_options.shape);
+                    const reaction::RxCell cell = LabBoxCell(nest, lab::LabCellIndex(x, y, z), options.shape);
                     const int32_t temperature = reaction::RxComputeThermal(view, cell).temperature;
                     answers.Add({.x = center(box[0], x), .y = center(box[1], y), .z = center(box[2], z)}, CELL_SIZE_MM,
                                 static_cast<uint32_t>(std::max(temperature, 0)), cell);

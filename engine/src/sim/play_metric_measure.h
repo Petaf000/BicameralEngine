@@ -5,7 +5,9 @@
 // 写しの早送り(sim::WorldCopy・ADR-0198)で指標ごとに S(0) を写して、つつきを当てて止め方の条件まで早送りする。
 // 同じ写しを指標の数だけ使い直す(VRAM は世界 2 つ分)。本物の世界には触らない(D-403。元の世界は本物と別)。
 // CPU リファレンス(MeasurePlayMetricReference)は ProbeReference で同じ場面を全部のセルで刻み、同じ判定(PlayMetricObserver)をする。
-// GPU と CPU の値・読み戻した量の道のり・刻みごとのセルのハッシュがビット一致すること(tests/gpu_play_metric_test)。
+// 仮の世界: GPU と CPU の値・読み戻した量の道のり・刻みごとのセルのハッシュがビット一致すること(tests/gpu_play_metric_test)。
+// 新しい世界(T-1538): MeasurePlayMetricNewWorldReference が GpuWorld と同じ初めの木を StepGpuWorldReference で刻み、
+// GPU の値とは許容誤差(PlayMetricTolerance)で比べる(D-709: CPU と GPU のビット一致は求めない)。
 //
 // 流れ(GPU。WorldCopy と同じ約束: 返したリストを同じキューに順に 1 回で投げ、GPU が終えたら Complete()、Finished() まで繰り返す):
 //   Create → RecordNext(この回に進める刻みの上限) → 投げる → Complete() → …
@@ -18,6 +20,7 @@
 #include <expected>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -71,6 +74,31 @@ namespace bicameral::sim {
     [[nodiscard]] PlayMetricValue MeasurePlayMetricReference(const BakedReactionTable& table, const PlayMetric& metric,
                                                              std::vector<uint64_t>* cellHashes = nullptr,
                                                              const PlayMetricReferenceWatch& watch = {});
+
+    // 新しい世界の CPU リファレンス(T-1538): GpuWorld と同じ初めの木(MakeGpuWorldNest。start は Layout にする)を
+    // StepGpuWorldReference で刻み、量は GpuWorld と同じ問い合わせ(AnswerGpuWorldQueries)。options は GPU で測った時と同じ形。
+    // stateHashes があれば S(1)〜S(止めた刻み) の状態のハッシュ(SummarizeGpuWorldNest。GPU の WorldTickSummary::cellHash と同じ
+    // 作り。ビット一致は求めない = 比べるなら合った数を見るだけ)
+    [[nodiscard]] PlayMetricValue MeasurePlayMetricNewWorldReference(const BakedReactionTable& table,
+                                                                     const PlayMetric& metric, GpuWorldOptions options,
+                                                                     std::vector<uint64_t>* stateHashes = nullptr);
+
+    // CPU リファレンスと GPU の値の許容(D-709。値はこの段の一旦の決定 = ADR-0599)。
+    // 量の差 ≤ max(量の種類ごとの絶対の値, 大きい方の値 / relativeDivisor)・止めた刻みの差 ≤ 読み戻しの間隔 × tickSamples
+    struct PlayMetricTolerance {
+        uint64_t temperatureMilliKelvin = 1000;       // 最高温度: 1 K
+        uint64_t volumeCubicMillimeters = 125000000;  // しきい値以上の体積: 0.5 m のセル 1 個
+        uint64_t speciesMicromoles = 1000;            // 物質の量: 1 mmol
+        uint64_t relativeDivisor = 100;               // 1 %
+        uint64_t tickSamples = 1;                     // 止めた刻みは読み戻し 1 回分までずれてよい
+    };
+
+    // reference(CPU)と measured(GPU)が許容の内か。内なら空、外なら最初に外れた所の説明。
+    // 測れた・着いたは同じであること。量の道のりは同じ刻みの読み戻しどうしで比べ、短い方の刻みが長い方の頭と同じであること
+    [[nodiscard]] std::optional<std::string> CheckPlayMetricTolerance(const PlayMetric& metric,
+                                                                      const PlayMetricValue& reference,
+                                                                      const PlayMetricValue& measured,
+                                                                      const PlayMetricTolerance& tolerance = {});
 
     class PlayMetricMeasurer {
     public:

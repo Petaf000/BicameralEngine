@@ -129,6 +129,88 @@ namespace bicameral::sim {
         }
     }
 
+    // --- 新しい世界の CPU リファレンス(T-1538)---
+
+    PlayMetricValue MeasurePlayMetricNewWorldReference(const BakedReactionTable& table, const PlayMetric& metric,
+                                                       GpuWorldOptions options, std::vector<uint64_t>* stateHashes) {
+        options.start = GpuWorldStart::Layout;  // CreateNewWorld と同じ(場面は表の世界の組み立て)
+        MultiresNest nest = MakeGpuWorldNest(table, options);
+        const std::vector<Command> commands = MakePokeCommands(metric);  // 世界の長さのまま(刻みの参照が箱のセルへ直す)
+        const std::array<WorldQuery, 1> query = {MakePlayMetricWorldQuery(metric)};
+        PlayMetricObserver observer(metric);
+        size_t nextCommand = 0;
+
+        for (uint64_t tick = 0;; ++tick) {
+            if (tick % metric.sampleIntervalTicks == 0 &&
+                observer.ObserveQuantity(tick, AnswerGpuWorldQueries(nest, table, options, query)[0])) {
+                return observer.Value(true, tick);
+            }
+
+            if (tick == metric.maxTicks)
+                return observer.Value(false, tick);
+
+            const size_t first = nextCommand;
+            while (nextCommand < commands.size() && commands[nextCommand].targetTick == tick)
+                ++nextCommand;
+
+            StepGpuWorldReference(nest, table, tick, std::span(commands).subspan(first, nextCommand - first), options);
+            if (stateHashes == nullptr)
+                continue;
+
+            const auto summary = SummarizeGpuWorldNest(nest, table);
+            stateHashes->push_back(summary ? summary->stateHash : 0);
+        }
+    }
+
+    // --- 許容誤差(D-709。T-1538)---
+
+    std::optional<std::string> CheckPlayMetricTolerance(const PlayMetric& metric, const PlayMetricValue& reference,
+                                                        const PlayMetricValue& measured,
+                                                        const PlayMetricTolerance& tolerance) {
+        if (reference.measured != measured.measured || reference.reached != measured.reached) {
+            return std::format("測れた・着いたが違う(CPU {}・{} / GPU {}・{})", reference.measured, reference.reached,
+                               measured.measured, measured.reached);
+        }
+
+        // --- 量: 種類ごとの絶対の値か、大きい方の値の割合の大きい方まで ---
+        uint64_t absolute = tolerance.speciesMicromoles;
+        if (metric.quantity == PlayMetricQuantity::MaxTemperature)
+            absolute = tolerance.temperatureMilliKelvin;
+        else if (metric.quantity == PlayMetricQuantity::VolumeAtOrAbove)
+            absolute = tolerance.volumeCubicMillimeters;
+
+        const uint64_t divisor = std::max<uint64_t>(1, tolerance.relativeDivisor);
+        const auto within = [&](uint64_t a, uint64_t b) {
+            const uint64_t difference = a > b ? a - b : b - a;
+            return difference <= std::max(absolute, std::max(a, b) / divisor);
+        };
+
+        // --- 止めた刻み・止めた刻みの量 ---
+        const uint64_t tickDifference = reference.ticks > measured.ticks ? reference.ticks - measured.ticks
+                                                                         : measured.ticks - reference.ticks;
+        const uint64_t tickLimit = metric.sampleIntervalTicks * tolerance.tickSamples;
+        if (tickDifference > tickLimit)
+            return std::format("止めた刻みが違う(CPU {} / GPU {}・許容 {})", reference.ticks, measured.ticks,
+                               tickLimit);
+
+        if (!within(reference.quantity, measured.quantity))
+            return std::format("止めた刻みの量が違う(CPU {} / GPU {})", reference.quantity, measured.quantity);
+
+        // --- 量の道のり: 同じ刻みの読み戻しどうし ---
+        const size_t common = std::min(reference.samples.size(), measured.samples.size());
+        for (size_t index = 0; index < common; ++index) {
+            const auto& [cpuTick, cpuQuantity] = reference.samples[index];
+            const auto& [gpuTick, gpuQuantity] = measured.samples[index];
+            if (cpuTick != gpuTick)
+                return std::format("読み戻し {} の刻みが違う(CPU {} / GPU {})", index, cpuTick, gpuTick);
+
+            if (!within(cpuQuantity, gpuQuantity))
+                return std::format("刻み {} の量が違う(CPU {} / GPU {})", cpuTick, cpuQuantity, gpuQuantity);
+        }
+
+        return std::nullopt;
+    }
+
     // --- GPU ---
 
     std::expected<PlayMetricMeasurer, std::string> PlayMetricMeasurer::Create(ID3D12Device5* device,
