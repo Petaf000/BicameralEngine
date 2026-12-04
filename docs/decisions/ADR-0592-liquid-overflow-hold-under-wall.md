@@ -1,6 +1,6 @@
 # ADR-0592 液体のオーバーフローを天井(壁)の下で止めて持ち、圧の解きで押し出す
 
-- Status: Proposed(仮・ユーザー未確認。2026-12-04 ワーカー T-1526)
+- Status: Accepted(2026-12-04 ユーザー「おすすめ・仮の形で決めて良い」= D-743。前: Proposed(仮・ユーザー未確認。2026-12-04 ワーカー T-1526))
 - 日付: 2026-12-04
 - 決めた人: Claude(ワーカー。案のみ。決めるのはユーザー)
 - 関係: T-1526・T-1506・ADR-0587・ADR-0563・shaders/sim/liquid_pressure.hlsl の LqSettle・LqAssemble・liquid_pressure.hlsli の KeptAmount・OverfillSpeed

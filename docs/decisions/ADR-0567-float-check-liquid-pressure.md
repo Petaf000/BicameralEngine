@@ -1,6 +1,6 @@
 # ADR-0567 float_check を液体の圧の解きだけ外す形(名前で許す 1 組のファイル・量は整数のまま)
 
-- Status: Proposed(案・仮。2026-12-02 ワーカー T-1453。ユーザー未確認。**2026-12-03 T-1476 で案 A のツールの変更を入れた**: shaders/CMakeLists.txt の `BICAMERAL_FLOAT_ALLOWED` = sim/liquid_pressure.hlsl・sim/liquid_pressure.hlsli の 2 つ・source_float_check.py `--allow`。気体の面のパスへ広げるかは C-3 で決める〔司令塔 2026-12-03〕)
+- Status: Accepted(2026-12-04 ユーザー「おすすめ・仮の形で決めて良い」= D-735。前: Proposed(案・仮。2026-12-02 ワーカー T-1453。ユーザー未確認。**2026-12-03 T-1476 で案 A のツールの変更を入れた**: shaders/CMakeLists.txt の `BICAMERAL_FLOAT_ALLOWED` = sim/liquid_pressure.hlsl・sim/liquid_pressure.hlsli の 2 つ・source_float_check.py `--allow`。気体の面のパスへ広げるかは C-3 で決める〔司令塔 2026-12-03〕))
 - 日付: 2026-12-02
 - 決めた人: Claude(ワーカー。案のみ)
 - 関係: D-728(液体の解きは 32bit の浮動小数点・量は整数)・D-709(同じ機械で同じ結果)・ADR-0563・docs/design/04-numerics-determinism.md §4・

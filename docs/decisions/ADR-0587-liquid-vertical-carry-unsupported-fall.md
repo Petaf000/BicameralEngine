@@ -1,6 +1,6 @@
 # ADR-0587 液体の縦の面の運動量の移流と、支えの無い水の下向きの移し(満ち具合の分)
 
-- Status: Proposed(仮・ユーザー未確認。2026-12-04 ワーカー T-1506)
+- Status: Accepted(2026-12-04 ユーザー「おすすめ・仮の形で決めて良い」= D-743。前: Proposed(仮・ユーザー未確認。2026-12-04 ワーカー T-1506))
 - 日付: 2026-12-04
 - 決めた人: Claude(ワーカー。案のみ。決めるのはユーザー)
 - 関係: T-1506・T-1477・ADR-0581・ADR-0563・D-712(速い所のティック)・wide-water §5.2(滝の幕 S1〜S3)・shaders/sim/liquid_pressure.hlsli の TransferOf・Supported・CarriedVelocity
