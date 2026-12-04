@@ -1,6 +1,6 @@
 # T-1441 見る口: 見る体積で描画・面に沿っての印を一つに(付け替えの列 R-5)
 
-- Status: Open(2026-12-04 wt2 が完了条件 3 を D-733 で実装〔ブランチ t-1441-solid-mark-editor〕。完了条件 4 の確かめはその作業ログ)
+- Status: Done(2026-12-04 wt2。完了条件 3・4 を D-733 で〔ブランチ t-1441-solid-mark-editor〕)
 - 種類: 工学
 - PC: 必須
 - 見積もり: チャット 1 回分(未確認。render/probe_view・shaders/render/probe_view.hlsl の PROBE_GRID_SIZE 21 か所・sim/probe_surface)
@@ -15,7 +15,7 @@
 - [x] render/probe_view(.h・.cpp・constants)と shaders/render/probe_view.hlsl が格子の大きさ・原点・セルの大きさを定数バッファの値で受ける(`PROBE_GRID_SIZE` を使わない)
 - [x] render/debug_view_controller・editor/surface_pick・frame_loop の `m_viewController(sim::PROBE_GRID_SIZE, ...)`・`PickSurfaceCell(..., sim::PROBE_GRID_SIZE)` を `ViewVolume().cellsPerSide` に
 - [x] 面に沿っての印(sim/probe_surface・shaders/sim/probe_surface.hlsl: 64³ の固い物の印)を、見る体積の相/固い物の印から作る(口のフック `afterExtract` だけを使う。`SetProbeExtractHook` から外す)(2026-12-04。D-733: 区画はエディタの時だけ)
-- [ ] **合格: image_* が同じ絵(差 0)・surface_pick の試験・window_place_* / window_hot_reload(--peek)が同じハッシュ列**
+- [x] **合格: image_* が同じ絵(差 0)・surface_pick の試験・window_place_* / window_hot_reload(--peek)が同じハッシュ列**(2026-12-04。下の作業ログ)
 
 ## 引き継ぎ(T-1440 の作業役から)
 - 覗き窓(ProbePeek)は D-724 で止める側なので、`SetProbeExtractHook` に覗き窓だけ残してよい(R-13b で消える)。
@@ -64,3 +64,6 @@
   `ProbeSurface` の GPU 部分は消し、sim/probe_surface は CPU リファレンス `BuildProbeSurfaceMask` だけ。`SetProbeExtractHook` は覗き窓だけ。
 - 試験: gpu_probe_place(区画を GPU で書き口と同じ道で読み戻した印が CPU とビット一致・抽出 +32 KiB・エディタでない仮の世界は前と同じ大きさ)、
   gpu_world(エディタの形の世界: 箱の外・空気は 0・置いた木は 1・印は 27 セル以下。ゲームの形: 書き先は前と同じ大きさ)。
+- 確かめ(release・main 4f51f716 へ rebase の後。警告 0・archmap --check OK): world_port・surface_pick・float_check_* 5 本・dxil_alloca_check・gpu_world・gpu_probe_place(_warp)、
+  window_place_* 4・window_replay_* 6・window_hot_reload(_game)_* 6・window_blank_* 3・window_newworld_* 9・image_probe_volume / slice(_capture)・image_newworld_*・image_compare_selftest(計 46 本すべて通った)。
+- 費用: エディタでない時は書き先も段も前と同じ(試験で大きさを確かめた)。エディタでも筆が「面に沿って」の時だけ段 1 つ(64³ で 8192 スレッド)+ 32 KiB の写し(GPU の時間は測っていない = 未確認)。
