@@ -449,8 +449,15 @@ endforeach()
 bicameral_add_shader(sim/surface_detail.hlsl PROFILE cs_6_8 ENTRY Contacts NAME surface_detail_contacts)
 bicameral_add_shader(sim/surface_detail.hlsl PROFILE cs_6_8 ENTRY Openness NAME surface_detail_openness)
 
-# 新しいセルのページの器(見出し・密な並び・疎なフィールドの取る / 返す。T-1539・ADR-0593。呼ぶ順は tests/gpu_cell_page_store_test.cpp)
-bicameral_add_shader(sim/cell_page_store.hlsl PROFILE cs_6_8 ENTRY CpsStep NAME cell_page_store_step)
+# 新しいセルのページの器(見出し・密な並び・疎なフィールドの取る / 返す。T-1539・ADR-0593)。
+# 1 つの段を前置和の共通の部品(common/page_scan.hlsli)で並べて回す(T-1540・ADR-0601。呼ぶ順は cell_page_store.hlsl の頭・tests/gpu_cell_page_store_test.cpp)
+foreach(_entry IN ITEMS ReleaseScan:release_scan ReleaseGrant:release_grant ReleaseApply:release_apply Side:side
+                        TakeScan:take_scan TakeGrant:take_grant TakeApply:take_apply TakeClear:take_clear)
+  string(REPLACE ":" ";" _pair "${_entry}")
+  list(GET _pair 0 _function)
+  list(GET _pair 1 _name)
+  bicameral_add_shader(sim/cell_page_store.hlsl PROFILE cs_6_8 ENTRY Cps${_function} NAME cell_page_store_${_name})
+endforeach()
 bicameral_add_shader(sim/cell_page_store.hlsl PROFILE cs_6_8 ENTRY CpsFill NAME cell_page_store_fill)
 
 # 細かくする時の「置かれ方で配る」(T-1159。D-664・20 §10.5)。state_field.hlsli と placement_refine.hlsli を DXC で通す入口を兼ねる

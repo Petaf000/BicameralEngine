@@ -6,8 +6,11 @@
 //   5. スリープしたページは、ほかのページの要求をいくら当てても中身が変わらない
 //   6. セーブポイント: 像に戻すと同じ・大きさの違う器には戻さない
 //   7. 乱数の要求を 500 段: pageOf が重ならない・使っている数 = 高さ − 空きの数 = 持っているセルのページの数
+//   8. 並べて回す形(GPU の前置和のパスと同じ page_scan.hlsli の式。T-1540)が 1 スレッドの段と乱数の 300 段でビット単位で同じ
+#include <algorithm>
 #include <cstdint>
 #include <format>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -217,6 +220,127 @@ namespace {
                "戻した器も同じ要求で同じ像");
     }
 
+    // --- 並べて回す形(T-1540・ADR-0601)の CPU の写し: GPU の 8 つのパスと同じ式(page_scan.hlsli)で 1 つの段を当てる ---
+    // 順位はページの番号の順の数え上げ(GPU は前置和)。1 スレッドで順に回す CellPageStore::Step と像がビット単位で同じことを確かめる
+    struct RankImage {
+        uint32_t poolPages = 0;
+        std::vector<uint32_t> side;
+        std::vector<uint32_t> bundle;
+    };
+
+    void ReleaseByRank(RankImage& image, uint32_t field, std::span<const uint32_t> requests) {
+        const uint32_t start = image.bundle[CpsBundleStartAddress(field)];
+        uint32_t* store = image.bundle.data() + start;
+        const uint32_t freeCount = store[CPS_H_FREE_COUNT];
+        uint32_t rank = 0;
+        for (uint32_t cellPage = 0; cellPage < image.poolPages; ++cellPage) {
+            const uint32_t request = requests[cellPage];
+            const bool release = ((request >> (CPS_REQUEST_RELEASE_SHIFT + field)) & 1u) != 0 ||
+                                 (request & CPS_REQUEST_FREE_PAGE) != 0;
+            uint32_t& pageOf = store[CpsPageOfAddress(cellPage)];
+            if (!release || pageOf == CPS_NO_PAGE)
+                continue;
+
+            store[CpsFreeAddress(image.poolPages, PsStackPushPosition(rank, freeCount))] = pageOf;
+            pageOf = CPS_NO_PAGE;
+            ++rank;
+        }
+
+        store[CPS_H_FREE_COUNT] = freeCount + rank;
+        store[CPS_H_RELEASED] += rank;
+    }
+
+    void TakeByRank(RankImage& image, uint32_t field, std::span<const uint32_t> requests) {
+        const uint32_t start = image.bundle[CpsBundleStartAddress(field)];
+        uint32_t* store = image.bundle.data() + start;
+        std::vector<uint32_t> wanted;
+        for (uint32_t cellPage = 0; cellPage < image.poolPages; ++cellPage) {
+            const uint32_t request = requests[cellPage];
+            const bool take = ((request >> (CPS_REQUEST_TAKE_SHIFT + field)) & 1u) != 0 &&
+                              (request & CPS_REQUEST_FREE_PAGE) == 0;
+            if (take && store[CpsPageOfAddress(cellPage)] == CPS_NO_PAGE)
+                wanted.push_back(cellPage);
+        }
+
+        const uint32_t capacity = store[CPS_H_CAPACITY];
+        const uint32_t pageWords = store[CPS_H_PAGE_WORDS];
+        const uint32_t freeCount = store[CPS_H_FREE_COUNT];
+        const uint32_t top = store[CPS_H_TOP];
+        const auto requested = static_cast<uint32_t>(wanted.size());
+        const uint32_t granted = PsGranted(requested, CpsTakeRoom(capacity, freeCount, top));
+        for (uint32_t rank = 0; rank < granted; ++rank) {
+            const uint32_t page = PsStackFromFree(rank, freeCount)
+                                      ? store[CpsFreeAddress(image.poolPages, PsStackFreePosition(rank, freeCount))]
+                                      : PsStackNewPage(rank, freeCount, top);
+            std::fill_n(store + CpsDataAddress(image.poolPages, capacity, pageWords, page, 0), pageWords, 0u);
+            store[CpsPageOfAddress(wanted[rank])] = page;
+        }
+
+        store[CPS_H_FREE_COUNT] = PsStackFreeAfter(granted, freeCount);
+        store[CPS_H_TOP] = PsStackTopAfter(granted, freeCount, top);
+        store[CPS_H_TAKEN] += granted;
+        store[CPS_H_SHORTAGE] += requested - granted;
+    }
+
+    void StepByRank(RankImage& image, std::span<const uint32_t> requests) {
+        for (uint32_t field = 0; field < CPS_FIELD_COUNT; ++field)
+            ReleaseByRank(image, field, requests);
+
+        for (uint32_t cellPage = 0; cellPage < image.poolPages; ++cellPage) {
+            const uint32_t request = requests[cellPage];
+            const bool freePage = (request & CPS_REQUEST_FREE_PAGE) != 0;
+            if (!freePage && (request & CPS_REQUEST_USE_PAGE) == 0)
+                continue;
+
+            const auto first = image.side.begin() + CpSideWord(cellPage, 0);
+            std::fill(first, first + CP_SIDE_WORDS, 0u);
+            image.side[CpSideWord(cellPage, CP_H_FLAGS)] = freePage ? 0u : CP_FLAG_IN_USE;
+        }
+
+        for (uint32_t field = 0; field < CPS_FIELD_COUNT; ++field)
+            TakeByRank(image, field, requests);
+    }
+
+    // 書く段の代わり: 持っているフィールドのページの語を、段の番号で決まる値にする(取ったページが 0 から、を比べに効かせる)
+    void FillBoth(CellPageStore& store, RankImage& image, uint32_t step) {
+        for (uint32_t cellPage = 0; cellPage < store.PoolPages(); ++cellPage) {
+            for (uint32_t field = 0; field < CPS_FIELD_COUNT; ++field) {
+                const uint32_t start = image.bundle[CpsBundleStartAddress(field)];
+                const uint32_t* header = image.bundle.data() + start;
+                const uint32_t page = header[CpsPageOfAddress(cellPage)];
+                const uint32_t value = CpsFillValue(step, cellPage, 3, field);
+                if (!store.SetFieldWord(field, cellPage, 3, value) || page == CPS_NO_PAGE)
+                    continue;
+
+                image.bundle[start + CpsDataAddress(image.poolPages, header[CPS_H_CAPACITY], header[CPS_H_PAGE_WORDS],
+                                                    page, 3)] = value;
+            }
+        }
+    }
+
+    void CheckRankForm() {
+        const uint32_t pools[] = {40, 2500};
+        for (const uint32_t pool : pools) {
+            CellPageStore store = MakeStore(pool, pool / 4, pool / 2);
+            RankImage image{.poolPages = pool, .side = store.SideImage(), .bundle = store.BundleImage()};
+            Random random;
+            bool same = true;
+            for (uint32_t step = 0; step < 300; ++step) {
+                const std::vector<uint32_t> requests = RandomRequests(random, pool);
+                store.Step(requests);
+                StepByRank(image, requests);
+                FillBoth(store, image, step);
+                same = same && store.SideImage() == image.side && store.BundleImage() == image.bundle;
+            }
+
+            Expect(same,
+                   std::format("並べて回す形の式(page_scan.hlsli)が 1 スレッドの段と 300 段ビット単位で同じ(プール {})",
+                               pool));
+            Expect(store.HeaderWord(FRACTION, CPS_H_SHORTAGE) > 0,
+                   std::format("プール {}: 断った要求がある(場面の確かめ)", pool));
+        }
+    }
+
 }  // namespace
 
 int main() {
@@ -225,6 +349,7 @@ int main() {
     CheckPageRequests();
     CheckAsleep();
     CheckRandom();
+    CheckRankForm();
     if (failureCount == 0)
         Log(Channel::Sim, Level::Info, "cell_page_store: OK");
 

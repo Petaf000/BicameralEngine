@@ -352,7 +352,10 @@ views:
           note: "CPU と GPU が同じ関数。刻みごとに作り永続しない。今の熱のキャッシュ・MrCellThermal・ShareCellVolume・液体と気体の区画の数え方とビット一致(cell_view_test)。相の表は sim::MakeSpeciesPhases の 1 か所(固体の動く 1 bit と安息角の tan θ。ばらける固体の和 CV_VIEW_LOOSE。T-0819・ADR-0359)。置き換えは T-0714。ADR-0333" }
       - { id: cellpagestore, group: simlib, label: "CellPageStore<br/>新しいセルのページの見出し・密な並び・疎なフィールド(T-1539)<br/>取る・返す・スリープしたページも持つ・セーブポイント",
           code: "engine/src/sim/cell_page_store.cpp::CellPageStore::Step", ticket: T-1539, doc: docs/decisions/ADR-0593-cell-page-header-sparse.md,
-          note: "並びは shaders/common/cell_page_store.hlsli(C++ と HLSL の共通)。GPU の段は shaders/sim/cell_page_store.hlsl(1 スレッドで番号の順に取る・返す)。B-1 境目の端数・B-2 − 側の境目の面の速さを疎なフィールドに登録。中身の式は持たない。ADR-0593" }
+          note: "並びは shaders/common/cell_page_store.hlsli(C++ と HLSL の共通)。GPU の段は shaders/sim/cell_page_store.hlsl(前置和の共通の部品 page_scan で順位を決めて 8 つのパスで並べて回す。像は 1 スレッドの CPU の参照とビット単位で同じ。T-1540)。B-1 境目の端数・B-2 − 側の境目の面の速さを疎なフィールドに登録。中身の式は持たない。ADR-0593" }
+      - { id: pagescan, group: simlib, label: "PsGroupExclusive<br/>ページの要求の前置和と配る の共通の部品(T-1540・C-1)<br/>順位 → 空きのスタック / リングから配る",
+          code: "shaders/common/page_scan.hlsli::PsGroupExclusive", ticket: T-1540, doc: docs/decisions/ADR-0601-page-scan-common.md,
+          note: "1 グループ 1024 要素のウェーブの前置和 + グループの始まり(1 スレッド)+ 順位 < 配れる数 で配る。整数の和だけなので順やウェーブの幅によらない。使い手: セルのページの器(cell_page_store.hlsl)・C-6 の試作(bench/cell_coarsen.hlsl)。ADR-0601" }
       - { id: transportapply, group: simlib, label: "TxFlowCell<br/>面の帳簿と当てる段(土台の段 1 ④。T-0714)<br/>流す → 上限 → 当てる → 欄 → 帳簿 → 起こす",
           code: "shaders/common/transport_apply.hlsli::TxFlowCell", ticket: T-0714, doc: docs/decisions/ADR-0334-transport-apply.md,
           note: "種類は坂・面の式・安定の条件の 3 つだけを渡す(最初の種類は陽の伝導 TxConduction。transport_conduction.hlsli)。世界は面の隣・見立て・端数の置き場・変化の表を渡す。MR の CPU の伝導と GPU の伝導の段(T-0766)がこれを呼び、今の MR の試験とビット一致。上限は出る側・入る側の倍率(Q32。Jacobi)。自分の側の坂・係数はセルごとに 1 回(TxMakeSelfSide。T-0768)。流れを面の並びで解く種類(陰の伝導)は同じ当てる段の面 1 つの形 TxApplyFaceFlow で両側へ(T-0715)。ADR-0334" }
