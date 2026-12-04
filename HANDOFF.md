@@ -8,6 +8,7 @@
 - **入れた**: t-1540-page-scan-dispatch(wt3・T-1540 Done = 前置和の共通の部品 shaders/common/page_scan.hlsli でページの器の段を 8 パスに並べて回す・CPU の参照とビット一致・ハッシュ不変・C-6 の bench も同じ部品に・ADR-0601)。release ビルド OK・dxil_alloca_check・float_check 系・world_port・cell_page_store・gpu_world・gpu_liquid_pages・gpu_cell_page_store 合格(20261204-062931-test)→ push。分けたもの: GpuWorld が器の段を回す所(T-1534・T-1535 が器を使う時)・1 段の時間の計測。
 - サーバーが 06:2x UTC 前に止まり wt2・wt4・wt5・wt6 の作業役が止まった → 自動で再開中。
 - wt3 の次: C-4(f16 の最も近い丸めを共通に・気体の面にも)→ A-3 押す物質の流れを動いている所だけ疎に(D-741)。
+- **入れた**: t-1546-frame-budget(wt6・T-1546 Done = フレーム全体の予算表〔チケットの「表」・perf.md〕・丸めた凸の当たりの GPU の費用の道具 convex_contact_gpu〔float 12000 組 0.39〜0.47 ms〕・既定は不変)。release ビルド OK・dxil_alloca_check・float_check 系・world_port・physics_lab_impact(_convex)・gpu_world・gpu_physics 合格(20261204-065353-test)→ push。表をユーザーへ出し、Q225・Q221 に加えて Q226(フレームの目標の読み方 = 描画 12 ms は 30 fps 前提・水の合格は 60 fps の食い違い)・Q227(当たりの式を float の例外に)を足した。wt6 の次は T-1538。
 
 ## 2026-12-04 本体 37 回目(司令塔・並走。claude/57 の再開)
 - 未反映の決定は無し。ランナーは本体 + wt2〜wt6 とも稼働。H: の空きは 34 GB(作業役は release だけ・20 GB を切ったら止める)。配りは runner/brief-2026-12-04.md・番号は COMMANDER。
