@@ -27,17 +27,19 @@ namespace bicameral::editor {
         constexpr float SLICE_MAX_PIXELS = 190.0f;
         constexpr float HOT_KELVIN = 2000.0f;
 
-        // 新しい世界の箱(根を x・y・z に並べる。立方体でなくてよい = T-1558。細かくする枠はまだ = T-1557)
-        constexpr std::array<lab::LabBoxShape, 6> WORLD_BOX_SHAPES = {
+        // 新しい世界の箱(根を x・y・z に並べる。立方体でなくてよい = T-1558)。細かくできる箱は仮の世界の実験室と同じ枠の数(T-1557)
+        constexpr std::array<lab::LabBoxShape, 8> WORLD_BOX_SHAPES = {
             lab::LabBoxShape{.rootsX = 1, .rootsY = 1, .rootsZ = 1},
             lab::LabBoxShape{.rootsX = 2, .rootsY = 2, .rootsZ = 2},
             lab::LabBoxShape{.rootsX = 4, .rootsY = 4, .rootsZ = 4},
             lab::LabBoxShape{.rootsX = 2, .rootsY = 1, .rootsZ = 1},
             lab::LabBoxShape{.rootsX = 4, .rootsY = 1, .rootsZ = 2},
-            lab::LabBoxShape{.rootsX = 4, .rootsY = 4, .rootsZ = 1}};
-        constexpr std::array<const char*, 6> WORLD_BOX_LABELS = {"4 m 角(根 1)",       "8 m 角(根 2×2×2)",
-                                                                 "16 m 角(根 4×4×4)",  "8×4×4 m(根 2×1×1)",
-                                                                 "16×4×8 m(根 4×1×2)", "16×16×4 m(根 4×4×1)"};
+            lab::LabBoxShape{.rootsX = 4, .rootsY = 4, .rootsZ = 1},
+            lab::LabBoxShape{.rootsX = 1, .rootsY = 1, .rootsZ = 1, .refineBlocks = sim::LAB_DEFAULT_REFINE_BLOCKS},
+            lab::LabBoxShape{.rootsX = 2, .rootsY = 2, .rootsZ = 2, .refineBlocks = sim::LAB_DEFAULT_REFINE_BLOCKS}};
+        constexpr std::array<const char*, 8> WORLD_BOX_LABELS = {
+            "4 m 角(根 1)",       "8 m 角(根 2×2×2)",    "16 m 角(根 4×4×4)",    "8×4×4 m(根 2×1×1)",
+            "16×4×8 m(根 4×1×2)", "16×16×4 m(根 4×4×1)", "4 m 角・細かくできる", "8 m 角・細かくできる"};
 
         // 箱の軸ごとのセルの数
         std::array<int, 3> BoxEdges(lab::LabBoxShape shape) {
@@ -343,6 +345,25 @@ namespace bicameral::editor {
             static_cast<void>(m_worldSession->SetTemperatureRegion(WorldPlaceRange(), milliKelvin));
 
         ImGui::EndDisabled();
+        BuildWorldRefineControls();
+    }
+
+    // 範囲を細かくする(T-1557。細かくできる箱だけ)。細かくしたブロックの数は最後に読み戻した状態から
+    void LabPanel::BuildWorldRefineControls() {
+        const lab::LabBoxShape shape = m_worldSession->Shape();
+        ImGui::BeginDisabled(shape.refineBlocks == 0 || m_worldSession->Replaying());
+        for (uint32_t levels = 1; levels <= lab::LAB_MAX_REFINE_LEVELS; ++levels) {
+            ImGui::SameLine();
+            if (ImGui::Button(std::format("{} 段細かく", levels).c_str()))
+                static_cast<void>(m_worldSession->Refine(WorldPlaceRange(), levels));
+        }
+
+        ImGui::EndDisabled();
+        if (shape.refineBlocks != 0 && m_worldSession->HasState()) {
+            ImGui::TextDisabled("細かくしたブロック %u / 枠 %u(S(%llu))",
+                                sim::LabRefinedBlockCount(m_worldSession->State()), shape.refineBlocks,
+                                static_cast<unsigned long long>(m_worldSession->StateTick()));
+        }
     }
 
     void LabPanel::BuildWorldStepControls() {

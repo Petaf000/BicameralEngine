@@ -7,6 +7,9 @@
 //   - 記録(BLAB)を読み直し、最初の表だけを持つ別の実験室で記録の表を足して再生すると同じハッシュの列
 // 根が立方体に並ばない箱(T-1558。4×1×2 = 32×8×16 セル): 根の境をまたいで木を燃やし、CPU と許容の内・箱の角の窒素がそのまま・
 //   記録から同じ形の別の実験室で再生すると同じハッシュの列
+// 細かくする(T-1557・ADR-0614): 細かくできる箱(根 1・枠 LAB_DEFAULT_REFINE_BLOCKS)で燃やしている途中に火の周りを 2 段細かくし、
+//   - 細かくしたブロックがある・CPU の参照(StepLabBox)と箱のセルも細かいセルも許容の内(細かくしたブロックの数も同じ)
+//   - 細かくした後に細かいセルへ置いた熱が CPU と同じに流れる・記録を別の実験室で再生すると同じハッシュの列
 // 引数は gpu_test_options.h。
 #include <algorithm>
 #include <array>
@@ -40,6 +43,8 @@ namespace {
     constexpr sim::LabCellPosition HYDROGEN_CELL = {.x = 1, .y = 1, .z = 1};
     constexpr lab::LabBoxShape LONG_SHAPE = {.rootsX = 4, .rootsY = 1, .rootsZ = 2, .refineBlocks = 0};
     constexpr uint32_t LONG_TICKS = 40;
+    constexpr uint32_t REFINED_TICKS = 20;                // 細かくした後に流すティック
+    constexpr uint32_t REFINED_HOT_MILLIKELVIN = 900000;  // 細かいセル 1 つへ置く熱
 
     // 読み戻した箱の物質 species の合計と、表の外の ID のセルの数
     struct BoxCount {
@@ -245,6 +250,67 @@ namespace {
         return {};
     }
 
+    // 細かくできる箱で燃やし、火の周りを 2 段細かくして流す(T-1557)
+    std::expected<void, std::string> RunRefine(ID3D12Device5* device, const sim::BakedReactionTable& table) {
+        const lab::LabBoxShape shape = {
+            .rootsX = 1, .rootsY = 1, .rootsZ = 1, .refineBlocks = sim::LAB_DEFAULT_REFINE_BLOCKS};
+        auto session = sim::LabWorldSession::Create(device, table, FIRST_TABLE_VERSION, shape);
+        if (!session)
+            return std::unexpected(session.error());
+
+        const std::vector<sim::LabMaterial> materials = sim::MakeLabMaterials(table);
+        const auto wood = std::ranges::find_if(materials, [](const sim::LabMaterial& m) { return m.name == "木"; });
+        if (wood == materials.end())
+            return std::unexpected("木の材料が無い");
+
+        if (auto burned = Burn(*session, *wood); !burned)
+            return burned;
+
+        // --- 火の周り (2..5)³ を 2 段細かくする → 次のティックに細かいセル 1 つへ熱を置く ---
+        const sim::LabCellRange around = {.low = {.x = 2, .y = 2, .z = 2}, .high = {.x = 5, .y = 5, .z = 5}};
+        if (!session->Refine(around, lab::LAB_MAX_REFINE_LEVELS))
+            return std::unexpected("細かくする印を置けない");
+
+        if (auto stepped = session->Step(1); !stepped)
+            return stepped;
+
+        if (auto inside = CompareInside(*session, "細かくしたティック"); !inside)
+            return inside;
+
+        if (sim::LabRefinedBlockCount(session->State()) == 0)
+            return std::unexpected("細かくしたブロックが無い");
+
+        const sim::LabCellPosition fine = {.x = 9, .y = 9, .z = 9, .level = lab::LAB_MAX_REFINE_LEVELS};
+        static_cast<void>(session->SetTemperature(fine, REFINED_HOT_MILLIKELVIN));
+        if (auto stepped = session->Step(REFINED_TICKS); !stepped)
+            return stepped;
+
+        if (auto inside = CompareInside(*session, "細かくして流した"); !inside)
+            return inside;
+
+        Log(Channel::Gpu, Level::Info, "gpu_lab_world_test: 細かくしたブロック {} 個(枠 {})",
+            sim::LabRefinedBlockCount(session->State()), shape.refineBlocks);
+
+        // --- 記録を別の実験室で再生する ---
+        const sim::LabRecording recorded = session->Recording();
+        auto other = sim::LabWorldSession::Create(device, table, FIRST_TABLE_VERSION, shape);
+        if (!other)
+            return std::unexpected(other.error());
+
+        if (auto replayed = other->Replay(recorded); !replayed)
+            return replayed;
+
+        if (auto finished = other->Finish(); !finished)
+            return finished;
+
+        if (other->ReplayDivergence() || other->CompletedTicks() != recorded.tickCount)
+            return std::unexpected(std::format("細かくした記録の再生が元と違う(ティック {}・流した {} / {})",
+                                               other->ReplayDivergence().value_or(0), other->CompletedTicks(),
+                                               recorded.tickCount));
+
+        return {};
+    }
+
     int Run(std::span<char*> arguments) {
         const auto options = test::ParseGpuTestOptions(arguments);
         if (!options) {
@@ -267,6 +333,11 @@ namespace {
 
         if (auto result = RunLongBox(device->Get(), *first); !result) {
             Log(Channel::Gpu, Level::Error, "gpu_lab_world_test: FAILED(根が立方体に並ばない箱: {})", result.error());
+            return 1;
+        }
+
+        if (auto result = RunRefine(device->Get(), *first); !result) {
+            Log(Channel::Gpu, Level::Error, "gpu_lab_world_test: FAILED(細かくする: {})", result.error());
             return 1;
         }
 

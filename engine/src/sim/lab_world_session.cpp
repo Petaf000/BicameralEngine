@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <format>
 #include <iterator>
+#include <string_view>
 #include <utility>
 
 #include "core/aliases.h"
@@ -28,33 +29,79 @@ namespace bicameral::sim {
             return a > b ? a - b : b - a;
         }
 
-        // セルごと: エネルギーと、どちらかに出る物質の量の差(gpu_world_reference_test と同じ見方)
+        // セル 1 つ: エネルギーと、どちらかに出る物質の量の差(gpu_world_reference_test と同じ見方)。外れたら数え、最初の 1 つを説明する
+        void CompareCell(LabWorldComparison& result, const reaction::RxCell& a, const reaction::RxCell& b,
+                         uint32_t speciesCount, const LabWorldTolerance& tolerance, std::string_view where) {
+            const auto divisor = static_cast<int64_t>(std::max<uint64_t>(tolerance.relativeDivisor, 1));
+            const int64_t energyDifference = std::abs(a.energy - b.energy);
+            bool inside = energyDifference <= std::max(tolerance.energyMilliJoules, std::abs(b.energy) / divisor);
+            result.maxEnergyDifference = std::max(result.maxEnergyDifference, energyDifference);
+
+            for (uint32_t species = 0; species < speciesCount; ++species) {
+                const uint64_t amountB = AmountOf(b, species);
+                const uint64_t difference = Distance(AmountOf(a, species), amountB);
+                result.maxAmountDifference = std::max(result.maxAmountDifference, difference);
+                inside = inside &&
+                         difference <= std::max(tolerance.amountMicromoles, amountB / static_cast<uint64_t>(divisor));
+            }
+
+            if (!inside && result.outside++ == 0)
+                result.first = std::format("{}: エネルギー GPU {} / CPU {} mJ", where, a.energy, b.energy);
+        }
+
+        // 細かくしたブロック(レベル 1 以上の本物。T-1557): CPU の本物のブロックごとに、同じ場所の GPU のブロックの覆われていない
+        // セルを比べる。GPU に無いブロック・細かくしたブロックの数の違いは外れ(木の形が違う)
+        void CompareFineBlocks(LabWorldComparison& result, const MultiresNest& gpu, const MultiresNest& cpu,
+                               uint32_t speciesCount, const LabWorldTolerance& tolerance) {
+            const uint32_t gpuRefined = LabRefinedBlockCount(gpu);
+            const uint32_t cpuRefined = LabRefinedBlockCount(cpu);
+            if (gpuRefined != cpuRefined && result.outside++ == 0)
+                result.first = std::format("細かくしたブロックの数: GPU {} / CPU {}", gpuRefined, cpuRefined);
+
+            for (uint32_t slot = 0; slot < cpu.capacity.worldBlocks; ++slot) {
+                const multires::MrBlock& block = cpu.blocks[slot];
+                if (block.kind != multires::MR_BLOCK_REAL || block.level == 0)
+                    continue;
+
+                const uint32_t gpuSlot = LookupBlock(gpu, block.level, block.originX, block.originY, block.originZ);
+                if (gpuSlot == multires::MR_NO_BLOCK) {
+                    if (result.outside++ == 0) {
+                        result.first = std::format("レベル {} のブロック ({}, {}, {}) が GPU に無い", block.level,
+                                                   block.originX, block.originY, block.originZ);
+                    }
+
+                    continue;
+                }
+
+                for (uint32_t index = 0; index < multires::MR_BLOCK_CELLS; ++index) {
+                    if (multires::MrIsCoveredCell(block, index))
+                        continue;
+
+                    result.cells += 1;
+                    const std::string where = std::format(
+                        "レベル {} のセル ({}, {}, {})", block.level, block.originX + multires::MrCellX(index),
+                        block.originY + multires::MrCellY(index), block.originZ + multires::MrCellZ(index));
+                    CompareCell(result, LoadNestCell(gpu, gpuSlot, index), LoadNestCell(cpu, slot, index), speciesCount,
+                                tolerance, where);
+                }
+            }
+        }
+
+        // 箱のセル(レベル 0)と、細かくしたブロックのセル(T-1557)
         LabWorldComparison CompareNests(const MultiresNest& gpu, const MultiresNest& cpu,
                                         const BakedReactionTable& table, lab::LabBoxShape shape,
                                         const LabWorldTolerance& tolerance) {
             LabWorldComparison result{.cells = LabBoxCellCount(shape)};
             const auto speciesCount = static_cast<uint32_t>(table.species.size());
-            const auto divisor = static_cast<int64_t>(std::max<uint64_t>(tolerance.relativeDivisor, 1));
             for (uint32_t index = 0; index < result.cells; ++index) {
-                const reaction::RxCell a = LabBoxCell(gpu, index, shape);
-                const reaction::RxCell b = LabBoxCell(cpu, index, shape);
-                const int64_t energyDifference = std::abs(a.energy - b.energy);
-                bool inside = energyDifference <= std::max(tolerance.energyMilliJoules, std::abs(b.energy) / divisor);
-                result.maxEnergyDifference = std::max(result.maxEnergyDifference, energyDifference);
-
-                for (uint32_t species = 0; species < speciesCount; ++species) {
-                    const uint64_t amountB = AmountOf(b, species);
-                    const uint64_t difference = Distance(AmountOf(a, species), amountB);
-                    result.maxAmountDifference = std::max(result.maxAmountDifference, difference);
-                    inside = inside && difference <= std::max(tolerance.amountMicromoles,
-                                                              amountB / static_cast<uint64_t>(divisor));
-                }
-
-                if (!inside && result.outside++ == 0) {
-                    result.first = std::format("セル ({}, {}, {}): エネルギー GPU {} / CPU {} mJ", lab::LabCellX(index),
-                                               lab::LabCellY(index), lab::LabCellZ(index), a.energy, b.energy);
-                }
+                const std::string where = std::format("セル ({}, {}, {})", lab::LabCellX(index), lab::LabCellY(index),
+                                                      lab::LabCellZ(index));
+                CompareCell(result, LabBoxCell(gpu, index, shape), LabBoxCell(cpu, index, shape), speciesCount,
+                            tolerance, where);
             }
+
+            if (shape.refineBlocks > 0)
+                CompareFineBlocks(result, gpu, cpu, speciesCount, tolerance);
 
             return result;
         }
@@ -64,7 +111,7 @@ namespace bicameral::sim {
     // --- 作る ---
 
     bool LabWorldSession::SupportsShape(lab::LabBoxShape shape) {
-        return lab::LabShapeValid(shape) && shape.refineBlocks == 0;
+        return lab::LabShapeValid(shape);
     }
 
     GpuWorldOptions LabWorldSession::WorldOptions(lab::LabBoxShape shape) {
@@ -136,6 +183,10 @@ namespace bicameral::sim {
 
     bool LabWorldSession::SetTemperatureRegion(LabCellRange range, uint32_t temperatureMilliKelvin) {
         return Queue(MakeLabTemperatureRegionCommand(m_scheduledTicks, m_sequence, range, temperatureMilliKelvin));
+    }
+
+    bool LabWorldSession::Refine(LabCellRange range, uint32_t levels) {
+        return Queue(MakeLabRefineCommand(m_scheduledTicks, m_sequence, range, levels));
     }
 
     // --- 進める ---

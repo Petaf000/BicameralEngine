@@ -12,9 +12,11 @@
 //   物質の一覧が変わる表(T-1542・ADR-0603)は、印のティックのコマンドの前に GPU(GpuWorld)と CPU の参照(RemapLabBox)が箱の全部のセルを
 //   名前で付け替える。まだ投げていない置く操作の材料も新しい表の ID にする(RemapLabCommand。消えた物質の材料は落ちる)。
 // 箱の根は x・y・z に違う数だけ並べてよい(T-1558)。
+// 細かくする(T-1557・ADR-0614): 細かくする枠を持つ箱では Refine が細かくする印のコマンドを置く(GpuWorld が CPU に控えて当てる単位の頭で
+//   木の要求にする)。CPU との並べ比べは箱のセルに加えて細かくしたブロックのセルも比べる(CPU の参照の StepLabBox は前から細かくする)。
 // 計器(T-1543): 読み戻した状態(断面・CPU との比べ・ティックごとの読み)のたびに見るセルと箱全体の値を取る(sim/lab_gauge。
 //   世界に何も返さない)。既定は待たない(読めたティックだけ = 間が空く)。比べる画面(sim/lab_comparison)はティックごとに読む。
-// まだの所(T-1557): 細かくする。浮動小数点は使わない。
+// 浮動小数点は使わない。
 #pragma once
 
 #include <array>
@@ -55,12 +57,12 @@ namespace bicameral::sim {
 
     class LabWorldSession {
     public:
-        // shape は根を x・y・z に 1〜4 個ずつ並べた箱(細かくする枠なし。T-1558)。初めの箱は表の既定の材料(実験室と同じ)
+        // shape は根を x・y・z に 1〜4 個ずつ並べた箱(T-1558。細かくする枠は持ってよい = T-1557)。初めの箱は表の既定の材料(実験室と同じ)
         [[nodiscard]] static std::expected<LabWorldSession, std::string> Create(
             ID3D12Device5* device, const BakedReactionTable& table, uint64_t tableVersion = 0,
             lab::LabBoxShape shape = LAB_SINGLE_ROOT_SHAPE);
 
-        // 新しい世界の箱にできる形か(細かくする枠を持たない。T-1557 まで)
+        // 新しい世界の箱にできる形か(根を 1〜4 個ずつ・細かくする枠は枠の上限まで。lab::LabShapeValid)
         [[nodiscard]] static bool SupportsShape(lab::LabBoxShape shape);
 
         LabWorldSession(LabWorldSession&&) noexcept = default;
@@ -74,6 +76,9 @@ namespace bicameral::sim {
         bool SetTemperature(LabCellPosition cell, uint32_t temperatureMilliKelvin);
         bool PlaceRegion(LabCellRange range, std::span<const SpeciesAmount> contents, uint32_t temperatureMilliKelvin);
         bool SetTemperatureRegion(LabCellRange range, uint32_t temperatureMilliKelvin);
+        // 箱の範囲を levels 段細かくする(T-1557・MakeLabRefineCommand。仮の世界の実験室の LabSession::Refine と同じ)。
+        // 細かくする枠を持つ箱(形の refineBlocks > 0)でなければ当てる所が無く、何も変わらない
+        bool Refine(LabCellRange range, uint32_t levels);
 
         // --- 進める(待たない)---
         // tickCount ティックを投げる予定に足す(空いている枠があればすぐ記録して投げる)

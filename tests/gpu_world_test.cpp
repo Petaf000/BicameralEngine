@@ -10,6 +10,9 @@
 // 箱のセルに当たる(箱の外は当たらない)・出来事の場所が世界の mm・見る体積の箱の外は空・描画の抽出の並びの残り(活性の印・覗き・物の数)。
 // 保存点(R-8a・T-1512): 刻み 0・8・16 で写しても要約は同じ・戻して同じコマンドを足し直すと最初から流した要約と同じ・使ったチャンクは丸ごと × 3 以下・
 // プールが尽きた保存点は戻れない印になる。
+// 細かくする(T-1557・ADR-0614): 細かくできる箱(根 1・枠 LAB_DEFAULT_REFINE_BLOCKS)で刻み 0 に木の周りを 2 段細かくする印を足すと、
+// 見る体積の細かくした所に穴が無い(覆われたセルを葉の平均で書く)・細かくした空気のセルの窒素が細かくしない空気と同じ・
+// 固い物の印は木にあり空気に無い・同じ機械で 2 回 = 同じ要約と見る体積。
 // CPU とのビット一致は比べない(D-709。CPU とは許容誤差で比べる試験は gpu_world_reference。T-1436)。引数は gpu_test_options.h。
 #include <algorithm>
 #include <array>
@@ -54,6 +57,8 @@ namespace {
     // 根が立方体に並ばない箱(T-1558): 16×8×16 セル = 世界のセル [8, 24) × [8, 16) × [8, 24)
     constexpr lab::LabBoxShape WC_SHAPE = {.rootsX = 2, .rootsY = 1, .rootsZ = 2, .refineBlocks = 0};
     constexpr uint32_t WC_ABOVE_BOX_CELL = 20;  // 箱の上(y)の外・x と z は箱の中
+    // 細かくした空気のセルの窒素の量の、細かくしない空気との差の許し(葉へ配る時の端数。µmol)
+    constexpr uint32_t REFINED_AMOUNT_SLACK = 64;
 
     struct Scene {
         std::vector<sim::Command> placeCommands;  // フレーム 0 で渡す(火を付けるのは刻み IGNITE_TICK)
@@ -110,6 +115,85 @@ namespace {
         scene.worldOptions.viewSpecies = {scene.oxygen, scene.cellulose, scene.nitrogen};
 
         return scene;
+    }
+
+    // 細かくする場面(T-1557): MakeScene の刻み 0 のコマンドの後ろに、木と火の周り (2..5)³ を 2 段細かくする印を足す
+    // (並びの番号はその後ろのコマンドを 1 つずつずらす)。固い物の印の区画も持つ
+    constexpr sim::LabCellRange REFINE_RANGE = {.low = {.x = 2, .y = 2, .z = 2}, .high = {.x = 5, .y = 5, .z = 5}};
+    constexpr sim::LabCellPosition REFINED_AIR_CELL = {.x = 2, .y = 2, .z = 2};
+
+    std::expected<Scene, std::string> MakeRefineScene(const sim::BakedReactionTable& table) {
+        auto scene = MakeScene(table);
+        if (!scene)
+            return scene;
+
+        scene->worldOptions.shape = {
+            .rootsX = 1, .rootsY = 1, .rootsZ = 1, .refineBlocks = sim::LAB_DEFAULT_REFINE_BLOCKS};
+        scene->worldOptions.viewSolidMark = true;
+        const auto later = std::ranges::find_if(scene->placeCommands,
+                                                [](const sim::Command& command) { return command.targetTick > 0; });
+        if (later == scene->placeCommands.end())
+            return std::unexpected("場面に刻み 0 より後のコマンドが無い");
+
+        const uint32_t sequence = later->sequence;
+        for (auto command = later; command != scene->placeCommands.end(); ++command)
+            command->sequence += 1;
+
+        scene->lateCommand.sequence += 1;
+        scene->placeCommands.insert(later,
+                                    sim::MakeLabRefineCommand(0, sequence, REFINE_RANGE, lab::LAB_MAX_REFINE_LEVELS));
+
+        return scene;
+    }
+
+    // 細かくする場面の合格: 箱のどのセルも温度と窒素がある(細かくした所に穴が無い)・細かくした空気のセルの窒素が角の空気と
+    // ほぼ同じ(細かくしても濃度は同じ。葉への配り方の端数だけ)・火のセルは熱い・固い物の印は木にあり空気に無い
+    std::expected<void, std::string> CheckRefineView(const RunResult& run, const Scene& scene) {
+        constexpr uint32_t SIDE = sim::LAB_BOX_EDGE;
+        if (run.assertCount != 0 || run.summaries.size() != TICK_COUNT)
+            return std::unexpected(std::format("assert {} 件・要約 {} 個", run.assertCount, run.summaries.size()));
+
+        const auto cell = [&](uint32_t x, uint32_t y, uint32_t z) {
+            return std::span(run.view).subspan(size_t{x + (SIDE * (y + (SIDE * z)))} * gpuworld::GW_VIEW_CELL_WORDS,
+                                               gpuworld::GW_VIEW_CELL_WORDS);
+        };
+        for (uint32_t index = 0; index < SIDE * SIDE * SIDE; ++index) {
+            const auto values = cell(index % SIDE, (index / SIDE) % SIDE, index / (SIDE * SIDE));
+            if (values[0] == 0 || values[3] == 0)
+                return std::unexpected(
+                    std::format("見る体積のセル {} の温度 {} mK・窒素 {}(穴)", index, values[0], values[3]));
+        }
+
+        const uint32_t cornerNitrogen = cell(0, 0, 0)[3];
+        const uint32_t refinedNitrogen = cell(REFINED_AIR_CELL.x, REFINED_AIR_CELL.y, REFINED_AIR_CELL.z)[3];
+        const uint32_t difference = cornerNitrogen > refinedNitrogen ? cornerNitrogen - refinedNitrogen
+                                                                     : refinedNitrogen - cornerNitrogen;
+        if (difference > REFINED_AMOUNT_SLACK) {
+            return std::unexpected(std::format("細かくした空気の窒素 {}・角の空気 {}(差 {})", refinedNitrogen,
+                                               cornerNitrogen, difference));
+        }
+
+        const auto fire = cell(IGNITE_CELL.x, IGNITE_CELL.y, IGNITE_CELL.z);
+        if (fire[0] <= ROOM_MILLIKELVIN + 100000 || fire[2] >= scene.woodCellulose)
+            return std::unexpected(std::format("火のセルの温度 {} mK・セルロース {}", fire[0], fire[2]));
+
+        // --- 固い物の印(木の 8 セルのどれか・細かくした空気のセルと角は無い)---
+        const uint32_t offset = gpuworld::GwViewSolidMarkOffset(SIDE);
+        if (run.view.size() != offset + gpuworld::GwViewSolidMarkWords(SIDE))
+            return std::unexpected("固い物の印の区画が無い");
+
+        const auto solid = [&](uint32_t x, uint32_t y, uint32_t z) {
+            const uint32_t index = x + (SIDE * (y + (SIDE * z)));
+            return ((run.view[offset + (index / 32)] >> (index % 32)) & 1u) != 0;
+        };
+        uint32_t woodSolid = 0;
+        for (uint32_t i = 0; i < 8; ++i)
+            woodSolid += solid(3 + (i & 1u), 3 + ((i >> 1) & 1u), 3 + (i >> 2)) ? 1 : 0;
+
+        if (woodSolid == 0 || solid(0, 0, 0) || solid(REFINED_AIR_CELL.x, REFINED_AIR_CELL.y, REFINED_AIR_CELL.z))
+            return std::unexpected(std::format("固い物の印: 木 {} / 8・空気の角 {}", woodSolid, solid(0, 0, 0)));
+
+        return {};
     }
 
     // 世界の長さのコマンドの場面(T-1500): 刻み 0 に箱を空気で満たし(実験室の範囲のコマンドはそのまま当たる)、世界の mm で木の直方体
@@ -1091,6 +1175,27 @@ namespace {
                                      : std::expected<void, std::string>(std::unexpected(worldRun.error()));
         if (!worldChecked) {
             Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(世界の長さのコマンド: {})", worldChecked.error());
+            return 1;
+        }
+
+        // --- 細かくする(T-1557)。同じ機械で 2 回 ---
+        const auto refineScene = MakeRefineScene(*table);
+        std::array<RunResult, 2> refineRuns;
+        for (RunResult& run : refineRuns) {
+            auto refineRun = refineScene ? RunWorld(device->Get(), *options, *table, *refineScene)
+                                         : std::expected<RunResult, std::string>(std::unexpected(refineScene.error()));
+            auto refineChecked = refineRun ? CheckRefineView(*refineRun, *refineScene)
+                                           : std::expected<void, std::string>(std::unexpected(refineRun.error()));
+            if (!refineChecked) {
+                Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(細かくする: {})", refineChecked.error());
+                return 1;
+            }
+
+            run = std::move(*refineRun);
+        }
+
+        if (refineRuns[0].summaries != refineRuns[1].summaries || refineRuns[0].view != refineRuns[1].view) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_test: FAILED(細かくする場面の 2 回で要約か見る体積が違う)");
             return 1;
         }
 

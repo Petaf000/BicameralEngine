@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <format>
+#include <iterator>
 #include <ranges>
 #include <tuple>
 #include <type_traits>
@@ -33,6 +34,10 @@ namespace bicameral::sim {
         constexpr uint64_t EVENT_LIST_BYTES = uint64_t{gpuworld::GW_EVENT_LIST_WORDS} * 4;
         constexpr uint64_t EVENT_HEADER_BYTES = uint64_t{gpuworld::GW_EVENT_HEADER_WORDS} * 4;
         constexpr uint64_t LIQUID_MASK_BYTES = uint64_t{gpuworld::GW_LIQUID_MASK_WORDS} * 4;
+        // 細かくする要求の写しの元(T-1557): 枠ごとに 256 KiB。1 組 = [数(先頭の 256 バイト)][要求の一覧] を 256 バイトに揃えて前から詰める
+        // (箱 32³ の全部を 2 段細かくしても 1 刻みの組は 64 + 512 個の要求 + 見出し 16 個 ≒ 27 KiB)
+        constexpr uint64_t REFINE_UPLOAD_BYTES = uint64_t{256} * 1024;
+        constexpr uint64_t REFINE_HEADER_BYTES = 256;
 
         // 見る体積は描画の抽出の並び(common/view_volume.hlsli。T-1500・T-1564): 1 辺 N の区画の先頭が同じ = 窓の描画がそのまま読む。
         // 箱 1 つ〜4³ 根の大きさ・仮の世界の 1 辺 64 で確かめる
@@ -302,9 +307,9 @@ namespace bicameral::sim {
                                                                            const BakedReactionTable& table,
                                                                            const GpuWorldOptions& options) {
         const lab::LabBoxShape shape = options.shape;
-        // 根は x・y・z に違う数だけ並べてよい(T-1558)。細かくする枠はまだ持たない(T-1557)
-        if (!lab::LabShapeValid(shape) || shape.refineBlocks != 0)
-            return std::unexpected("GpuWorld の箱は根を 1〜4 個ずつ並べ、細かくする枠を持たない形だけ(今は)");
+        // 根は x・y・z に違う数だけ並べてよい(T-1558)。細かくする枠を持てば細かくする印を当てる(T-1557)
+        if (!lab::LabShapeValid(shape))
+            return std::unexpected("GpuWorld の箱は根を 1〜4 個ずつ並べた形だけ");
 
         // 見る体積(T-1500): 箱が入る・活性の印のブロックで割り切れる・段の定数の 8 bit に収まる
         const uint32_t view = options.viewCellsPerSide;
@@ -395,6 +400,12 @@ namespace bicameral::sim {
             if (!frame.commandUpload || !frame.commands || !frame.summaries || !frame.summaryReadback ||
                 !frame.timestampReadback || !frame.events || !frame.eventReadback) {
                 return false;
+            }
+
+            if (m_options.shape.refineBlocks > 0) {
+                frame.refineUpload = gpu::CreateBuffer(device, REFINE_UPLOAD_BYTES, gpu::BufferKind::Upload);
+                if (!frame.refineUpload)
+                    return false;
             }
         }
 
@@ -592,6 +603,7 @@ namespace bicameral::sim {
         frame.newCommands.clear();
         const uint64_t nextApplyTick = NextApplyTick(input.firstTick, input.firstUnit);
         std::optional<Command> previous = m_lastEnqueued;
+        std::vector<Command> refines;
         for (const Command& command : input.commands) {
             if (command.targetTick < nextApplyTick) {
                 frame.cpuEvents.push_back({.tick = input.firstTick,
@@ -616,9 +628,20 @@ namespace bicameral::sim {
                 return false;
             }
 
-            frame.newCommands.push_back(*boxCommand);
             previous = command;
+
+            // --- 細かくする印はリングへ入れず CPU に控える(T-1557。細かくする枠の無い箱では当てる所が無い = 捨てる)---
+            if (boxCommand->type == lab::LAB_COMMAND_TYPE_REFINE) {
+                if (m_options.shape.refineBlocks > 0)
+                    refines.push_back(*boxCommand);
+
+                continue;
+            }
+
+            frame.newCommands.push_back(*boxCommand);
         }
+
+        m_refines.insert(m_refines.end(), refines.begin(), refines.end());
 
         return true;
     }
@@ -720,8 +743,10 @@ namespace bicameral::sim {
             m_queuedTicks.clear();
             m_queuedCommandCount = 0;
             m_lastEnqueued.reset();
+            m_refines.clear();
         }
 
+        frame.refineUploadUsed = 0;  // この枠の前のリストは GPU が終えている(写しの元を前から使い直す)
         if (!TakeFrameCommands(frame, input))
             return nullptr;
 
@@ -863,6 +888,64 @@ namespace bicameral::sim {
         GlobalUavBarrier(list);  // 刻みの段が当てたセルを読む
     }
 
+    // 細かくする印(T-1557・ADR-0614): 刻み tick の印を CPU の ApplyLabRefines と同じ組(LabRefineRounds = 段ごと・親の中の位置ごと)
+    // にして、組ごとに要求を写して処理する(GpuLabBox::RecordTickFromBuffer と同じ順)。写しの元は枠のもの(前から詰める)なので、
+    // 数フレームが GPU に載っていても前の枠の要求を上書きしない(GpuMultires の写しの枠 16 個を回す形は 1 本のリストの中だけ安全)
+    bool GpuWorld::RecordRefines(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick) {
+        const auto end = std::ranges::find_if(m_refines,
+                                              [&](const Command& refine) { return refine.targetTick > tick; });
+        if (end == m_refines.begin())
+            return true;
+
+        std::vector<Command> now;
+        std::copy_if(m_refines.begin(), end, std::back_inserter(now),
+                     [&](const Command& refine) { return refine.targetTick == tick; });
+        m_refines.erase(m_refines.begin(), end);
+
+        const std::vector<std::vector<multires::MrRequest>> rounds = LabRefineRounds(now, m_options.shape);
+        if (rounds.empty())
+            return true;
+
+        // --- 組ごとに [数][要求の一覧] を枠の写しの元へ ---
+        void* mapped = nullptr;
+        const D3D12_RANGE noRead{.Begin = 0, .End = 0};
+        if (FAILED(frame.refineUpload->Map(0, &noRead, &mapped)))
+            return false;
+
+        std::vector<std::pair<uint64_t, uint32_t>> placed;  // 組の写しの元の場所と要求の数
+        for (const std::vector<multires::MrRequest>& requests : rounds) {
+            const uint64_t bytes = ((REFINE_HEADER_BYTES + requests.size() * sizeof(multires::MrRequest) + 255) / 256) *
+                                   256;
+            if (frame.refineUploadUsed + bytes > REFINE_UPLOAD_BYTES)
+                break;
+
+            auto* at = static_cast<std::byte*>(mapped) + frame.refineUploadUsed;
+            const auto count = static_cast<uint32_t>(requests.size());
+            std::memcpy(at, &count, sizeof(count));
+            std::memcpy(at + REFINE_HEADER_BYTES, requests.data(), requests.size() * sizeof(multires::MrRequest));
+            placed.emplace_back(frame.refineUploadUsed, count);
+            frame.refineUploadUsed += bytes;
+        }
+
+        frame.refineUpload->Unmap(0, nullptr);
+        if (placed.size() != rounds.size()) {
+            Log(Channel::Sim, Level::Error,
+                "GpuWorld の細かくする要求が 1 フレームの写しの元({} バイト)に入らない(刻み {})", REFINE_UPLOAD_BYTES,
+                tick);
+            return false;
+        }
+
+        // --- 組ごとに写して処理する(前の段 = 表の差し替え・前の刻みの要約がセルと木を読み書きし終えてから)---
+        GlobalUavBarrier(list);
+        GpuMultires& nest = m_box.Nest();
+        for (const auto& [offset, count] : placed) {
+            nest.RecordRequestsFrom(list, frame.refineUpload.Get(), offset, offset + REFINE_HEADER_BYTES, count);
+            nest.RecordProcessRequests(list, m_ring.GpuAddress());
+        }
+
+        return true;
+    }
+
     // 要約の欄と出来事のリストの見出しを 0 に
     void GpuWorld::RecordSummaryClear(ID3D12GraphicsCommandList10* list, FrameSlot& frame) {
         list->CopyBufferRegion(frame.summaries.Get(), 0, m_summaryZeros.Get(), 0, FRAME_SUMMARY_BYTES);
@@ -887,7 +970,7 @@ namespace bicameral::sim {
                 if (m_cellPageSide)
                     RecordCellPageTick(list, slot, summaryIndex, tick);
 
-                // コマンドは単位 0 が当てたので、箱の刻みにはコマンドなしで(細かくする印も無い = 細かくする枠を持たない箱)
+                // コマンドと細かくする印は単位 0 が当てたので、箱の刻みにはコマンドなしで(刻みの段は LabStepOptions)
                 if (!m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, {}, 0)) {
                     Log(Channel::Sim, Level::Error, "GpuWorld の刻み {} を記録できない", tick);
                     return false;
@@ -908,6 +991,9 @@ namespace bicameral::sim {
 
                 m_tableSnapshot.reset();  // 次の保存点は新しい表の写しを持つ
             }
+
+            if (!RecordRefines(list, frame, tick))
+                return false;
 
             RecordApply(list, frame, tick);
             list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (slot * TIMESTAMPS_PER_SLOT) + index + 1);

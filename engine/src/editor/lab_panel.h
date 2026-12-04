@@ -108,6 +108,7 @@ namespace bicameral::editor {
         bool CreateWorldSession();
         void BuildWorld();
         void BuildWorldControls();
+        void BuildWorldRefineControls();  // 範囲を細かくする(T-1557)
         void BuildWorldStepControls();
         void BuildWorldSlice();
         void BuildWorldCell() const;
