@@ -335,6 +335,7 @@ FX_FN PxContactPoint PxMakeContactPoint(PxContactPointGeometry source, PxVec3 no
     contactPoint.normal = normal;
     contactPoint.localA = PxMulMatTransposed(shapeA.rotation, PxSub(source.pointA, shapeA.center), PX_UNIT_SHIFT);
     contactPoint.localB = PxMulMatTransposed(shapeB.rotation, PxSub(source.pointB, shapeB.center), PX_UNIT_SHIFT);
+    FX_UNROLL
     for (uint32_t r = 0; r < PX_POINT_ROWS; ++r)
         contactPoint.rows[r].penalty = minPenalty;
 
@@ -361,6 +362,7 @@ FX_FN PxContactPoint PxInheritFromPrevious(PxContactPoint contactPoint, Previous
         if (oldPoint.feature != contactPoint.feature)
             continue;
 
+        FX_UNROLL
         for (uint32_t r = 0; r < PX_POINT_ROWS; ++r)
             contactPoint.rows[r] = oldPoint.rows[r];
 
@@ -419,6 +421,7 @@ FX_FN PxManifold PxMatchByProximity(PxQuat rotationA, Previous old, PxManifold m
 
         usedOld |= 1u << (uint32_t)nearestIndex;
         const PxContactPoint nearestPoint = old.Point((uint32_t)nearestIndex);
+        FX_UNROLL
         for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
             manifold.points[k].rows[r].lambda = nearestPoint.rows[r].lambda;
             manifold.points[k].rows[r].penalty = nearestPoint.rows[r].penalty;
@@ -479,6 +482,7 @@ FX_FN PxManifold PxWarmStartManifold(PxManifold manifold, int64_t gammaQ16) {
     const int64_t low = manifold.minPenalty;
     const int64_t high = manifold.maxPenalty;
     for (uint32_t k = 0; k < manifold.count; ++k) {
+        FX_UNROLL
         for (uint32_t r = 0; r < PX_POINT_ROWS; ++r)
             manifold.points[k].rows[r] = PxDecayPenalty(manifold.points[k].rows[r], gammaQ16, low, high);
     }
@@ -599,6 +603,7 @@ FX_FN PxBodySystem PxAddPointRows(PxBodySystem system, PxContactPoint contactPoi
                                   PxVec3 deltaAngularA, PxVec3 deltaLinearB, PxVec3 deltaAngularB) {
     const int64_t frictionBound = PxFrictionBound(contactPoint, frictionQ16);
     const int64_t rollingBound = PxFrictionBound(contactPoint, rollingQ16);
+    FX_UNROLL
     for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
         if (!PxUsesRow(r, rollingQ16))
             continue;
@@ -639,6 +644,7 @@ FX_FN PxContactPoint PxUpdatePointDuals(PxContactPoint contactPoint, int64_t fri
     // 上下限は反復の初めの法線の λ から(法線の行を先に更新しても、この点の接線・転がりの上限は変えない。前の版と同じ)
     const int64_t frictionBound = PxFrictionBound(contactPoint, frictionQ16);
     const int64_t rollingBound = PxFrictionBound(contactPoint, rollingQ16);
+    FX_UNROLL
     for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
         if (!PxUsesRow(r, rollingQ16))
             continue;

@@ -298,6 +298,7 @@ void MatchByProximityInBuffer(uint32_t index, uint32_t count, PxQuat rotationA, 
 
         usedOld |= 1u << (uint32_t)nearestIndex;
         const PxContactPoint nearestPoint = old.Point((uint32_t)nearestIndex);
+        FX_UNROLL
         for (uint32_t r = 0; r < PX_POINT_ROWS; ++r) {
             current.rows[r].lambda = nearestPoint.rows[r].lambda;
             current.rows[r].penalty = nearestPoint.rows[r].penalty;

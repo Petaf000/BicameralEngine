@@ -110,6 +110,7 @@
     g_manifolds[index].beta = PxBetaOf(PxMaxU64(g_touchMass[header.bodyA], g_touchMass[header.bodyB]), p);
     for (uint32_t k = 0; k < header.count; ++k) {
         PxContactPoint contactPoint = g_points[PointIndex(index, k)];
+        FX_UNROLL
         for (uint32_t r = 0; r < PX_POINT_ROWS; ++r)
             contactPoint.rows[r] = PxDecayPenalty(contactPoint.rows[r], p.gammaQ16, header.minPenalty,
                                                   header.maxPenalty);
