@@ -44,6 +44,10 @@
 #define LQ_LEVEL_SHIFT 30u            // awakeList の値 = レベルの中のページの位置 | レベル << 30
 #define LQ_COORD_MASK 0x3FFFFFFFu
 #define LQ_STATS 7u  // stats の語の数(LqCapture が 0 にする)
+// ウェイクの要求の bit(C-5 の試作 SL_WAKE_* と同じ値。共通の器に名前が無いので仮にここで。T-1535 のチケットの「司令塔へ」)
+#define LQ_WAKE_NEIGHBOR 1u  // 起きた隣が計算した境の面の速さが凍った値から LQ_WAKE_SPEED を超えて変わった
+#define LQ_WAKE_DEPOSIT 2u   // 預かりに液体が入った(柱の溢れ。閾値は 2 本目)
+static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
 
 static const uint LQ_FULL = 60000u;      // 量の 1.0(design-cells §1 の注)
 static const uint LQ_HOLD_MAX = 65535u;  // 天井(壁)の下のセルが持てる量(u16 の上限 = 9 % まで溢れて持つ。T-1526)
@@ -114,6 +118,9 @@ RWStructuredBuffer<float> runTops : register(u18);
 // 器の疎なフィールドの置き場の束(cell_page_store.hlsli。B-1 境目の端数・B-2 − 側の境目の面の速さ。T-1544)。
 // レベルが 1 つの輪では読まない
 RWStructuredBuffer<uint> pageStore : register(u19);
+// ページの見出しと見出しの隣の密な並び(cell_page_store.hlsli の CP_SIDE_*。ページのプールの番号で引く。T-1535):
+// スリープの印(CP_FLAG_ASLEEP)を読み、スリープしたページの預かり(CP_FACE_LIQUID)とウェイクの要求(CP_H_WAKE)へ原子的に足す
+RWStructuredBuffer<uint> pageSide : register(u20);
 
 // --- 番地(T-1536: レベル L のページの数 = レベル 0 の数を 2^L で割って切り上げ・セルの辺 = cellEdge × 2^L)---
 bool LevelPresent(uint level) {
@@ -385,6 +392,40 @@ uint ToHalfNearest(float value) {
 float WarmOf(uint cell) {
     const uint2 c = pagesRead.Load2(PlaneAddress(cell, LQ_PLANE_C, 8u));
     return f16tof32(c.x >> 16u);
+}
+
+// --- スリープ(T-1535。T-1454 §6・design-cells §5.2)---
+// スリープしたページは一覧に無く、読みも書きもしない(中身は凍ったまま。読みと書きの 2 枚は同じ)。起きた隣との面は起きた側が計算する:
+// スリープした側の P は固定値(g η_run + 面 C の暖めた始まり = Assemble の暖めた始まりと同じ式)を右辺へ・量は預かり・速さが変わったらウェイクの要求
+bool PageAsleep(uint slot) {
+    return (pageSide[CpSideWord(slot, CP_H_FLAGS)] & CP_FLAG_ASLEEP) != 0u;
+}
+
+bool CellAsleep(uint cell) {
+    return cell != LQ_NONE && PageAsleep(cell >> 9u);
+}
+
+// 解きの隣(スリープしたページのセルは未知数にしない = 行列の外)
+uint SolveCellAt(int3 p, uint level) {
+    const uint cell = CellAt(p, level);
+    return CellAsleep(cell) ? LQ_NONE : cell;
+}
+
+float FrozenPressure(uint cell) {
+    return LQ_G * etaRun[cell] + WarmOf(cell);
+}
+
+void RequestWake(uint slot, uint reason) {
+    InterlockedOr(pageSide[CpSideWord(slot, CP_H_WAKE)], reason);
+}
+
+// スリープしたページの面 face(CP_FACES の並び)の液体の預かりへ足す(i32 を u32 のビットで。整数なので順に依らない)
+void DepositLiquid(uint slot, uint face, int amount) {
+    if (amount == 0)
+        return;
+
+    InterlockedAdd(pageSide[CpDepositWord(slot, face, CP_FACE_LIQUID)], (uint)amount);
+    RequestWake(slot, LQ_WAKE_DEPOSIT);
 }
 
 // --- 面(a = 低い側・b = 高い側。どちらのセルが計算しても同じ引数の順 = 同じ値)---
@@ -919,6 +960,9 @@ uint ShrinkUnits(uint amount, uint scale, uint donor, uint donorLevel) {
 // 出る合計が中身を超える出し手は、面ごとに 量 × 中身 ÷ 出る合計(切り捨て)。端数を持つ粗い出し手は細かい単位で比べる
 uint Scaled(LqTransfer transfer, LqPair pair) {
     const uint donor = transfer.upward ? pair.cellA : pair.cellB;
+    // スリープした出し手は出る合計を数えない(凍った中身を超えない分だけ。T-1535)
+    if (CellAsleep(donor))
+        return min(transfer.amount, LiquidOf(donor));
     if (FractionPage(donor, pair.level) != CPS_NO_PAGE)
         return ShrinkUnits(transfer.amount, 8u, donor, pair.level);
 

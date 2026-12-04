@@ -46,7 +46,9 @@ namespace {
     constexpr uint32_t LIQUID_ID = 3;
     constexpr uint32_t SMOKE_ID = 6;
     constexpr uint32_t COLUMN_GROUP = 64;
-    constexpr uint32_t UAV_COUNT = 22;
+    constexpr uint32_t UAV_COUNT = 23;
+    constexpr uint32_t
+        SIDE_WORDS_PER_PAGE = 154;        // ページの見出し + 密な並び(cell_page_store.hlsli の CP_SIDE_WORDS。T-1535)
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t NO_LEVEL = 0xFFFFFFFFu;
     constexpr uint32_t ROOT_CONSTANTS = 12;
@@ -262,7 +264,7 @@ namespace {
         return context;
     }
 
-    // u0 〜 u20 の並び(liquid_pressure.hlsli の u0 〜 u18 + 気体の上限 u19・気体の状態 u20)
+    // u0 〜 u22 の並び(liquid_pressure.hlsli の u0 〜 u20 + 気体の上限 u21・気体の状態 u22)
     enum Buffer : uint32_t {
         PagesA,
         PagesB,
@@ -284,6 +286,7 @@ namespace {
         Stats,
         RunTops,
         PageStore,  // 器の疎なフィールドの置き場の束(液体の u19。T-1544。レベルが 1 つの輪では読まない)
+        PageSide,   // ページの見出しと密な並び(液体の u20。T-1535。全部 0 = 全部起きている)
         GasLimits,
         GasState,
         BufferCount
@@ -328,6 +331,7 @@ namespace {
                 256,
                 pages * RUN_COLUMNS * 2 * 4,
                 256,
+                pages * SIDE_WORDS_PER_PAGE * 4,
                 cells * 4,
                 256};
     }
@@ -352,10 +356,12 @@ namespace {
             awake[coord] = coord;
         }
 
+        const std::vector<uint32_t> side(uint64_t{scene.PageCount()} * SIDE_WORDS_PER_PAGE, 0);  // 全部起きている
         if (!Upload(context, world.buffers[PagesA].Get(), pages) ||
             !Upload(context, world.buffers[PagesB].Get(), pages) ||
             !Upload(context, world.buffers[PageOf].Get(), std::as_bytes(std::span(pageOf))) ||
-            !Upload(context, world.buffers[AwakeList].Get(), std::as_bytes(std::span(awake))))
+            !Upload(context, world.buffers[AwakeList].Get(), std::as_bytes(std::span(awake))) ||
+            !Upload(context, world.buffers[PageSide].Get(), std::as_bytes(std::span(side))))
             return std::unexpected("初めの量を送れない");
 
         return world;

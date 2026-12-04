@@ -182,6 +182,19 @@ float SurfaceBelow(LqThread self, uint localY) {
             velocity.Store(MinusVelocityAddress(self.cell, boundaryAxis),
                            asuint(StateMinusVelocity(self.cell, self.p, boundaryAxis) * damp));
     }
+
+    // − 側の隣がスリープした面(隣の + 側の面。T-1535): 起きたこのセルが隣の凍った面 E から予測し、隣のスクラッチへ(この面を書くのはこのセルだけ)
+    [unroll] for (uint minusAxis = 0; minusAxis < 3u; ++minusAxis) {
+        const LqPair minus = PairMinus(self.cell, self.p, self.level, minusAxis);
+        if (!minus.open || !CellAsleep(minus.cellA))
+            continue;
+
+        float speed = StateVelocity(minus.cellA, minusAxis) * damp;
+        if (minusAxis == 1u && !IsUnknown(minus.cellA, minus.pointA, minus.level) && !unknownSelf)
+            speed -= LQ_G * LQ_DT;
+
+        velocity.Store(minus.cellA * 12u + minusAxis * 4u, asuint(speed));
+    }
 }
 
 // 境目の面の行の項(T-1544。係数は置かずに両側が計算し直す = RowOf の BoundaryRow と同じ値)
@@ -226,12 +239,15 @@ void BoundaryAssemble(LqThread self, inout float diag, inout uint diagSum, inout
         if (plus.open) {
             const LqFace face = FaceOf(plus, axis);
             const float coef = face.coef * scale;
-            plusBits[axis] = face.pressure ? CoefBits(coef) : 0u;
+            // スリープした隣は行列の外: 係数を置かず、両側が未知数なら隣の固定の P を右辺へ(T-1535・T-1454 §6)
+            const bool frozen = CellAsleep(plus.cellB);
+            plusBits[axis] = face.pressure && !frozen ? CoefBits(coef) : 0u;
             if (unknownSelf) {
                 divergence += LoadVelocity(self.cell, axis) * area;
                 diag += coef;
-                diagSum += plusBits[axis];
+                diagSum += face.pressure ? CoefBits(coef) : 0u;
                 rhs += face.ghost ? coef * face.surface : 0;
+                rhs += frozen && face.pressure && !face.ghost ? coef * FrozenPressure(plus.cellB) : 0;
             }
         }
 
@@ -243,6 +259,7 @@ void BoundaryAssemble(LqThread self, inout float diag, inout uint diagSum, inout
             diag += coef;
             diagSum += CoefBits(coef);
             rhs += face.ghost ? coef * face.surface : 0;
+            rhs += CellAsleep(minus.cellA) && face.pressure && !face.ghost ? coef * FrozenPressure(minus.cellA) : 0;
         }
     }
 
@@ -285,14 +302,14 @@ LqSum RowOf(uint cell, int3 p, uint level, uint4 coef, LqVec self, bool useDirec
     LqSum sum = CoefOf(coef.w) * self;
 
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
-        const uint plus = CellAt(p + AxisStep(axis), level);
+        const uint plus = SolveCellAt(p + AxisStep(axis), level);  // スリープした隣は行列の外(T-1535)
         if (plus != LQ_NONE && coef[axis] != 0u) {
             const LqVec other = useDirection ? preconditioned[plus] + Scale(BetaOf(), directionOld[plus])
                                              : pressure[plus];
             sum -= CoefOf(coef[axis]) * other;
         }
 
-        const uint minus = CellAt(p - AxisStep(axis), level);
+        const uint minus = SolveCellAt(p - AxisStep(axis), level);
         if (minus != LQ_NONE) {
             const uint bits = coefficients[minus][axis];
             if (bits != 0u) {
@@ -423,7 +440,10 @@ LqSum RowOf(uint cell, int3 p, uint level, uint4 coef, LqVec self, bool useDirec
 
 // --- L4 面の速さ: 圧の面は P の差・圧の外の横の面は水面の傾き(濡れていれば)・圧の外の縦の面は上が濡れていず下が満ちていなければ 0 ---
 float PressureAt(uint cell, bool unknown, LqFace face) {
-    return unknown ? FromVec(pressure[cell]) : face.surface;
+    if (!unknown)
+        return face.surface;
+
+    return CellAsleep(cell) ? FrozenPressure(cell) : FromVec(pressure[cell]);
 }
 
 // 境目の面の新しい速さ(L4。中心の間 d = distance × cellEdge =(dx細 + dx粗)/ 2。式は同じレベルの面と同じ)
@@ -465,33 +485,50 @@ uint2 PackFaces(float3 v, uint marks) {
     return uint2(ToHalfNearest(v.x) | (ToHalfNearest(v.y) << 16u), ToHalfNearest(v.z) | (marks << 16u));
 }
 
+// 同じレベルの面(a の + 側)の新しい速さ(L4)。閉じた面は 0
+float NewFaceSpeed(LqPair pair, uint axis, float speed, float edge) {
+    if (!pair.open)
+        return 0.0f;
+
+    const bool unknownA = IsUnknown(pair.cellA, pair.pointA, pair.level);
+    const bool unknownB = IsUnknown(pair.cellB, pair.pointB, pair.level);
+    const LqFace face = FaceOf(pair, axis);
+    if (face.pressure) {
+        const float difference = PressureAt(pair.cellB, unknownB, face) - PressureAt(pair.cellA, unknownA, face);
+        return speed - LQ_DT * difference * face.coef / edge;
+    }
+    if (axis != 1u) {
+        const bool wet = IsWet(LiquidOf(pair.cellA), edge) || IsWet(LiquidOf(pair.cellB), edge);
+        const float slope = etaRun[pair.cellB] - etaRun[pair.cellA];
+        return wet ? speed - LQ_DT * LQ_G * slope / edge : 0.0f;
+    }
+
+    return !IsWet(LiquidOf(pair.cellB), edge) && LiquidOf(pair.cellA) < LQ_FULL ? 0.0f : speed;
+}
+
+// − 側の隣がスリープした面(T-1535): 新しい速さを隣のスクラッチへ(状態の面 E は凍ったまま = 書かない)。
+// 凍った値から LQ_WAKE_SPEED を超えて変わったら隣にウェイクの要求
+void MinusFrozenVelocity(LqThread self, bool keepF32) {
+    [unroll] for (uint axis = 0; axis < 3u; ++axis) {
+        const LqPair minus = PairMinus(self.cell, self.p, self.level, axis);
+        if (!minus.open || !CellAsleep(minus.cellA))
+            continue;
+
+        const float speed = NewFaceSpeed(minus, axis, LoadVelocity(minus.cellA, axis), self.edge);
+        const float kept = keepF32 ? speed : f16tof32(ToHalfNearest(speed));
+        velocity.Store(minus.cellA * 12u + axis * 4u, asuint(kept));
+        if (abs(kept - StateVelocity(minus.cellA, axis)) > LQ_WAKE_SPEED)
+            RequestWake(minus.cellA >> 9u, LQ_WAKE_NEIGHBOR);
+    }
+}
+
 [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqVelocity(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     const LqThread self = ThreadOf(group.x, thread.x);
     float speeds[3];
 
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
         const LqPair pair = PairPlus(self.cell, self.p, self.level, axis);
-        float speed = LoadVelocity(self.cell, axis);
-        if (pair.open) {
-            const bool unknownA = IsUnknown(pair.cellA, pair.pointA, pair.level);
-            const bool unknownB = IsUnknown(pair.cellB, pair.pointB, pair.level);
-            const LqFace face = FaceOf(pair, axis);
-            if (face.pressure) {
-                const float difference = PressureAt(pair.cellB, unknownB, face) -
-                                         PressureAt(pair.cellA, unknownA, face);
-                speed -= LQ_DT * difference * face.coef / self.edge;
-            } else if (axis != 1u) {
-                const bool wet = IsWet(LiquidOf(pair.cellA), self.edge) || IsWet(LiquidOf(pair.cellB), self.edge);
-                const float slope = etaRun[pair.cellB] - etaRun[pair.cellA];
-                speed = wet ? speed - LQ_DT * LQ_G * slope / self.edge : 0;
-            } else if (!IsWet(LiquidOf(pair.cellB), self.edge) && LiquidOf(pair.cellA) < LQ_FULL) {
-                speed = 0;
-            }
-        } else {
-            speed = 0;
-        }
-
-        speeds[axis] = speed;
+        speeds[axis] = NewFaceSpeed(pair, axis, LoadVelocity(self.cell, axis), self.edge);
     }
 
     // 細かいセルの + 側の境目の面(持ち主 = このセル。T-1544)
@@ -514,6 +551,7 @@ uint2 PackFaces(float3 v, uint marks) {
                                          f16tof32(HalfBitsAt(packed, 2)));
     velocity.Store3(self.cell * 12u, asuint(kept));
     MinusBoundaryVelocity(self, keepF32);
+    MinusFrozenVelocity(self, keepF32);
 
     // 面 C: 液体の P の暖めた始まり(静水からのずれ)を f16 で。ほかの欄と面 D はそのまま写す
     const uint2 c = pagesRead.Load2(PlaneAddress(self.cell, LQ_PLANE_C, 8u));
@@ -672,15 +710,22 @@ void CarryMomentum(LqThread self) {
         const LqPair plus = PairPlus(self.cell, self.p, self.level, axis);
         if (plus.open) {
             const LqTransfer transfer = TransferOf(plus, axis);
-            const uint moved = Scaled(transfer, plus) * scale;
+            const uint units = Scaled(transfer, plus);
+            const uint moved = units * scale;
             next = transfer.upward ? next - moved : next + moved;
+            // スリープした隣の分は隣の預かり(隣の − 側の面。T-1535)
+            if (CellAsleep(plus.cellB))
+                DepositLiquid(plus.cellB >> 9u, CP_FACES / 2u + axis, transfer.upward ? (int)units : -(int)units);
         }
 
         const LqPair minus = PairMinus(self.cell, self.p, self.level, axis);
         if (minus.open) {
             const LqTransfer transfer = TransferOf(minus, axis);
-            const uint moved = Scaled(transfer, minus) * scale;
+            const uint units = Scaled(transfer, minus);
+            const uint moved = units * scale;
             next = transfer.upward ? next + moved : next - moved;
+            if (CellAsleep(minus.cellA))
+                DepositLiquid(minus.cellA >> 9u, axis, transfer.upward ? -(int)units : (int)units);
         }
     }
 
@@ -734,6 +779,13 @@ void StoreFraction(uint cell, uint fractionPage, uint2 ids, uint fraction) {
         const uint slot = SlotAt(uint3(x >> 3u, pageY, z >> 3u), level);
         if (slot == LQ_NONE) {
             InterlockedAdd(stats[0], carry);
+            carry = 0;
+            continue;
+        }
+
+        // スリープしたページは書かない(凍ったまま)。下から上がってきた溢れはその − y の面の預かりへ(T-1535)
+        if (PageAsleep(slot)) {
+            DepositLiquid(slot, CP_FACES / 2u + 1u, (int)carry);
             carry = 0;
             continue;
         }
