@@ -40,6 +40,10 @@ namespace bicameral::sim {
     [[nodiscard]] ProbeCommand ToProbeCommand(const Command& command);
     [[nodiscard]] std::span<const ProbeCommand> ToProbeCommands(std::span<const Command> commands,
                                                                 std::vector<ProbeCommand>& storage);
+    // 64³ のセル(0.5 m・原点 0)と熱のキャッシュ(1 世代)への問い合わせの答え(T-1529。ProbeWorld と CPU の参照が同じ足し方。T-1537)
+    [[nodiscard]] std::vector<uint64_t> AnswerProbeQueries(std::span<const WorldQuery> queries,
+                                                           std::span<const reaction::RxCell> cells,
+                                                           std::span<const reaction::HcThermalCache> thermal);
 
     class ProbeWorld final : public World {
     public:

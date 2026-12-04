@@ -10,7 +10,8 @@
 //       燃え広がりの場面は T-1156)
 //   4. fire_prefix の値・量の道のり・刻みごとのセルのハッシュが CPU リファレンス(MeasurePlayMetricReference)とビット一致。
 //      sealed_fire_out も CPU_FULL_LIMIT 刻み以内に止まれば CPU で測って同じ値か確かめる(長ければ飛ばしてログに書く)
-//   5. シェーダーの assert と debug layer のエラーが 0 件
+//   5. 新しい世界(窓の --new-world と同じ形。場面は世界の mm なのでそのまま)でも測れ、2 回で同じ値(T-1537。CPU の参照は T-1538)
+//   6. シェーダーの assert と debug layer のエラーが 0 件
 // 測る世界は物理なし(セルの結果は物と独立。指標の量はセルだけから測る)。1 刻みの GPU の時間をログに出す(docs/perf.md)。
 // 引数: gpu_test_options.h(--warp・--no-gbv)
 #include <algorithm>
@@ -30,6 +31,7 @@
 #include "gpu/queue.h"
 #include "gpu_test_options.h"
 #include "reaction_test_table.h"
+#include "sim/gpu_world.h"
 #include "sim/play_metric_measure.h"
 #include "sim/probe_sim.h"
 
@@ -159,6 +161,22 @@ namespace {
 
     std::optional<Measured> MeasureAlone(ID3D12Device5* device, gpu::Queue& queue, const BakedReactionTable& table) {
         auto measurer = PlayMetricMeasurer::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, table, {});
+        if (!measurer) {
+            Log(Channel::Sim, Level::Error, "{}", measurer.error());
+            return std::nullopt;
+        }
+
+        if (!RunAlone(queue, *measurer))
+            return std::nullopt;
+
+        return Collect(*measurer);
+    }
+
+    // 新しい世界(窓の --new-world と同じ形: 箱 32³ を世界のセル 16〜47 に。T-1537)で測る
+    std::optional<Measured> MeasureNewWorld(ID3D12Device5* device, gpu::Queue& queue, const BakedReactionTable& table) {
+        const GpuWorldOptions options{.shape = {.rootsX = 4, .rootsY = 4, .rootsZ = 4, .refineBlocks = 0},
+                                      .boxOriginCells = {16, 16, 16}};
+        auto measurer = PlayMetricMeasurer::CreateNewWorld(device, table, options);
         if (!measurer) {
             Log(Channel::Sim, Level::Error, "{}", measurer.error());
             return std::nullopt;
@@ -334,6 +352,22 @@ namespace {
             Log(Channel::Sim, Level::Info,
                 "sealed_fire_out は {} 刻み(CPU で追う上限 {} より長いので CPU は fire_prefix だけ)", fire->ticks,
                 CPU_FULL_LIMIT);
+        }
+
+        // --- 5. 新しい世界(T-1537): 同じ場面(世界の mm)を測れ、2 回で同じ値。CPU の参照(許容誤差)は T-1538 ---
+        const std::optional<Measured> newWorld = MeasureNewWorld(device, *queue, table);
+        const std::optional<Measured> newWorldAgain = MeasureNewWorld(device, *queue, table);
+        failures.Check(newWorld && newWorld->ok && newWorldAgain && newWorldAgain->values == newWorld->values &&
+                           newWorldAgain->cellHashes == newWorld->cellHashes,
+                       "新しい世界でも測れ、2 回で同じ値");
+        if (newWorld) {
+            for (const std::string_view key : {FIRE_KEY, PREFIX_KEY, PEAK_KEY})
+                LogValue("新しい世界", Find(newWorld->values, key));
+
+            const PlayMetricValue* peak = Find(newWorld->values, PEAK_KEY);
+            failures.Check(peak != nullptr && peak->measured && peak->quantity > 1000000,
+                           "新しい世界の fire_peak: つついた所が 1000 K を超える(つつきが mm の場所に当たった)");
+            failures.Check(newWorld->debugAssertCount == 0, "新しい世界: シェーダーの assert が 0 件");
         }
 
         // --- 重さ・assert ---

@@ -432,7 +432,7 @@ namespace bicameral::frame {
                 } else {
                     Log(Channel::Sim, Level::Info,
                         "新しい世界: "
-                        "覗き窓・面に沿っての印・トレース・伝導のグラフのカウンタ・遊びの指標は仮"
+                        "覗き窓・面に沿っての印・トレース・伝導のグラフのカウンタは仮"
                         "の世界だけ("
                         "止めた。R-8 以降)");
                 }
@@ -2131,8 +2131,8 @@ namespace bicameral::frame {
         // 遊びの指標(T-0432・ADR-0206): パネルの依頼と「表を変えたら測る」を渡し、写しの早送りの後ろに、残りの余りで指標の写しを
         // 回す(同じ compute キュー。写しの早送りが走っている間は譲る。frame/play_metric_runner)。エディタだけ
         void FrameLoop::UpdatePlayMetrics() {
-            // 遊びの指標は仮の世界の作りで測る(新しい世界の指標は R-9。T-1501: 新しい世界で測る物を作ろうとして落ちていた)
-            if (!m_editor || m_probe == nullptr)
+            // 遊びの指標は窓と同じ作りの世界で測る(新しい世界も。R-9・T-1537)
+            if (!m_editor)
                 return;
 
             if (m_editor->PlayMetrics().TakeRequest())
@@ -2150,6 +2150,20 @@ namespace bicameral::frame {
             if (auto shortage = VramShortage(2, "遊びの指標の世界")) {
                 return [message = std::move(*shortage)]() -> std::expected<sim::PlayMetricMeasurer, std::string> {
                     return std::unexpected(message);
+                };
+            }
+
+            // 新しい世界: 窓と同じ形の GpuWorld 2 つ(T-1537)
+            if (m_probe == nullptr) {
+                return [device = m_device.Get(),
+                        table = m_world->Table()]() -> std::expected<sim::PlayMetricMeasurer, std::string> {
+                    auto created = sim::PlayMetricMeasurer::CreateNewWorld(device, table, NewWorldOptions(table));
+                    if (created) {
+                        if (auto over = VramOverBudget(device, "遊びの指標の世界"))
+                            return std::unexpected(std::move(*over));
+                    }
+
+                    return created;
                 };
             }
 

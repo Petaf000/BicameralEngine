@@ -197,7 +197,7 @@ export type WorldEdges = {
 -- 場面は world_cells の初めの世界。つつきを当て、量が at_most 以下(at_least 以上)になるまで写しを早送りして刻みを測る
 export type PlayMetricPoke = {
     tick: number, -- 当てる刻み(0 から。max_ticks より前)
-    cell: { number }, -- { x, y, z }(セル)
+    at_mm: { number }, -- { x, y, z } 世界の点(mm。y が上。T-1537)。その点のセルを温める
 }
 
 export type PlayMetric = {
@@ -205,10 +205,10 @@ export type PlayMetric = {
     max_ticks: number, -- 早送りの上限(刻み。sample_interval_ticks の倍数)
     sample_interval_ticks: number, -- 量を測る間隔(刻み)
     pokes: { PlayMetricPoke }?, -- 場面に当てるつつき(セルを温める)
-    quantity: string, -- 測る量: "max_temperature"(mK)・"cells_at_or_above"(セル)・"species_amount"(µmol)
-    min_cell: { number }?, -- 量を測る範囲 { x, y, z }(セル)。size_cells と両方書くか両方省く(省けば世界全体。T-0559)
-    size_cells: { number }?, -- 範囲の大きさ { x, y, z }(セルの数)
-    temperature_mk: number?, -- cells_at_or_above のしきい値の温度(この量だけ)
+    quantity: string, -- 測る量: "max_temperature"(mK)・"volume_at_or_above"(mm³)・"species_amount"(µmol)
+    min_mm: { number }?, -- 量を測る範囲の最小の角 { x, y, z }(世界の mm)。size_mm と両方書くか両方省く(省けば世界全体。T-1537)
+    size_mm: { number }?, -- 範囲の大きさ { x, y, z }(mm)。中心がこの箱に入るセルを数える
+    temperature_mk: number?, -- volume_at_or_above のしきい値の温度(この量だけ)
     species: string?, -- species_amount の物質(この量だけ)
     at_most: number?, -- 量がこれ以下で止める(at_least と 1 つまで。どちらも無ければ上限の量を測る)
     at_least: number?,

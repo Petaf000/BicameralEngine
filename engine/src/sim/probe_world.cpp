@@ -263,7 +263,16 @@ namespace bicameral::sim {
             return std::vector<uint64_t>(m_queries.size(), 0);
         }
 
-        WorldQueryAccumulator answers(m_queries);
+        return AnswerProbeQueries(m_queries, cells, thermal);
+    }
+
+    std::vector<uint64_t> AnswerProbeQueries(std::span<const WorldQuery> queries,
+                                             std::span<const reaction::RxCell> cells,
+                                             std::span<const reaction::HcThermalCache> thermal) {
+        WorldQueryAccumulator answers(queries);
+        if (cells.size() < PROBE_CELL_COUNT || thermal.size() < PROBE_CELL_COUNT)
+            return answers.Answers();
+
         const auto center = [](uint32_t cell) {
             return (int64_t{cell} * PROBE_CELL_SIZE_MM) + (PROBE_CELL_SIZE_MM / 2);
         };
