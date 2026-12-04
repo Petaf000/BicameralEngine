@@ -117,10 +117,11 @@ namespace {
         return scene;
     }
 
-    // 細かくする場面(T-1557): MakeScene の刻み 0 のコマンドの後ろに、木と火の周り (2..5)³ を 2 段細かくする印を足す
-    // (並びの番号はその後ろのコマンドを 1 つずつずらす)。固い物の印の区画も持つ
-    constexpr sim::LabCellRange REFINE_RANGE = {.low = {.x = 2, .y = 2, .z = 2}, .high = {.x = 5, .y = 5, .z = 5}};
-    constexpr sim::LabCellPosition REFINED_AIR_CELL = {.x = 2, .y = 2, .z = 2};
+    // 細かくする場面(T-1557): MakeScene の刻み 0 のコマンドの後ろに、(4..5)³ を 2 段細かくする印を足す(並びの番号はその後ろの
+    // コマンドを 1 つずつずらす)。細かくなるのは八分の一ごと = 箱のセル (4..7)³(木の 1 セル (4, 4, 4) を含み、火のセル (3, 3, 3)と
+    // 角 (0, 0, 0) は細かくならない)。固い物の印の区画も持つ
+    constexpr sim::LabCellRange REFINE_RANGE = {.low = {.x = 4, .y = 4, .z = 4}, .high = {.x = 5, .y = 5, .z = 5}};
+    constexpr sim::LabCellPosition REFINED_AIR_CELL = {.x = 6, .y = 6, .z = 6};
 
     std::expected<Scene, std::string> MakeRefineScene(const sim::BakedReactionTable& table) {
         auto scene = MakeScene(table);
@@ -146,8 +147,8 @@ namespace {
         return scene;
     }
 
-    // 細かくする場面の合格: 箱のどのセルも温度と窒素がある(細かくした所に穴が無い)・細かくした空気のセルの窒素が角の空気と
-    // ほぼ同じ(細かくしても濃度は同じ。葉への配り方の端数だけ)・火のセルは熱い・固い物の印は木にあり空気に無い
+    // 細かくする場面の合格: 箱のどのセルも温度と窒素がある(細かくした所に穴が無い)・細かくした空気のセルの窒素が細かくしない角の
+    // 空気とほぼ同じ(細かくしても濃度は同じ。葉への配り方の端数だけ)・火のセルは熱い・固い物の印は木にあり空気に無い
     std::expected<void, std::string> CheckRefineView(const RunResult& run, const Scene& scene) {
         constexpr uint32_t SIDE = sim::LAB_BOX_EDGE;
         if (run.assertCount != 0 || run.summaries.size() != TICK_COUNT)

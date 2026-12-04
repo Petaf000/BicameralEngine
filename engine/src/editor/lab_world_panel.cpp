@@ -592,10 +592,16 @@ namespace bicameral::editor {
         if (session.Shape().refineBlocks != 0 && sim::LabRefinedBlockCount(session.State()) == 0)
             return std::unexpected("細かくできる箱に細かくしたブロックが無い");
 
-        // --- 箱の隅(燃えない窒素)は範囲で置いた量のまま(読み戻した GPU の箱)---
-        const reaction::RxCell corner = sim::LabBoxCell(session.State(), 0, session.Shape());
-        if (AmountOf(corner, atmosphere[1].species) != nitrogen)
-            return std::unexpected("箱全体に置いた窒素が隅のセルに無い");
+        // --- 箱の隅(燃えない窒素)は範囲で置いた量のまま(読み戻した GPU の箱)。細かくできる箱は八分の一ごとに細かくなり隅も
+        // 細かくなりうるので、隅を含む葉(細かいセルの量の数は同じ濃度なら同じ。T-1557)---
+        const uint32_t finest = session.Shape().refineBlocks != 0 ? lab::LAB_MAX_REFINE_LEVELS : 0;
+        const auto cornerLeaf = sim::LabLeafAt(session.State(), {.level = finest});
+        const reaction::RxCell corner = cornerLeaf ? cornerLeaf->cell : reaction::RxCell{};
+        if (AmountOf(corner, atmosphere[1].species) != nitrogen) {
+            return std::unexpected(
+                std::format("箱全体に置いた窒素が隅のセルに無い(隅 {} µmol・置いた {} µmol・エネルギー {} mJ)",
+                            AmountOf(corner, atmosphere[1].species), nitrogen, corner.energy));
+        }
 
         // --- 待たずに頼む読み戻し(断面): 1 ティック進めて頼み、終えると今のティックの状態。火を付けたセルは隅より熱い ---
         if (auto stepped = session.Step(1); !stepped)
