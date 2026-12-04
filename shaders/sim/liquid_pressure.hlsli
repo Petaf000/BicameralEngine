@@ -9,6 +9,8 @@
 // シミュの共通のヘッダ(shaders/common)からこのファイルを読まない(例外が広がらないように)。
 //
 // 今の範囲(T-1476・T-1477): 一様な輪 1 つ・スリープなし・液体は 1 種(liquidId)・壁は枠 0 が wallId のセル。
+// レベル(T-1536): ページの表はレベルごと(pageOf の頭の 4 語)・セルの辺はレベル 0 の cellEdge × 2^L。柱はいつも 1 つのレベルの中
+// (輪は横の距離だけで決まる)。レベルをまたぐ面は隣の探し方と面の形(LqFaceRef)まで = まだ閉じた面(数えるだけ。式は T-1544)。
 // 未知数と θ は局所の高さの関数 η_run(セルから上へ満ちたセルを辿った連なりの上端の水面。T-1454 §3)で決める = 宙の塊・
 // 滝の幕・張り出しの天井が柱の和に混ざらない(LqHeight → LqResolve)。運動量は横の面だけ移した量と一緒に運ぶ(保存形・LqApply)。
 // オーバーフローは 1 スレッド 1 柱の段(LqSettle)。
@@ -33,6 +35,10 @@
 #define LQ_FLAG_FALL_WHOLE_FACE 16u   // 支えの無い水の下向きの移しを面いっぱいで(比べだけ。T-1477 の形)
 #define LQ_FLAG_NO_VERTICAL_CARRY 8u  // 縦の面の運動量の移流を切る(比べだけ。T-1477 の形 = 横の面だけ運ぶ)
 #define LQ_RUN_CONTINUES -1.0f        // η_run がページの上端まで満ちたまま(LqResolve が上のページを辿る)
+#define LQ_LEVELS 4u                  // ページの表のレベルの数(0 = 一番細かい。pageOf の頭の 4 語)
+#define LQ_LEVEL_SHIFT 30u            // awakeList の値 = レベルの中のページの位置 | レベル << 30
+#define LQ_COORD_MASK 0x3FFFFFFFu
+#define LQ_STATS 6u  // stats の語の数(LqCapture が 0 にする)
 
 static const uint LQ_FULL = 60000u;      // 量の 1.0(design-cells §1 の注)
 static const uint LQ_HOLD_MAX = 65535u;  // 天井(壁)の下のセルが持てる量(u16 の上限 = 9 % まで溢れて持つ。T-1526)
@@ -59,11 +65,11 @@ typedef float LqVec;
 #endif
 
 cbuffer LqConstants : register(b0) {
-    uint pagesX;  // 輪のページの数(セルは × 8)
+    uint pagesX;  // 輪のレベル 0 のページの数(セルは × 8。レベル L は 2^L で割って切り上げ)
     uint pagesY;
     uint pagesZ;
     uint listCount;  // ウェイクしている液体のページの数(= グループの数)
-    float cellEdge;  // m
+    float cellEdge;  // レベル 0 のセルの辺(m)
     float damp;      // 1 ティックの摩擦の掛け目
     float wetDepth;  // 濡れの線(m。液体の表の値。T-1464)
     uint reduceMode;
@@ -75,8 +81,10 @@ cbuffer LqConstants : register(b0) {
 
 RWByteAddressBuffer pagesRead : register(u0);
 RWByteAddressBuffer pagesWrite : register(u1);
-RWStructuredBuffer<uint> pageOf : register(u2);     // ページの位置(x + X (z + Z y))→ プールの番号(無ければ LQ_NONE)
-RWStructuredBuffer<uint> awakeList : register(u3);  // ウェイクしている液体のページの位置
+// 頭の LQ_LEVELS 語 = レベルごとの表の始まり(無いレベルは LQ_NONE)。表 = レベルの中のページの位置(x + X (z + Z y)。
+// X・Z はそのレベルのページの数)→ プールの番号(無ければ LQ_NONE。プールの番号は全部のレベルで共通)
+RWStructuredBuffer<uint> pageOf : register(u2);
+RWStructuredBuffer<uint> awakeList : register(u3);  // ウェイクしている液体のページ(位置 | レベル << LQ_LEVEL_SHIFT)
 RWStructuredBuffer<float> etaRun : register(u4);    // セルの局所の水面の高さ η_run(m。セルの番号で引く)
 RWByteAddressBuffer velocity : register(u5);        // セルの +x・+y・+z の面の速さ(f32 × 3)
 RWStructuredBuffer<uint4> coefficients : register(u6);
@@ -93,33 +101,58 @@ RWStructuredBuffer<uint> amountNext : register(u16);  // 移した後・オー�
 RWStructuredBuffer<uint> stats
     : register(
           u17);  // [0] 柱の上から失った量・[1] 枠が無く入れられなかった回数・[2] |v| dt / dx > 1 の面・[3] 壁を飛び越えたオーバーフロー
+                 // [4] / [5] 開き得るレベルをまたぐ面を細かい側 / 粗い側から見つけた数(T-1544 まで閉じる。LqOutflow)
 // ページの柱ごとの η_run の要約(ページのプールの番号 × 64 + 柱)。前半 = ページの中だけで辿った下端のセルの値(続くなら LQ_RUN_CONTINUES)・
 // 後半 = 辿り終えた下端のセルの値(LQ_FLAG_HEIGHT_LAGGED の時に次のティックの下のページが読む)
 RWStructuredBuffer<float> runTops : register(u18);
 
-// --- 番地 ---
-uint3 WorldCells() {
-    return uint3(pagesX, pagesY, pagesZ) * 8u;
+// --- 番地(T-1536: レベル L のページの数 = レベル 0 の数を 2^L で割って切り上げ・セルの辺 = cellEdge × 2^L)---
+bool LevelPresent(uint level) {
+    if (level >= LQ_LEVELS)
+        return false;
+
+    return pageOf[level] != LQ_NONE;
 }
 
-uint PageCoordIndex(uint3 page) {
-    return page.x + pagesX * (page.z + pagesZ * page.y);
+uint3 LevelPages(uint level) {
+    return (uint3(pagesX, pagesY, pagesZ) + ((1u << level) - 1u)) >> level;
 }
 
-uint3 PageCoordOf(uint index) {
-    return uint3(index % pagesX, index / (pagesX * pagesZ), (index / pagesX) % pagesZ);
+uint3 WorldCells(uint level) {
+    return LevelPages(level) * 8u;
+}
+
+// レベル 0 は cellEdge × 1 = cellEdge(IEEE で値は変わらない)
+float EdgeOf(uint level) {
+    return cellEdge * (float)(1u << level);
+}
+
+uint PageCoordIndex(uint3 page, uint level) {
+    const uint3 pages = LevelPages(level);
+    return page.x + pages.x * (page.z + pages.z * page.y);
+}
+
+uint3 PageCoordOf(uint index, uint level) {
+    const uint3 pages = LevelPages(level);
+    return uint3(index % pages.x, index / (pages.x * pages.z), (index / pages.x) % pages.z);
+}
+
+// プールの番号(ページはそのレベルの表の範囲の中・レベルはあること)
+uint SlotAt(uint3 page, uint level) {
+    return pageOf[pageOf[level] + PageCoordIndex(page, level)];
 }
 
 uint LocalIndex(uint3 local) {
     return (local.z * 8u + local.y) * 8u + local.x;
 }
 
-// セルの番号 = ページのプールの番号 × 512 + ページの中の番号。輪の外・ページが無い = LQ_NONE
-uint CellAt(int3 p) {
-    if (any(p < 0) || any(p >= (int3)WorldCells()))
+// セルの番号 = ページのプールの番号 × 512 + ページの中の番号。輪の外・レベルが無い・ページが無い = LQ_NONE。
+// p はそのレベルのセルの位置(レベルをまたぐ隣は LqFaceRef の探し方で)
+uint CellAt(int3 p, uint level) {
+    if (!LevelPresent(level) || any(p < 0) || any(p >= (int3)WorldCells(level)))
         return LQ_NONE;
 
-    const uint slot = pageOf[PageCoordIndex((uint3)p >> 3u)];
+    const uint slot = SlotAt((uint3)p >> 3u, level);
     return slot == LQ_NONE ? LQ_NONE : slot * LQ_PAGE_CELLS + LocalIndex((uint3)p & 7u);
 }
 
@@ -129,16 +162,21 @@ uint PlaneAddress(uint cell, uint plane, uint stride) {
 
 // グループ(= 1 ページ)のスレッドのセル
 struct LqThread {
-    int3 p;
+    int3 p;  // レベルの中のセルの位置
     uint cell;
     uint slot;
+    uint level;  // 0 = 一番細かい
+    float edge;  // セルの辺(m)
 };
 
 LqThread ThreadOf(uint group, uint thread) {
-    const uint coord = awakeList[group];
-    const uint3 page = PageCoordOf(coord);
+    const uint awake = awakeList[group];
+    const uint coord = awake & LQ_COORD_MASK;
     LqThread self;
-    self.slot = pageOf[coord];
+    self.level = awake >> LQ_LEVEL_SHIFT;
+    self.edge = EdgeOf(self.level);
+    const uint3 page = PageCoordOf(coord, self.level);
+    self.slot = pageOf[pageOf[self.level] + coord];
     self.cell = self.slot * LQ_PAGE_CELLS + thread;
     self.p = (int3)(page * 8u + uint3(thread & 7u, (thread >> 3u) & 7u, thread >> 6u));
     return self;
@@ -249,48 +287,48 @@ void SetLiquid(inout uint2 ids, inout uint4 amounts, uint value) {
 // --- オーバーフロー(T-1526・T-1534): 柱を下から運ぶ溢れは、上が壁・世界の上端・ページの無い所のセルで止めてそのセルに持つ(u16 の上限まで)。
 // 持った溢れは次のティックの圧の解きが体積の補正として開いた面から押し出す(LqAssemble の OverfillSpeed)。
 // 上限を超えた分だけ、壁は飛び越え(stats[3])・上端とページの無い所は失う(stats[0])。上のページが無い所は、ページを配る段(T-1540)ができたら要求を出す
-bool CeilingAbove(int3 p) {
-    const uint above = CellAt(p + int3(0, 1, 0));
+bool CeilingAbove(int3 p, uint level) {
+    const uint above = CellAt(p + int3(0, 1, 0), level);
     return (flags & LQ_FLAG_OVERFLOW_JUMP) == 0u && (above == LQ_NONE || IsSolid(above));
 }
 
-uint KeptAmount(uint total, int3 p) {
-    return min(total, CeilingAbove(p) ? LQ_HOLD_MAX : LQ_FULL);
+uint KeptAmount(uint total, int3 p, uint level) {
+    return min(total, CeilingAbove(p, level) ? LQ_HOLD_MAX : LQ_FULL);
 }
 
 // 溢れを 1 ティックで出す面の速さの和(m/s。発散の目標)
-float OverfillSpeed(uint liquid) {
-    return liquid > LQ_FULL ? (float)(liquid - LQ_FULL) / (float)LQ_FULL * cellEdge / LQ_DT : 0.0f;
+float OverfillSpeed(uint liquid, float edge) {
+    return liquid > LQ_FULL ? (float)(liquid - LQ_FULL) / (float)LQ_FULL * edge / LQ_DT : 0.0f;
 }
 
 // --- 濡れ(T-1464・T-1454 §0): セルの中の水の深さ ≥ 線(m)。未知数・圧の外の横の面・縦の止まりの 3 か所がこれを呼ぶ ---
-uint WetUnits() {
-    return wetDepth <= 0.0f ? 1u : (uint)ceil(wetDepth * (float)LQ_FULL / cellEdge);
+uint WetUnits(float edge) {
+    return wetDepth <= 0.0f ? 1u : (uint)ceil(wetDepth * (float)LQ_FULL / edge);
 }
 
-bool IsWet(uint liquid) {
-    return liquid >= WetUnits();
+bool IsWet(uint liquid, float edge) {
+    return liquid >= WetUnits(edge);
 }
 
 // 満ち = 空き(LQ_FULL − 量)が濡れの線より薄い(濡れの裏返し・T-1477)。局所の水面の連なり(LqHeight)が呼ぶ。
 // 上への移しと縦の止まりは量の一致のまま(線で許すと、ほぼ満ちたセルが上の乾いたセルへ水を押し出し、深い水の水面が振れた = T-1477)
-bool IsFull(uint liquid) {
-    return liquid + WetUnits() > LQ_FULL;
+bool IsFull(uint liquid, float edge) {
+    return liquid + WetUnits(edge) > LQ_FULL;
 }
 
 // --- 局所の水面(η_run。LqHeight・LqResolve が毎ティックの初めに作る)---
-float CenterHeight(int3 p) {
-    return ((float)p.y + 0.5f) * cellEdge;
+float CenterHeight(int3 p, uint level) {
+    return ((float)p.y + 0.5f) * EdgeOf(level);
 }
 
-float Depth(uint cell, int3 p) {
-    return etaRun[cell] - CenterHeight(p);
+float Depth(uint cell, int3 p, uint level) {
+    return etaRun[cell] - CenterHeight(p, level);
 }
 
 // 未知数 = 固くなく・濡れていて・中心が局所の水面より下
-bool IsUnknown(uint cell, int3 p) {
+bool IsUnknown(uint cell, int3 p, uint level) {
     const LqCell data = LoadCell(cell);
-    return !data.solid && IsWet(data.liquid) && Depth(cell, p) > 0;
+    return !data.solid && IsWet(data.liquid, EdgeOf(level)) && Depth(cell, p, level) > 0;
 }
 
 // 要約の番地(ページのプールの番号・ページの中の柱)
@@ -347,14 +385,15 @@ struct LqFace {
 
 // 縦の面(a = 下)の水面: 上向き(下が液体)= θ は下のセルの η_run から・P = g η_run /
 // 下向き(上が液体・下は未知数でない = 塊の底・滝の幕の下・張り出しの天井に掛かった水の下)= θ 0.5・P = g × 面の高さ(T-1454 §3)
-LqFace VerticalSurface(LqFace face, bool unknownA, float depthA, float heightA) {
-    const float theta = unknownA ? depthA / cellEdge : 0.5f;
+LqFace VerticalSurface(LqFace face, bool unknownA, float depthA, float heightA, float edgeA) {
+    const float theta = unknownA ? depthA / edgeA : 0.5f;
     face.coef = 1.0f / clamp(theta, LQ_THETA_MIN, 1.0f);
-    face.surface = LQ_G * (unknownA ? heightA + depthA : heightA + 0.5f * cellEdge);
+    face.surface = LQ_G * (unknownA ? heightA + depthA : heightA + 0.5f * edgeA);
     return face;
 }
 
-LqFace MakeFace(bool unknownA, bool unknownB, float depthA, float depthB, float heightA, float heightB, bool vertical) {
+LqFace MakeFace(bool unknownA, bool unknownB, float depthA, float depthB, float heightA, float heightB, bool vertical,
+                float edgeA) {
     LqFace face;
     face.pressure = unknownA || unknownB;
     face.ghost = unknownA != unknownB;
@@ -363,7 +402,7 @@ LqFace MakeFace(bool unknownA, bool unknownB, float depthA, float depthB, float 
     if (!face.ghost)
         return face;
     if (vertical)
-        return VerticalSurface(face, unknownA, depthA, heightA);
+        return VerticalSurface(face, unknownA, depthA, heightA, edgeA);
 
     const float liquidDepth = unknownA ? depthA : depthB;
     const float otherDepth = unknownA ? depthB : depthA;
@@ -375,42 +414,138 @@ LqFace MakeFace(bool unknownA, bool unknownB, float depthA, float depthB, float 
     return face;
 }
 
+// 同じレベルの面(PairPlus / PairMinus)。隣が別のレベルの面は閉じた面として返る(T-1544 で LqFaceRef の面を足す)
 struct LqPair {
     bool open;
     uint cellA;
     uint cellB;
     int3 pointA;
     int3 pointB;
+    uint level;
 };
 
 int3 AxisStep(uint axis) {
     return axis == 0u ? int3(1, 0, 0) : (axis == 1u ? int3(0, 1, 0) : int3(0, 0, 1));
 }
 
-LqPair PairPlus(uint cell, int3 p, uint axis) {
+LqPair PairPlus(uint cell, int3 p, uint level, uint axis) {
     LqPair pair;
+    pair.level = level;
     pair.cellA = cell;
     pair.pointA = p;
     pair.pointB = p + AxisStep(axis);
-    pair.cellB = CellAt(pair.pointB);
+    pair.cellB = CellAt(pair.pointB, level);
     pair.open = pair.cellB != LQ_NONE && !IsSolid(cell) && !IsSolid(pair.cellB);
     return pair;
 }
 
-LqPair PairMinus(uint cell, int3 p, uint axis) {
+LqPair PairMinus(uint cell, int3 p, uint level, uint axis) {
     LqPair pair;
+    pair.level = level;
     pair.cellB = cell;
     pair.pointB = p;
     pair.pointA = p - AxisStep(axis);
-    pair.cellA = CellAt(pair.pointA);
+    pair.cellA = CellAt(pair.pointA, level);
     pair.open = pair.cellA != LQ_NONE && !IsSolid(cell) && !IsSolid(pair.cellA);
     return pair;
 }
 
 LqFace FaceOf(LqPair pair, uint axis) {
-    return MakeFace(IsUnknown(pair.cellA, pair.pointA), IsUnknown(pair.cellB, pair.pointB),
-                    Depth(pair.cellA, pair.pointA), Depth(pair.cellB, pair.pointB), CenterHeight(pair.pointA),
-                    CenterHeight(pair.pointB), axis == 1u);
+    const uint level = pair.level;
+    return MakeFace(IsUnknown(pair.cellA, pair.pointA, level), IsUnknown(pair.cellB, pair.pointB, level),
+                    Depth(pair.cellA, pair.pointA, level), Depth(pair.cellB, pair.pointB, level),
+                    CenterHeight(pair.pointA, level), CenterHeight(pair.pointB, level), axis == 1u, EdgeOf(level));
+}
+
+// --- レベルをまたぐ面(T-1536。T-1478 結果 2 の 1・ADR-0551 の 3・T-1454 §8)---
+// 細かい側が持ち主・a = 低い側・b = 高い側(同じレベルの面と同じ向き)。粗いセルの面は細かい面 4 つ(sub = 他の 2 軸の下位 bit)。
+// どちらの側から探しても同じ関数(BoundaryFace)で作る = 同じ値。2:1 だけ(レベルの差は 1)
+struct LqFaceRef {
+    bool found;
+    uint cellA;
+    uint cellB;
+    int3 pointA;  // それぞれのレベルの中の位置
+    int3 pointB;
+    uint levelA;
+    uint levelB;
+    uint sub;        // 粗い面の中の細かい面(0〜3)
+    float weight;    // A / dx細²(面は細かい面 = 1)
+    float distance;  // d / dx細 = (dx細 + dx粗) / 2 / dx細 = 1.5
+    float offsetA;   // 横の面の下端 − a の下端(m。縦の面は 0)
+    float offsetB;
+    float height;  // 横の面の高さ(m。縦の面は 0)
+};
+
+LqFaceRef NoFace() {
+    LqFaceRef face = (LqFaceRef)0;
+    face.found = false;
+    face.cellA = LQ_NONE;
+    face.cellB = LQ_NONE;
+    return face;
+}
+
+// 軸に直交する 2 軸の 1 歩(sub の bit 0・bit 1)
+int3 OtherStepLow(uint axis) {
+    return axis == 0u ? int3(0, 1, 0) : int3(1, 0, 0);
+}
+
+int3 OtherStepHigh(uint axis) {
+    return axis == 2u ? int3(0, 1, 0) : int3(0, 0, 1);
+}
+
+uint SubOf(int3 fine, uint axis) {
+    return ((uint)dot(fine, OtherStepLow(axis)) & 1u) | (((uint)dot(fine, OtherStepHigh(axis)) & 1u) << 1u);
+}
+
+// 細かいセル fine(レベル fineLevel)と粗いセル coarse の面。fineIsA = 細かい側が低い側
+LqFaceRef BoundaryFace(uint fineCell, int3 fine, uint fineLevel, uint coarseCell, int3 coarse, uint axis,
+                       bool fineIsA) {
+    LqFaceRef face = NoFace();
+    if (fineCell == LQ_NONE || coarseCell == LQ_NONE)
+        return face;
+
+    const float edgeFine = EdgeOf(fineLevel);
+    const bool horizontal = axis != 1u;
+    const float coarseOffset = horizontal ? (float)(fine.y & 1) * edgeFine : 0.0f;
+    face.found = true;
+    face.cellA = fineIsA ? fineCell : coarseCell;
+    face.cellB = fineIsA ? coarseCell : fineCell;
+    face.pointA = fineIsA ? fine : coarse;
+    face.pointB = fineIsA ? coarse : fine;
+    face.levelA = fineIsA ? fineLevel : fineLevel + 1u;
+    face.levelB = fineIsA ? fineLevel + 1u : fineLevel;
+    face.sub = SubOf(fine, axis);
+    face.weight = 1.0f;
+    face.distance = 1.5f;
+    face.offsetA = fineIsA ? 0.0f : coarseOffset;
+    face.offsetB = fineIsA ? coarseOffset : 0.0f;
+    face.height = horizontal ? edgeFine : 0.0f;
+    return face;
+}
+
+// 細かい側から: 同じレベルの隣が無い所で、粗いレベルの隣を探す(plus = + 側)
+LqFaceRef CoarseFace(uint cell, int3 p, uint level, uint axis, bool plus) {
+    const int3 step = AxisStep(axis);
+    const int3 neighbor = plus ? p + step : p - step;
+    const int3 coarse = neighbor >> 1;
+    return BoundaryFace(cell, p, level, CellAt(coarse, level + 1u), coarse, axis, plus);
+}
+
+// 粗い側から: 同じレベルの隣が無い所で、細かいレベルの隣の面 sub(0〜3)を探す
+LqFaceRef FineFace(uint cell, int3 p, uint level, uint axis, bool plus, uint sub) {
+    if (level == 0u)
+        return NoFace();
+
+    const int3 step = AxisStep(axis);
+    const int3 neighbor = plus ? p + step : p - step;
+    const int3 fine = neighbor * 2 + (plus ? int3(0, 0, 0) : step) + OtherStepLow(axis) * (int)(sub & 1u) +
+                      OtherStepHigh(axis) * (int)(sub >> 1u);
+    return BoundaryFace(CellAt(fine, level - 1u), fine, level - 1u, cell, p, axis, !plus);
+}
+
+// 開き得る(両側が固くない)面か
+bool BoundaryOpen(LqFaceRef face) {
+    return face.found && !IsSolid(face.cellA) && !IsSolid(face.cellB);
 }
 
 // --- 数の形(LIQUID_SOLVE_INT64 で切り替わるのはここだけ)---
@@ -590,14 +725,15 @@ struct LqTransfer {
 // 縦の面(a = 下)の上の水が支えられているか: a が満ちている、または a が濡れていて a の下が満ちている・床・壁(水面の層の上に乗った水)。
 // 面の両側のセルの計算で同じ値になるよう、a とその下だけを読む
 bool Supported(LqPair pair) {
+    const float edge = EdgeOf(pair.level);
     const uint lower = LiquidOf(pair.cellA);
-    if (IsFull(lower))
+    if (IsFull(lower, edge))
         return true;
-    if (!IsWet(lower))
+    if (!IsWet(lower, edge))
         return false;
 
-    const uint floorCell = CellAt(pair.pointA - int3(0, 1, 0));
-    return floorCell == LQ_NONE || IsSolid(floorCell) || IsFull(LiquidOf(floorCell));
+    const uint floorCell = CellAt(pair.pointA - int3(0, 1, 0), pair.level);
+    return floorCell == LQ_NONE || IsSolid(floorCell) || IsFull(LiquidOf(floorCell), edge);
 }
 
 LqTransfer TransferOf(LqPair pair, uint axis) {
@@ -606,7 +742,7 @@ LqTransfer TransferOf(LqPair pair, uint axis) {
     transfer.upward = speed > 0;
     const uint have = LiquidOf(transfer.upward ? pair.cellA : pair.cellB);
     // 最も近い整数(切り捨ては波を遅らせる = T-1453)
-    const float magnitude = abs(speed) * (LQ_DT / cellEdge) * (float)LQ_FULL;
+    const float magnitude = abs(speed) * (LQ_DT / EdgeOf(pair.level)) * (float)LQ_FULL;
     // 下向き: 水が下に支えられていれば(下のセルが満ちている = 丸めで欠けたセルも満ち、または下のセルが濡れていて、その下が満ちているか床)
     // 水はセルの底に溜まっている = 面いっぱい(柱の和と同じ)。支えが無ければ落ちている水で、面のうち水が掛かるのは満ち具合の分(横の面と同じ。
     // T-1506: 面いっぱいで移すと、薄い幕の水は毎ティック下のセルの底へ移った扱いになり速さ ÷ 満ち具合で落ち、移流した速さが追いつかない)
@@ -643,14 +779,14 @@ float MovedOf(LqPair pair, uint axis) {
 // 毎ティック g dt ずつ速くなり続け〔∂v/∂t = g のまま・v ∂v/∂y が無い〕、水が入ったばかりのセルの下の面は 0 から加速し直す)---
 // 面 f(セル a の + 側)の質量 = 両側のセルの移す前の量の平均。a の中を通る量 = a の − 側の面と f の量の平均で、流れてくる側の面の速さを運ぶ
 // (b の中も同じ)。新しい速さ = (質量 × 速さ + 入る運動量 − 出る運動量)÷ 移した後の質量。量の単位は 1/LQ_FULL のまま(比なので消える)
-float CarriedVelocity(uint cell, int3 p, uint axis) {
-    const LqPair face = PairPlus(cell, p, axis);
+float CarriedVelocity(uint cell, int3 p, uint level, uint axis) {
+    const LqPair face = PairPlus(cell, p, level, axis);
     const float speed = LoadVelocity(cell, axis);
     if (!face.open)
         return speed;
 
-    const LqPair before = PairMinus(cell, p, axis);
-    const LqPair after = PairPlus(face.cellB, face.pointB, axis);
+    const LqPair before = PairMinus(cell, p, level, axis);
+    const LqPair after = PairPlus(face.cellB, face.pointB, level, axis);
     const float movedBefore = MovedOf(before, axis);
     const float moved = MovedOf(face, axis);
     const float movedAfter = MovedOf(after, axis);

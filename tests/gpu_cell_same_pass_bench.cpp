@@ -45,6 +45,8 @@ namespace {
     constexpr uint32_t SMOKE_ID = 6;
     constexpr uint32_t COLUMN_GROUP = 64;
     constexpr uint32_t UAV_COUNT = 21;
+    constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
+    constexpr uint32_t NO_LEVEL = 0xFFFFFFFFu;
     constexpr uint32_t ROOT_CONSTANTS = 12;
     constexpr uint32_t REDUCE_MODE_CONSTANT = 7;
     constexpr uint32_t RUN_COLUMNS = 64;
@@ -305,7 +307,7 @@ namespace {
         const uint64_t pages = scene.PageCount();
         return {pages * PAGE_BYTES,
                 pages * PAGE_BYTES,
-                pages * 4,
+                (pages + LEVEL_HEADER) * 4,
                 pages * 4,
                 cells * 4,
                 cells * 12,
@@ -337,10 +339,12 @@ namespace {
         }
 
         const std::vector<std::byte> pages = BuildPages(scene);
-        std::vector<uint32_t> pageOf(scene.PageCount());
+        // ページの表の頭(T-1536): レベル 0 の表の始まり = LEVEL_HEADER・ほかのレベルは無い
+        std::vector<uint32_t> pageOf(LEVEL_HEADER + scene.PageCount(), NO_LEVEL);
         std::vector<uint32_t> awake(scene.PageCount());
+        pageOf[0] = LEVEL_HEADER;
         for (uint32_t coord = 0; coord < scene.PageCount(); ++coord) {
-            pageOf[coord] = scene.SlotOf(coord);
+            pageOf[LEVEL_HEADER + coord] = scene.SlotOf(coord);
             awake[coord] = coord;
         }
 
