@@ -51,7 +51,9 @@ namespace {
     constexpr uint32_t WC_VIEW_SIDE = 32;    // 見る体積の 1 辺(世界の原点から)
     constexpr uint32_t WC_CENTER_CELL = 12;  // 木の直方体の中心(世界のセル)
     constexpr int64_t WC_CENTER_MM = (int64_t{WC_CENTER_CELL} * 500) + 250;
-    constexpr lab::LabBoxShape WC_SHAPE = {.rootsX = 2, .rootsY = 2, .rootsZ = 2, .refineBlocks = 0};
+    // 根が立方体に並ばない箱(T-1558): 16×8×16 セル = 世界のセル [8, 24) × [8, 16) × [8, 24)
+    constexpr lab::LabBoxShape WC_SHAPE = {.rootsX = 2, .rootsY = 1, .rootsZ = 2, .refineBlocks = 0};
+    constexpr uint32_t WC_ABOVE_BOX_CELL = 20;  // 箱の上(y)の外・x と z は箱の中
 
     struct Scene {
         std::vector<sim::Command> placeCommands;  // フレーム 0 で渡す(火を付けるのは刻み IGNITE_TICK)
@@ -366,8 +368,9 @@ namespace {
             const uint32_t index = x + (side * (y + (side * z)));
             return ((run.view[offset + (index / 32)] >> (index % 32)) & 1u) != 0;
         };
-        const auto inBox = [](uint32_t axis) {
-            return axis >= WC_BOX_ORIGIN && axis < WC_BOX_ORIGIN + (sim::LAB_BOX_EDGE * WC_SHAPE.rootsX);
+        const std::array<uint32_t, 3> boxCells = sim::GpuWorldBoxCells(WC_SHAPE);
+        const auto inBox = [&](uint32_t value, size_t axis) {
+            return value >= WC_BOX_ORIGIN && value < WC_BOX_ORIGIN + boxCells.at(axis);
         };
         uint32_t solidCells = 0;
         for (uint32_t z = 0; z < side; ++z) {
@@ -376,7 +379,7 @@ namespace {
                     if (!solid(x, y, z))
                         continue;
 
-                    if (!inBox(x) || !inBox(y) || !inBox(z))
+                    if (!inBox(x, 0) || !inBox(y, 1) || !inBox(z, 2))
                         return std::unexpected(std::format("箱の外のセル ({}, {}, {}) に固い物の印", x, y, z));
 
                     ++solidCells;
@@ -424,10 +427,15 @@ namespace {
                                                fire[2], scene.woodCellulose, wood[2]));
         }
 
+        // 箱の上の外(根が立方体に並ばない箱 = 見る体積は箱より広い。T-1558)も空
         const auto outside = cell(0, 0, 0);
+        const auto above = cell(WC_CENTER_CELL, WC_ABOVE_BOX_CELL, WC_CENTER_CELL);
         const auto air = cell(WC_BOX_ORIGIN, WC_BOX_ORIGIN, WC_BOX_ORIGIN);
-        if (outside[0] != 0 || outside[1] != 0 || air[0] == 0 || air[1] == 0 || air[2] != 0)
-            return std::unexpected(std::format("箱の外 {} mK・箱の角 {} mK・酸素 {}", outside[0], air[0], air[1]));
+        if (outside[0] != 0 || outside[1] != 0 || above[0] != 0 || above[1] != 0 || air[0] == 0 || air[1] == 0 ||
+            air[2] != 0) {
+            return std::unexpected(
+                std::format("箱の外 {} mK・箱の上 {} mK・箱の角 {} mK・酸素 {}", outside[0], above[0], air[0], air[1]));
+        }
 
         // --- 描画の抽出の並びの残り: 活性の印(箱に掛かるブロックだけ)・覗きの段の数 0・物の数 0 ---
         const uint32_t blocks = gpuworld::GwViewBlocksPerSide(side);
@@ -435,8 +443,9 @@ namespace {
             return run.view[gpuworld::GwViewBlockOffset(side) + x + (blocks * (y + (blocks * z)))];
         };
         const uint32_t inBox = WC_CENTER_CELL / gpuworld::GW_VIEW_BLOCK_EDGE;
-        if (block(0, 0, 0) != 0 || block(inBox, inBox, inBox) != 1 || run.view[gpuworld::GwViewPeekOffset(side)] != 0 ||
-            run.view[gpuworld::GwViewBodyOffset(side)] != 0) {
+        const uint32_t aboveBox = WC_ABOVE_BOX_CELL / gpuworld::GW_VIEW_BLOCK_EDGE;
+        if (block(0, 0, 0) != 0 || block(inBox, inBox, inBox) != 1 || block(inBox, aboveBox, inBox) != 0 ||
+            run.view[gpuworld::GwViewPeekOffset(side)] != 0 || run.view[gpuworld::GwViewBodyOffset(side)] != 0) {
             return std::unexpected("見る体積の活性の印・覗き・物の欄が描画の並びでない");
         }
 

@@ -5,6 +5,8 @@
 //   - 印の前に置いた木の材料は新しい表の ID になる(セルロースは落ちる。RemapLabCommand)
 //   - 元の表へ戻す(物質の一覧がもう一度変わる)と続けて CPU と許容の内
 //   - 記録(BLAB)を読み直し、最初の表だけを持つ別の実験室で記録の表を足して再生すると同じハッシュの列
+// 根が立方体に並ばない箱(T-1558。4×1×2 = 32×8×16 セル): 根の境をまたいで木を燃やし、CPU と許容の内・箱の角の窒素がそのまま・
+//   記録から同じ形の別の実験室で再生すると同じハッシュの列
 // 引数は gpu_test_options.h。
 #include <algorithm>
 #include <array>
@@ -36,6 +38,8 @@ namespace {
     constexpr uint32_t RESTORED_TICKS = 20;  // 元の表へ戻して流すティック
     constexpr uint64_t HYDROGEN_MICROMOLES = 100000;
     constexpr sim::LabCellPosition HYDROGEN_CELL = {.x = 1, .y = 1, .z = 1};
+    constexpr lab::LabBoxShape LONG_SHAPE = {.rootsX = 4, .rootsY = 1, .rootsZ = 2, .refineBlocks = 0};
+    constexpr uint32_t LONG_TICKS = 40;
 
     // 読み戻した箱の物質 species の合計と、表の外の ID のセルの数
     struct BoxCount {
@@ -176,6 +180,71 @@ namespace {
         return {};
     }
 
+    // 根が立方体に並ばない箱(T-1558): 根の境(x = 8・z = 8)をまたいで木を置いて燃やす
+    std::expected<void, std::string> RunLongBox(ID3D12Device5* device, const sim::BakedReactionTable& table) {
+        auto session = sim::LabWorldSession::Create(device, table, FIRST_TABLE_VERSION, LONG_SHAPE);
+        if (!session)
+            return std::unexpected(session.error());
+
+        const std::vector<sim::LabMaterial> materials = sim::MakeLabMaterials(table);
+        const auto wood = std::ranges::find_if(materials, [](const sim::LabMaterial& m) { return m.name == "木"; });
+        if (wood == materials.end())
+            return std::unexpected("木の材料が無い");
+
+        const uint64_t nitrogen = sim::LabGasMicromoles(160000, ROOM_MILLIKELVIN);
+        const std::array<sim::SpeciesAmount, 2> air = {
+            sim::SpeciesAmount{.species = table.SpeciesId("oxygen"),
+                               .amount = sim::LabGasMicromoles(40000, ROOM_MILLIKELVIN)},
+            sim::SpeciesAmount{.species = table.SpeciesId("nitrogen"), .amount = nitrogen}};
+        static_cast<void>(session->PlaceRegion(sim::LabWholeBox(LONG_SHAPE), air, ROOM_MILLIKELVIN));
+        for (uint32_t i = 0; i < 8; ++i) {
+            static_cast<void>(session->Place({.x = 7 + (i & 1u), .y = 3 + ((i >> 1) & 1u), .z = 7 + (i >> 2)},
+                                             wood->contents, ROOM_MILLIKELVIN));
+        }
+
+        if (auto stepped = session->Step(IGNITE_TICK); !stepped)
+            return stepped;
+
+        static_cast<void>(session->SetTemperature({.x = 7, .y = 3, .z = 7}, IGNITE_MILLIKELVIN));
+        if (auto stepped = session->Step(LONG_TICKS); !stepped)
+            return stepped;
+
+        if (auto inside = CompareInside(*session, "4×1×2 の箱で燃やした"); !inside)
+            return inside;
+
+        // --- 箱の遠い角(x = 31・y = 7・z = 15)の窒素は範囲で置いた量のまま(箱全体に当たった)---
+        const sim::LabCellPosition farCorner = {.x = 31, .y = 7, .z = 15};
+        const reaction::RxCell corner = sim::LabBoxCell(session->State(), farCorner.Index(), LONG_SHAPE);
+        uint64_t cornerNitrogen = 0;
+        for (uint32_t i = 0; i < corner.speciesCount; ++i)
+            cornerNitrogen += corner.species[i] == air[1].species ? corner.amounts[i] : 0;
+
+        if (cornerNitrogen != nitrogen)
+            return std::unexpected(std::format("箱の遠い角の窒素 {} µmol(置いた {})", cornerNitrogen, nitrogen));
+
+        // --- 記録から同じ形の別の実験室で再生すると同じハッシュの列 ---
+        const auto parsed = sim::ParseLabRecording(sim::SerializeLabRecording(session->Recording()));
+        if (!parsed || !sim::SameLabShape(parsed->shape, LONG_SHAPE))
+            return std::unexpected("4×1×2 の箱の記録を読み直せない");
+
+        auto other = sim::LabWorldSession::Create(device, table, FIRST_TABLE_VERSION, LONG_SHAPE);
+        if (!other)
+            return std::unexpected(other.error());
+
+        auto replayed = other->Replay(*parsed);
+        if (replayed)
+            replayed = other->Finish();
+
+        if (!replayed)
+            return replayed;
+
+        if (other->ReplayDivergence() || other->CompletedTicks() != parsed->tickCount)
+            return std::unexpected(
+                std::format("4×1×2 の箱の再生が元と違う(ティック {})", other->ReplayDivergence().value_or(0)));
+
+        return {};
+    }
+
     int Run(std::span<char*> arguments) {
         const auto options = test::ParseGpuTestOptions(arguments);
         if (!options) {
@@ -193,6 +262,11 @@ namespace {
 
         if (auto result = RunSpeciesChange(device->Get(), *first, *changed); !result) {
             Log(Channel::Gpu, Level::Error, "gpu_lab_world_test: FAILED(物質を足す・消す表: {})", result.error());
+            return 1;
+        }
+
+        if (auto result = RunLongBox(device->Get(), *first); !result) {
+            Log(Channel::Gpu, Level::Error, "gpu_lab_world_test: FAILED(根が立方体に並ばない箱: {})", result.error());
             return 1;
         }
 

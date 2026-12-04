@@ -155,6 +155,11 @@ uint32_t GwAmountOf(RxCell cell, uint32_t species) {
     return high != 0 ? 0xFFFFFFFFu : low;
 }
 
+// 箱の軸ごとのセルの数(根を x・y・z に違う数だけ並べてよい。T-1558。C++ の GpuWorldBoxCells)
+uint3 GwBoxCells(LabBoxShape shape) {
+    return uint3(shape.rootsX, shape.rootsY, shape.rootsZ) * MR_BLOCK_EDGE;
+}
+
 // 見る体積のブロック block(活性の印の 4³ セル)が箱 [offset, offset + boxSide) に掛かるか(軸ごと)
 bool GwViewBlockInBox(uint32_t block, uint32_t offset, uint32_t boxSide) {
     const uint32_t low = block * GW_VIEW_BLOCK_EDGE;
@@ -178,9 +183,9 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
     const uint32_t offsetY = (g_external0 >> 16) & 0xFFu;
     const uint32_t offsetZ = g_external0 >> 24;
     const LabBoxShape shape = LabUnpackShape(g_external1);
-    const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;  // 箱は立方体(GpuWorld::Create が確かめる)
-    const bool inside = x >= offsetX && y >= offsetY && z >= offsetZ && x - offsetX < boxSide &&
-                        y - offsetY < boxSide && z - offsetZ < boxSide;
+    const uint3 boxCells = GwBoxCells(shape);
+    const bool inside = x >= offsetX && y >= offsetY && z >= offsetZ && x - offsetX < boxCells.x &&
+                        y - offsetY < boxCells.y && z - offsetZ < boxCells.z;
     GwViewCell result = (GwViewCell)0;
     if (!inside)
         return result;
@@ -210,7 +215,7 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
         return;
 
     const LabBoxShape shape = LabUnpackShape(g_external1);
-    const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;  // 箱は立方体(GpuWorld::Create が確かめる)
+    const uint3 boxCells = GwBoxCells(shape);  // 見る体積は箱を囲む立方体でもよい(箱の外は印 0。T-1558)
 
     // --- 活性の印・覗きの欄・物の欄(先頭のスレッドが受け持つ)---
     const uint32_t blocksPerSide = GwViewBlocksPerSide(side);
@@ -218,8 +223,8 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
         const uint32_t blockX = cellIndex % blocksPerSide;
         const uint32_t blockY = (cellIndex / blocksPerSide) % blocksPerSide;
         const uint32_t blockZ = cellIndex / (blocksPerSide * blocksPerSide);
-        const bool inBox = GwViewBlockInBox(blockX, offsetX, boxSide) && GwViewBlockInBox(blockY, offsetY, boxSide) &&
-                           GwViewBlockInBox(blockZ, offsetZ, boxSide);
+        const bool inBox = GwViewBlockInBox(blockX, offsetX, boxCells.x) &&
+                           GwViewBlockInBox(blockY, offsetY, boxCells.y) && GwViewBlockInBox(blockZ, offsetZ, boxCells.z);
         g_worldOut[GwViewBlockOffset(side) + cellIndex] = inBox ? 1u : 0u;
     }
 
@@ -369,12 +374,12 @@ uint32_t GwPlaceEnd(uint32_t center, uint32_t extent, uint32_t boxSide) {
 
 // つつき・置くを、グループのスレッドで分けて当てる(1 つのコマンドの中のセルは互いに読まない = 分け方に依らない。ADR-0125)。当てたセルの根を返す
 uint64_t GwApplyBoxCellCommand(LabBoxShape shape, LabCommand command, uint32_t speciesCount, uint32_t thread) {
-    const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;
+    const uint3 boxCells = GwBoxCells(shape);
     if (LabCommandType(command) == GW_COMMAND_TYPE_POKE_CELL) {
         const uint32_t x = command.words[4];
         const uint32_t y = command.words[5];
         const uint32_t z = command.words[6];
-        const bool inside = x < boxSide && y < boxSide && z < boxSide;
+        const bool inside = x < boxCells.x && y < boxCells.y && z < boxCells.z;
         if (thread != 0 || !inside)
             return 0;
 
@@ -386,15 +391,15 @@ uint64_t GwApplyBoxCellCommand(LabBoxShape shape, LabCommand command, uint32_t s
     }
 
     const CellEditPlace place = GwDecodePlace(command, speciesCount);
-    if (place.valid == 0 || place.x >= boxSide || place.y >= boxSide || place.z >= boxSide)
+    if (place.valid == 0 || place.x >= boxCells.x || place.y >= boxCells.y || place.z >= boxCells.z)
         return 0;
 
     const uint32_t beginX = CellEditPlaceBegin(place.x, place.extentX);
     const uint32_t beginY = CellEditPlaceBegin(place.y, place.extentY);
     const uint32_t beginZ = CellEditPlaceBegin(place.z, place.extentZ);
-    const uint32_t sizeX = GwPlaceEnd(place.x, place.extentX, boxSide) - beginX;
-    const uint32_t sizeY = GwPlaceEnd(place.y, place.extentY, boxSide) - beginY;
-    const uint32_t volume = sizeX * sizeY * (GwPlaceEnd(place.z, place.extentZ, boxSide) - beginZ);
+    const uint32_t sizeX = GwPlaceEnd(place.x, place.extentX, boxCells.x) - beginX;
+    const uint32_t sizeY = GwPlaceEnd(place.y, place.extentY, boxCells.y) - beginY;
+    const uint32_t volume = sizeX * sizeY * (GwPlaceEnd(place.z, place.extentZ, boxCells.z) - beginZ);
     uint64_t touched = 0;
     for (uint32_t i = thread; i < volume; i += GW_APPLY_GROUP_THREADS) {
         const uint32_t x = beginX + (i % sizeX);
@@ -493,13 +498,13 @@ void GwRecordEvent(LabBoxShape shape, LabCommand command, uint32_t speciesCount,
     bool poked = LabSetsTemperatureOnly(command);
     if (GwIsBoxCellCommand(command)) {
         // つつき・置く(T-1500): 場所は中心のセル。当てられない形(箱の外・断る中身)は出来事にしない
-        const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;
+        const uint3 boxCells = GwBoxCells(shape);
         poked = LabCommandType(command) == GW_COMMAND_TYPE_POKE_CELL;
         const CellEditPlace place = GwDecodePlace(command, speciesCount);
         const uint32_t x = poked ? command.words[4] : place.x;
         const uint32_t y = poked ? command.words[5] : place.y;
         const uint32_t z = poked ? command.words[6] : place.z;
-        if ((!poked && place.valid == 0) || x >= boxSide || y >= boxSide || z >= boxSide)
+        if ((!poked && place.valid == 0) || x >= boxCells.x || y >= boxCells.y || z >= boxCells.z)
             return;
 
         target.level = 0;

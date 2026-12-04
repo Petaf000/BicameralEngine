@@ -58,7 +58,7 @@ namespace bicameral::sim {
         uint64_t ApplyBoxCellCommand(MultiresNest& nest, const BakedReactionTable& table, lab::LabBoxShape shape,
                                      const Command& command) {
             const ReactionTableView view = table.View();
-            const uint32_t boxSide = MR_BLOCK_EDGE * shape.rootsX;
+            const std::array<uint32_t, 3> boxCells = GpuWorldBoxCells(shape);
             const auto rootBit = [&](uint32_t x, uint32_t y, uint32_t z) {
                 return lab::LabRootBit(
                     lab::LabRootSlot(shape, x / MR_BLOCK_EDGE, y / MR_BLOCK_EDGE, z / MR_BLOCK_EDGE));
@@ -67,7 +67,7 @@ namespace bicameral::sim {
             // --- つつく: 1 セル ---
             if (command.type == gpuworld::GW_COMMAND_TYPE_POKE_CELL) {
                 const std::array<uint32_t, 3> cell = {command.payload[0], command.payload[1], command.payload[2]};
-                if (cell[0] >= boxSide || cell[1] >= boxSide || cell[2] >= boxSide)
+                if (cell[0] >= boxCells[0] || cell[1] >= boxCells[1] || cell[2] >= boxCells[2])
                     return 0;
 
                 return ApplyBoxCell(nest, view, shape, cell, nullptr) ? rootBit(cell[0], cell[1], cell[2]) : 0;
@@ -75,16 +75,16 @@ namespace bicameral::sim {
 
             // --- 置く: 形の範囲を箱の中で切り、(z, y, x) の順(1 つのコマンドの中のセルは互いに読まない = GPU の分け方と同じ結果)---
             const CellEditPlace place = DecodeCellPlaceCommand(command, static_cast<uint32_t>(table.species.size()));
-            if (place.valid == 0 || place.x >= boxSide || place.y >= boxSide || place.z >= boxSide)
+            if (place.valid == 0 || place.x >= boxCells[0] || place.y >= boxCells[1] || place.z >= boxCells[2])
                 return 0;
 
-            const auto end = [&](uint32_t center, uint32_t extent) {
-                return std::min(CellEditPlaceEnd(center, extent), boxSide);
+            const auto end = [&](uint32_t center, uint32_t extent, size_t axis) {
+                return std::min(CellEditPlaceEnd(center, extent), boxCells.at(axis));
             };
             uint64_t touched = 0;
-            for (uint32_t z = CellEditPlaceBegin(place.z, place.extentZ); z < end(place.z, place.extentZ); ++z) {
-                for (uint32_t y = CellEditPlaceBegin(place.y, place.extentY); y < end(place.y, place.extentY); ++y) {
-                    for (uint32_t x = CellEditPlaceBegin(place.x, place.extentX); x < end(place.x, place.extentX);
+            for (uint32_t z = CellEditPlaceBegin(place.z, place.extentZ); z < end(place.z, place.extentZ, 2); ++z) {
+                for (uint32_t y = CellEditPlaceBegin(place.y, place.extentY); y < end(place.y, place.extentY, 1); ++y) {
+                    for (uint32_t x = CellEditPlaceBegin(place.x, place.extentX); x < end(place.x, place.extentX, 0);
                          ++x) {
                         if (CellEditPlaceCovers(place, x, y, z) && ApplyBoxCell(nest, view, shape, {x, y, z}, &place))
                             touched |= rootBit(x, y, z);

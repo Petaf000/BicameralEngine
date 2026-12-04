@@ -11,7 +11,7 @@
 //   CPU の参照はそのティックで表を替えて流す。記録では仮の世界と同じ印のコマンド(MakeLabTableCommand)にする。
 //   物質の一覧が変わる表(T-1542・ADR-0603)は、印のティックのコマンドの前に GPU(GpuWorld)と CPU の参照(RemapLabBox)が箱の全部のセルを
 //   名前で付け替える。まだ投げていない置く操作の材料も新しい表の ID にする(RemapLabCommand。消えた物質の材料は落ちる)。
-// まだの所(T-1542・T-1543): 細かくする・根が立方体に並ばない箱・計器(lab_gauge)。浮動小数点は使わない。
+// 箱の根は x・y・z に違う数だけ並べてよい(T-1558)。まだの所(T-1543・T-1557): 計器(lab_gauge)・細かくする。浮動小数点は使わない。
 #pragma once
 
 #include <array>
@@ -51,12 +51,12 @@ namespace bicameral::sim {
 
     class LabWorldSession {
     public:
-        // shape は立方体に並べた根(rootsX = rootsY = rootsZ・細かくする枠なし)だけ。初めの箱は表の既定の材料(実験室と同じ)
+        // shape は根を x・y・z に 1〜4 個ずつ並べた箱(細かくする枠なし。T-1558)。初めの箱は表の既定の材料(実験室と同じ)
         [[nodiscard]] static std::expected<LabWorldSession, std::string> Create(
             ID3D12Device5* device, const BakedReactionTable& table, uint64_t tableVersion = 0,
             lab::LabBoxShape shape = LAB_SINGLE_ROOT_SHAPE);
 
-        // 立方体に並べた根か(新しい世界の箱にできる形か)
+        // 新しい世界の箱にできる形か(細かくする枠を持たない。T-1557 まで)
         [[nodiscard]] static bool SupportsShape(lab::LabBoxShape shape);
 
         LabWorldSession(LabWorldSession&&) noexcept = default;

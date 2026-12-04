@@ -302,19 +302,22 @@ namespace bicameral::sim {
                                                                            const BakedReactionTable& table,
                                                                            const GpuWorldOptions& options) {
         const lab::LabBoxShape shape = options.shape;
-        if (shape.rootsX != shape.rootsY || shape.rootsX != shape.rootsZ || shape.refineBlocks != 0)
-            return std::unexpected("GpuWorld の箱は根が立方体に並び、細かくする枠を持たない形だけ(今は)");
+        // 根は x・y・z に違う数だけ並べてよい(T-1558)。細かくする枠はまだ持たない(T-1557)
+        if (!lab::LabShapeValid(shape) || shape.refineBlocks != 0)
+            return std::unexpected("GpuWorld の箱は根を 1〜4 個ずつ並べ、細かくする枠を持たない形だけ(今は)");
 
         // 見る体積(T-1500): 箱が入る・活性の印のブロックで割り切れる・段の定数の 8 bit に収まる
         const uint32_t view = options.viewCellsPerSide;
-        const uint32_t boxSide = LAB_BOX_EDGE * shape.rootsX;
-        const bool boxInView = std::ranges::all_of(options.boxOriginCells,
-                                                   [&](uint32_t origin) { return origin + boxSide <= view; });
+        const std::array<uint32_t, 3> boxCells = GpuWorldBoxCells(shape);
+        bool boxInView = true;
+        for (size_t axis = 0; axis < boxCells.size(); ++axis)
+            boxInView = boxInView && options.boxOriginCells.at(axis) + boxCells.at(axis) <= view;
+
         if (view != 0 &&
             (view > gpuworld::GW_VIEW_MAX_SIDE || view % gpuworld::GW_VIEW_BLOCK_EDGE != 0 || !boxInView)) {
-            return std::unexpected(std::format("GpuWorld の見る体積 {}³ に箱(角 {}・{}・{}・1 辺 {})が入らない", view,
+            return std::unexpected(std::format("GpuWorld の見る体積 {}³ に箱(角 {}・{}・{}・{}×{}×{})が入らない", view,
                                                options.boxOriginCells[0], options.boxOriginCells[1],
-                                               options.boxOriginCells[2], boxSide));
+                                               options.boxOriginCells[2], boxCells[0], boxCells[1], boxCells[2]));
         }
 
         auto box = GpuLabBox::Create(device, table, shape);
@@ -495,12 +498,14 @@ namespace bicameral::sim {
         return names;
     }
 
-    uint32_t GpuWorld::BoxCellsPerSide() const {
-        return LAB_BOX_EDGE * m_options.shape.rootsX;
+    std::array<uint32_t, 3> GpuWorldBoxCells(lab::LabBoxShape shape) {
+        return {LAB_BOX_EDGE * shape.rootsX, LAB_BOX_EDGE * shape.rootsY, LAB_BOX_EDGE * shape.rootsZ};
     }
 
     uint32_t GpuWorld::ViewCellsPerSide() const {
-        return m_options.viewCellsPerSide != 0 ? m_options.viewCellsPerSide : BoxCellsPerSide();
+        // 箱を囲む立方体(箱の外の所は空 = 活性の印 0。見る体積の口は 1 辺の N³ のまま。T-1558)
+        return m_options.viewCellsPerSide != 0 ? m_options.viewCellsPerSide
+                                               : std::ranges::max(GpuWorldBoxCells(m_options.shape));
     }
 
     std::array<uint32_t, 3> GpuWorld::BoxOffsetInView() const {
@@ -621,13 +626,13 @@ namespace bicameral::sim {
     std::optional<Command> ToGpuWorldBoxCommand(const Command& command, const GpuWorldOptions& options) {
         // 世界の点 → 箱のセル(箱の外は無し)
         constexpr uint32_t CELL_SIZE_MM = GpuWorld::CELL_SIZE_MM;
-        const int64_t boxSide = int64_t{LAB_BOX_EDGE} * options.shape.rootsX;
+        const std::array<uint32_t, 3> boxCells = GpuWorldBoxCells(options.shape);
         const auto boxCellOf = [&](const WorldPointMm& point) -> std::optional<std::array<uint32_t, 3>> {
             const std::array<int64_t, 3> mm = {point.x, point.y, point.z};
             std::array<uint32_t, 3> cell{};
             for (size_t axis = 0; axis < 3; ++axis) {
                 const int64_t relative = mm[axis] - (int64_t{options.boxOriginCells[axis]} * CELL_SIZE_MM);
-                if (relative < 0 || relative / CELL_SIZE_MM >= boxSide)
+                if (relative < 0 || relative / CELL_SIZE_MM >= int64_t{boxCells[axis]})
                     return std::nullopt;
 
                 cell[axis] = static_cast<uint32_t>(relative / CELL_SIZE_MM);
@@ -1207,14 +1212,14 @@ namespace bicameral::sim {
         constexpr uint32_t CELL_SIZE_MM = GpuWorld::CELL_SIZE_MM;
         WorldQueryAccumulator answers(queries);
         const auto view = table.View();
-        const uint32_t side = LAB_BOX_EDGE * options.shape.rootsX;
+        const std::array<uint32_t, 3> cells = GpuWorldBoxCells(options.shape);
         const std::array<uint32_t, 3>& box = options.boxOriginCells;
         const auto center = [](uint32_t originCell, uint32_t cell) {
             return (int64_t{originCell + cell} * CELL_SIZE_MM) + (CELL_SIZE_MM / 2);
         };
-        for (uint32_t z = 0; z < side; ++z) {
-            for (uint32_t y = 0; y < side; ++y) {
-                for (uint32_t x = 0; x < side; ++x) {
+        for (uint32_t z = 0; z < cells[2]; ++z) {
+            for (uint32_t y = 0; y < cells[1]; ++y) {
+                for (uint32_t x = 0; x < cells[0]; ++x) {
                     const reaction::RxCell cell = LabBoxCell(nest, lab::LabCellIndex(x, y, z), options.shape);
                     const int32_t temperature = reaction::RxComputeThermal(view, cell).temperature;
                     answers.Add({.x = center(box[0], x), .y = center(box[1], y), .z = center(box[2], z)}, CELL_SIZE_MM,
