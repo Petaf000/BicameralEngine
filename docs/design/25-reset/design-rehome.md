@@ -33,7 +33,7 @@ T-1374 の続きの洗い出し(作業役)。**読むだけ**で調べた(コー
 | 写しの早送り | sim/world_copy(.h 153・.cpp 340: 別の ProbeSim に `adoptFrom` で写す・条件は `ProbeSpeciesAmount` など 64³ の全セル)・frame/world_copy_runner(332)・editor/copy_panel(依らない)。**窓の試験 window_copy_* は DISABLED(D-521 の過渡期)** | ProbeSim を 2 つ持つ形 | 中 |
 | 遊びの指標 | sim/play_metric(範囲・つつきを 64³ のセルで検査)・play_metric_measure(ProbeSim と ProbeReference で測る)・frame/play_metric_runner(依らない)・play_metric_cli。**window_metrics_* も DISABLED** | 場面の座標がセル・CPU のビット一致の参照 | 中(パッケージの書き方も変わる)|
 | 重さの検査 | frame/weight_check(純粋な計算・依らない)・sim/tick_cost(`ProbeFrameReadback`・`ProbeTickHash::scheduledBlocks`)・frame_loop の WatchWeight(1034)| 読み戻しの型だけ | 小 |
-| 覗き窓 | sim/probe_peek(437 行)・ApplyPeekChange(1277)・`--peek` | 観察で細かくする影 | **付け替えない(D-724 で止める)** |
+| 覗き窓 | sim/probe_peek(437 行)・ApplyPeekChange(1277)・`--peek` | 観察で細かくする影 | **付け替えない(D-724 で止める)**・**済(T-1587 = 覗き窓を消した。2026-12-04)** |
 | 連鎖のトレース | sim/probe_trace(526 行)・frame/trace_capture・StartRequestedTrace(3032)・`--trace` | 伝導の Work Graph の記録 | 後回し(新しい世界の段が決まってから。15 §3.1 の「法則の行の出来事」と一つにできるか見る)|
 | 物理の突き合わせ | frame_loop: CheckPhysics(1077)・PushFromCommand(1063)・`--check-physics` | CPU の物理と比べる(ビット一致)| 物の結合(T-0743)と一緒に。比べは許容誤差へ |
 | 坂の計器の CLI | sim/slope_gauge(19 行)・frame/slope_gauge_cli **2026-12-04 D-752: 新しい世界へ移す**(新しい世界の反応の行の上で数え直す = T-1563 の R-13a-10) | ProbeSim で回す | D-704 の新しい形で要るかを先に決める(inventory H)|

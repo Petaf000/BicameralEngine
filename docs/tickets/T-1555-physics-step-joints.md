@@ -15,7 +15,9 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
 - [x] 本 1: 転がりの抵抗を材料の値で(係数 0 = 前の版とビット一致・係数 > 0 で CPU と GPU がビット一致・傾けた柱の試験)
 - [x] 本 2(T-1556 = docs/tickets/T-1556-joint-rows.md・ADR-0609。ブランチ t-1556-joint-rows)
 - [x] 本 3(T-1570 = docs/tickets/T-1570-joint-break.md。ブランチ t-1570-joint-break)
-- [ ] 本 4〜7(下の表)
+- [x] 本 4 = T-1585(済。物の連立〔ジョイントでつながった塊を一度に解く (B2)〕の CPU の手本・場面の値 objectDirectSolve で入る・既定 false = 前の版と同じ。docs/tickets/T-1585-object-solve-cpu.md・ADR-0616。2026-12-04 main へ 本体 39 回目)
+- [ ] 本 4b = T-1586(丸めた凸の当たり。wt4 が作業中。docs/tickets/T-1586-rounded-convex-contact.md)
+- [ ] 本 5〜7(下の表)
 - [ ] どの本も: 既定の値で前の版と同じハッシュ(gpu_physics_*・physics_*・gpu_probe_physics*)・CPU と GPU がビット一致(D-709 の後も、この票の間は保つ。**本 4b の丸めた凸の当たりは float の当たりの式〔D-749〕なので許容誤差つき**)・release で警告 0・dxil_alloca_check・float_check
 
 ## 本の分け方(1 本 2 時間まで。順に)
@@ -62,3 +64,4 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
   強さ(断面積・断面係数・強さ)の欄・切れた組が次のティックから接触を作る試験(橋に重り)。池が 800 B を超えるので static_assert と GPU の u16 の大きさを直す。
 - 2026-12-04(wt4・t-1570-joint-break): 本 3 = T-1570(強さ 3 つ・θ・傷みの速さ・最後の力。刻みの終わりの PxJointDamageStep・GPU のパス UpdateJointDamage・切れる橋)。
   強さは力の単位の 3 つの値で持つ(仮。断面と材料の表から書き直すのは O-6)。本 4 以降へ: 今夜の決定(欠片は丸めた凸・転がりの抵抗は丸めた凸の接触だけ・当たりの式だけ浮動小数点・1 ティック 4 ms)は本 3 では触れていない。
+- 2026-12-04(本体 39 回目): t-1585-convex-contact(5ae7af25)を main へ = 本 4 = T-1585 済。本 4b = T-1586 は wt4 が作業中。
