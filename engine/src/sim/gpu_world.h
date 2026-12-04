@@ -33,8 +33,12 @@
 // 表の差し替え(T-1533・T-1542・ADR-0603): 物質の一覧が変わる表なら、差し替えのティックのコマンドの前に世界の全部のセルを名前で付け替える
 //   (GpuLabBox::RecordSpeciesRemap = CPU の RemapLabBox と同じ RxRemapCell)。表から決まるもの(GPU の表・要約の液体の印・見る物質)は
 //   RecordTableChange が一緒に替える(差し替え・セーブポイントへ戻す・早送りの 3 か所が同じ道)。帳簿の列の数は作った時の表のまま。
-// まだの所(骨組み): 輪(R-11)・根が立方体に並ばない世界・
-//   細かくする印(LAB_COMMAND_TYPE_REFINE。細かくする枠を持たないので当てない)・組み立ての層(settled_umol。箱の木は層を持たない)。
+// 細かくする印(T-1557・ADR-0614): 箱の形が細かくする枠を持てば(LabBoxShape::refineBlocks)、実験室の細かくする印
+//   (LAB_COMMAND_TYPE_REFINE)をリングへ入れず CPU に控え、その刻みの当てる単位の頭(表の差し替えの後・コマンドの前)で木の要求の組
+//   (LabRefineRounds。CPU の ApplyLabRefines と同じ組・同じ順)にして GpuMultires の要求の段に流す。要求の写しの元は枠ごと
+//   (数フレームが GPU に載っていても上書きしない)。刻みの段は LabStepOptions(細かいレベルの熱を陰解法で)。見る体積は、細かくした
+//   (覆われた)レベル 0 のセルを葉の体積の重みの平均で書く(gpu_world.hlsl の GwLoadViewValues)。
+// まだの所(骨組み): 輪(R-11)・組み立ての層(settled_umol。箱の木は層を持たない)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #pragma once
 
@@ -65,7 +69,7 @@ namespace bicameral::sim {
 
     struct GpuWorldOptions {
         D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
-        // 根を並べた数(今は x・y・z が同じ数 = 見る体積が立方体。細かくする枠は使わない)
+        // 根を並べた数(x・y・z 別でよい。T-1558)。細かくする枠(refineBlocks)を持てば細かくする印を当てる(T-1557)
         lab::LabBoxShape shape = LAB_SINGLE_ROOT_SHAPE;
         // 見る体積に量を書く物質(表の ID。仮の世界の見る物質 3 つと同じ役。口には選ぶ欄が無い = T-1434「口に足りないもの」)
         std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT> viewSpecies{};
@@ -122,9 +126,9 @@ namespace bicameral::sim {
     // ほかの型(実験室の箱のセルのコマンド)はそのまま。GpuWorld がリングへ足す前に通すものと同じ
     [[nodiscard]] std::optional<Command> ToGpuWorldBoxCommand(const Command& command, const GpuWorldOptions& options);
 
-    // CPU の参照の 1 刻み(GpuWorld の単位 0 + 単位 1 と同じ順): 世界の長さのコマンドを箱のセルへ直し、並びの順に当てる
-    // (つつく・置くは gpu_world.hlsl の GwApplyBoxCellCommand・ほかは ApplyLabCommands)→ 当てた根をつつく → StepNest。
-    // commands は刻み tick のコマンド((targetTick, sequence) の昇順)。表の差し替え・細かくする印は扱わない(GpuWorld も当てない)
+    // CPU の参照の 1 刻み(GpuWorld の単位 0 + 単位 1 と同じ順): 細かくする印(ApplyLabRefines。T-1557)→ 世界の長さのコマンドを
+    // 箱のセルへ直し、並びの順に当てる(つつく・置くは gpu_world.hlsl の GwApplyBoxCellCommand・ほかは ApplyLabCommands)
+    // → 当てた根をつつく → StepNest。commands は刻み tick のコマンド((targetTick, sequence) の昇順)。表の差し替えは扱わない
     void StepGpuWorldReference(MultiresNest& nest, const BakedReactionTable& table, uint64_t tick,
                                std::span<const Command> commands, const GpuWorldOptions& options);
 
@@ -250,6 +254,10 @@ namespace bicameral::sim {
             ComPtr<ID3D12Resource> commands;       // Enqueue が読む(UAV の u5)
             std::vector<Command> newCommands;
 
+            // --- 細かくする要求の写しの元(T-1557。細かくする枠を持つ箱だけ。REFINE_UPLOAD_BYTES を前から詰めて使う)---
+            ComPtr<ID3D12Resource> refineUpload;
+            uint64_t refineUploadUsed = 0;
+
             // --- 読み戻し ---
             ComPtr<ID3D12Resource> summaries;  // 刻みの要約(MAX_TICKS_PER_FRAME × GW_SUMMARY_WORDS 語。UAV)
             ComPtr<ID3D12Resource> summaryReadback;
@@ -296,6 +304,8 @@ namespace bicameral::sim {
         void RecordRingClear(ID3D12GraphicsCommandList10* list);
         [[nodiscard]] bool RecordEnqueue(ID3D12GraphicsCommandList10* list, FrameSlot& frame);
         void RecordApply(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick);
+        // 刻み tick の細かくする印(控えたもの)を木の要求の組にして流し、控えから外す(T-1557。無ければ何もしない)
+        [[nodiscard]] bool RecordRefines(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick);
         // 刻み endTick の前までを記録したので、その刻みのコマンドの数をリングの空きへ返す
         void RetireQueuedTicks(uint64_t endTick);
         void RecordSummaryClear(ID3D12GraphicsCommandList10* list, FrameSlot& frame);
@@ -391,6 +401,8 @@ namespace bicameral::sim {
         std::vector<QueuedTick> m_queuedTicks;
         uint32_t m_queuedCommandCount = 0;
         std::optional<Command> m_lastEnqueued;
+        // 細かくする印(T-1557): リングへ入れず CPU に控える((targetTick, sequence) の昇順。当てる単位で外す・戻す / 写すと捨てる)
+        std::vector<Command> m_refines;
 
         // --- セルのページの器(T-1541): 見出し + 密な並び・置き場の束と、最初のフレームで写す空の像 ---
         ComPtr<ID3D12Resource> m_cellPageSide;

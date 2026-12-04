@@ -167,14 +167,71 @@ bool GwViewBlockInBox(uint32_t block, uint32_t offset, uint32_t boxSide) {
     return low + VIEW_VOLUME_BLOCK_EDGE > offset && low < offset + boxSide;
 }
 
-// 見る体積のセル cellIndex(x + N(y + Nz))が箱に入るか(inside)と、入るならそのセル(箱のレベル 0。外なら 0)。
-// g_external0・g_external1 は下の段と同じ
-struct GwViewCell {
+// 見る体積のセル 1 つの値(T-1557・ADR-0614): 温度・見る物質 3 つの量(µmol)・固い物か。箱の外は inside が偽で全部 0
+struct GwViewValues {
     bool inside;
-    RxCell cell;
+    uint32_t temperature;
+    uint32_t amount0;
+    uint32_t amount1;
+    uint32_t amount2;
+    bool solid;
 };
 
-GwViewCell GwLoadViewCell(uint32_t cellIndex) {
+// 葉の値の体積の重みつきの和(重み: レベル LAB_MAX_REFINE_LEVELS の細かいセル = 1、レベル 0 のセル = GW_VIEW_CELL_WEIGHT)
+struct GwViewSum {
+    uint64_t temperature;
+    uint64_t amount0;
+    uint64_t amount1;
+    uint64_t amount2;
+    uint32_t solidVolume;
+};
+
+FX_CONST uint32_t GW_VIEW_WEIGHT_SHIFT = 3 * LAB_MAX_REFINE_LEVELS;  // 8^LAB_MAX_REFINE_LEVELS = 64
+FX_CONST uint32_t GW_VIEW_CELL_WEIGHT = 1u << GW_VIEW_WEIGHT_SHIFT;
+
+// 葉 1 つを重み weight で足す。values が偽なら固い物かだけ(固い物の印の段。温度は求めない)。見る物質は g_external2・g_external3
+void GwAddViewLeaf(inout GwViewSum sum, RxCell cell, uint32_t weight, bool values) {
+    sum.solidVolume += GwIsSolidCell(cell) ? weight : 0u;
+    if (!values)
+        return;
+
+    sum.temperature += (uint64_t)GwTemperature(cell) * weight;
+    sum.amount0 += (uint64_t)GwAmountOf(cell, g_external2 & 0xFFFFu) * weight;
+    sum.amount1 += (uint64_t)GwAmountOf(cell, g_external2 >> 16) * weight;
+    sum.amount2 += (uint64_t)GwAmountOf(cell, g_external3) * weight;
+}
+
+// セル index の八分の一の中の番号(MrChildCell の local の形)
+uint32_t GwLocalInOctant(uint32_t index) {
+    return (MrCellX(index) & 3u) | ((MrCellY(index) & 3u) << 2) | ((MrCellZ(index) & 3u) << 4);
+}
+
+// 細かくした(本物の子に覆われた)根のセル local を覆う葉を足す。子のセル 8 つ(重み 8)のうち、さらに覆われたものは孫のセル 8 つ
+// (重み 1)。細かくする印の段の数は LAB_MAX_REFINE_LEVELS = 2 まで(lab_box.hlsli の LabRefineCommandValid)なので孫は葉
+void GwAddCoveredLeaves(inout GwViewSum sum, MrBlock root, uint32_t local, bool values) {
+    const uint32_t child = MR_CHILD_OF(root, MrOctantOfCell(local));
+    const MrBlock childBlock = g_blocks[child];
+    const uint32_t childBase = GwLocalInOctant(local);
+    for (uint32_t j = 0; j < 8; ++j) {
+        const uint32_t index = MrChildCell(childBase, j);
+        if (!MrIsCoveredCell(childBlock, index)) {
+            GwAddViewLeaf(sum, LoadBlockCell(childBlock, child, index), GW_VIEW_CELL_WEIGHT >> 3, values);
+            continue;
+        }
+
+        const uint32_t grand = MR_CHILD_OF(childBlock, MrOctantOfCell(index));
+        const MrBlock grandBlock = g_blocks[grand];
+        const uint32_t grandBase = GwLocalInOctant(index);
+        for (uint32_t k = 0; k < 8; ++k)
+            GwAddViewLeaf(sum, LoadBlockCell(grandBlock, grand, MrChildCell(grandBase, k)), 1u, values);
+    }
+}
+
+// 見る体積のセル cellIndex(x + N(y + Nz))の値。g_external0・g_external1 は下の段と同じ。見る体積のセル = 箱のレベル 0 のセル。
+// 細かくした所(覆われたレベル 0 のセル。T-1557)は覆う葉の体積の平均: 葉の量の単位は 8^-レベル µmol(同じ濃度なら同じ数。
+// lab_box.hlsli)なので、数の体積の平均がレベル 0 のセルの量(µmol)。温度は体積の平均(熱容量の重みは付けない = 見るだけの値・
+// 世界には返さない)。固い物は体積の半分以上が固い物の葉。覆われていないセルは前と同じ値(重み × 64 ÷ 64)
+GwViewValues GwLoadViewValues(uint32_t cellIndex, bool values) {
     const uint32_t side = g_external0 & 0xFFu;
     const uint32_t x = cellIndex % side;
     const uint32_t y = (cellIndex / side) % side;
@@ -186,7 +243,7 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
     const uint3 boxCells = GwBoxCells(shape);
     const bool inside = x >= offsetX && y >= offsetY && z >= offsetZ && x - offsetX < boxCells.x &&
                         y - offsetY < boxCells.y && z - offsetZ < boxCells.z;
-    GwViewCell result = (GwViewCell)0;
+    GwViewValues result = (GwViewValues)0;
     if (!inside)
         return result;
 
@@ -194,8 +251,20 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
     const uint32_t boxY = y - offsetY;
     const uint32_t boxZ = z - offsetZ;
     const uint32_t slot = LabRootSlot(shape, boxX / MR_BLOCK_EDGE, boxY / MR_BLOCK_EDGE, boxZ / MR_BLOCK_EDGE);
+    const uint32_t local = MrCellIndex(boxX % MR_BLOCK_EDGE, boxY % MR_BLOCK_EDGE, boxZ % MR_BLOCK_EDGE);
+    const MrBlock root = g_blocks[slot];
+    GwViewSum sum = (GwViewSum)0;
+    if (MrIsCoveredCell(root, local))
+        GwAddCoveredLeaves(sum, root, local, values);
+    else
+        GwAddViewLeaf(sum, LoadBlockCell(root, slot, local), GW_VIEW_CELL_WEIGHT, values);
+
     result.inside = true;
-    result.cell = LoadCell(slot, MrCellIndex(boxX % MR_BLOCK_EDGE, boxY % MR_BLOCK_EDGE, boxZ % MR_BLOCK_EDGE));
+    result.temperature = (uint32_t)(sum.temperature >> GW_VIEW_WEIGHT_SHIFT);
+    result.amount0 = (uint32_t)(sum.amount0 >> GW_VIEW_WEIGHT_SHIFT);
+    result.amount1 = (uint32_t)(sum.amount1 >> GW_VIEW_WEIGHT_SHIFT);
+    result.amount2 = (uint32_t)(sum.amount2 >> GW_VIEW_WEIGHT_SHIFT);
+    result.solid = 2 * sum.solidVolume >= GW_VIEW_CELL_WEIGHT;
 
     return result;
 }
@@ -204,7 +273,7 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
 // clang-format off
 // g_external0 = N(見る体積の 1 辺)| 箱の最小の角の見る体積のセル x << 8 | y << 16 | z << 24・g_external1 = 箱の形(LabPackShape)・
 // g_external2 = 見る物質 0 | 見る物質 1 << 16・g_external3 = 見る物質 2。1 スレッド = 見る体積の 1 セル。見る体積のセル = 箱のレベル 0 のセル
-// (細かくした所は覆われて空 = R-11)。箱の外のセルは 0。並びは common/gpu_world.hlsli(描画の抽出の並び。T-1500)
+// (細かくした所は覆う葉の体積の平均。GwLoadViewValues。T-1557)。箱の外のセルは 0。並びは common/gpu_world.hlsli(描画の抽出の並び。T-1500)
 [numthreads(64, 1, 1)] void ExtractWorldView(uint3 dispatchThreadId : SV_DispatchThreadID) {
     const uint32_t side = g_external0 & 0xFFu;
     const uint32_t offsetX = (g_external0 >> 8) & 0xFFu;
@@ -235,20 +304,11 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
 
     // --- セル ---
     const uint32_t base = cellIndex * VIEW_VOLUME_CELL_WORDS;
-    const GwViewCell view = GwLoadViewCell(cellIndex);
-    const RxCell cell = view.cell;
-    if (!view.inside) {
-        g_worldOut[base] = 0;
-        g_worldOut[base + 1] = 0;
-        g_worldOut[base + 2] = 0;
-        g_worldOut[base + 3] = 0;
-        return;
-    }
-
-    g_worldOut[base] = GwTemperature(cell);
-    g_worldOut[base + 1] = GwAmountOf(cell, g_external2 & 0xFFFFu);
-    g_worldOut[base + 2] = GwAmountOf(cell, g_external2 >> 16);
-    g_worldOut[base + 3] = GwAmountOf(cell, g_external3);
+    const GwViewValues view = GwLoadViewValues(cellIndex, true);
+    g_worldOut[base] = view.temperature;
+    g_worldOut[base + 1] = view.amount0;
+    g_worldOut[base + 2] = view.amount1;
+    g_worldOut[base + 3] = view.amount2;
 }
 
 // 固い物の印の区画(T-1441・D-733。GpuWorld が WorldFrameInput::writeSolidMark のフレームだけ ExtractWorldView の後ろに起動する)。
@@ -261,8 +321,8 @@ GwViewCell GwLoadViewCell(uint32_t cellIndex) {
 
     uint32_t bits = 0;
     for (uint32_t bit = 0; bit < 32; ++bit) {
-        const GwViewCell view = GwLoadViewCell((word * 32) + bit);
-        if (view.inside && GwIsSolidCell(view.cell))
+        const GwViewValues view = GwLoadViewValues((word * 32) + bit, false);
+        if (view.inside && view.solid)
             bits |= 1u << bit;
     }
 

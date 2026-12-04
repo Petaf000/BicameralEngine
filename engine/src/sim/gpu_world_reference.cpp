@@ -120,11 +120,15 @@ namespace bicameral::sim {
 
     void StepGpuWorldReference(MultiresNest& nest, const BakedReactionTable& table, uint64_t tick,
                                std::span<const Command> commands, const GpuWorldOptions& options) {
-        // --- 単位 0: 並びの順に 1 つずつ当てる(gpu_world.hlsl の ApplyWorldCommands。次のコマンドは前のコマンドが書いたセルを読む)---
+        // --- 単位 0: 細かくする印(GpuWorld::RecordRefines と同じ組。T-1557)→ 並びの順に 1 つずつ当てる
+        // (gpu_world.hlsl の ApplyWorldCommands。次のコマンドは前のコマンドが書いたセルを読む)---
+        if (options.shape.refineBlocks > 0)
+            static_cast<void>(ApplyLabRefines(nest, commands, options.shape));
+
         uint64_t touched = 0;
         for (const Command& command : commands) {
             const std::optional<Command> boxCommand = ToGpuWorldBoxCommand(command, options);
-            if (!boxCommand)
+            if (!boxCommand || boxCommand->type == lab::LAB_COMMAND_TYPE_REFINE)
                 continue;
 
             const bool boxCell = boxCommand->type == gpuworld::GW_COMMAND_TYPE_POKE_CELL ||

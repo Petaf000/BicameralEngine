@@ -27,17 +27,19 @@ namespace bicameral::editor {
         constexpr float SLICE_MAX_PIXELS = 190.0f;
         constexpr float HOT_KELVIN = 2000.0f;
 
-        // 新しい世界の箱(根を x・y・z に並べる。立方体でなくてよい = T-1558。細かくする枠はまだ = T-1557)
-        constexpr std::array<lab::LabBoxShape, 6> WORLD_BOX_SHAPES = {
+        // 新しい世界の箱(根を x・y・z に並べる。立方体でなくてよい = T-1558)。細かくできる箱は仮の世界の実験室と同じ枠の数(T-1557)
+        constexpr std::array<lab::LabBoxShape, 8> WORLD_BOX_SHAPES = {
             lab::LabBoxShape{.rootsX = 1, .rootsY = 1, .rootsZ = 1},
             lab::LabBoxShape{.rootsX = 2, .rootsY = 2, .rootsZ = 2},
             lab::LabBoxShape{.rootsX = 4, .rootsY = 4, .rootsZ = 4},
             lab::LabBoxShape{.rootsX = 2, .rootsY = 1, .rootsZ = 1},
             lab::LabBoxShape{.rootsX = 4, .rootsY = 1, .rootsZ = 2},
-            lab::LabBoxShape{.rootsX = 4, .rootsY = 4, .rootsZ = 1}};
-        constexpr std::array<const char*, 6> WORLD_BOX_LABELS = {"4 m 角(根 1)",       "8 m 角(根 2×2×2)",
-                                                                 "16 m 角(根 4×4×4)",  "8×4×4 m(根 2×1×1)",
-                                                                 "16×4×8 m(根 4×1×2)", "16×16×4 m(根 4×4×1)"};
+            lab::LabBoxShape{.rootsX = 4, .rootsY = 4, .rootsZ = 1},
+            lab::LabBoxShape{.rootsX = 1, .rootsY = 1, .rootsZ = 1, .refineBlocks = sim::LAB_DEFAULT_REFINE_BLOCKS},
+            lab::LabBoxShape{.rootsX = 2, .rootsY = 2, .rootsZ = 2, .refineBlocks = sim::LAB_DEFAULT_REFINE_BLOCKS}};
+        constexpr std::array<const char*, 8> WORLD_BOX_LABELS = {
+            "4 m 角(根 1)",       "8 m 角(根 2×2×2)",    "16 m 角(根 4×4×4)",    "8×4×4 m(根 2×1×1)",
+            "16×4×8 m(根 4×1×2)", "16×16×4 m(根 4×4×1)", "4 m 角・細かくできる", "8 m 角・細かくできる"};
 
         // 箱の軸ごとのセルの数
         std::array<int, 3> BoxEdges(lab::LabBoxShape shape) {
@@ -47,7 +49,8 @@ namespace bicameral::editor {
         }
 
         // --auto-lab(新しい世界): 仮の世界の --auto-lab と同じ実験(表の差し替えは T-1533 なので通さない)
-        constexpr size_t AUTO_LARGE_SHAPE = 1;  // WORLD_BOX_SHAPES の 2×2×2
+        constexpr size_t AUTO_LARGE_SHAPE = 1;   // WORLD_BOX_SHAPES の 2×2×2
+        constexpr size_t AUTO_REFINE_SHAPE = 6;  // WORLD_BOX_SHAPES の根 1・細かくできる(T-1557)
         constexpr uint32_t AUTO_IGNITE_TICK = 3;
         constexpr uint32_t AUTO_TICKS = 60;
         constexpr uint32_t AUTO_LARGE_TICKS = 20;
@@ -331,18 +334,55 @@ namespace bicameral::editor {
                 cell->at(axis) = std::clamp(cell->at(axis), 0, edges.at(axis) - 1);
         }
 
+        // 細かいセル(細かくできる箱だけ。仮の世界の実験室と同じ選び方。T-1557)
+        const bool refinable = m_worldSession->Shape().refineBlocks != 0;
+        if (refinable)
+            BuildFineCellControls();
+
+        m_fineLevel = refinable ? std::clamp(m_fineLevel, 0, static_cast<int>(lab::LAB_MAX_REFINE_LEVELS)) : 0;
+        for (int& offset : m_fineCell)
+            offset = std::clamp(offset, 0, (1 << m_fineLevel) - 1);
+
+        const bool fineCell = m_rangeKind == RangeKind::Cell && m_fineLevel > 0;
         const std::vector<sim::SpeciesAmount> contents = ComposeMaterial(m_worldSession->Table(), m_rows, milliKelvin);
         ImGui::BeginDisabled(contents.empty() || m_worldSession->Replaying());
-        if (ImGui::Button("置く"))
-            static_cast<void>(m_worldSession->PlaceRegion(WorldPlaceRange(), contents, milliKelvin));
+        if (ImGui::Button("置く")) {
+            if (fineCell)
+                static_cast<void>(m_worldSession->Place(SelectedPosition(), contents, milliKelvin));
+            else
+                static_cast<void>(m_worldSession->PlaceRegion(WorldPlaceRange(), contents, milliKelvin));
+        }
 
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::BeginDisabled(m_worldSession->Replaying());
-        if (ImGui::Button("温度だけ"))
-            static_cast<void>(m_worldSession->SetTemperatureRegion(WorldPlaceRange(), milliKelvin));
+        if (ImGui::Button("温度だけ")) {
+            if (fineCell)
+                static_cast<void>(m_worldSession->SetTemperature(SelectedPosition(), milliKelvin));
+            else
+                static_cast<void>(m_worldSession->SetTemperatureRegion(WorldPlaceRange(), milliKelvin));
+        }
 
         ImGui::EndDisabled();
+        BuildWorldRefineControls();
+    }
+
+    // 範囲を細かくする(T-1557。細かくできる箱だけ)。細かくしたブロックの数は最後に読み戻した状態から
+    void LabPanel::BuildWorldRefineControls() {
+        const lab::LabBoxShape shape = m_worldSession->Shape();
+        ImGui::BeginDisabled(shape.refineBlocks == 0 || m_worldSession->Replaying());
+        for (uint32_t levels = 1; levels <= lab::LAB_MAX_REFINE_LEVELS; ++levels) {
+            ImGui::SameLine();
+            if (ImGui::Button(std::format("{} 段細かく", levels).c_str()))
+                static_cast<void>(m_worldSession->Refine(WorldPlaceRange(), levels));
+        }
+
+        ImGui::EndDisabled();
+        if (shape.refineBlocks != 0 && m_worldSession->HasState()) {
+            ImGui::TextDisabled("細かくしたブロック %u / 枠 %u(S(%llu))",
+                                sim::LabRefinedBlockCount(m_worldSession->State()), shape.refineBlocks,
+                                static_cast<unsigned long long>(m_worldSession->StateTick()));
+        }
     }
 
     void LabPanel::BuildWorldStepControls() {
@@ -394,8 +434,18 @@ namespace bicameral::editor {
         const lab::LabBoxShape shape = m_worldSession->Shape();
         ImGui::SeparatorText(
             std::format("断面 z = {}(色 = GPU の温度・S({}))", m_cell[2], m_worldSession->StateTick()).c_str());
+
+        // 細かくできる箱は箱のセルの中の z も選ぶ(細かくした所は断面の葉。各セルの色は細かい断面の左下の葉。T-1557)
+        constexpr int SCALE = static_cast<int>(sim::LAB_FINE_SLICE_SCALE);
+        if (shape.refineBlocks != 0) {
+            ImGui::SetNextItemWidth(150.0f);
+            ImGui::SliderInt("細かい断面(箱のセルの中の z)", &m_fineZ, 0, SCALE - 1);
+        }
+
+        m_fineZ = shape.refineBlocks != 0 ? std::clamp(m_fineZ, 0, SCALE - 1) : 0;
         const std::vector<sim::LabSliceCell> slice = sim::LabFineSlice(m_worldSession->State(), m_worldSession->Table(),
-                                                                       shape, static_cast<uint32_t>(m_cell[2]), 0);
+                                                                       shape, static_cast<uint32_t>(m_cell[2]),
+                                                                       static_cast<uint32_t>(m_fineZ));
         const std::array<int, 3> edges = BoxEdges(shape);
         const float pixels = std::max(
             6.0f, std::min(SLICE_CELL_PIXELS, SLICE_MAX_PIXELS / static_cast<float>(std::max(edges[0], edges[1]))));
@@ -426,12 +476,21 @@ namespace bicameral::editor {
         if (!m_worldSession->HasState())
             return;
 
-        const lab::LabBoxShape shape = m_worldSession->Shape();
-        const reaction::RxCell cell = sim::LabBoxCell(m_worldSession->State(), PositionOf(m_cell).Index(), shape);
+        // 選んだセルを含む葉(細かくした所はその葉。T-1557。細かさを上げずに細かく分かれたセルを選ぶと葉が無い)
+        const sim::LabCellPosition selected = SelectedPosition();
+        const auto leaf = sim::LabLeafAt(m_worldSession->State(), selected);
+        if (!leaf) {
+            ImGui::SeparatorText(
+                std::format("セル ({}, {}, {}) レベル {}", selected.x, selected.y, selected.z, selected.level).c_str());
+            ImGui::TextDisabled("細かく分かれている(細かさを上げて選ぶ)");
+            return;
+        }
+
+        const reaction::RxCell& cell = leaf->cell;
         const sim::BakedReactionTable& table = m_worldSession->Table();
-        ImGui::SeparatorText(
-            std::format("セル ({}, {}, {}) の S({})", m_cell[0], m_cell[1], m_cell[2], m_worldSession->StateTick())
-                .c_str());
+        ImGui::SeparatorText(std::format("セル ({}, {}, {}) レベル {} の S({})", leaf->position.x, leaf->position.y,
+                                         leaf->position.z, leaf->position.level, m_worldSession->StateTick())
+                                 .c_str());
         ImGui::Text("エネルギー %lld mJ", static_cast<long long>(cell.energy));
         for (uint32_t i = 0; i < cell.speciesCount; ++i) {
             const uint32_t species = cell.species[i];
@@ -495,6 +554,14 @@ namespace bicameral::editor {
         static_cast<void>(
             session.SetTemperature({.x = center - 1, .y = center - 1, .z = center - 1}, AUTO_IGNITE_MILLIKELVIN));
 
+        // --- 細かくできる箱は火を付けたティックに木の周りを細かくする(細かくしてから火のコマンドが葉に当たる。T-1557)---
+        if (result && session.Shape().refineBlocks != 0) {
+            const sim::LabCellRange around = {.low = {.x = center - 2, .y = center - 2, .z = center - 2},
+                                              .high = {.x = center + 1, .y = center + 1, .z = center + 1}};
+            if (!session.Refine(around, lab::LAB_MAX_REFINE_LEVELS))
+                return std::unexpected("細かくする印を置けない");
+        }
+
         // --- 根 1 の箱は火を付けたティックに表も替える(物質の一覧が同じ・木が速く燃える本物の表。T-1533)---
         if (result && shapeIndex == 0) {
             const auto swapped = MakeLabAutoSwappedTable(*m_loaded);
@@ -522,10 +589,19 @@ namespace bicameral::editor {
         if (session.AssertCount() != 0)
             return std::unexpected(std::format("シェーダーの assert が {} 件", session.AssertCount()));
 
-        // --- 箱の隅(燃えない窒素)は範囲で置いた量のまま(読み戻した GPU の箱)---
-        const reaction::RxCell corner = sim::LabBoxCell(session.State(), 0, session.Shape());
-        if (AmountOf(corner, atmosphere[1].species) != nitrogen)
-            return std::unexpected("箱全体に置いた窒素が隅のセルに無い");
+        if (session.Shape().refineBlocks != 0 && sim::LabRefinedBlockCount(session.State()) == 0)
+            return std::unexpected("細かくできる箱に細かくしたブロックが無い");
+
+        // --- 箱の隅(燃えない窒素)は範囲で置いた量のまま(読み戻した GPU の箱)。細かくできる箱は八分の一ごとに細かくなり隅も
+        // 細かくなりうるので、隅を含む葉(細かいセルの量の数は同じ濃度なら同じ。T-1557)---
+        const uint32_t finest = session.Shape().refineBlocks != 0 ? lab::LAB_MAX_REFINE_LEVELS : 0;
+        const auto cornerLeaf = sim::LabLeafAt(session.State(), {.level = finest});
+        const reaction::RxCell corner = cornerLeaf ? cornerLeaf->cell : reaction::RxCell{};
+        if (AmountOf(corner, atmosphere[1].species) != nitrogen) {
+            return std::unexpected(
+                std::format("箱全体に置いた窒素が隅のセルに無い(隅 {} µmol・置いた {} µmol・エネルギー {} mJ)",
+                            AmountOf(corner, atmosphere[1].species), nitrogen, corner.energy));
+        }
 
         // --- 待たずに頼む読み戻し(断面): 1 ティック進めて頼み、終えると今のティックの状態。火を付けたセルは隅より熱い ---
         if (auto stepped = session.Step(1); !stepped)
@@ -609,7 +685,7 @@ namespace bicameral::editor {
         }
 
         const std::vector<sim::SpeciesAmount> wood = material->contents;
-        for (const size_t shape : {size_t{0}, AUTO_LARGE_SHAPE}) {
+        for (const size_t shape : {size_t{0}, AUTO_LARGE_SHAPE, AUTO_REFINE_SHAPE}) {
             if (auto box = RunAutoWorldBox(shape, wood); !box) {
                 Log(Channel::Sim, Level::Error, "--auto-lab(新しい世界・{}): 失敗({})", WORLD_BOX_LABELS.at(shape),
                     box.error());
@@ -618,7 +694,8 @@ namespace bicameral::editor {
         }
 
         Log(Channel::Sim, Level::Info,
-            "--auto-lab(新しい世界): 木に火を付けた箱(根 1・根 2×2×2)が CPU と許容の内・隅の窒素はそのまま・"
+            "--auto-lab(新しい世界): 木に火を付けた箱(根 1・根 2×2×2・根 1 を細かくした)が CPU "
+            "と許容の内・隅の窒素はそのまま・"
             "記録から別の箱で流し直して同じハッシュの列");
         m_worldShapeChoice = 0;
         m_autoFailed = false;

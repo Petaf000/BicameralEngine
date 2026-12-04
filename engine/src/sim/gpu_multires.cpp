@@ -1359,6 +1359,13 @@ namespace bicameral::sim {
         std::memcpy(bytes + 256, requests.data(), requests.size_bytes());
         m_requestUpload->Unmap(0, nullptr);
 
+        RecordRequestsFrom(list, m_requestUpload.Get(), offset, offset + 256, count);
+
+        return true;
+    }
+
+    void GpuMultires::RecordRequestsFrom(ID3D12GraphicsCommandList10* list, ID3D12Resource* upload,
+                                         uint64_t countOffset, uint64_t requestsOffset, uint32_t count) {
         // --- 一覧と数える欄の「要求の数」へ写す ---
         ID3D12Resource* requestBuffer = m_buffers[BufferRequests].Get();
         ID3D12Resource* counters = m_buffers[BufferCounters].Get();
@@ -1367,16 +1374,14 @@ namespace bicameral::sim {
             gpu::Transition(counters, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST)};
         list->ResourceBarrier(static_cast<UINT>(toCopy.size()), toCopy.data());
         if (count > 0)
-            list->CopyBufferRegion(requestBuffer, 0, m_requestUpload.Get(), offset + 256, requests.size_bytes());
+            list->CopyBufferRegion(requestBuffer, 0, upload, requestsOffset, uint64_t{count} * sizeof(MrRequest));
 
-        list->CopyBufferRegion(counters, uint64_t{MR_COUNTER_REQUESTS} * sizeof(uint32_t), m_requestUpload.Get(),
-                               offset, sizeof(uint32_t));
+        list->CopyBufferRegion(counters, uint64_t{MR_COUNTER_REQUESTS} * sizeof(uint32_t), upload, countOffset,
+                               sizeof(uint32_t));
         const std::array<D3D12_RESOURCE_BARRIER, 2> toUav = {
             gpu::Transition(requestBuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             gpu::Transition(counters, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
         list->ResourceBarrier(static_cast<UINT>(toUav.size()), toUav.data());
-
-        return true;
     }
 
     void GpuMultires::RecordFoldPages(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,

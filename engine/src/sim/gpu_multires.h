@@ -126,6 +126,10 @@ namespace bicameral::sim {
         // 要求の一覧を写す(一覧が空の時に。1 本のリストで REQUEST_UPLOAD_SLOTS 回まで)
         [[nodiscard]] bool RecordRequests(ID3D12GraphicsCommandList10* list,
                                           std::span<const multires::MrRequest> requests);
+        // 要求の一覧を呼ぶ側の写しの元から写す(T-1557。1 本のリストに数刻みを積み、写しの元を枠ごとに分ける呼び手 = GpuWorld 用)。
+        // upload の countOffset に要求の数(uint32)、requestsOffset から count 個の MrRequest を、呼ぶ側が書いておく
+        void RecordRequestsFrom(ID3D12GraphicsCommandList10* list, ID3D12Resource* upload, uint64_t countOffset,
+                                uint64_t requestsOffset, uint32_t count);
         // 静かで一様になった頁を枠の順に畳む(FoldQuietPages と同じ。RecordQuietRequests の前。tick はこれから処理する刻み。T-0103)
         void RecordFoldPages(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, uint64_t tick);
         // 許容差つき(FoldQuietPages の許容差つきと同じ。ちょうど静かになった端数の枠を帳簿へ移して返し、ほぼ同じ頁も平均で畳む。T-0112)
