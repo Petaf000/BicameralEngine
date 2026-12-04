@@ -16,7 +16,7 @@
 - [x] 止まったページに返す要求を足す: GPU `CpsPushFlowQuiet`(cell_page_store.hlsl)・CPU `CellPageStore::AddPushFlowReleases` / `PushFlowMoving`
 - [x] 試験: cell_page_store(CPU: 大きさ・止まったページだけ返す・印は見ない・−0 は動いている扱い・スリープは見ない・取り直すと 0)・
       gpu_cell_page_store(GPU と CPU が 60 段ビット単位で同じ・止まる / 動くを混ぜて書き、返した数 > 0・セーブポイントから戻して同じ)
-- [ ] release のビルド(警告 0)・dxil_alloca_check・float_check_*・world_port・gpu_world・gpu_liquid_pages・gpu_cell_page_store・cell_page_store・archmap
+- [x] release のビルド(警告 0)・dxil_alloca_check・float_check_*・world_port・gpu_world・gpu_liquid_pages・gpu_cell_page_store・cell_page_store・archmap(コードのシンボルの誤り 0)
 
 ## 形(決めたこと。仮・ユーザー未確認。ADR-0593 の追記)
 - 1 ティックの初めに (1) 止まったページに返す要求を足す → (2) 動き始めるページに取る要求を足す(流れの式の側)→ 器の段(返す → 取る)→ 流れの式が書く。
@@ -25,6 +25,11 @@
 - スリープしたページは止まったかを見ない(器はスリープしたページの中身を変えない = ADR-0593 の 4)。流れが止まればスリープより前のティックで返るので、持ち続けるページはほぼ無い見込み。
 - 取れない要求は断って数える(CPS_H_SHORTAGE)。断ったページを粗くする(D-725)のは C-6 を世界に入れる時(下の「土台に足りないもの」)。
 - GPU の CpsPushFlowQuiet は 1 グループ = 1 セルのページ(Dispatch の x がプールのページの数 = 65535 まで)。プールがそれを越える時は 2 次元に(CpsFill と同じ制限)。
+
+## 結果
+- gpu_cell_page_store: 64 ページ・3000 ページとも 60 段で CPU とビット単位で同じ。押す物質の流れは 3000 ページで取った 16652・返した 15946・断った 2114(容量 900)。
+  スリープした 8 ページは変わらない・セーブポイントから戻して 20 段同じ。
+- 器を持つ世界(GpuWorldOptions::cellPages)は置き場の束にフィールドが 1 つ増える(容量 0 なら頭と pageOf だけ)。gpu_world は通った。
 
 ## 土台に足りないもの(司令塔へ。印だけ)
 - **流れの式**(押す物質がどう流れるか・速さの減り方・境目の運び方・引きずりの口〔quantities-2〕): 無い。取る要求(動き始める・隣のページへ流れ込む)は式の側で出す。
@@ -42,4 +47,4 @@
 - ゲームの中身へ: 無し(速さの単位・上限は流れの式のチケットで作り手の値にする)。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
-- 2026-12-04 wt3: 器への登録・CpsPushFlowQuiet / AddPushFlowReleases・試験 2 つ・ADR-0593 の追記・design-cells §1.3 の 1 行。
+- 2026-12-04 wt3: 器への登録・CpsPushFlowQuiet / AddPushFlowReleases・試験 2 つ・ADR-0593 の追記・design-cells §1.3 の 1 行。1 回目のビルド(警告 0)と試験で全部通った。
