@@ -624,9 +624,24 @@ FX_FN PxBody PxFinishBody(PxBody body, int64_t gravity) {
     return body;
 }
 
-// --- 彩色(Jones-Plassmann。番号のハッシュを優先度に)-----------------------------------------------
-// j の優先度が i より低いか(ハッシュ、同じなら番号)
-FX_FN bool PxColorPriorityBelow(uint32_t j, uint32_t i) {
+// --- 彩色(Jones-Plassmann。優先度 = 剥がした回〔smallest-last の順〕、同じ回なら番号のハッシュ。T-1524)------------
+// 剥がす(peel): 動く物の接触のグラフから、残りの中で隣の数が一番少ない物を回ごとにまとめて外す。最後まで残った物ほど先に塗る。
+// smallest-last の順で塗ると色の数は「退化次数 + 1」以下になる(積み木の塔 = 道 → 2 色。ハッシュだけでは 3 色になりやすい)。
+// 回の上限 PX_COLOR_PEEL_ROUNDS で止め、残った物は回 = 上限(一番先)として扱う。CPU(PhysicsWorld)と GPU(PeelRound)で同じ。
+FX_CONST int32_t PX_COLOR_PEEL_ROUNDS = 16;
+
+// 剥がした回(PX_NO_COLOR = 残った物 → 上限)
+FX_FN int32_t PxPeelRank(int32_t peelRound) {
+    return peelRound < 0 ? PX_COLOR_PEEL_ROUNDS : peelRound;
+}
+
+// j の優先度が i より低いか(剥がした回、同じならハッシュ、同じなら番号)
+FX_FN bool PxColorPriorityBelow(uint32_t j, int32_t peelJ, uint32_t i, int32_t peelI) {
+    const int32_t rankJ = PxPeelRank(peelJ);
+    const int32_t rankI = PxPeelRank(peelI);
+    if (rankJ != rankI)
+        return rankJ < rankI;
+
     const uint64_t priorityJ = FxMix64((uint64_t)j + 1);
     const uint64_t priorityI = FxMix64((uint64_t)i + 1);
     return priorityJ < priorityI || (priorityJ == priorityI && j < i);

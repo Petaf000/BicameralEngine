@@ -105,8 +105,9 @@ namespace bicameral::sim {
         void Linearize();
         void ColorBodies();
         [[nodiscard]] std::vector<std::vector<uint32_t>> DynamicNeighbors() const;
-        [[nodiscard]] std::vector<uint32_t> ChooseLocalMaxima(
-            const std::vector<std::vector<uint32_t>>& neighbors) const;
+        [[nodiscard]] std::vector<int32_t> PeelBodies(const std::vector<std::vector<uint32_t>>& neighbors) const;
+        [[nodiscard]] std::vector<uint32_t> ChooseLocalMaxima(const std::vector<std::vector<uint32_t>>& neighbors,
+                                                              const std::vector<int32_t>& peelRounds) const;
         void AssignSmallestColor(uint32_t index, const std::vector<uint32_t>& neighbors);
         void RecollideMidStep();
         void SolveColor(int32_t color, int64_t alphaQ16);

@@ -3,6 +3,7 @@
 #include "sim/physics_world.h"
 
 #include <algorithm>
+#include <limits>
 #include <ranges>
 
 namespace bicameral::sim {
@@ -175,13 +176,15 @@ namespace bicameral::sim {
             manifold = PxLinearizeManifold(manifold, m_bodies[manifold.bodyA], m_bodies[manifold.bodyB]);
     }
 
-    // 拘束でつながる物どうしが違う色になるように塗る(Jones-Plassmann: 番号のハッシュを優先度に。GPU でも同じ色になる)
+    // 拘束でつながる物どうしが違う色になるように塗る(Jones-Plassmann: 剥がした回〔smallest-last〕と番号のハッシュを優先度に。
+    // GPU でも同じ色になる。T-1524)
     void PhysicsWorld::ColorBodies() {
         const std::vector<std::vector<uint32_t>> neighbors = DynamicNeighbors();
+        const std::vector<int32_t> peelRounds = PeelBodies(neighbors);
         m_colorCount = 0;
         uint32_t rounds = 0;
         for (;;) {
-            const std::vector<uint32_t> chosen = ChooseLocalMaxima(neighbors);
+            const std::vector<uint32_t> chosen = ChooseLocalMaxima(neighbors, peelRounds);
             if (chosen.empty())
                 break;
 
@@ -209,8 +212,41 @@ namespace bicameral::sim {
         return neighbors;
     }
 
+    // 彩色の優先度を決める剥がし(smallest-last。GPU の PeelRound と同じ): 回ごとに、残っている動く物のうち
+    // 残りの隣の数が一番少ない物をまとめて外し、外した回を印す。PX_COLOR_PEEL_ROUNDS 回で止め、残った物は PX_NO_COLOR
+    std::vector<int32_t> PhysicsWorld::PeelBodies(const std::vector<std::vector<uint32_t>>& neighbors) const {
+        const auto bodyCount = (uint32_t)m_bodies.size();
+        std::vector<int32_t> peelRounds(bodyCount, PX_NO_COLOR);
+        const auto isCandidate = [&](uint32_t i) {
+            return PxIsDynamic(m_bodies[i]) && m_bodies[i].active != 0 && peelRounds[i] < 0;
+        };
+        const auto remainingDegree = [&](uint32_t i) {
+            return (int32_t)std::ranges::count_if(neighbors[i], [&](uint32_t j) { return peelRounds[j] < 0; });
+        };
+
+        for (int32_t peelRound = 0; peelRound < PX_COLOR_PEEL_ROUNDS; ++peelRound) {
+            std::vector<int32_t> degrees(bodyCount, 0);
+            int32_t minDegree = std::numeric_limits<int32_t>::max();
+            for (uint32_t i = 0; i < bodyCount; ++i) {
+                if (!isCandidate(i))
+                    continue;
+
+                degrees[i] = remainingDegree(i);
+                minDegree = std::min(minDegree, degrees[i]);
+            }
+
+            for (uint32_t i = 0; i < bodyCount; ++i) {
+                if (isCandidate(i) && degrees[i] <= minDegree)
+                    peelRounds[i] = peelRound;
+            }
+        }
+
+        return peelRounds;
+    }
+
     // まだ色の無い物のうち、色の無い隣のどれよりも優先度が高い物(同じ回で選ばれた物どうしは隣り合わない)
-    std::vector<uint32_t> PhysicsWorld::ChooseLocalMaxima(const std::vector<std::vector<uint32_t>>& neighbors) const {
+    std::vector<uint32_t> PhysicsWorld::ChooseLocalMaxima(const std::vector<std::vector<uint32_t>>& neighbors,
+                                                          const std::vector<int32_t>& peelRounds) const {
         std::vector<uint32_t> chosen;
         for (uint32_t i = 0; i < m_bodies.size(); ++i) {
             const PhysicsBody& body = m_bodies[i];
@@ -218,7 +254,7 @@ namespace bicameral::sim {
                 continue;
 
             const auto isBelow = [&](uint32_t j) {
-                return m_bodies[j].color >= 0 || PxColorPriorityBelow(j, i);
+                return m_bodies[j].color >= 0 || PxColorPriorityBelow(j, peelRounds[j], i, peelRounds[i]);
             };
             if (std::ranges::all_of(neighbors[i], isBelow))
                 chosen.push_back(i);
