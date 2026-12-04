@@ -45,3 +45,13 @@
 - 試験の C-3 の bench(tests/gpu_cell_same_pass_bench.cpp)は見出しの語の数 154 を自分で持っている(CP_SIDE_WORDS を include せず)。
 
 ## 作業ログ
+- 2026-12-04(wt5・1 本目): 上の「今のコードに当てた設計」を入れた(pageSide u20・SolveCellAt・FrozenPressure・NewFaceSpeed / MinusFrozenVelocity・DepositLiquid・LqSettle の素通り)。
+  gpu_liquid_pages_test に CheckSleep(試験がページを手でスリープにする。1 ティック起きてから CP_FLAG_ASLEEP・一覧から外す・読みを書きへ写す):
+  ① 静かな池(16 m・2 m・右の 2 ページがスリープ)10 秒: 量(セル + 預かり)が毎秒厳密・預かり 0・凍ったまま・起きた側の面の速さの最大 2.15e-05 m/s・ウェイクの要求なし。
+  ② 水位の差(左 8 m がスリープ 2 m・右 2.5 m = − 側の面)30 ティック: 量(セル + 預かり)が毎ティック厳密(預かり 330576 単位)・凍ったまま・
+  境のページに 1 ティック目でウェイクの要求(bit 0x3 = 面の速さ + 預かり)・離れたページは無し。ほかの gpu_liquid_pages の確かめは全部そのまま通った。
+  release ビルド警告 0・dxil_alloca_check・float_check 5 本・gpu_liquid_pages・gpu_world・gpu_cell_same_pass_bench・gpu_cell_sleep_bench(exit 0)・archmap --check。
+- C-3 の bench(gpu_cell_same_pass_bench・何も眠らない場面): 別々とまとめたがビット単位で同じ・総量が同じ(通った)。**コストが増えた**: 22×4×22(99 万セル)で
+  液体の解き 1.54 → 1.63 ms・1 ティック 別々 2.95 → 3.06 / まとめた 2.81 → 2.96 ms(+4〜5 %。同じ日の 09:09・09:26 の走りと比べ。RTX 3070 Ti・release)。
+  見込みの根: RowOf が CG の回しごとに 6 つの隣の見出しを読む(SolveCellAt)。**2 本目の最初に直す**: 隣が同じページなら読まない(起きたセルの同じページはスリープしていない)
+  = ページの縁のセルだけ読む。Assemble・Predict・Velocity・Apply の CellAsleep も同じ近道(Scaled の出し手は両側が隣のページのことがあるので今のまま)。
