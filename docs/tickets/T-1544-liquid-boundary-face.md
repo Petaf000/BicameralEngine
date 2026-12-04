@@ -43,3 +43,6 @@ T-1536 で見つけたレベルをまたぐ面(LqFaceRef)を液体のコアの�
 
 ## 作業ログ
 - 2026-12-04(wt5): 上の「入れたもの」。release のビルド(警告 0)・gpu_liquid_pages が通った(新しい確かめ 10 行・既存の記録は T-1536 の枝の実行と全部同じ)。
+- rebase(main 445724a6)の後: dxil_alloca_check が liquid_pages_residual / direction で 1 に増えた(RowOf の軸の回しの中に境目の面の回しを置くと回しが展開されず coef[axis] が局所の配列に)
+  → 境目の面を軸の回しの外へ。release のビルド(警告 0)・dxil_alloca_check・float_check 5 本・gpu_liquid_pages・gpu_cell_same_pass_bench(別々とまとめたがビット単位で同じ・総量)が通った。
+  局所の配列のままだと gpu_liquid_pages が 300 秒で切れた(定在波・深い水が 100 倍近く遅い)。
