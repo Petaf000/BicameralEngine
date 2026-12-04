@@ -1226,7 +1226,7 @@ set_tests_properties(window_copy_play PROPERTIES LABELS gpu FIXTURES_REQUIRED wi
 # 重さの見張り(安全網の警告。T-0413・ADR-0204・D-468): 結果に入らない重さ(約 22 ms/刻み)を足すと、本物の刻みが等速の予算を超えた警告が出る
 add_test(NAME window_weight_warn COMMAND bicameral --frames 240 --sim-load 5200000 --sim-split 16)
 set_tests_properties(window_weight_warn PROPERTIES LABELS gpu TIMEOUT 300
-  PASS_REGULAR_EXPRESSION "刻みが等速の予算 [0-9.]+ ms を超えた")
+  PASS_REGULAR_EXPRESSION "刻みが世界の速さ ×1 の予算 [0-9.]+ ms を超えた")
 
 # 遊びの指標(T-0432・ADR-0206・T-1537): エディタが起動の初めにサンプルの世界(新しい世界)の指標を本物の刻みの合間に測り終える
 # (--auto-metrics)。記録を指標無しの別の起動で再生して同じハッシュ列 = 指標を測っても本物は変わらない(D-403)。
@@ -1463,8 +1463,9 @@ add_test(NAME window_newworld_record
          COMMAND bicameral --new-world --world sample --frames 300 --auto-ignite --auto-click --record ${WINDOW_NEWWORLD_FILE})
 add_test(NAME window_newworld_play COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --target-fps 30)
 set_tests_properties(window_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_newworld TIMEOUT 600)
+# 先に進める計器(T-1575): 既定(--sim-lead 2)で、全体の要約に先行と入力の遅れの行が出る(先行が 2 を超えないことは sim_scheduler の試験)
 set_tests_properties(window_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
-  PASS_REGULAR_EXPRESSION "記録と同じ機械.*再生: OK.*一致 [1-9]")
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: シミュの先行 平均.*上限 2.*再生: OK.*一致 [1-9]")
 # 作り手が決める世界の時間の速さ(T-1578・D-754): 速さを変えて再生しても、ティックごとのハッシュが記録と全部一致する(結果は速さに依らない)。
 # --auto-world-speed は速さを 0(止める)→ 0.25 → 2 → 1 と変え、止めている間ティックが進まないかも確かめる。--world-speed 2 は 30 fps で
 # 1 フレーム 4 ティックの早送り
@@ -1475,6 +1476,11 @@ set_tests_properties(window_newworld_world_speed PROPERTIES LABELS gpu FIXTURES_
 add_test(NAME window_newworld_fast COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --world-speed 2 --target-fps 30)
 set_tests_properties(window_newworld_fast PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "記録と同じ機械.*世界の時間の速さ: ×2.*再生: OK.*一致 [1-9]")
+# シミュと描画を分けて回す(T-1575・D-745・ADR-0621): 先に進めない(--sim-lead 0)再生でも、先に進めて(既定 2)記録したハッシュと
+# 全部一致する(結果は回し方に依らない。60 fps の既定の歩調)
+add_test(NAME window_newworld_no_lead COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --sim-lead 0)
+set_tests_properties(window_newworld_no_lead PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*再生: OK.*一致 [1-9]")
 # 別の機械の記録(D-709・T-1516): 指紋を変えて真ん中のハッシュを 1 つ変えた記録を流すと、止まらずに最後まで進み「ティック t からずれた」を出す。
 # --replay-strict なら今まで通り失敗(終了コードを見ない形で、FAILED と不一致の数を見る)
 set(WINDOW_NEWWORLD_OTHER_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_other.bcreplay)

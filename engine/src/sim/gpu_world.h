@@ -149,8 +149,9 @@ namespace bicameral::sim {
                                                         UNITS_PER_TICK;  // 1 フレームの要約の数の上限
         // リング(まだ当てていないコマンド)の上限
         static constexpr uint32_t COMMAND_CAPACITY = gpuworld::GW_RING_CAPACITY;
-        // 見る体積の書き先の数(仮の世界の抽出の組と同じ。描画と書く側が別の書き先を使う)
-        static constexpr uint32_t VIEW_TARGET_COUNT = 3;
+        // 見る体積の書き先の数(仮の世界の抽出の組と同じ。描画と書く側が別の書き先を使う。描画がティックの間を補間する 2 組 +
+        // 先に進めた分 + 書いている分 = 5 組。T-1575・ADR-0621)
+        static constexpr uint32_t VIEW_TARGET_COUNT = 5;
         static constexpr uint32_t CELL_SIZE_MM = gpuworld::GW_CELL_SIZE_MM;  // 箱のレベル 0 のセル(0.5 m)
 
         // 初めの世界(MakeGpuWorldNest)を最初のフレームで GPU へ写す

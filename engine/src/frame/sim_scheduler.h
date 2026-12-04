@@ -8,6 +8,9 @@
 //   単位の見積もり = その単位の GPU 時間の平均(数フレーム遅れで届くタイムスタンプ)。まだ測っていない単位は予算いっぱいと見なす
 //   刻みを始めてよいのは、現実の時間 × 60 刻み/秒 × ゲーム側の速さ(D-409)で「進めてよい刻み」が 1 以上あるときだけ
 //   追いつけない分(未処理が上限を超えた分)は捨てる → 世界の時間が遅くなる(D-202)
+//   先に進める(T-1575・D-745・ADR-0621): 静かなフレーム(1 ティックの見積もりが丸ごと予算の余りに入る時)は、現実の時間より
+//   最大 SetLeadTicks(既定 0・窓は 2)ティック先まで始めてよい。重い瞬間はその貯めの分だけ描画が待たずに済む(山をならす)。
+//   先に進めた分は入力の遅れになる(コマンドは次の適用のティックに当たる)ので 2 ティックまで(MAX_LEAD_TICKS)
 // どう分けて投げても世界の結果は変わらない(06 §1)ので、ここの判断は世界の結果に入らない(View と Controller の仕事。D-107)。
 #pragma once
 
@@ -34,6 +37,9 @@ namespace bicameral::frame {
         double maxBacklogTicks = 8.0;
         uint32_t maxUnitsPerFrame = 256;  // 1 フレームのリストに積める単位の上限(タイムスタンプの数)
     };
+
+    // 現実の時間より先に始めてよいティックの上限(入力の遅れになるので 2 まで。D-745・ADR-0621)
+    inline constexpr uint32_t MAX_LEAD_TICKS = 2;
 
     // 次に投げる単位の場所
     struct SimCursor {
@@ -86,6 +92,21 @@ namespace bicameral::frame {
                    (m_cursor.tick < m_hold->tick || (m_cursor.tick == m_hold->tick && m_cursor.unit < m_hold->unit));
         }
 
+        // 先に進めてよいティックの数(0〜MAX_LEAD_TICKS。超えた値は MAX_LEAD_TICKS)。時間が流れている時だけ呼ぶ側が 0 より大きくする
+        // (止めている・編集の状態・流し直し・止まる刻みでは 0。T-1575)。いつ投げるかだけを変え、世界の結果は変えない(06 §1)
+        void SetLeadTicks(uint32_t ticks) { m_leadTicks = std::min(ticks, MAX_LEAD_TICKS); }
+        [[nodiscard]] uint32_t LeadTicks() const { return m_leadTicks; }
+
+        // 現実の時間のティック(端数つき) = 始めたティックの数 + 未処理。先に進めている間は始めたティックより小さい。
+        // 描画が「表示する時刻」を決めるのに使う(T-1575)
+        [[nodiscard]] double RealTimeTick() const {
+            const uint64_t started = m_cursor.tick + (m_cursor.unit > 0 ? 1 : 0);
+            return static_cast<double>(started) + m_pendingTicks;
+        }
+
+        // 現実の時間より先に始めているティックの数(端数つき。0 = 先に進めていない)。入力の遅れの計器(T-1575)
+        [[nodiscard]] double AheadTicks() const { return std::max(-m_pendingTicks, 0.0); }
+
         // 終わった単位の GPU の時間(数フレーム遅れで届く)。unit は刻みの中の番号
         void ReportUnitTime(uint32_t unit, double gpuMilliseconds);
 
@@ -113,6 +134,7 @@ namespace bicameral::frame {
 
     private:
         [[nodiscard]] double EstimateMilliseconds(uint32_t unit, double budgetMilliseconds) const;
+        [[nodiscard]] double EstimateTickMilliseconds(double budgetMilliseconds) const;
 
         SimSchedulerSettings m_settings;
         uint32_t m_unitsPerTick = 1;
@@ -123,7 +145,8 @@ namespace bicameral::frame {
         uint64_t m_breakInterval = 0;      // この倍数の刻みの境界でフレームを切る(0 = 切らない)
         uint64_t m_catchUpTick = 0;        // この刻みまでは現実の時間を待たない(CatchUpTo)
         std::optional<SimCursor> m_hold;   // ここより先へ進めない(編集の状態。HoldAt)
-        double m_pendingTicks = 0.0;
+        double m_pendingTicks = 0.0;       // 先に進めている間は負(−m_leadTicks まで)
+        uint32_t m_leadTicks = 0;          // 先に進めてよいティックの数(SetLeadTicks)
         uint64_t m_droppedTicks = 0;
         double m_lastUsedMilliseconds = 0.0;  // 最後の TakeUnits が予算から使った見積もり
 

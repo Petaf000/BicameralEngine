@@ -261,6 +261,54 @@ namespace {
         EXPECT(scheduler.PendingTicks() == 0.0);
     }
 
+    // 先に進める(T-1575・D-745・ADR-0621): 静かなフレームは現実の時間より最大 2 ティック先まで進め、それを超えない。
+    // 1 ティックが予算の余りに丸ごと入らない重さなら先に進めない。止まる刻みも越えない
+    void TestLeadTicks() {
+        const std::vector<double> light = {0.5, 1.0};
+        SimScheduler scheduler(2);
+        scheduler.SetLeadTicks(5);  // 上限を超えた値は 2
+        EXPECT(scheduler.LeadTicks() == frame::MAX_LEAD_TICKS);
+
+        double maxAhead = 0.0;
+        for (int frame = 0; frame < 120; ++frame) {
+            scheduler.AddRealTime(1.0 / 60.0);
+            SimCursor cursor = scheduler.Cursor();
+            const uint32_t count = scheduler.TakeUnits();
+            for (uint32_t index = 0; index < count; ++index) {
+                scheduler.ReportUnitTime(cursor.unit, light[cursor.unit]);
+                if (++cursor.unit == scheduler.UnitsPerTick())
+                    cursor = {.tick = cursor.tick + 1, .unit = 0};
+            }
+
+            scheduler.ReportRenderTime(2.0);
+            const double ahead = static_cast<double>(scheduler.Cursor().tick) - scheduler.RealTimeTick();
+            EXPECT(ahead <= 2.0 + 1e-9);
+            EXPECT(scheduler.AheadTicks() <= 2.0 + 1e-9);
+            maxAhead = std::max(maxAhead, scheduler.AheadTicks());
+        }
+
+        EXPECT(maxAhead > 1.0);  // 軽い世界では実際に先へ進んでいる
+
+        // 先に進めない(0)なら、今までどおり現実の時間を越えない
+        SimScheduler noLead(2);
+        RunFrames(noLead, 120, 1.0 / 60.0, light);
+        EXPECT(noLead.AheadTicks() == 0.0);
+
+        // 1 ティックが予算に入らない重さ(10 + 10 ms > 16.7 − 2 − 1)では先に進めない
+        const std::vector<double> heavy = {10.0, 10.0};
+        SimScheduler heavyLead(2);
+        heavyLead.SetLeadTicks(2);
+        RunFrames(heavyLead, 120, 1.0 / 60.0, heavy);
+        EXPECT(heavyLead.AheadTicks() == 0.0);
+
+        // 止まる刻みは越えない
+        SimScheduler stopping(2);
+        stopping.SetLeadTicks(2);
+        stopping.SetStopTick(10);
+        RunFrames(stopping, 120, 1.0 / 60.0, light);
+        EXPECT(stopping.Cursor().tick == 10);
+    }
+
 }  // namespace
 
 int main() {
@@ -275,6 +323,7 @@ int main() {
     TestBreakIntervalAndRewind();
     TestCatchUpAfterRewind();
     TestHold();
+    TestLeadTicks();
     if (failureCount == 0)
         std::printf("sim_scheduler_test: OK\n");
 
