@@ -46,7 +46,7 @@
 // どの一覧を回すか(コンパイルの定義。T-1535 2 本目・ADR-0613)。境の面のコード(スリープした隣との面)を持つパス
 // (Predict・Assemble・Velocity・Apply)は「内側」と「境」の 2 つの版で作り、LqSplit が分けた一覧を間接の Dispatch で回す。
 // 内側 = 同じレベルの 6 つの隣のページがどれも起きている(または無い)ページ = 境のコードをコンパイルで外す(何も眠らない場面のコストを 0 に)。
-// ほかのパスは全部の一覧(awakeList の頭。グループの数 = listCount)
+// ほかのパスは全部の一覧(awakeList の頭。LqSplit が器の液体のページの一覧から起きたページを集める = 間接の Dispatch。T-1535 3 本目)
 #define LQ_LIST_ALL 0
 #define LQ_LIST_INTERIOR 1
 #define LQ_LIST_BORDER 2
@@ -55,8 +55,21 @@
 #endif
 #define LQ_COORD_MASK 0x3FFFFFFFu
 #define LQ_STATS 7u  // stats の語の数(LqCapture が 0 にする)
+// 眠る段を使う(静かの判定・LqSleep。T-1535 3 本目。無ければ何も眠らない = 前の形とビット単位で同じ)
+#define LQ_FLAG_SLEEP 64u
 // ウェイクの要求の bit は器の CP_WAKE_*(common/cell_page_store.hlsli)。液体は CP_WAKE_NEIGHBOR(境の面の速さ)と CP_WAKE_DEPOSIT(預かり)
 static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
+
+// --- 眠る段の値(T-1535 3 本目・design-cells §5.1・C-5 の一旦の値。仮 = 測って直す)---
+// 変わった量は「ε を 16 とする整数」(C-5 の SL_H_CHANGE と同じ単位)。ページの最大が 16 未満のティックが N_s 続き、その間の和が
+// LQ_SLEEP_DRIFT_LIMIT 未満なら眠る(ゆっくり変わり続ける所は眠らない)。眠る条件は「止まっている」ではなく「状態が変わらない」(claude/54 の広い水の作戦)
+#define LQ_SLEEP_QUIET_TICKS 32u  // N_s
+#define LQ_SLEEP_DRIFT_LIMIT 32u  // 静かな窓の変わった量の和(× 16)の上限 = ε の 2 倍
+#define LQ_SLEEP_EPS_AMOUNT 16u   // 量の ε(単位。満ち = 60000。C-5 の 16)
+#define LQ_SLEEP_GROUP 64u        // LqSleep のスレッドの数(ページの写し = 64 × 24 × 16 B)
+#define LQ_CHANGE_STILL 16u       // ε の 1 倍
+// P のずれ(面 C の暖めた始まり)の ε(m²/s²。C-5 の εp。液体の値は未確認)
+static const float LQ_SLEEP_EPS_PRESSURE = 0.02f;
 
 static const uint LQ_FULL = 60000u;      // 量の 1.0(design-cells §1 の注)
 static const uint LQ_HOLD_MAX = 65535u;  // 天井(壁)の下のセルが持てる量(u16 の上限 = 9 % まで溢れて持つ。T-1526)
@@ -86,7 +99,8 @@ cbuffer LqConstants : register(b0) {
     uint pagesX;  // 輪のレベル 0 のページの数(セルは × 8。レベル L は 2^L で割って切り上げ)
     uint pagesY;
     uint pagesZ;
-    uint listCount;  // ウェイクしている液体のページの数(= グループの数)
+    // 器の液体のページの数(awakeList[2 × poolPages …] の長さ。起きている数は LqSplit が listArgs へ。T-1535 3 本目)
+    uint listCount;
     float cellEdge;  // レベル 0 のセルの辺(m)
     float damp;      // 1 ティックの摩擦の掛け目
     float wetDepth;  // 濡れの線(m。液体の表の値。T-1464)
@@ -102,9 +116,11 @@ RWByteAddressBuffer pagesWrite : register(u1);
 // 頭の LQ_LEVELS 語 = レベルごとの表の始まり(無いレベルは LQ_NONE)。表 = レベルの中のページの位置(x + X (z + Z y)。
 // X・Z はそのレベルのページの数)→ プールの番号(無ければ LQ_NONE。プールの番号は全部のレベルで共通)
 RWStructuredBuffer<uint> pageOf : register(u2);
-RWStructuredBuffer<uint> awakeList : register(u3);  // ウェイクしている液体のページ(位置 | レベル << LQ_LEVEL_SHIFT)
-RWStructuredBuffer<float> etaRun : register(u4);    // セルの局所の水面の高さ η_run(m。セルの番号で引く)
-RWByteAddressBuffer velocity : register(u5);        // セルの +x・+y・+z の面の速さ(f32 × 3)
+// 液体のページの一覧(位置 | レベル << LQ_LEVEL_SHIFT。プールの大きさ × 3): [0, …) = 起きた全部の一覧・[poolPages, 2 × poolPages) = 内側と境・
+// [2 × poolPages, 2 × poolPages + listCount) = 器の液体のページ(スリープしたページも。器 / CPU が書く)。前の 2 つは LqSplit が書く
+RWStructuredBuffer<uint> awakeList : register(u3);
+RWStructuredBuffer<float> etaRun : register(u4);  // セルの局所の水面の高さ η_run(m。セルの番号で引く)
+RWByteAddressBuffer velocity : register(u5);      // セルの +x・+y・+z の面の速さ(f32 × 3)
 RWStructuredBuffer<uint4> coefficients : register(u6);
 RWStructuredBuffer<LqVec> pressure : register(u7);
 RWStructuredBuffer<LqVec> residual : register(u8);
@@ -130,7 +146,8 @@ RWStructuredBuffer<uint> pageStore : register(u19);
 // ページの見出しと見出しの隣の密な並び(cell_page_store.hlsli の CP_SIDE_*。ページのプールの番号で引く。T-1535):
 // スリープの印(CP_FLAG_ASLEEP)を読み、スリープしたページの預かり(CP_FACE_LIQUID)とウェイクの要求(CP_H_WAKE)へ原子的に足す
 RWStructuredBuffer<uint> pageSide : register(u20);
-// 間接の Dispatch の引数(LqSplit が書く。[0] 内側のページの数・1・1 / [16] 境のページの数・1・1。T-1535 2 本目)。
+// 間接の Dispatch の引数(LqSplit が書く。[0] 内側のページの数・1・1 / [16] 境のページの数・1・1 / [32] 起きた全部のページの数・1・1。
+// T-1535 2 本目・3 本目)。
 // 間接の引数の状態に移すので、シェーダーが読む一覧(awakeList の後ろ半分)とは別のバッファ
 RWByteAddressBuffer listArgs : register(u21);
 
@@ -205,8 +222,8 @@ struct LqThread {
     float edge;  // セルの辺(m)
 };
 
-// 一覧の group 番目(awakeList の並び: [0, listCount) = 全部の一覧・[poolPages, …) = 内側を前から・[…, 2 × poolPages) = 境を後ろから。
-// 後ろの 2 つは LqSplit が書く。内側 + 境 = listCount ≤ poolPages なので重ならない)
+// 一覧の group 番目(awakeList の並び: [0, 起きた数) = 全部の一覧・[poolPages, …) = 内側を前から・[…, 2 × poolPages) = 境を後ろから。
+// 3 つとも LqSplit が書く。内側 + 境 = 起きた数 ≤ poolPages なので重ならない)
 uint ListEntryOf(uint group) {
 #if LQ_LIST == LQ_LIST_INTERIOR
     return awakeList[poolPages + group];
@@ -215,6 +232,11 @@ uint ListEntryOf(uint group) {
 #else
     return awakeList[group];
 #endif
+}
+
+// 一覧の値(位置 | レベル << LQ_LEVEL_SHIFT)→ プールの番号
+uint SlotOfEntry(uint entry) {
+    return pageOf[pageOf[entry >> LQ_LEVEL_SHIFT] + (entry & LQ_COORD_MASK)];
 }
 
 LqThread ThreadOf(uint group, uint thread) {
@@ -246,18 +268,24 @@ struct LqCell {
     uint liquid;
 };
 
+// 枠の中の液体の量(無ければ 0)
+uint LiquidIn(uint2 ids, uint4 amounts) {
+    uint liquid = 0;
+
+    [unroll] for (uint k = 0; k < 8u; ++k) {
+        if (IdAt(ids, k) == liquidId)
+            liquid = AmountAt(amounts, k);
+    }
+
+    return liquid;
+}
+
 LqCell LoadCell(uint cell) {
     const uint2 ids = pagesRead.Load2(PlaneAddress(cell, LQ_PLANE_A, 8u));
     const uint4 amounts = pagesRead.Load4(PlaneAddress(cell, LQ_PLANE_B, 16u));
     LqCell result;
     result.solid = wallId != 0 && IdAt(ids, 0) == wallId;
-    result.liquid = 0;
-
-    [unroll] for (uint k = 0; k < 8u; ++k) {
-        if (IdAt(ids, k) == liquidId)
-            result.liquid = AmountAt(amounts, k);
-    }
-
+    result.liquid = LiquidIn(ids, amounts);
     return result;
 }
 
@@ -448,6 +476,36 @@ bool PageInterior(uint entry) {
     return interior;
 }
 
+// 同じレベルの横の隣のページが無く、別のレベルのページがそこを覆う = レベルをまたぐ面を持つページ(T-1535 3 本目)。
+// レベルをまたぐ面の向こうがスリープした時の扱い(B-8)は 4 本目なので、それまでこのページは眠らない(仮)
+bool PageCrossesLevels(uint entry) {
+    const uint level = entry >> LQ_LEVEL_SHIFT;
+    const int3 page = (int3)PageCoordOf(entry & LQ_COORD_MASK, level);
+    const int3 pages = (int3)LevelPages(level);
+    bool crosses = false;
+
+    [unroll] for (uint direction = 0; direction < 4u; ++direction) {
+        const int3 step = (direction >> 1u) == 0u ? int3(1, 0, 0) : int3(0, 0, 1);  // x・z(柱はいつも 1 つのレベルの中)
+        const int3 neighbor = page + ((direction & 1u) == 0u ? step : -step);
+        if (any(neighbor < 0) || any(neighbor >= pages) || SlotAt((uint3)neighbor, level) != LQ_NONE)
+            continue;
+
+        if (LevelPresent(level + 1u))
+            crosses = crosses || SlotAt((uint3)neighbor >> 1u, level + 1u) != LQ_NONE;
+        if (level == 0u || !LevelPresent(level - 1u))
+            continue;
+
+        const uint3 finePages = LevelPages(level - 1u);
+        [unroll] for (uint sub = 0; sub < 8u; ++sub) {
+            const uint3 fine = (uint3)neighbor * 2u + uint3(sub & 1u, (sub >> 1u) & 1u, sub >> 2u);
+            if (all(fine < finePages))
+                crosses = crosses || SlotAt(fine, level - 1u) != LQ_NONE;
+        }
+    }
+
+    return crosses;
+}
+
 // 隣のページにスリープしたページがあり得るか(コンパイルの定数)。内側の版は false = 境のコードが消える。
 // 全部の一覧の版(LQ_LIST_ALL。境のコードを持つパスはもう無いが、関数を共有する)は true = 縁のセルだけ見出しを読む
 static const bool LQ_NEAR_ASLEEP = LQ_LIST != LQ_LIST_INTERIOR;
@@ -490,6 +548,33 @@ float FrozenPressure(uint cell) {
 
 void RequestWake(uint slot, uint reason) {
     InterlockedOr(pageSide[CpSideWord(slot, CP_H_WAKE)], reason);
+}
+
+// --- 静かの判定(T-1535 3 本目・design-cells §5.1): セルの変わった量を「ε を 16 とする整数」でページの最大(CP_H_CHANGE)へ ---
+// 呼ぶ所: Velocity(P のずれ)・Apply(面の速さ = 運動量の移流の後の面 E)・Settle(量)。LqSleep が読んで 0 に戻す。
+// ウェーブのレーンは同じページ(1 グループ = 1 ページ。LqSettle は柱を 8 × 8 で並べる)= 原子的な最大はウェーブに 1 回
+bool SleepOn() {
+    return (flags & LQ_FLAG_SLEEP) != 0u;
+}
+
+uint ChangeOf(float difference, float epsilon) {
+    return (uint)min(abs(difference) * (16.0f / epsilon), 65535.0f);
+}
+
+uint AmountChange(uint before, uint after) {
+    const uint difference = before > after ? before - after : after - before;
+    return min(difference, 65535u) * LQ_CHANGE_STILL / LQ_SLEEP_EPS_AMOUNT;
+}
+
+void NoteChange(uint slot, uint change) {
+    const uint most = WaveActiveMax(change);
+    if (WaveIsFirstLane() && most != 0u)
+        InterlockedMax(pageSide[CpSideWord(slot, CP_H_CHANGE)], most);
+}
+
+// このティックでもう静かでない(前のパスが ε を超えた)ページは測らない(読みを省く。ページで同じ値)
+bool PageChanged(uint slot) {
+    return pageSide[CpSideWord(slot, CP_H_CHANGE)] >= LQ_CHANGE_STILL;
 }
 
 // スリープしたページの面 face(CP_FACES の並び)の液体の預かりへ足す(i32 を u32 のビットで。整数なので順に依らない)

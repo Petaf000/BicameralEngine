@@ -10,6 +10,8 @@
 // 確かめ(合わなければ終了コード 1): 2 つの形のページがビット単位で同じ / 液体の総量・煙の総量が同じ(落ちた包み 0)/
 // まとめた形を 2 回でビット単位で同じ / 水と煙と熱が動いた。
 // 走らせ方: job.py run -Preset release -Exe gpu_cell_same_pass_bench [-- --ticks 120] [--sides 1,11,22]
+// 眠る段(T-1535 3 本目): 既定は眠る段のコードを回し(LQ_FLAG_SLEEP・Sleep のパス)、全部のページを CP_WAKE_FORCED で起こしたままにする
+// (何も眠らない場面の費用)。`--no-sleep` は眠る段を切る(比べ)。
 // --lists(T-1547 (b)): まとめた形を、窓のループと同じく枠 4 つのリストで待たずに投げ、1 本に 1 ティックと 2 ティックで
 // 1 ティックあたりの GPU の幅(リストの間の空きを含む)・リストの中・記録の CPU・壁時計を比べる([--rounds 7] [--warm 3])。
 #include <algorithm>
@@ -50,6 +52,8 @@ namespace {
     constexpr uint32_t UAV_COUNT = 24;
     constexpr uint32_t DISPATCH_ARGS_BYTES = 12;  // 間接の Dispatch の引数(x・y・z)
     constexpr uint64_t BORDER_ARGS_OFFSET = 16;   // listArgs の境の引数(liquid_pressure.hlsli。T-1535 2 本目)
+    constexpr uint64_t ALL_ARGS_OFFSET = 32;      // listArgs の起きた全部の一覧の引数(T-1535 3 本目)
+    constexpr uint32_t FLAG_SLEEP = 64;           // 眠る段(liquid_pressure.hlsli の LQ_FLAG_SLEEP)
     constexpr uint32_t SIDE_WORDS_PER_PAGE = cell_page::CP_SIDE_WORDS;  // ページの見出し + 密な並び(T-1535)
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t NO_LEVEL = 0xFFFFFFFFu;
@@ -87,6 +91,7 @@ namespace {
         ApplyInterior,
         ApplyBorder,
         Settle,
+        Sleep,
         Count
     };
 
@@ -107,7 +112,8 @@ namespace {
                                             "outflow",
                                             "apply_interior",
                                             "apply_border",
-                                            "settle"};
+                                            "settle",
+                                            "sleep"};
 
     // cell_same_pass の入口(液体の ② ④ を含む Face・Apply は内側と境の 2 つの版)
     enum class Same : uint8_t {
@@ -250,6 +256,7 @@ namespace {
         // 比べ(--unsplit): 内側の版を全部のページで直接 Dispatch(この場面は全部が起きているので正しい。Split は一覧を書くので回す)。
         // 間接の Dispatch と状態の移しの費用だけを測る
         bool unsplit = false;
+        bool sleep = true;  // 眠る段のコードを回す(全部を起こしたまま。--no-sleep で切る)
         ComPtr<ID3D12QueryHeap> queryHeap;
         ComPtr<ID3D12Resource> timestampReadback;
         double ticksPerMillisecond = 0;
@@ -332,7 +339,7 @@ namespace {
         RunTops,
         PageStore,  // 器の疎なフィールドの置き場の束(液体の u19。T-1544。レベルが 1 つの輪では読まない)
         PageSide,   // ページの見出しと密な並び(液体の u20。T-1535。全部 0 = 全部起きている)
-        ListArgs,   // 内側・境の間接の Dispatch の引数(液体の u21。T-1535 2 本目)
+        ListArgs,   // 内側・境・起きた全部の間接の Dispatch の引数(液体の u21。T-1535 2 本目・3 本目)
         GasLimits,
         GasState,
         BufferCount
@@ -344,13 +351,13 @@ namespace {
         ComPtr<ID3D12Resource> buffers[BufferCount];
     };
 
-    bool Upload(Context& context, ID3D12Resource* target, std::span<const std::byte> bytes) {
+    bool Upload(Context& context, ID3D12Resource* target, std::span<const std::byte> bytes, uint64_t offset = 0) {
         const ComPtr<ID3D12Resource> upload = gpu::CreateFilledUpload(context.device, bytes);
         ID3D12GraphicsCommandList10* list = context.queue->Begin();
         if (!upload || list == nullptr)
             return false;
 
-        list->CopyBufferRegion(target, 0, upload.Get(), 0, bytes.size());
+        list->CopyBufferRegion(target, offset, upload.Get(), 0, bytes.size());
         return context.queue->ExecuteAndWait();
     }
 
@@ -360,7 +367,7 @@ namespace {
         return {pages * PAGE_BYTES,
                 pages * PAGE_BYTES,
                 (pages + LEVEL_HEADER) * 4,
-                pages * 2 * 4,  // 全部の一覧 + Split が分けた内側・境
+                pages * 3 * 4,  // 起きた全部の一覧 + 内側・境(Split が書く)+ 器の液体のページ(T-1535 3 本目)
                 cells * 4,
                 cells * 12,
                 cells * 16,
@@ -403,11 +410,17 @@ namespace {
             awake[coord] = coord;
         }
 
-        const std::vector<uint32_t> side(uint64_t{scene.PageCount()} * SIDE_WORDS_PER_PAGE, 0);  // 全部起きている
+        // 全部起きている・眠る段を回しても起こしたまま(CP_WAKE_FORCED。T-1535 3 本目)
+        std::vector<uint32_t> side(uint64_t{scene.PageCount()} * SIDE_WORDS_PER_PAGE, 0);
+        for (uint32_t slot = 0; slot < scene.PageCount(); ++slot)
+            side[cell_page::CpSideWord(slot, cell_page::CP_H_WAKE)] = cell_page::CP_WAKE_FORCED;
+
+        // 器の液体のページ(Split が起きたページを集める)
+        const uint64_t residentOffset = uint64_t{scene.PageCount()} * 2 * 4;
         if (!Upload(context, world.buffers[PagesA].Get(), pages) ||
             !Upload(context, world.buffers[PagesB].Get(), pages) ||
             !Upload(context, world.buffers[PageOf].Get(), std::as_bytes(std::span(pageOf))) ||
-            !Upload(context, world.buffers[AwakeList].Get(), std::as_bytes(std::span(awake))) ||
+            !Upload(context, world.buffers[AwakeList].Get(), std::as_bytes(std::span(awake)), residentOffset) ||
             !Upload(context, world.buffers[PageSide].Get(), std::as_bytes(std::span(side))))
             return std::unexpected("初めの量を送れない");
 
@@ -438,6 +451,21 @@ namespace {
         }
 
         void Run(Liquid entry, uint32_t groups) { Run(context->liquid[static_cast<uint32_t>(entry)].Get(), groups); }
+
+        // 起きた全部の一覧を Split が書いた引数で回す(T-1535 3 本目。--unsplit は直接)
+        void RunAll(Liquid entry, ID3D12Resource* listArgs) {
+            if (context->unsplit) {
+                Run(entry, pages);
+                return;
+            }
+
+            list->SetPipelineState(context->liquid[static_cast<uint32_t>(entry)].Get());
+            list->ExecuteIndirect(context->dispatchSignature.Get(), 1, listArgs, ALL_ARGS_OFFSET, nullptr, 0);
+
+            const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
+            list->ResourceBarrier(1, &barrier);
+            ++dispatches;
+        }
         void Run(Same entry, uint32_t groups) { Run(context->same[static_cast<uint32_t>(entry)].Get(), groups); }
 
         // 内側の版と境の版を Split が書いた引数で回す。同じパスの 2 つの半分なので間にバリアは要らない
@@ -497,7 +525,7 @@ namespace {
                                                     scene.PageCount(),
                                                     LIQUID_ID,
                                                     WALL_ID,
-                                                    0};
+                                                    recorder.context->sleep ? FLAG_SLEEP : 0};
         list->SetComputeRoot32BitConstants(recorder.context->layout.RootConstantIndex(), ROOT_CONSTANTS, constants, 0);
     }
 
@@ -532,25 +560,24 @@ namespace {
 
     // 液体の Height … 解き(gpu_liquid_pages_test の RecordTick と同じ並び)
     void RecordLiquidSolve(Recorder& recorder, const World& world) {
-        const uint32_t groups = world.scene.PageCount();
         ID3D12Resource* listArgs = world.buffers[ListArgs].Get();
-        // 一覧を内側と境に分ける(T-1535 2 本目。引数を UAV へ戻すのは ④ の後 = RecordTick)
+        // 器の一覧から起きたページを集めて内側と境に分ける(T-1535 2 本目・3 本目。引数を UAV へ戻すのは ④ の後 = RecordTick)
         recorder.Run(Liquid::Split, 1);
         TransitionArgs(recorder, world, true);
 
-        recorder.Run(Liquid::Height, groups);
-        recorder.Run(Liquid::Resolve, groups);
+        recorder.RunAll(Liquid::Height, listArgs);
+        recorder.RunAll(Liquid::Resolve, listArgs);
         recorder.Split(Liquid::PredictInterior, listArgs);
         recorder.Split(Liquid::AssembleInterior, listArgs);
         BindDirections(recorder, world, 0);
-        recorder.Run(Liquid::Residual, groups);
+        recorder.RunAll(Liquid::Residual, listArgs);
         Reduce(recorder, 0);
 
         for (uint32_t iteration = 0; iteration < ITERATIONS; ++iteration) {
             BindDirections(recorder, world, iteration);
-            recorder.Run(Liquid::Direction, groups);
+            recorder.RunAll(Liquid::Direction, listArgs);
             Reduce(recorder, 1);
-            recorder.Run(Liquid::Update, groups);
+            recorder.RunAll(Liquid::Update, listArgs);
             if (iteration + 1 < ITERATIONS)
                 Reduce(recorder, 2);
         }
@@ -576,19 +603,21 @@ namespace {
         RecordLiquidSolve(recorder, world);
         recorder.Stamp();
 
+        ID3D12Resource* listArgs = world.buffers[ListArgs].Get();
         if (mode == Mode::Separate) {
-            recorder.Split(Liquid::VelocityInterior, world.buffers[ListArgs].Get());
-            recorder.Run(Liquid::Outflow, groups);
-            recorder.Split(Liquid::ApplyInterior, world.buffers[ListArgs].Get());
-            TransitionArgs(recorder, world, false);
+            recorder.Split(Liquid::VelocityInterior, listArgs);
+            recorder.RunAll(Liquid::Outflow, listArgs);
+            recorder.Split(Liquid::ApplyInterior, listArgs);
             recorder.Run(Liquid::Settle, ColumnGroups(world.scene));
         } else {
-            recorder.Split(Same::FaceInterior, world.buffers[ListArgs].Get());
+            recorder.Split(Same::FaceInterior, listArgs);
             recorder.Run(Same::Limit, groups);
-            recorder.Split(Same::ApplyInterior, world.buffers[ListArgs].Get());
-            TransitionArgs(recorder, world, false);
+            recorder.Split(Same::ApplyInterior, listArgs);
             recorder.Run(Same::Settle, ColumnGroups(world.scene));
         }
+        if (recorder.context->sleep)
+            recorder.RunAll(Liquid::Sleep, listArgs);  // 静かなページを眠らせる(全部を起こしたまま = 何も眠らない)
+        TransitionArgs(recorder, world, false);
         recorder.Stamp();
         world.readIndex = 1 - world.readIndex;
     }
@@ -598,15 +627,23 @@ namespace {
         if (list == nullptr)
             return false;
 
-        Recorder recorder{.context = &context, .list = list};
+        // 初めは眠る段を切る(Settle が変わった量を見出しへ置かない)
+        const bool sleep = context.sleep;
+        context.sleep = false;
+        Recorder recorder{.context = &context, .list = list, .pages = world.scene.PageCount()};
+        ID3D12Resource* listArgs = world.buffers[ListArgs].Get();
         Bind(recorder, world);
-        recorder.Run(Liquid::Capture, world.scene.PageCount());
+        recorder.Run(Liquid::Split, 1);  // 起きた全部の一覧(T-1535 3 本目)
+        TransitionArgs(recorder, world, true);
+        recorder.RunAll(Liquid::Capture, listArgs);
         recorder.Run(Liquid::Settle, ColumnGroups(world.scene));
         world.readIndex = 1 - world.readIndex;
 
         Bind(recorder, world);
-        recorder.Run(Liquid::Height, world.scene.PageCount());
-        recorder.Run(Liquid::Resolve, world.scene.PageCount());
+        recorder.RunAll(Liquid::Height, listArgs);
+        recorder.RunAll(Liquid::Resolve, listArgs);
+        TransitionArgs(recorder, world, false);
+        context.sleep = sleep;
         return context.queue->ExecuteAndWait();
     }
 
@@ -983,6 +1020,7 @@ namespace {
         std::vector<uint32_t> sides = {1, 11, 22};
         bool lists = false;    // T-1547 (b)
         bool unsplit = false;  // 比べ: 一覧を分けない(Context::unsplit)
+        bool noSleep = false;  // 比べ: 眠る段を切る(Context::sleep)
         uint32_t warm = 3;
         uint32_t rounds = 7;
         D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;  // gpu_test_options の --queue
@@ -1014,6 +1052,8 @@ namespace {
                 taken.lists = true;
             else if (name == "--unsplit")
                 taken.unsplit = true;
+            else if (name == "--no-sleep")
+                taken.noSleep = true;
             else if (name == "--warm" && hasValue)
                 taken.warm = static_cast<uint32_t>(std::stoul(arguments[++index]));
             else if (name == "--rounds" && hasValue)
@@ -1067,7 +1107,7 @@ namespace {
         if (!options) {
             Log(Channel::Gpu, Level::Error,
                 "使い方: gpu_cell_same_pass_bench [--warp] [--queue direct|compute] [--no-gbv] [--ticks N] [--sides "
-                "1,11,22] [--lists] [--warm 3] [--rounds 7] [--unsplit]");
+                "1,11,22] [--lists] [--warm 3] [--rounds 7] [--unsplit] [--no-sleep]");
             return 2;
         }
 
@@ -1089,6 +1129,7 @@ namespace {
         }
 
         context->unsplit = taken.unsplit;
+        context->sleep = !taken.noSleep;
 
         if (auto all = RunAll(*context, taken); !all) {
             Log(Channel::Gpu, Level::Error, "gpu_cell_same_pass_bench: {}", all.error());

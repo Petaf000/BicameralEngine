@@ -467,15 +467,17 @@ void GasApplyCell(LqThread self, bool merged) {
     LqApply(thread, group);  // 移す前の量・運動量の移流(面 E)
 }
 
-// 液体のオーバーフロー(LqSettle と同じ式。気体の ④ が書いた面 A・B を書きのページから読む所だけが違う)
+// 液体のオーバーフロー(LqSettle と同じ式。気体の ④ が書いた面 A・B を書きのページから読む所だけが違う)。
+// 柱の並べ方と静かの判定(量の変わり)も LqSettle と同じ(T-1535 3 本目)
 [numthreads(LQ_COLUMN_GROUP, 1, 1)] void CsSettle(uint3 id : SV_DispatchThreadID) {
     const uint3 world = WorldCells(0u);
     const uint column = id.x;
     if (column >= world.x * world.z)
         return;
 
-    const uint x = column % world.x;
-    const uint z = column / world.x;
+    const uint block = column >> 6u;  // ページの柱
+    const uint x = (block % pagesX) * 8u + (column & 7u);
+    const uint z = (block / pagesX) * 8u + ((column >> 3u) & 7u);
     const bool keepF32 = (flags & LQ_FLAG_VELOCITY_F32) != 0u && (flags & LQ_FLAG_NO_CARRY) == 0u;
     uint carry = 0;
     for (uint pageY = 0; pageY < pagesY; ++pageY) {
@@ -486,6 +488,7 @@ void GasApplyCell(LqThread self, bool merged) {
             continue;
         }
 
+        uint change = 0;
         for (uint y = 0; y < 8u; ++y) {
             const uint cell = slot * LQ_PAGE_CELLS + LocalIndex(uint3(x & 7u, y, z & 7u));
             uint2 ids = pagesWrite.Load2(PlaneAddress(cell, LQ_PLANE_A, 8u));
@@ -496,6 +499,7 @@ void GasApplyCell(LqThread self, bool merged) {
             const uint total = amountNext[cell] + carry;
             const uint kept = KeptAmount(total, (int3)uint3(x, pageY * 8u + y, z), 0u);
             carry = total - kept;
+            change = max(change, AmountChange(LiquidIn(ids, amounts), kept));  // 気体の ④ は液体の量を変えない = 前の量
             SetLiquid(ids, amounts, kept, false);
             pagesWrite.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);
             pagesWrite.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);
@@ -505,6 +509,9 @@ void GasApplyCell(LqThread self, bool merged) {
                 velocity.Store(cell * 12u + 8u, coefficients[cell].z);
             }
         }
+
+        if (SleepOn())
+            NoteChange(slot, change);
     }
 
     if (carry != 0u)
