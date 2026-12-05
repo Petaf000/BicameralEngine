@@ -6,6 +6,8 @@
 // 初め: Capture → Settle → 読みと書きを入れ替える。float_check の例外のファイル(ADR-0567・liquid_pressure.hlsli の頭)。
 // スリープ(T-1535): ティックの初めに Split が一覧を「内側」と「境」に分け、Predict・Assemble・Velocity・Apply は 2 つの版
 // (LQ_LIST。内側は境のコードが無い)を間接の Dispatch で回す(ADR-0613)。
+// 眠る段(T-1535 3 本目・ADR-0625): Split は器の液体のページの一覧からスリープしていないページを集め(全部の一覧も間接の Dispatch)、
+// Velocity・Apply・Settle が変わった量をページの見出しへ、ティックの終わりの Sleep が静かなティックを数えて眠らせる(LQ_FLAG_SLEEP の時だけ)。
 #include "sim/liquid_pressure.hlsli"
 
 // 細かいセルの − 側の境目の面(粗い隣 = k 0)が使えるか(T-1544。持ち主 = 細かい側 = このセル)
@@ -160,8 +162,10 @@ float SurfaceBelow(LqThread self, uint localY) {
         runTops[RunFinalIndex(self.slot, column)] = eta;
 }
 
-// --- 一覧を分ける(T-1535 2 本目・ADR-0613): 全部の一覧 → 内側(awakeList[poolPages …] を前から)と境(awakeList[2 × poolPages − 1 …] を
-// 後ろから)・間接の Dispatch の引数。1 グループで、一覧の順を保つ(ウェーブの数えの前置和 = 置く位置が実行の順に依らない)---
+// --- 一覧を作り直して分ける(T-1535 2 本目・3 本目・ADR-0613・ADR-0625): 器の液体のページ(awakeList[2 × poolPages …])から
+// スリープしていないページを全部の一覧(awakeList の頭)へ・それを内側(awakeList[poolPages …] を前から)と境(awakeList[2 × poolPages − 1 …] を
+// 後ろから)へ・間接の Dispatch の引数。1 グループで、一覧の順を保つ(ウェーブの数えの前置和 = 置く位置が実行の順に依らない)。
+// 全部の一覧の順は器の一覧の順(何も眠らなければ前の形と同じ一覧 = 結果はビット単位で同じ)---
 groupshared uint g_splitWaveCounts[LQ_REDUCE_GROUP / 4u];  // ウェーブごとの 内側の数(下 16 bit)・境の数(上 16 bit)
 
 [numthreads(LQ_REDUCE_GROUP, 1, 1)] void LqSplit(uint3 thread : SV_GroupThreadID) {
@@ -172,10 +176,11 @@ groupshared uint g_splitWaveCounts[LQ_REDUCE_GROUP / 4u];  // ウェーブごと
 
     for (uint start = 0; start < listCount; start += LQ_REDUCE_GROUP) {
         const uint index = start + thread.x;
-        const bool valid = index < listCount;
-        const uint entry = valid ? awakeList[index] : 0u;
-        const bool interior = valid && PageInterior(entry);
-        const bool border = valid && !interior;
+        const bool listed = index < listCount;
+        const uint entry = listed ? awakeList[2u * poolPages + index] : 0u;
+        const bool awake = listed && !PageAsleep(SlotOfEntry(entry));
+        const bool interior = awake && PageInterior(entry);
+        const bool border = awake && !interior;
         const uint interiorBefore = WavePrefixCountBits(interior);
         const uint borderBefore = WavePrefixCountBits(border);
         const uint counts = WaveActiveCountBits(interior) | (WaveActiveCountBits(border) << 16u);
@@ -194,6 +199,8 @@ groupshared uint g_splitWaveCounts[LQ_REDUCE_GROUP / 4u];  // ウェーブごと
             borderBase += waveCounts >> 16u;
         }
 
+        if (awake)
+            awakeList[interiorAt + borderAt] = entry;  // 前の起きたページの数 = 内側 + 境
         if (interior)
             awakeList[poolPages + interiorAt] = entry;
         if (border)
@@ -204,6 +211,7 @@ groupshared uint g_splitWaveCounts[LQ_REDUCE_GROUP / 4u];  // ウェーブごと
     if (thread.x == 0u) {
         listArgs.Store3(0u, uint3(interiorBase, 1u, 1u));
         listArgs.Store3(16u, uint3(borderBase, 1u, 1u));
+        listArgs.Store3(32u, uint3(interiorBase + borderBase, 1u, 1u));
     }
 }
 
@@ -623,10 +631,14 @@ void MinusFrozenVelocity(LqThread self, bool keepF32) {
     const uint2 c = pagesRead.Load2(PlaneAddress(self.cell, LQ_PLANE_C, 8u));
     const bool unknownSelf = IsUnknown(self.cell, self.p, self.level);
     const float warm = unknownSelf ? FromVec(pressure[self.cell]) - LQ_G * etaRun[self.cell] : 0.0f;
-    pagesWrite.Store2(PlaneAddress(self.cell, LQ_PLANE_C, 8u),
-                      uint2((c.x & 0xFFFFu) | (ToHalfNearest(warm) << 16u), c.y));
+    const uint warmBits = ToHalfNearest(warm);
+    pagesWrite.Store2(PlaneAddress(self.cell, LQ_PLANE_C, 8u), uint2((c.x & 0xFFFFu) | (warmBits << 16u), c.y));
     pagesWrite.Store2(PlaneAddress(self.cell, LQ_PLANE_D, 8u),
                       pagesRead.Load2(PlaneAddress(self.cell, LQ_PLANE_D, 8u)));
+
+    // 静かの判定: P のずれの変わり(T-1535 3 本目)
+    if (SleepOn())
+        NoteChange(self.slot, ChangeOf(f16tof32(warmBits) - f16tof32(c.x >> 16u), LQ_SLEEP_EPS_PRESSURE));
 }
 
 // --- レベルをまたぐ面を数える(T-1536: 隣の探し方を両側から確かめる計器。面はまだ閉じている = T-1544 で式に入れる)---
@@ -797,10 +809,27 @@ void CarryMomentum(LqThread self) {
 
     amountNext[self.cell] = BoundaryApply(self, next);
     CarryMomentum(self);
+
+    // 静かの判定: 面の速さの変わり(運動量の移流の後の面 E = 状態。移流を切った時は Velocity が書いた面 E)。T-1535 3 本目
+    if (SleepOn() && !PageChanged(self.slot)) {
+        const uint address = PlaneAddress(self.cell, LQ_PLANE_E, 8u);
+        const uint2 before = pagesRead.Load2(address);
+        const uint2 after = pagesWrite.Load2(address);
+        uint change = 0;
+
+        [unroll] for (uint axis = 0; axis < 3u; ++axis) {
+            const float difference = f16tof32(HalfBitsAt(after, axis)) - f16tof32(HalfBitsAt(before, axis));
+            change = max(change, ChangeOf(difference, LQ_WAKE_SPEED));
+        }
+
+        NoteChange(self.slot, change);
+    }
 }
 
 // --- オーバーフローを上へ・面 A・B を書く(1 スレッド = 1 柱を下から。ページが無い所で柱は切れる。上が壁のセルで止めて持つ = T-1526。持ちきれない分だけ飛び越える = stats[3])---
-// 柱の番号はレベル 0 の柱から順に、レベルごとに続けて数える(T-1536。柱はいつも 1 つのレベルの中)
+// 柱の番号はレベル 0 の柱から順に、レベルごとに続けて数える(T-1536。柱はいつも 1 つのレベルの中)。
+// レベルの中は 64 本ずつ = ページの柱 1 本の 8 × 8(1 グループが同じページを辿る = 静かの判定の最大をウェーブでまとめる。T-1535 3 本目。
+// 柱は互いに独立なので並べ方で結果は変わらない)
 bool ColumnOf(uint id, out uint level, out uint column) {
     column = id;
     level = 0;
@@ -836,12 +865,13 @@ void StoreFraction(uint cell, uint fractionPage, uint2 ids, uint fraction) {
     if (!ColumnOf(id.x, level, column))
         return;
 
-    const uint3 world = WorldCells(level);
-    const uint x = column % world.x;
-    const uint z = column / world.x;
+    const uint3 pages = LevelPages(level);
+    const uint block = column >> 6u;  // ページの柱
+    const uint x = (block % pages.x) * 8u + (column & 7u);
+    const uint z = (block / pages.x) * 8u + ((column >> 3u) & 7u);
     const bool keepF32 = (flags & LQ_FLAG_VELOCITY_F32) != 0u && (flags & LQ_FLAG_NO_CARRY) == 0u;
     uint carry = 0;
-    for (uint pageY = 0; pageY < LevelPages(level).y; ++pageY) {
+    for (uint pageY = 0; pageY < pages.y; ++pageY) {
         const uint slot = SlotAt(uint3(x >> 3u, pageY, z >> 3u), level);
         if (slot == LQ_NONE) {
             InterlockedAdd(stats[0], carry);
@@ -856,6 +886,7 @@ void StoreFraction(uint cell, uint fractionPage, uint2 ids, uint fraction) {
             continue;
         }
 
+        uint change = 0;  // 静かの判定: 量の変わり(この柱の 8 セルの最大。T-1535 3 本目)
         for (uint y = 0; y < 8u; ++y) {
             const uint cell = slot * LQ_PAGE_CELLS + LocalIndex(uint3(x & 7u, y, z & 7u));
             uint2 ids = pagesRead.Load2(PlaneAddress(cell, LQ_PLANE_A, 8u));
@@ -876,6 +907,7 @@ void StoreFraction(uint cell, uint fractionPage, uint2 ids, uint fraction) {
             const uint total = (fractionPage == CPS_NO_PAGE ? held : held >> 3u) + carry;
             const uint kept = KeptAmount(total, (int3)uint3(x, pageY * 8u + y, z), level);
             carry = total - kept;
+            change = max(change, AmountChange(LiquidIn(ids, amounts), kept));
             SetLiquid(ids, amounts, kept, fraction != 0u);
             if (fractionPage != CPS_NO_PAGE)
                 StoreFraction(cell, fractionPage, ids, fraction);
@@ -888,8 +920,71 @@ void StoreFraction(uint cell, uint fractionPage, uint2 ids, uint fraction) {
                 velocity.Store(cell * 12u + 8u, coefficients[cell].z);
             }
         }
+
+        if (SleepOn())
+            NoteChange(slot, change);
     }
 
     if (carry != 0u)
         InterlockedAdd(stats[0], carry);
+}
+
+// --- 眠る(T-1535 3 本目・ADR-0625・design-cells §5.1。C-5 の ⑤ SlSleep と同じ形)。1 グループ = 起きた全部の一覧の 1 ページ ---
+// Velocity・Apply・Settle がページの見出しへ置いた変わった量の最大(CP_H_CHANGE)を読んで 0 に戻し、静かなティックを数える
+// (CP_H_QUIET: 下 16 bit = 数・上 16 bit = その間の変わった量の和)。N_s 続いて和が小さければ CP_FLAG_ASLEEP を立て、
+// 書きのページを読みのページへ写して 2 枚を揃え(スリープしたページは読みも書きもされない)、速さのスクラッチに凍った面 E を置く
+// (起きた隣の運動量の移流が読む)。次のティックの Split が一覧から外す。起こすのは 4 本目(ウェイクの要求は見出しに溜まる)
+groupshared uint g_sleepNow;
+
+[numthreads(LQ_SLEEP_GROUP, 1, 1)] void LqSleep(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
+    if (!SleepOn())
+        return;
+
+    const uint entry = ListEntryOf(group.x);
+    const uint slot = SlotOfEntry(entry);
+    if (thread.x == 0u) {
+        const uint change = pageSide[CpSideWord(slot, CP_H_CHANGE)];
+        const uint wake = pageSide[CpSideWord(slot, CP_H_WAKE)];
+        const uint word = pageSide[CpSideWord(slot, CP_H_QUIET)];
+        // 強制(CP_WAKE_FORCED)などの要求が立っている所・レベルをまたぐ面を持つページ(B-8 = 4 本目まで。仮)は眠らない
+        const bool still = change < LQ_CHANGE_STILL && (wake & ~CP_WAKE_PERIODIC) == 0u && !PageCrossesLevels(entry);
+        uint quiet = still ? (word & 0xFFFFu) + 1u : 0u;
+        uint drift = still ? min((word >> 16u) + change, 65535u) : 0u;
+        const bool sleepNow = quiet >= LQ_SLEEP_QUIET_TICKS && drift < LQ_SLEEP_DRIFT_LIMIT;
+        if (quiet >= LQ_SLEEP_QUIET_TICKS && !sleepNow) {  // 窓を新しくして測り直す
+            quiet = 0u;
+            drift = 0u;
+        }
+
+        pageSide[CpSideWord(slot, CP_H_QUIET)] = quiet | (drift << 16u);
+        pageSide[CpSideWord(slot, CP_H_CHANGE)] = 0u;
+        if (sleepNow) {
+            InterlockedOr(pageSide[CpSideWord(slot, CP_H_FLAGS)], CP_FLAG_ASLEEP);
+            partials[slot] = 0;  // 解きの部分和はプールの番号の位置で全部を足す = 眠ったページの古い値を残さない
+        }
+
+        g_sleepNow = sleepNow ? 1u : 0u;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (g_sleepNow == 0u)
+        return;
+
+    // 書きのページ(このティックの結果)を読みのページへ写して 2 枚を揃える
+    const uint first = slot * LQ_PAGE_BYTES;
+    [unroll] for (uint chunk = 0; chunk < LQ_PAGE_BYTES / (16u * LQ_SLEEP_GROUP); ++chunk) {
+        const uint offset = first + (chunk * LQ_SLEEP_GROUP + thread.x) * 16u;
+        pagesRead.Store4(offset, pagesWrite.Load4(offset));
+    }
+
+    // 速さのスクラッチ = 凍った面 E(f32 で持ち越す比べの時はスクラッチが状態なのでそのまま)
+    if ((flags & LQ_FLAG_VELOCITY_F32) != 0u)
+        return;
+
+    for (uint local = thread.x; local < LQ_PAGE_CELLS; local += LQ_SLEEP_GROUP) {
+        const uint cell = slot * LQ_PAGE_CELLS + local;
+        const uint2 e = pagesWrite.Load2(PlaneAddress(cell, LQ_PLANE_E, 8u));
+        velocity.Store3(cell * 12u, asuint(float3(f16tof32(HalfBitsAt(e, 0)), f16tof32(HalfBitsAt(e, 1)),
+                                                  f16tof32(HalfBitsAt(e, 2)))));
+    }
 }
