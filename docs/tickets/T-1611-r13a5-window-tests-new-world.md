@@ -1,6 +1,6 @@
 # T-1611 R-13a-5: 窓の試験の組 1(表と編集の流れ)を新しい世界へ
 
-- Status: Doing
+- Status: Done(2026-12-05 wt2・t-1611-r13a-5。main〔a6c494af = Merge t-1608 の後〕へ rebase 済み)
 - 種類: 工学(試験の向け替え。エンジンの機能は変えない)
 - PC: 必須(ビルド・試験)
 - 見積もり: チャット 1 回分
@@ -13,9 +13,9 @@
 `--new-world` の版を作り、R-13a-9(仮の世界の版を ctest から外す)の後も同じ流れを新しい世界で見張れるようにする。
 
 ## 完了条件
-- [ ] tests/CMakeLists.txt に新しい世界の版(名前は `<元の名前>_newworld`)。仮の世界の版は残す(外すのは R-13a-9)
-- [ ] 新しい世界の record/play のハッシュ列が一致・rewind が合う
-- [ ] release のビルド(警告 0)・dxil_alloca_check
+- [x] tests/CMakeLists.txt に新しい世界の版(名前は `<元の名前>_newworld`)。仮の世界の版は残す(外すのは R-13a-9)
+- [x] 新しい世界の record/play のハッシュ列が一致・rewind が合う
+- [x] release のビルド(警告 0)・dxil_alloca_check・archmap --check
 
 ## 新しい世界の版の一覧(tests/CMakeLists.txt。窓の試験の画像の比較の節の前に 1 つの節で足した。wt6 の R-13a-8〔hot_reload〕と重なるのはこの節の前後だけ)
 | 仮の世界の版 | 新しい世界の版 | 違い |
@@ -51,3 +51,10 @@
 ## メモ
 
 ## 作業ログ
+- 2026-12-05(wt2・t-1596-summary-ledger-rest の先頭から): 新しい世界の版 16 本(+ パッケージの写し 2 本)を足した。window_play_table_newworld_record が
+  「書き換えたプレイ 2 がプレイ 1 と同じ」で落ちた(重力を読むものが新しい世界に無い)ので、表の書き換えに木の比熱を足した(判断 1・仮)。
+  エンジンの機能(sim・shaders)は変えていない。変えたコードは frame/auto_reload の試験の書き換えだけ。
+- 同日: main(a6c494af)へ rebase。release のビルド(警告 0)・archmap --check・dxil_alloca_check と、GPU の組 3 つ
+  (window_replay_newworld_* 5・window_blank_newworld_* 3 / window_mixer・rebuild_newworld_* 4・mix_start_newworld・table_edit_newworld・
+  play_table_newworld_* 2 / 仮の世界の window_play_table_(record・play)・window_newworld_(record・play・editor・editor_play))が通った。
+  新しい世界の再生はどれも「再生: OK(ハッシュ 一致 N / 不一致 0)」、巻き戻しは刻み 41 → 保存点の刻み 0 の後も一致。
