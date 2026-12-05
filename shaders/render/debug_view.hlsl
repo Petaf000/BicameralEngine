@@ -89,6 +89,8 @@ struct ViewConstants {
     // --- ティックの間の補間(バイト 140〜147。T-1575)---
     uint32_t previousExtraction;  // 表示する時刻を挟む古い方の抽出
     float previousWeight;         // その重み(0 = 新しい方だけ)
+    uint32_t marchStride;         // セルを読む間隔(描画の質の段。T-1576)
+    uint32_t renderLoad;          // 試験用の描画の負荷(読んだセルごとの計算の回数。0 = 無し)
 
     // 見る体積(バイト 112〜139)は、引数に constants を持たない関数からも読むので ViewCellsPerSide などで直接読む
 };
@@ -146,6 +148,9 @@ ViewConstants LoadConstants() {
     const uint2 blend = frame.Load2(140);
     constants.previousExtraction = blend.x;
     constants.previousWeight = saturate(asfloat(blend.y));
+    const uint2 quality = frame.Load2(148);
+    constants.marchStride = max(quality.x, 1u);
+    constants.renderLoad = quality.y;
 
     return constants;
 }
@@ -453,6 +458,15 @@ struct March {
     float activeLength;  // 活性なブロックの中を通った長さ(セル)
 };
 
+// 試験用の描画の負荷(--render-load。T-1576): 絵を変えない計算を iterations 回(いつも 0 を返すが、コンパイラが消せないように値に依る)
+float RenderLoad(uint32_t iterations, float seed) {
+    float value = seed;
+    for (uint32_t index = 0; index < iterations; ++index)
+        value = frac(sin(value * 12.9898 + 78.233) * 43758.5453);
+
+    return value < -1.0 ? value : 0.0;  // frac は 0 以上なのでいつも 0(絵は変えない)
+}
+
 // セルごとに前から重ねる(吸収と発光)。最大値と活性なブロックの長さも数える
 March MarchGrid(ViewConstants constants, Ray ray, float2 range) {
     March march;
@@ -472,13 +486,17 @@ March MarchGrid(ViewConstants constants, Ray ray, float2 range) {
     const float3 tDelta = select(step != 0, abs(inverse), (float3)1e30);
     float t = range.x;
 
+    // 描画の質の段(T-1576): marchStride セルごとに読み、間のセルは読んだ値で埋める(読みと計算が 1 / marchStride になる)
+    float amount = 0;
+    bool active = false;
     for (uint32_t index = 0; index < maxSteps && t < range.y; ++index) {
         const float tNext = min(min(min(tMax.x, tMax.y), tMax.z), range.y);
         const float segment = max(tNext - t, 0.0) * directionLength;
-        const uint3 current = (uint3)cell;
-        const float amount = CellAmount(constants, current);
-        const bool active = (constants.flags & VIEW_FLAG_ACTIVE_BLOCKS) != 0 &&
-                            IsBlockActive(constants.extraction, current);
+        if (index % constants.marchStride == 0) {
+            const uint3 current = (uint3)cell;
+            amount = CellAmount(constants, current) + RenderLoad(constants.renderLoad, segment);
+            active = (constants.flags & VIEW_FLAG_ACTIVE_BLOCKS) != 0 && IsBlockActive(constants.extraction, current);
+        }
 
         march.maximum = max(march.maximum, amount);
         march.activeLength += active ? segment : 0.0;

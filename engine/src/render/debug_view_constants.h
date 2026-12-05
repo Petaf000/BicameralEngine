@@ -67,11 +67,16 @@ namespace bicameral::render {
         // 離散の量(活性の印)は新しい方を見せる
         uint32_t previousExtractionIndex = 0;
         float previousWeight = 0.0f;
+
+        // --- 描画の質(T-1576・D-745。バイト 148〜155)---
+        uint32_t marchStride = 1;  // 見る体積の光線がセルを読む間隔(frame/render_quality の段。1 = 毎セル)
+        uint32_t
+            renderLoadIterations = 0;  // 試験用の描画の負荷(読んだセルごとに足す計算の回数。--render-load。0 = 無し)
     };
 
     // 抽出の組の数(debug_view.hlsl の extraction0〜6。世界の見る体積の書き先の数と同じ。frame/frame_loop が確かめる。T-1593 で 5 → 7)
     inline constexpr uint32_t DEBUG_VIEW_EXTRACTION_COUNT = 7;
 
-    static_assert(sizeof(DebugViewConstants) == 148, "debug_view.hlsl の読み方と合わせる");
+    static_assert(sizeof(DebugViewConstants) == 156, "debug_view.hlsl の読み方と合わせる");
 
 }  // namespace bicameral::render

@@ -70,6 +70,13 @@ namespace bicameral::frame {
         uint32_t simLoadPeriod = 0;
         uint32_t simLoadBurst = 1;
 
+        // --- 描画の質(T-1576・D-745。frame/render_quality)---
+        int32_t renderQuality = -1;     // 段を固定する(--render-quality <n>。比べる時。-1 = 重い時だけ自動で下げる)
+        uint32_t renderLoad = 0;        // 試験用の描画の負荷(--render-load <n>。見る体積の読んだセルごとに n 回の計算)
+        uint32_t renderLoadFrames = 0;  // その負荷を掛けるフレームの数(--render-load-frames。0 = ずっと)
+        // 画質優先のモード(--quality-mode): 描画 30 fps・シミュ 60 Hz(1 フレーム 2 ティック。D-745)。targetFps も 30 にする
+        bool qualityMode = false;
+
         // --- 入力・記録・再生 ---
         bool autoClick = false;  // 自動でクリックを入れる(人がいない自動の確認でイベントの流れを通す)
         bool autoPush = false;   // 決まったフレームで積み木を押す(人がいない確認で押すコマンドの流れを通す。T-0098)

@@ -252,6 +252,7 @@ target_link_libraries(bicameral_reaction_script PUBLIC bicameral_script bicamera
 # --- frame: フレームの歩調の計算(GPU を知らない。CPU だけのテストがある)---
 add_library(bicameral_frame STATIC
   src/frame/sim_scheduler.cpp
+  src/frame/render_quality.cpp  # 描画の質の段(T-1576)
   src/frame/weight_check.cpp  # 重さの検査の判定(T-0413)
 )
 target_include_directories(bicameral_frame PUBLIC src)

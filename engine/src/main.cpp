@@ -18,6 +18,10 @@
 //   --sim-split <k>                  重さの試験を k 個の単位に分ける(1 フレームに予算ぶんの単位だけ投げる。既定 1)
 //   --sim-load-period <p>            重さの試験を p ティックごとの山にする(tick % p < --sim-load-burst のティックだけ重い。既定 0 = 毎ティック。
 //   --sim-load-burst <b>             仮の世界だけ。割れた瞬間のような山をならせるかの測り。T-1593。b の既定 1)
+//   --render-quality <n>             描画の質の段を固定する(0 = いちばん良い。既定は重い時だけ自動で下げて戻す。T-1576・D-745)
+//   --render-load <n>                試験用の描画の負荷: 見る体積の読んだセルごとに n 回の計算を足す(絵は変えない。段を下げると減る)
+//   --render-load-frames <n>         その負荷を最初の n フレームだけ掛ける(負荷が去ると段が戻るかの確かめ。0 = ずっと)
+//   --quality-mode                   画質優先のモード: 描画 30 fps・シミュ 60 Hz(1 フレーム 2 ティック。--target-fps 30 も含む。D-745)
 //   --render-normal                  描画のキューの優先度を NORMAL にする(既定 HIGH。比較用)
 //   --world-speed <x>                作り手が決める世界の時間の速さ(0 = 止める・0.25 = スロー・2 = 早送り。0 か 1/64〜16。既定 1。
 //                                    結果は変えない。早送りは 1 ティックの予算が ÷ 速さになる。T-1578・D-754)
@@ -294,6 +298,10 @@ namespace {
         return {};
     }
 
+    // 描画の質の段と試験用の描画の負荷の上限(T-1576。段は frame/render_quality の数より大きければ最後の段)
+    constexpr uint32_t MAX_RENDER_QUALITY = 15;
+    constexpr uint32_t MAX_RENDER_LOAD = 100000;
+
     // 目標 fps の範囲(ADR-0011: 30 より下げない)
     constexpr uint32_t MIN_TARGET_FPS = 30;
     constexpr uint32_t MAX_TARGET_FPS = 1000;
@@ -301,12 +309,14 @@ namespace {
     // フレームのループの値つきの引数(--frames・--latency・--target-fps・--sim-lead・--sim-load・--sim-split・--screenshot-tick)
     std::expected<void, std::string> ParseFrameLoopCount(std::wstring_view argument, std::wstring_view text,
                                                          frame::FrameLoopOptions& loop) {
-        const uint32_t maximum = argument == L"--latency"      ? 3u
-                                 : argument == L"--target-fps" ? MAX_TARGET_FPS
-                                 : argument == L"--sim-lead"   ? frame::MAX_LEAD_TICKS
-                                 : argument == L"--sim-load"   ? sim::PROBE_BUSY_ITERATIONS_LIMIT
-                                 : argument == L"--sim-split"  ? sim::PROBE_MAX_BUSY_PIECES
-                                                               : UINT32_MAX;
+        const uint32_t maximum = argument == L"--latency"          ? 3u
+                                 : argument == L"--target-fps"     ? MAX_TARGET_FPS
+                                 : argument == L"--sim-lead"       ? frame::MAX_LEAD_TICKS
+                                 : argument == L"--sim-load"       ? sim::PROBE_BUSY_ITERATIONS_LIMIT
+                                 : argument == L"--sim-split"      ? sim::PROBE_MAX_BUSY_PIECES
+                                 : argument == L"--render-quality" ? MAX_RENDER_QUALITY
+                                 : argument == L"--render-load"    ? MAX_RENDER_LOAD
+                                                                   : UINT32_MAX;
         const auto value = ParseCount(text, maximum);
 
         if (!value || (argument == L"--latency" && *value < 2) || (argument == L"--sim-split" && *value == 0) ||
@@ -337,6 +347,15 @@ namespace {
 
         if (argument == L"--sim-load-burst")
             loop.simLoadBurst = *value;
+
+        if (argument == L"--render-quality")
+            loop.renderQuality = static_cast<int32_t>(*value);
+
+        if (argument == L"--render-load")
+            loop.renderLoad = *value;
+
+        if (argument == L"--render-load-frames")
+            loop.renderLoadFrames = *value;
 
         if (argument == L"--screenshot-tick")
             loop.screenshotTick = *value;
@@ -376,7 +395,10 @@ namespace {
             loop.adapter = gpu::AdapterKind::Warp;
         else if (argument == L"--render-normal")
             loop.renderHighPriority = false;
-        else if (argument == L"--editor")
+        else if (argument == L"--quality-mode") {
+            loop.qualityMode = true;  // 画質優先のモード: 描画 30 fps・シミュ 60 Hz(D-745・T-1576)
+            loop.targetFps = 30;
+        } else if (argument == L"--editor")
             loop.editor = true;
         else if (argument == L"--auto-time")
             loop.autoTime = true;
@@ -442,8 +464,9 @@ namespace {
             else if ((argument == L"--frames" || argument == L"--latency" || argument == L"--target-fps" ||
                       argument == L"--sim-lead" || argument == L"--sim-load" || argument == L"--sim-split" ||
                       argument == L"--sim-load-period" || argument == L"--sim-load-burst" ||
-                      argument == L"--screenshot-tick" || argument == L"--save-points" ||
-                      argument == L"--save-interval") &&
+                      argument == L"--render-quality" || argument == L"--render-load" ||
+                      argument == L"--render-load-frames" || argument == L"--screenshot-tick" ||
+                      argument == L"--save-points" || argument == L"--save-interval") &&
                      hasValue) {
                 const auto parsed = ParseFrameLoopCount(argument, arguments[++i], options.frameLoop);
                 if (!parsed)
