@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "gpu/com_ptr.h"
+#include "gpu/resources.h"
 #include "gpu/work_graph.h"
 #include "sim/physics_world.h"
 
@@ -155,6 +156,8 @@ namespace bicameral::sim {
             PeelRound,          // 彩色の優先度を決める剥がし(T-1524)
             BuildJointLists,    // 物ごとのジョイントの一覧(初めに 1 回。T-1556)
             UpdateJointDamage,  // ジョイントの傷みと切れ(刻みの終わり。T-1570)
+            ConvexNarrowphase,  // 丸めた凸の組の当たり(接触の生成の前。physics_convex.hlsl。T-1591)
+            ConvexRecollide,    // 丸めた凸の組の探し直し(Recollide の前)
             BroadphaseGraph,    // Work Graph(Pipeline は無い。m_graph)
             SolveColorGraph,    // Work Graph(GpuPhysicsSolver::Graph)
             Count,
@@ -197,6 +200,8 @@ namespace bicameral::sim {
         }
         void RecordPass(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
                         const Constants& constants, uint32_t threadCount);
+        void RecordConvexPass(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
+                              const Constants& constants);
         void RecordSolveColorGraph(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                    const Constants& constants, int32_t color);
         void RecordColorListStates(ID3D12GraphicsCommandList10* list, bool toGraphInput) const;
@@ -226,7 +231,11 @@ namespace bicameral::sim {
         bool m_graphInitialized = false;                // 裏のメモリを初期化する SetProgram を記録したか
         bool m_graphProgramSet = false;                 // 今のリストの状態がグラフか(Compute のパスが PSO に戻す)
         std::array<ComPtr<ID3D12Resource>, 18> m_uavs;  // u0〜u17(physics_bindings.hlsli の結び付け)
-        std::array<ComPtr<ID3D12Resource>, 3> m_srvs;   // t0 パラメータ・t1 初めの物・t2 初めのジョイント
+        std::array<ComPtr<ID3D12Resource>, 4>
+            m_srvs;                         // t0 パラメータ・t1 初めの物・t2 初めのジョイント・t3 丸めた凸の池
+        gpu::ResidentBuffer m_convexPool;   // t3 の既定のヒープの写し(T-1591)
+        bool m_convexPoolUploaded = false;  // 写しを記録したか(RecordInitialize の初めの 1 回)
+        bool m_hasConvex = false;           // 丸めた凸の物がある(凸のパスを投げる)
         ComPtr<ID3D12Resource> m_bodiesReadback;
         ComPtr<ID3D12Resource> m_heatEntriesReadback;
         ComPtr<ID3D12Resource> m_heatReadback;

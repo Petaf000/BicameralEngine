@@ -46,6 +46,12 @@ namespace bicameral::sim {
     // 場面の 1 つのジョイントから、刻みを始める前のジョイントを作る(bodies は MakePhysicsBody で作った物。休む時の向きの差を入れる)
     [[nodiscard]] PhysicsJoint MakePhysicsJoint(const PhysicsSceneJoint& source, std::span<const PhysicsBody> bodies);
 
+    // 丸めた凸の当たり(T-1586・T-1591): 凸の物があれば、全部の物の凸包を pool に足し(箱は丸めの無い凸包)、物 → 凸包の番号を返す。
+    // 凸の物には convexHull(番号 + 1)と凸包の外接球を書く。凸の物が無ければ何もせず空(箱だけの場面は前の版とビット一致)。
+    // CPU の PhysicsWorld と GPU の GpuPhysics が同じ番号を使うように 1 か所で
+    [[nodiscard]] std::vector<uint32_t> AttachConvexHulls(const PhysicsScene& scene, std::span<PhysicsBody> bodies,
+                                                          PhysicsConvexPool& pool);
+
     // 刻みごとの量と、値の幅の記録(研究 R-PHYS-1: 各量の最大のビット数)
     struct PhysicsStepStats {
         int64_t maxPenetration = 0;  // 刻みの初めの接触の最大の食い込み(2^-20 m)

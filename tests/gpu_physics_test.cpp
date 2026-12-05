@@ -13,6 +13,9 @@
 //     反復を減らした時は接触の探し直しを反復の真ん中に寄せる。止まり方(最後の区間の食い込みと動き)を最後に出す
 //   --gravity-change 刻み:µm/s²[,刻み:µm/s²...]: その刻みの始めから重力を替える(環境の値のホットリロード。T-0444)。
 //     GPU は GpuPhysics::SetGravity、CPU は PhysicsWorld::SetGravity を同じ刻みの境目で呼ぶ
+//   --scene convex_drop|convex_pile|convex_heap: 丸めた凸の場面(T-1591)。当たりの式が float(D-749)なので CPU とはビット一致でなく
+//     許容誤差で比べる(D-709): 区間の終わりの接触の数の差の和 / CPU の接触の数の和 < 1 %・物の位置の差の最大 < --position-tolerance mm
+//     (既定 5)。同じ機械の 2 回の実行はビット一致。convex_heap は丸めた立方八面体 --count 個(既定 64)を格子に積んで落とす(費用の測り)
 #include "sim/gpu_physics.h"
 #include "core/aliases.h"
 #include "core/log.h"
@@ -27,6 +30,8 @@
 #include "standard_world_physics.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <format>
 #include <ranges>
 #include <string>
@@ -61,6 +66,9 @@ namespace {
         uint32_t rollingResistanceQ16 = 0;                          // 全部の物の転がりの抵抗(--rolling。T-1555)
         sim::WorldPhysics world = sim::StandardWorldPhysics();      // 世界の重力(--gravity µm/s²。T-0423)
         std::vector<std::pair<uint64_t, uint32_t>> gravityChanges;  // (刻み, その刻みからの重力 µm/s²)。T-0444
+        uint32_t convexCount = 64;                                  // convex_heap の物の数(T-1591)
+        double positionToleranceMillimeters = 5.0;                  // 丸めた凸の場面の位置の差の上限(T-1591)
+        bool tolerant = false;  // 丸めた凸の場面: CPU とは許容誤差で比べる(場面から決める。T-1591)
     };
 
     // 刻み tick の始めに替える重力があれば当てる(GpuPhysics と PhysicsWorld のどちらにも)
@@ -82,10 +90,18 @@ namespace {
         uint32_t maxColorCount = 0;
     };
 
+    // 丸めた凸の場面の CPU との差(許容誤差で比べる。T-1591・D-709)
+    struct Tolerance {
+        uint64_t contactDifference = 0;     // 区間の終わりの接触の数の差の和
+        uint64_t cpuContacts = 0;           // 区間の終わりの CPU の接触の数の和
+        int64_t maxPositionDifference = 0;  // 物の位置の差(各軸の最大)の最大(2^-20 m)
+    };
+
     struct GpuRun {
         std::vector<uint64_t> hashes;  // 区間の終わりごと
         double gpuMilliseconds = 0;    // 投げてから終わるまで(読み戻しを含む)の合計
         Settling settling;
+        Tolerance tolerance;
     };
 
     int64_t AbsoluteValue(int64_t value) {
@@ -145,7 +161,110 @@ namespace {
         return parameters;
     }
 
-    sim::PhysicsScene MakeScene(std::string_view name) {
+    // --- 丸めた凸の場面(T-1591。CPU の手本 physics_test の TestConvexDrop・TestConvexPile と同じ形)---
+    constexpr int64_t METER = 1 << 20;
+
+    // 立方体 3 × 3 × 3 から角 8 つを除いた格子の点 = 立方八面体(格子 0.25 m)
+    sim::PhysicsSceneConvex MakeCuboctahedron(int64_t rounding) {
+        sim::PhysicsSceneConvex shape{.latticeStep = METER / 4, .rounding = rounding};
+        for (int x = -1; x <= 1; ++x) {
+            for (int y = -1; y <= 1; ++y) {
+                for (int z = -1; z <= 1; ++z) {
+                    if (std::abs(x) + std::abs(y) + std::abs(z) < 3)
+                        shape.lattice.push_back({x, y, z});
+                }
+            }
+        }
+
+        return shape;
+    }
+
+    // 丸めた立方体(芯 0.8 m・丸め 0.1 m)を地面へ落とす
+    sim::PhysicsScene MakeConvexDropScene() {
+        constexpr int64_t CORE = METER * 2 / 5;
+        constexpr int64_t ROUNDING = METER / 10;
+        sim::PhysicsScene scene = sim::MakeStackScene();
+        scene.name = "convex_drop";
+        scene.tickCount = 120;
+        scene.bodies.resize(2);
+        sim::PhysicsSceneBody& body = scene.bodies[1];
+        body.halfExtent = {CORE + ROUNDING, CORE + ROUNDING, CORE + ROUNDING};
+        body.massMilligrams = 100 * 1000000ull;
+        body.position = {0, CORE + ROUNDING + METER / 20, 0};
+        sim::PhysicsSceneConvex shape{.latticeStep = CORE, .rounding = ROUNDING};
+        for (int corner = 0; corner < 8; ++corner)
+            shape.lattice.push_back({corner & 1 ? 1 : -1, corner & 2 ? 1 : -1, corner & 4 ? 1 : -1});
+
+        scene.convexShapes.push_back(shape);
+        body.convex = 0;
+        return scene;
+    }
+
+    // 箱の山(pile。50 個・囲いつき)の落ちる箱を、同じ大きさの丸めた直方体に(丸め = 一番短い半分の辺の 1/4。格子 1/1024 m)
+    sim::PhysicsScene MakeConvexPileScene() {
+        constexpr int64_t LATTICE = METER / 1024;
+        sim::PhysicsScene scene = sim::MakePileScene(1);
+        scene.name = "convex_pile";
+        for (sim::PhysicsSceneBody& body : scene.bodies) {
+            if (body.massMilligrams == 0)
+                continue;
+
+            const int64_t rounding = std::min({body.halfExtent[0], body.halfExtent[1], body.halfExtent[2]}) / 4;
+            sim::PhysicsSceneConvex shape{.latticeStep = LATTICE, .rounding = rounding};
+            for (int corner = 0; corner < 8; ++corner) {
+                std::array<int32_t, 3> point{};
+                for (int axis = 0; axis < 3; ++axis) {
+                    const auto core = (int32_t)((body.halfExtent[(size_t)axis] - rounding) / LATTICE);
+                    point[(size_t)axis] = (corner >> axis & 1) != 0 ? core : -core;
+                }
+
+                shape.lattice.push_back(point);
+            }
+
+            body.convex = (int32_t)scene.convexShapes.size();
+            scene.convexShapes.push_back(shape);
+        }
+
+        return scene;
+    }
+
+    // 丸めた立方八面体 count 個を、0.7 m 間隔の格子(一辺 ⌈count^(1/3)⌉)に少しずつずらして積み落とす(費用の測り)
+    sim::PhysicsScene MakeConvexHeapScene(uint32_t count) {
+        sim::PhysicsScene scene = sim::MakeStackScene();
+        scene.name = std::format("convex_heap_{}", count);
+        scene.tickCount = 240;
+        scene.bodies.resize(1);
+        scene.convexShapes.push_back(MakeCuboctahedron(METER / 16));
+        auto side = (int64_t)1;
+        while (side * side * side < (int64_t)count)
+            ++side;
+
+        constexpr int64_t SPACING = METER * 7 / 10;
+        for (int64_t i = 0; i < (int64_t)count; ++i) {
+            const int64_t x = i % side;
+            const int64_t z = (i / side) % side;
+            const int64_t y = i / (side * side);
+            const int64_t jitter = (i % 3 - 1) * METER / 32;
+            scene.bodies.push_back({.halfExtent = {METER / 4, METER / 4, METER / 4},
+                                    .massMilligrams = 20 * 1000000ull,
+                                    .position = {(x - side / 2) * SPACING + jitter, METER / 2 + y * SPACING,
+                                                 (z - side / 2) * SPACING - jitter},
+                                    .convex = 0});
+        }
+
+        return scene;
+    }
+
+    sim::PhysicsScene MakeScene(std::string_view name, const PhysicsTestOptions& options) {
+        if (name == "convex_drop")
+            return MakeConvexDropScene();
+
+        if (name == "convex_pile")
+            return MakeConvexPileScene();
+
+        if (name == "convex_heap")
+            return MakeConvexHeapScene(options.convexCount);
+
         if (name == "mass_ratio")
             return sim::MakeMassRatioScene();
 
@@ -307,6 +426,45 @@ namespace {
         return GpuParts{.queue = std::move(*queue), .physics = std::move(*physics), .debugRing = std::move(*debugRing)};
     }
 
+    // 丸めた凸の場面の区間の終わりの差を足す(D-709: 当たりの式の float の丸めが CPU と GPU で違うので、ビット一致でなく許容誤差)
+    std::string Accumulate(Tolerance& tolerance, const sim::PhysicsWorld& world,
+                           const std::vector<sim::PhysicsBody>& bodies, const sim::GpuPhysicsStats& stats) {
+        if (stats.overflow != 0)
+            return std::format("GPU の固定の数が足りない(overflow {:#x})", stats.overflow);
+
+        const uint32_t cpuContacts = world.Stats().contactCount;
+        tolerance.cpuContacts += cpuContacts;
+        tolerance.contactDifference += cpuContacts > stats.contactCount ? cpuContacts - stats.contactCount
+                                                                        : stats.contactCount - cpuContacts;
+        for (size_t index = 0; index < bodies.size() && index < world.Bodies().size(); ++index) {
+            const physics::PxVec3& cpu = world.Bodies()[index].position;
+            const physics::PxVec3& gpu = bodies[index].position;
+            const int64_t difference = MaxComponent(physics::PxMakeVec3(cpu.x - gpu.x, cpu.y - gpu.y, cpu.z - gpu.z));
+            tolerance.maxPositionDifference = std::max(tolerance.maxPositionDifference, difference);
+        }
+
+        return {};
+    }
+
+    // 区間を全部比べた後の合否(接触の数の差 1 % 未満・位置の差が上限まで)
+    std::string JudgeTolerance(const Tolerance& tolerance, const PhysicsTestOptions& options) {
+        const double contactRatio = tolerance.cpuContacts == 0
+                                        ? 0.0
+                                        : (double)tolerance.contactDifference / (double)tolerance.cpuContacts;
+        Log(Channel::Physics, Level::Info,
+            "丸めた凸の CPU との差: 接触の数の差 {} / {}({:.3f} %)・位置の差の最大 {:.3f} mm",
+            tolerance.contactDifference, tolerance.cpuContacts, contactRatio * 100.0,
+            Millimeters(tolerance.maxPositionDifference));
+        if (contactRatio >= 0.01)
+            return std::format("接触の数の差が 1 % 以上({:.3f} %)", contactRatio * 100.0);
+
+        if (Millimeters(tolerance.maxPositionDifference) > options.positionToleranceMillimeters)
+            return std::format("位置の差が {:.3f} mm(上限 {:.3f} mm)", Millimeters(tolerance.maxPositionDifference),
+                               options.positionToleranceMillimeters);
+
+        return {};
+    }
+
     // GPU で初めから tickCount 刻み走らせる。world を渡したら、区間ごとに CPU も進めて比べる
     std::expected<GpuRun, std::string> RunGpu(GpuParts& parts, const PhysicsTestOptions& options, uint64_t tickCount,
                                               sim::PhysicsWorld* world) {
@@ -359,6 +517,14 @@ namespace {
             while (world->Tick() < end) {
                 ApplyGravityChange(*world, options, world->Tick());
                 world->Step();
+            }
+
+            if (options.tolerant) {
+                const std::string toleranceError = Accumulate(run.tolerance, *world, bodies, stats);
+                if (!toleranceError.empty())
+                    return std::unexpected(std::format("刻み {}: {}", end, toleranceError));
+
+                continue;
             }
 
             if (world->StateHash() != run.hashes.back()) {
@@ -434,6 +600,10 @@ namespace {
                 options.dispatchedColors = (uint32_t)std::stoul(std::string(value));
             else if (name == "--segment")
                 options.segmentTicks = std::max<uint64_t>(1, std::stoull(std::string(value)));
+            else if (name == "--count")
+                options.convexCount = std::max(1u, (uint32_t)std::stoul(std::string(value)));
+            else if (name == "--position-tolerance")
+                options.positionToleranceMillimeters = std::stod(std::string(value));
             else if (name == "--gravity")
                 options.world.gravityMicrometersPerSecond2 = (uint32_t)std::stoul(std::string(value));
             else if (name == "--gravity-change") {
@@ -447,8 +617,9 @@ namespace {
             arguments.erase(arguments.begin() + (std::ptrdiff_t)index, arguments.begin() + (std::ptrdiff_t)index + 2);
         }
 
-        const std::array<std::string_view, 8> scenes = {"stack",    "mass_ratio", "pile",   "wall",
-                                                        "pendulum", "chain",      "bridge", "bridge_break"};
+        const std::array<std::string_view, 11> scenes = {"stack",       "mass_ratio",  "pile",       "wall",
+                                                         "pendulum",    "chain",       "bridge",     "bridge_break",
+                                                         "convex_drop", "convex_pile", "convex_heap"};
         if (std::ranges::find(scenes, options.sceneName) == scenes.end())
             return std::nullopt;
 
@@ -481,12 +652,13 @@ namespace {
     }
 
     int Run(std::vector<char*> arguments) {
-        const auto physicsOptions = TakePhysicsOptions(arguments);
+        auto physicsOptions = TakePhysicsOptions(arguments);
         const auto options = test::ParseGpuTestOptions(std::span(arguments));
         if (!physicsOptions || !options) {
             Log(Channel::Physics, Level::Error,
                 "使い方: gpu_physics_test [--warp] [--queue direct|compute] "
-                "[--scene stack|mass_ratio|pile|wall|pendulum|chain|bridge] "
+                "[--scene stack|mass_ratio|pile|wall|pendulum|chain|bridge|convex_drop|convex_pile|convex_heap] "
+                "[--count n] [--position-tolerance mm] "
                 "[--ticks n] [--segment n] [--gravity µm/s²] [--gravity-change 刻み:µm/s²,...] [--broadphase "
                 "compute|graph] "
                 "[--solver compute|graph] "
@@ -494,7 +666,8 @@ namespace {
             return 2;
         }
 
-        sim::PhysicsScene scene = MakeScene(physicsOptions->sceneName);
+        sim::PhysicsScene scene = MakeScene(physicsOptions->sceneName, *physicsOptions);
+        physicsOptions->tolerant = !scene.convexShapes.empty();
         for (sim::PhysicsSceneBody& body : scene.bodies)
             body.rollingResistanceQ16 = physicsOptions->rollingResistanceQ16;
 
@@ -531,6 +704,14 @@ namespace {
         }
 
         const double totalSeconds = chr::duration<double>(chr::steady_clock::now() - cpuStarted).count();
+        const bool tolerant = physicsOptions->tolerant;
+        if (tolerant && !physicsOptions->profile) {
+            const std::string toleranceError = JudgeTolerance(first->tolerance, *physicsOptions);
+            if (!toleranceError.empty()) {
+                Log(Channel::Physics, Level::Error, "gpu_physics_test: FAILED({})", toleranceError);
+                return 1;
+            }
+        }
 
         const auto second = RunSecond(*parts, device->Get(), *physicsOptions, tickCount, *first);
         if (!second) {
@@ -549,7 +730,9 @@ namespace {
         Log(Channel::Physics, Level::Info,
             "gpu_physics_test: OK({} を {} 刻みで {}・2 回の実行で一致。最後のハッシュ {:016x}。"
             "GPU 1 刻み {:.2f} ms(2 回目、読み戻しを含む)/ 1 回目の合計 {:.1f} s)",
-            scene.name, tickCount, physicsOptions->profile ? "GPU だけ(CPU と比べない)" : "GPU と CPU がビット一致",
+            scene.name, tickCount,
+            physicsOptions->profile ? "GPU だけ(CPU と比べない)"
+                                    : (tolerant ? "GPU と CPU が許容誤差の中" : "GPU と CPU がビット一致"),
             first->hashes.back(), second->gpuMilliseconds / (double)tickCount, totalSeconds);
 
         return 0;

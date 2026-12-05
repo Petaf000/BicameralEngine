@@ -16,29 +16,33 @@ namespace bicameral::sim {
         constexpr uint32_t ROOT_CONSTANT_COUNT = 17;
         constexpr uint32_t STATS_BYTES = sizeof(GpuPhysicsStats);
 
-        // u0〜u17 / b0 / デバッグのリング / t0〜t2(ルート署名の大きさ 36 + 17 + 2 + 6 = 61 / 64 語。T-1556)
+        // u0〜u17 / b0 / デバッグのリング / t0〜t3(ルート署名の大きさ 36 + 17 + 2 + 8 = 63 / 64 語。T-1556・T-1591)
         constexpr gpu::RootSignatureLayout ROOT_LAYOUT{
-            .uavCount = 18, .rootConstantCount = ROOT_CONSTANT_COUNT, .debugRing = true, .srvCount = 3};
+            .uavCount = 18, .rootConstantCount = ROOT_CONSTANT_COUNT, .debugRing = true, .srvCount = 4};
 
         constexpr uint32_t COLOR_PREDICATE_UAV = 13;  // u13 色ごとの「その色の物がいる」(述語。T-0094)
 
         // shaders/CMakeLists.txt で入口ごとに作る .cso(Pass の順)
-        constexpr std::array<const char*, 20> SHADER_NAMES = {
-            "sim/physics_initialize.cso",        "sim/physics_begin_substep.cso",      "sim/physics_broadphase.cso",
-            "sim/physics_narrowphase.cso",       "sim/physics_prepare_manifolds.cso",  "sim/physics_color_round.cso",
-            "sim/physics_finish_coloring.cso",   "sim/physics_recollide.cso",          "sim/physics_solve_color.cso",
-            "sim/physics_update_duals.cso",      "sim/physics_update_velocity.cso",    "sim/physics_finish.cso",
-            "sim/physics_build_manifolds.cso",   "sim/physics_collect_heat.cso",       "sim/physics_heat_sum.cso",
-            "sim/physics_heat_share.cso",        "sim/physics_heat_finish.cso",        "sim/physics_peel_round.cso",
-            "sim/physics_build_joint_lists.cso", "sim/physics_update_joint_damage.cso"};
+        constexpr std::array<const char*, 22> SHADER_NAMES = {
+            "sim/physics_initialize.cso",         "sim/physics_begin_substep.cso",
+            "sim/physics_broadphase.cso",         "sim/physics_narrowphase.cso",
+            "sim/physics_prepare_manifolds.cso",  "sim/physics_color_round.cso",
+            "sim/physics_finish_coloring.cso",    "sim/physics_recollide.cso",
+            "sim/physics_solve_color.cso",        "sim/physics_update_duals.cso",
+            "sim/physics_update_velocity.cso",    "sim/physics_finish.cso",
+            "sim/physics_build_manifolds.cso",    "sim/physics_collect_heat.cso",
+            "sim/physics_heat_sum.cso",           "sim/physics_heat_share.cso",
+            "sim/physics_heat_finish.cso",        "sim/physics_peel_round.cso",
+            "sim/physics_build_joint_lists.cso",  "sim/physics_update_joint_damage.cso",
+            "sim/physics_convex_narrowphase.cso", "sim/physics_convex_recollide.cso"};
 
         // 計測の表示名(Pass の順)
-        constexpr std::array<const char*, 22> PASS_NAMES = {
-            "Initialize",      "BeginSubstep",   "Broadphase",     "Narrowphase",     "PrepareManifolds",
-            "ColorRound",      "FinishColoring", "Recollide",      "SolveColor",      "UpdateDuals",
-            "UpdateVelocity",  "Finish",         "BuildManifolds", "CollectHeat",     "HeatSum",
-            "HeatShare",       "HeatFinish",     "PeelRound",      "BuildJointLists", "UpdateJointDamage",
-            "BroadphaseGraph", "SolveColorGraph"};
+        constexpr std::array<const char*, 24> PASS_NAMES = {
+            "Initialize",        "BeginSubstep",    "Broadphase",      "Narrowphase",     "PrepareManifolds",
+            "ColorRound",        "FinishColoring",  "Recollide",       "SolveColor",      "UpdateDuals",
+            "UpdateVelocity",    "Finish",          "BuildManifolds",  "CollectHeat",     "HeatSum",
+            "HeatShare",         "HeatFinish",      "PeelRound",       "BuildJointLists", "UpdateJointDamage",
+            "ConvexNarrowphase", "ConvexRecollide", "BroadphaseGraph", "SolveColorGraph"};
 
         // physics_bindings.hlsli の HEAT_BUFFER_BYTES(熱の帳簿 + 刻みの中の和。T-0542)
         constexpr uint64_t HEAT_BUFFER_BYTES = 56;
@@ -71,6 +75,38 @@ namespace bicameral::sim {
             buffer->Unmap(0, nullptr);
 
             return buffer;
+        }
+
+        // --- 丸めた凸の池(T-1591。sim/physics_convex.hlsl の CONVEX_SECTION_* と同じ並び)---
+        // 見出し(uint32 × 8 = 区画の始まりのバイト)・物ごとの凸包の番号・凸包・頂点・面・辺・輪。区画は 8 バイトに揃える(64bit の欄)
+        constexpr size_t CONVEX_HEADER_WORDS = 8;
+        constexpr uint32_t
+            CONVEX_GRID_WIDTH = 1024;  // physics_convex.hlsl の CONVEX_GRID_WIDTH(枠の Dispatch の x の折り返し)
+        static_assert(sizeof(PxConvexHull) == 72 && sizeof(PxVec3) == 24 && sizeof(PxConvexFace) == 32 &&
+                      sizeof(PxConvexEdge) == 16);  // physics_convex.hlsl の CONVEX_*_BYTES
+
+        template <typename T>
+        uint32_t AppendSection(std::vector<std::byte>& bytes, std::span<const T> data) {
+            bytes.resize((bytes.size() + 7) / 8 * 8);
+            const auto offset = (uint32_t)bytes.size();
+            const auto source = std::as_bytes(data);
+            bytes.insert(bytes.end(), source.begin(), source.end());
+            return offset;
+        }
+
+        std::vector<std::byte> ConvexPoolBytes(const PhysicsConvexPool& pool, std::span<const uint32_t> bodyHull) {
+            const PxConvexPool view = pool.View();
+            std::vector<std::byte> bytes(CONVEX_HEADER_WORDS * sizeof(uint32_t));
+            const std::array<uint32_t, CONVEX_HEADER_WORDS> header = {AppendSection(bytes, bodyHull),
+                                                                      AppendSection(bytes, view.hulls),
+                                                                      AppendSection(bytes, view.vertices),
+                                                                      AppendSection(bytes, view.faces),
+                                                                      AppendSection(bytes, view.edges),
+                                                                      AppendSection(bytes, view.loops),
+                                                                      0,
+                                                                      0};
+            std::memcpy(bytes.data(), header.data(), sizeof(header));
+            return bytes;
         }
 
         uint32_t GroupsFor(uint32_t threadCount) {
@@ -171,15 +207,20 @@ namespace bicameral::sim {
                 return std::unexpected("物理のバッファを作れない");
         }
 
-        // 丸めた凸の当たりは今は CPU の手本だけ(T-1586。GPU は本 4b ②)
-        if (!scene.convexShapes.empty())
-            return std::unexpected("丸めた凸の当たりの物は GPU の物理にまだ無い(T-1586 の ②)");
-
         std::vector<PhysicsBody> initialBodies;
         initialBodies.reserve(scene.bodies.size());
         const int64_t rate = PxStepRate(m_parameters);
         for (const PhysicsSceneBody& source : scene.bodies)
             initialBodies.push_back(MakePhysicsBody(source, rate));
+
+        // 丸めた凸の池(T-1591。CPU の PhysicsWorld と同じ番号。凸の物が無ければ見出しだけ = 凸のパスは投げない)
+        PhysicsConvexPool convexPool;
+        const std::vector<uint32_t> bodyHull = AttachConvexHulls(scene, initialBodies, convexPool);
+        m_hasConvex = !bodyHull.empty();
+        m_convexPool = gpu::CreateResidentBuffer(device, ConvexPoolBytes(convexPool, bodyHull));
+        m_convexPoolUploaded = false;
+        if (!m_convexPool.Valid())
+            return std::unexpected("丸めた凸の池のバッファを作れない");
 
         std::vector<PhysicsJoint> initialJoints(jointSlots);
         for (size_t index = 0; index < scene.joints.size(); ++index)
@@ -188,13 +229,13 @@ namespace bicameral::sim {
         const std::array<PxParameters, 1> parameterArray = {m_parameters};
         m_srvs = {CreateUploadBuffer(device, std::span<const PxParameters>(parameterArray)),
                   CreateUploadBuffer(device, std::span<const PhysicsBody>(initialBodies)),
-                  CreateUploadBuffer(device, std::span<const PhysicsJoint>(initialJoints))};
+                  CreateUploadBuffer(device, std::span<const PhysicsJoint>(initialJoints)), m_convexPool.buffer};
         m_bodiesReadback = gpu::CreateBuffer(device, uavBytes[0], gpu::BufferKind::Readback);
         m_statsReadback = gpu::CreateBuffer(device, STATS_BYTES, gpu::BufferKind::Readback);
         m_heatEntriesReadback = gpu::CreateBuffer(device, uavBytes[14], gpu::BufferKind::Readback);
         m_heatReadback = gpu::CreateBuffer(device, HEAT_BUFFER_BYTES, gpu::BufferKind::Readback);
-        if (!m_srvs[0] || !m_srvs[1] || !m_srvs[2] || !m_bodiesReadback || !m_statsReadback || !m_heatEntriesReadback ||
-            !m_heatReadback)
+        if (!m_srvs[0] || !m_srvs[1] || !m_srvs[2] || !m_srvs[3] || !m_bodiesReadback || !m_statsReadback ||
+            !m_heatEntriesReadback || !m_heatReadback)
             return std::unexpected("物理のアップロード・読み戻しのバッファを作れない");
 
         return {};
@@ -225,6 +266,25 @@ namespace bicameral::sim {
         m_graphProgramSet = false;
         BindRoot(list, debugRing, constants);
         list->Dispatch(GroupsFor(threadCount), 1, 1);
+        const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
+        list->ResourceBarrier(1, &barrier);
+        RecordTimestamp(list, pass);
+    }
+
+    // 丸めた凸の当たりのパス(1 グループ = 枠 1 つ。x を CONVEX_GRID_WIDTH で折り返す。T-1591)
+    void GpuPhysics::RecordConvexPass(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
+                                      const Constants& constants) {
+        const uint32_t slotCount = m_bodyCount * m_options.slotsPerBody;
+        if (slotCount == 0)
+            return;
+
+        RecordProfileStart(list);
+        list->SetComputeRootSignature(m_rootSignature.Get());
+        list->SetPipelineState(m_pipelines[(size_t)pass].Get());
+        m_graphProgramSet = false;
+        BindRoot(list, debugRing, constants);
+        list->Dispatch(std::min(slotCount, CONVEX_GRID_WIDTH), (slotCount + CONVEX_GRID_WIDTH - 1) / CONVEX_GRID_WIDTH,
+                       1);
         const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
         list->ResourceBarrier(1, &barrier);
         RecordTimestamp(list, pass);
@@ -363,6 +423,11 @@ namespace bicameral::sim {
         m_tick = 0;
         m_half = 1;
         m_gravity = m_parameters.gravity;  // 作った時の重力から(T-0444)
+        if (!m_convexPoolUploaded) {       // 丸めた凸の池を既定のヒープへ(変わらない表。1 度だけ。T-1591)
+            gpu::RecordResidentUploads(list, std::span(&m_convexPool, 1));
+            m_convexPoolUploaded = true;
+        }
+
         RecordPass(list, debugRing, Pass::Initialize, BaseConstants(), std::max(m_bodyCount, m_jointCount));
         if (m_jointCount > 0)
             RecordPass(list, debugRing, Pass::BuildJointLists, BaseConstants(), m_jointCount);
@@ -391,11 +456,18 @@ namespace bicameral::sim {
         RecordPass(list, debugRing, Pass::BeginSubstep, constants, m_bodyCount);
         constants.resetStats = 0;
 
+        // 丸めた凸の組の当たりは、枠が決まった後・組を作る前に別のパスで g_geometry へ(float はそのパスだけ。T-1591)
         if (m_graph) {
             RecordBroadphaseGraph(list, debugRing, constants);
+            if (m_hasConvex)
+                RecordConvexPass(list, debugRing, Pass::ConvexNarrowphase, constants);
+
             RecordPass(list, debugRing, Pass::BuildManifolds, constants, slotCount);
         } else {
             RecordPass(list, debugRing, Pass::Broadphase, constants, m_bodyCount);
+            if (m_hasConvex)
+                RecordConvexPass(list, debugRing, Pass::ConvexNarrowphase, constants);
+
             RecordPass(list, debugRing, Pass::Narrowphase, constants, slotCount);
         }
 
@@ -438,8 +510,12 @@ namespace bicameral::sim {
             RecordColorListStates(list, true);
 
         for (uint32_t iteration = 0; iteration <= iterations; ++iteration) {
-            if (iteration == m_parameters.recollideIteration)
+            if (iteration == m_parameters.recollideIteration) {
+                if (m_hasConvex)
+                    RecordConvexPass(list, debugRing, Pass::ConvexRecollide, constants);
+
                 RecordPass(list, debugRing, Pass::Recollide, constants, slotCount + m_jointCount);  // 後ろはジョイント
+            }
 
             constants.alphaQ16 = iteration < iterations ? (uint32_t)PX_ALPHA_ONE_Q16 : 0;
             RecordSolveColors(list, debugRing, constants);
