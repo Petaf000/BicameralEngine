@@ -1,6 +1,13 @@
 # HANDOFF.md — 前のチャットからの引き継ぎ
 
-最終更新: 2026-12-04 夜(本体 39 回目・司令塔。前は 38 回目)
+最終更新: 2026-12-05 朝(本体 40 回目・本体の作業役。前は 39 回目)
+
+## 2026-12-05 朝 本体 40 回目(本体の作業役・t-1596 のマージ)
+- **入れた**: t-1596-summary-ledger-rest(T-1596 = 新しい世界〔GpuWorld〕の要約の帳簿の残り。押す物質の量を液体と同じ数え方〔整数部と 8^-7 の余り〕で数え・体のエネルギーの口を足した〔今の GPU は体の段が無いので 0〕・要約 36 → 42 語・帳簿の印 64 → 128 語〔液体 [0, 64)・押す物質 [64, 128)〕・ハッシュと区画の位置は不変・ADR-0622 Proposed)。衝突なし(main baf20ffd の上)。
+  名前の付け替え: GwLiquidAmount → GwMarkedAmount・gpu_world.cpp の MakeLiquidMask / m_liquidMask* → MakeLedgerMask / m_ledgerMask*(wt5・wt6 は rebase の時に合わせる)。
+- 試験(release 警告 0 = 20261205-014843-build): CPU 11 本(dxil_alloca_check・float_check 5 本・world_port・blank_world・reaction_package_scene・reaction_replay_table・play_metric = 20261205-015817-test)・gpu_world・gpu_world_reference・gpu_world_copy・gpu_lab_world・gpu_play_metric(20261205-015933-test)・window_newworld_record / play / forge_other / play_strict / editor / rewind(20261205-020037-test)。archmap --check OK(237)。全部合格 → push。
+- 記録: ROADMAP の ★★ の列に T-1596 Done・QUESTIONS に Q233【エンジン】(ADR-0622 の仮 4 つ)。番号: 本体の次は D-755・Q234。
+- 次: 走っている wt3〜wt6 の印(t-1593・t-1591・t-1535c・t-1608)のマージ・wt2 は R-13a-5(t-1611-r13a-5)。
 
 ## 2026-12-04 夜 本体 39 回目(司令塔・claude/59 の再開)
 - **ユーザーの決定 9 件(21:17〜21:24)+ 読み方の確かめ 1 件を docs に反映した(コードは触っていない)**:
