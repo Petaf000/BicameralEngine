@@ -23,7 +23,9 @@ namespace bicameral::editor {
         constexpr uint32_t MAX_SIZE_CELLS = 64;
 
         // --- --auto-place の 1 回ずつの筆の運び(フレーム・材料・形・当たるはずか。形は世界の mm。R-4b・T-1442)---
-        // 場所は試験のパッケージの初めの世界(仮の世界 64³・セル 0.5 m・原点 0)のセルの中心で、前のセルの形と同じコマンドになる値。
+        // 場所は試験のパッケージの初めの世界(セル 0.5 m)のセルの中心。括弧は世界のセル(仮の世界 64³ は原点 0 なので見る体積のセルと
+        // 同じ。新しい世界の見る体積は箱のセル 16〜47)。どちらの世界でも同じ手順になるよう、世界の物(木箱 28〜35)に寄せる運びは
+        // 両方の見る体積に入るセルに置き、格子の角・端・上限を見る運びは見る体積の格子に置く(onVolumeGrid。R-13a-6・T-1612)。
         // 木箱の左の空気に木の球を置く → その中心に木炭を足す → 木の球に仮の魔素を足す(材料の一覧に魔素がある確認。T-0225)
         // → 格子の角にはみ出す 1 セル → 格子の端からはみ出す大きな空気の足し → 半径が上限を超える(当たらない)
         // → 木の球に火を付ける(つつき)。当たるのは 5 つ
@@ -32,7 +34,13 @@ namespace bicameral::editor {
             std::string_view material;  // 材料の鍵(サンプルのパッケージの material_templates。T-0399)
             sim::WorldPlace place;
             bool expectApplied;
+
+            // 真なら中心は place.center ではなく見る体積のセル gridCell64 × N / 64(N = 見る体積の 1 辺のセル。64³ ならそのまま)
+            bool onVolumeGrid = false;
+            std::array<uint32_t, 3> gridCell64 = {};
         };
+
+        constexpr uint32_t AUTO_GRID_REFERENCE_CELLS = 64;  // gridCell64 の物差し(仮の世界の見る体積の 1 辺)
 
         constexpr sim::WorldPointMm AUTO_CENTER = {.x = 10250, .y = 16250, .z = 16250};  // 前のセル (20, 32, 32)
         constexpr uint64_t AUTO_IGNITE_FRAME = 16;
@@ -47,18 +55,24 @@ namespace bicameral::editor {
              .material = "mana_test",
              .place = {.center = AUTO_CENTER, .size1Mm = 1000, .replace = false},
              .expectApplied = true},
-            {.frame = 10,  // 前のセル (0, 0, 0)
+            {.frame = 10,  // 見る体積の角のセル
              .material = "carbon_dioxide",
-             .place = {.center = {.x = 250, .y = 250, .z = 250}, .temperatureMilliKelvin = 900000},
-             .expectApplied = true},
-            {.frame = 12,  // 前のセル (63, 63, 40)・半径 8 セル(仮の世界の上限)
+             .place = {.temperatureMilliKelvin = 900000},
+             .expectApplied = true,
+             .onVolumeGrid = true,
+             .gridCell64 = {0, 0, 0}},
+            {.frame = 12,  // 見る体積の端(64³ で (63, 63, 40))・半径 8 セル(置く形の上限 CELL_EDIT_PLACE_MAX_RADIUS)
              .material = "air",
-             .place = {.center = {.x = 31750, .y = 31750, .z = 20250}, .size1Mm = 4000, .replace = false},
-             .expectApplied = true},
-            {.frame = 14,  // 前のセル (40, 10, 10)・半径 9 セル(仮の世界の上限を超える)
+             .place = {.size1Mm = 4000, .replace = false},
+             .expectApplied = true,
+             .onVolumeGrid = true,
+             .gridCell64 = {63, 63, 40}},
+            {.frame = 14,  // 見る体積の中(64³ で (40, 10, 10))・半径 9 セル(上限を超える)
              .material = "wood",
-             .place = {.center = {.x = 20250, .y = 5250, .z = 5250}, .size1Mm = 4500},
-             .expectApplied = false},
+             .place = {.size1Mm = 4500},
+             .expectApplied = false,
+             .onVolumeGrid = true,
+             .gridCell64 = {40, 10, 10}},
         }};
 
         // つつく場所(フレーム 23。前のセル (44, 20, 32))
@@ -66,18 +80,20 @@ namespace bicameral::editor {
 
         // --- --auto-place のドラッグ(T-0245)---
         // 押す・動かす場所は世界の mm(窓のカーソルと同じく、見る体積のセルへ直してから筆の道へ。前のセルの座標を括弧に)。
-        // フレーム 18: 木の直方体(半幅 1・2・0 セル。置き換え)を (8, 44) で押し、(12, 44)・(20, 46) へ動かす。間隔 1 で 13 個のうち
-        //   1 フレームの上限の 8 個 → 19: 離す(残りの 5 個を続きから)。22: 自由に組んだ材料(木炭を g で・仮の魔素を mol で。900 K)の
-        //   z の軸の円柱(半径 1・厚さ 1)を足すで (40, 48) から (52, 48) へ。重ならない間隔 3 で 5 個。合わせて 18 個が当たる
-        constexpr int64_t AUTO_PAINT_Z_MM = 16250;  // 前の断面 z = 32
+        // フレーム 18: 木の直方体(半幅 1・2・0 セル。置き換え)を (18, 40) で押し、(22, 40)・(30, 42) へ動かす(z = 32)。間隔 1 で
+        //   13 個のうち 1 フレームの上限の 8 個 → 19: 離す(残りの 5 個を続きから)。22: 自由に組んだ材料(木炭を g で・仮の魔素を mol で。
+        //   900 K)の z の軸の円柱(半径 1・厚さ 1)を足すで (30, 44) から (42, 44) へ(z = 20。木箱・端の空気から離す)。重ならない
+        //   間隔 3 で 5 個。合わせて 18 個が当たる。どれも両方の世界の見る体積(世界のセル 16〜47)の中(R-13a-6・T-1612)
+        constexpr int64_t AUTO_PAINT_Z_MM = 16250;           // 断面 z = 32
+        constexpr int64_t AUTO_PAINT_CYLINDER_Z_MM = 10250;  // z = 20
         constexpr std::array<sim::WorldPointMm, 3> AUTO_PAINT_BOX_POINTS = {{
-            {.x = 4250, .y = 22250, .z = AUTO_PAINT_Z_MM},   // (8, 44)
-            {.x = 6250, .y = 22250, .z = AUTO_PAINT_Z_MM},   // (12, 44)
-            {.x = 10250, .y = 23250, .z = AUTO_PAINT_Z_MM},  // (20, 46)
+            {.x = 9250, .y = 20250, .z = AUTO_PAINT_Z_MM},   // (18, 40)
+            {.x = 11250, .y = 20250, .z = AUTO_PAINT_Z_MM},  // (22, 40)
+            {.x = 15250, .y = 21250, .z = AUTO_PAINT_Z_MM},  // (30, 42)
         }};
         constexpr std::array<sim::WorldPointMm, 2> AUTO_PAINT_CYLINDER_POINTS = {{
-            {.x = 20250, .y = 24250, .z = AUTO_PAINT_Z_MM},  // (40, 48)
-            {.x = 26250, .y = 24250, .z = AUTO_PAINT_Z_MM},  // (52, 48)
+            {.x = 15250, .y = 22250, .z = AUTO_PAINT_CYLINDER_Z_MM},  // (30, 44)
+            {.x = 21250, .y = 22250, .z = AUTO_PAINT_CYLINDER_Z_MM},  // (42, 44)
         }};
         constexpr uint64_t AUTO_PAINT_BOX_FRAME = 18;
         constexpr uint64_t AUTO_PAINT_RELEASE_FRAME = 19;
@@ -98,8 +114,9 @@ namespace bicameral::editor {
         // 2 つ目の元に戻すが済んだ後(残る置いたのは 1 回ずつの 5 つで、木箱の東の壁から離れている)に、+x の側から -x へ向く決まった光線
         // (画面の画素ではなく世界の mm。カメラに依らない。T-1501)で、物の印から拾ったセルに木の 1 セル(球・半径 0・置き換え)を z = 30 の
         // y = 29 で押し、y = 31・34 へドラッグする。拾うのは東の壁 x = 35 の外に接する x = 36(初めの世界の木箱 28〜35。
-        // 試験のパッケージの world_cells.luau)で、(36, 29〜34, 30) に間隔 1 で 6 個が当たる(括弧は仮の世界 64³・原点 0 のセル)
-        constexpr int64_t AUTO_SURFACE_ORIGIN_X_MM = 30250;                          // セル 60.5
+        // 試験のパッケージの world_cells.luau)で、(36, 29〜34, 30) に間隔 1 で 6 個が当たる(括弧は世界のセル)。光線の始まりは
+        // 両方の世界の見る体積の中(新しい世界の見る体積は世界のセル 16〜47。R-13a-6・T-1612)
+        constexpr int64_t AUTO_SURFACE_ORIGIN_X_MM = 23750;                          // セル 47.5
         constexpr int64_t AUTO_SURFACE_X_MM = 18250;                                 // セル 36 の中心
         constexpr int64_t AUTO_SURFACE_Z_MM = 15250;                                 // セル 30 の中心
         constexpr std::array<int64_t, 3> AUTO_SURFACE_Y_MM = {14750, 15750, 17250};  // セル 29・31・34 の中心
@@ -527,9 +544,18 @@ namespace bicameral::editor {
                 continue;
             }
 
+            sim::WorldPlace place = stroke.place;
+            if (stroke.onVolumeGrid) {
+                const auto scaled = [&](uint32_t cell64) {
+                    return cell64 * m_volume.cellsPerSide / AUTO_GRID_REFERENCE_CELLS;
+                };
+                place.center = m_volume.CellCenter(scaled(stroke.gridCell64[0]), scaled(stroke.gridCell64[1]),
+                                                   scaled(stroke.gridCell64[2]));
+            }
+
             BeginStroke();
             m_strokes.back().push_back(sequence);
-            commands.push_back(PlaceCommand(sequence++, stroke.place, material->contents));
+            commands.push_back(PlaceCommand(sequence++, place, material->contents));
             m_autoSent += 1;
             m_autoExpected += stroke.expectApplied ? 1 : 0;
         }
