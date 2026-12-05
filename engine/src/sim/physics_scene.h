@@ -33,6 +33,8 @@ namespace bicameral::sim {
         // --- 初めの状態 ---
         std::array<int64_t, 3> position{};                  // 重心(2^-20 m、y が上)
         std::array<int32_t, 4> rotation{0, 0, 0, 1 << 30};  // 四元数 (x, y, z, w)、Q1.30
+        std::array<int64_t, 3> velocity{};                  // 初めの速さ(2^-20 m/s。割れた直後の欠片の場面。T-1592)
+        std::array<int64_t, 3> angularVelocity{};           // 初めの回る速さ(2^-20 rad/s)
 
         // --- 現れる・消える刻み(0 = 初めから / UINT64_MAX = 消えない)---
         uint64_t spawnTick = 0;

@@ -380,6 +380,8 @@ namespace bicameral::lab {
             std::vector<Vec3> angularVelocity;
             std::vector<Mat3> axes;            // 塊の局所 → 板の局所(列が局所の軸。凸包を局所へ移す。T-1503)
             std::vector<imp::Vec3> boxCenter;  // 塊の剛体の原点(物の中の座標)
+            std::vector<Vec3> position;        // 塊の剛体の世界の位置・向き(エンジンの場面のジョイントの留め点。T-1592)
+            std::vector<Quat> rotation;
         };
 
         // 塊の当たりの箱(物の中の座標)
@@ -488,6 +490,8 @@ namespace bicameral::lab {
                 fragments.angularVelocity.push_back(plate.angularVelocity);
                 fragments.axes.push_back(local);
                 fragments.boxCenter.push_back(box.center);
+                fragments.position.push_back(plate.position + offset);
+                fragments.rotation.push_back(rotation);
             }
 
             return fragments;
@@ -692,19 +696,35 @@ namespace bicameral::lab {
             result.hash = HashBodies(solver.Bodies());
         }
 
-        ImpactResult RunCase(const ImpactOptions& options) {
+        // 割れた直後の場面の材料(RunCase と、エンジンの場面への書き出し MakeImpactEngineScene が共有。T-1592)
+        struct PreparedCase {
             ImpactResult result;
+            imp::VoxelObject object;
+            std::vector<imp::Joint> joints;
+            std::vector<uint32_t> splitChunkOf;  // 寄せる前の塊(T-1503 の Pieces)
+            std::vector<uint32_t> pieceOf;
+            LabBody splitPlate;
+            FragmentScene fragments;
+            bool split = false;  // 当たって割れた
+        };
+
+        // 板を落とし、当たったティックで割り、小さい塊を寄せ、欠片を板の状態から世界に置く
+        PreparedCase PrepareCase(const ImpactOptions& options) {
+            PreparedCase prepared;
+            ImpactResult& result = prepared.result;
             const imp::Material material;
             imp::Workspace workspace;
-            imp::VoxelObject object = imp::MakeBox("plate", {2.0, 1.0, 0.1}, VOXEL_M);
+            prepared.object = imp::MakeBox("plate", {2.0, 1.0, 0.1}, VOXEL_M);
+            imp::VoxelObject& object = prepared.object;
             imp::SplitCoarse(object, material, 7001, workspace);
-            std::vector<imp::Joint> joints = imp::BuildAllJoints(object);
+            prepared.joints = imp::BuildAllJoints(object);
+            std::vector<imp::Joint>& joints = prepared.joints;
 
             // --- 1 回目: 当たったティック ---
             int impactTick = -1;
             const std::vector<PlateState> states = DropPlate(object, impactTick);
             if (impactTick < 0 || impactTick + options.delay >= (int)states.size())
-                return result;
+                return prepared;
 
             result.impactTick = impactTick;
             const PlateState& before = states[(size_t)impactTick];
@@ -729,13 +749,14 @@ namespace bicameral::lab {
                                                                workspace);
             result.chunksAfterSplit = (uint32_t)object.AliveChunks();
 
-            const std::vector<uint32_t> splitChunkOf = object.chunkOf;  // 寄せる前の塊(T-1503 の Pieces)
+            prepared.splitChunkOf = object.chunkOf;
             MergeSmallChunks(object, joints, options, result);
             result.chunksAfterMerge = (uint32_t)rng::count_if(object.chunks,
                                                               [](const imp::Chunk& c) { return c.voxelCount > 0; });
             result.smallAfter = CountSmall(object, (uint32_t)std::ceil(std::pow(options.meanM / object.voxelM, 3)));
 
-            std::vector<uint32_t> pieceOf = imp::FindPieces(object, joints, result.pieces);
+            prepared.pieceOf = imp::FindPieces(object, joints, result.pieces);
+            const std::vector<uint32_t>& pieceOf = prepared.pieceOf;
             std::vector<uint32_t> pieceSize(result.pieces, 0);
             for (uint32_t i = 0; i < object.chunks.size(); ++i) {
                 if (object.chunks[i].voxelCount > 0 && pieceOf[i] != imp::NO_CHUNK)
@@ -744,9 +765,25 @@ namespace bicameral::lab {
             result.largestPiece = pieceSize.empty() ? 0 : *rng::max_element(pieceSize);
             (void)report;
 
-            // --- 2 回目: 遅らせた分のティックの頭の板から欠片の場面 ---
-            const LabBody& splitPlate = states[(size_t)(impactTick + options.delay)].body;
-            const FragmentScene fragments = PlaceChunks(object, FitBoxes(object, options.fitBoxes), splitPlate);
+            // --- 2 回目の頭: 遅らせた分のティックの頭の板から欠片の場面 ---
+            prepared.splitPlate = states[(size_t)(impactTick + options.delay)].body;
+            prepared.fragments = PlaceChunks(object, FitBoxes(object, options.fitBoxes), prepared.splitPlate);
+            prepared.split = true;
+            return prepared;
+        }
+
+        ImpactResult RunCase(const ImpactOptions& options) {
+            PreparedCase prepared = PrepareCase(options);
+            ImpactResult& result = prepared.result;
+            if (!prepared.split)
+                return result;
+
+            const imp::VoxelObject& object = prepared.object;
+            const std::vector<imp::Joint>& joints = prepared.joints;
+            const std::vector<uint32_t>& splitChunkOf = prepared.splitChunkOf;
+            const std::vector<uint32_t>& pieceOf = prepared.pieceOf;
+            const LabBody& splitPlate = prepared.splitPlate;
+            const FragmentScene& fragments = prepared.fragments;
             AvbdSolver solver(fragments.scene, Parameters(options));
             for (size_t b = 0; b < fragments.chunkOfBody.size(); ++b)
                 solver.SetVelocity(FIRST_CHUNK + (int)b, fragments.velocity[b], fragments.angularVelocity[b]);
@@ -795,40 +832,261 @@ namespace bicameral::lab {
             return passed;
         }
 
-        // 7 場面(D-732 の上限 4 つ・D-727 の遅れ 2 つ・η × 4)を 1 組の直しで流す。不合格の数を返す
+        // 7 場面の index 番目の値と名前(0〜3 = D-732 の寄せる上限・4〜5 = D-727 の割れの遅れ・6 = 強く割る η × 4)
+        ImpactOptions SceneOptions(const ImpactOptions& base, int index, std::string& name) {
+            ImpactOptions options = base;
+            constexpr std::array<int, 4> CAPS{-1, 16, 8, 4};
+            if (index < 4) {
+                options.cap = CAPS[(size_t)index];
+                name = options.cap < 0 ? "寄せない" : std::format("寄せる 上限 {}", options.cap);
+            } else if (index < 6) {
+                options.delay = index - 3;
+                name = std::format("上限 {}・遅れ {} ティック", base.cap, options.delay);
+            } else {
+                options.eta = base.eta * 4;
+                name = std::format("上限 {}・η {}", base.cap, options.eta);
+            }
+
+            return options;
+        }
+
+        // 7 場面を 1 組の直しで流す。不合格の数を返す
         int RunScenes(const ImpactOptions& base, const std::string& fix, double plateKineticJ) {
             int failures = 0;
-            int scene = -1;
-            const auto run = [&](const std::string& name, const ImpactOptions& options) {
-                ++scene;
+            for (int scene = 0; scene < IMPACT_SCENE_COUNT; ++scene) {
                 if (base.onlyScene >= 0 && scene != base.onlyScene)
-                    return;
+                    continue;
 
+                std::string name;
+                const ImpactOptions options = SceneOptions(base, scene, name);
                 failures += Report(std::format("[{}] {}", fix, name), RunCase(options), plateKineticJ) ? 0 : 1;
-            };
-
-            // --- D-732: 寄せる上限 ---
-            for (const int cap : {-1, 16, 8, 4}) {
-                ImpactOptions options = base;
-                options.cap = cap;
-                run(cap < 0 ? "寄せない" : std::format("寄せる 上限 {}", cap), options);
             }
 
-            // --- D-727: 割れを遅らせる ---
-            for (const int delay : {1, 2}) {
-                ImpactOptions options = base;
-                options.delay = delay;
-                run(std::format("上限 {}・遅れ {} ティック", base.cap, delay), options);
-            }
-
-            // --- 強く割る(η × 4)---
-            ImpactOptions strong = base;
-            strong.eta = base.eta * 4;
-            run(std::format("上限 {}・η {}", base.cap, strong.eta), strong);
             return failures;
         }
 
+        // --- T-1592: エンジンの場面への書き出し ---------------------------------------------------------------------
+        std::array<int64_t, 3> ToUnits(Vec3 v) {
+            return {std::llround(v.x * METER), std::llround(v.y * METER), std::llround(v.z * METER)};
+        }
+
+        std::array<int64_t, 3> ToUnits(imp::Vec3 v) {
+            return {std::llround(v.x * METER), std::llround(v.y * METER), std::llround(v.z * METER)};
+        }
+
+        // 塊ごとのボクセル(物の中の格子の番号 x, y, z)
+        std::vector<std::vector<std::array<int, 3>>> VoxelsOfBodies(const PreparedCase& prepared) {
+            const imp::VoxelObject& object = prepared.object;
+            const FragmentScene& fragments = prepared.fragments;
+            std::vector<int> bodyOfChunk(object.chunks.size(), -1);
+            for (size_t b = 0; b < fragments.chunkOfBody.size(); ++b)
+                bodyOfChunk[fragments.chunkOfBody[b]] = (int)b;
+
+            std::vector<std::vector<std::array<int, 3>>> voxels(fragments.chunkOfBody.size());
+            for (size_t index = 0; index < object.chunkOf.size(); ++index) {
+                const uint32_t owner = object.chunkOf[index];
+                if (owner == imp::NO_CHUNK || bodyOfChunk[owner] < 0)
+                    continue;
+
+                int x = 0;
+                int y = 0;
+                int z = 0;
+                object.Decode(index, x, y, z);
+                voxels[(size_t)bodyOfChunk[owner]].push_back({x, y, z});
+            }
+
+            return voxels;
+        }
+
+        // 塊 1 つの丸めた凸(格子 = ボクセルの半分。中心 2x + 1・角 2x)。中心の凸包が立体にならない細い塊は角の凸包・丸め 0(試作と同じ)
+        sim::PhysicsSceneConvex RoundedShape(const std::vector<std::array<int, 3>>& voxels, double voxelM,
+                                             imp::Vec3 center) {
+            std::vector<LatticePoint> centers;
+            std::vector<LatticePoint> corners;
+            for (const auto& [x, y, z] : voxels) {
+                centers.push_back({2 * x + 1, 2 * y + 1, 2 * z + 1});
+                for (int corner = 0; corner < 8; ++corner)
+                    corners.push_back(
+                        {2 * (x + (corner & 1)), 2 * (y + (corner >> 1 & 1)), 2 * (z + (corner >> 2 & 1))});
+            }
+
+            rng::sort(corners);
+            corners.erase(std::unique(corners.begin(), corners.end()), corners.end());
+            const double step = voxelM / 2;
+            const auto toLocal = [&](const LatticePoint& p) {
+                return Vec3{(double)p[0] * step, (double)p[1] * step, (double)p[2] * step};
+            };
+            const bool solid = BuildLatticeHull(centers, MAX_HULL_VERTICES, toLocal).faces.size() >= 4;
+            sim::PhysicsSceneConvex shape{.latticeStep = std::llround(step * METER),
+                                          .rounding = solid ? std::llround(step * METER) : 0};
+            const std::array<int64_t, 3> origin = ToUnits(center);
+            shape.latticeOrigin = {-origin[0], -origin[1], -origin[2]};
+            for (const LatticePoint& point : SelectLatticeSupportPoints(solid ? centers : corners, MAX_HULL_VERTICES))
+                shape.lattice.push_back({(int32_t)point[0], (int32_t)point[1], (int32_t)point[2]});
+
+            return shape;
+        }
+
+        // 丸めた凸の塊の物: 向きは板の格子(物の中の座標 = 物の局所)・中心はボクセルの AABB の中心
+        void AddRoundedBodies(sim::PhysicsScene& scene, const PreparedCase& prepared,
+                              std::vector<imp::Vec3>& centerOfBody) {
+            const imp::VoxelObject& object = prepared.object;
+            const LabBody& plate = prepared.splitPlate;
+            const Mat3 plateRotation = RotationMatrix(plate.rotation);
+            const double half = std::sqrt(0.5);
+            const Quat gridRotation = Normalize(plate.rotation *
+                                                Quat{-half, 0, 0, half});  // FromObject = x の回りに −90°
+            const double voxelMass = DENSITY * std::pow(object.voxelM, 3);
+            const imp::Vec3 objectCenter = object.Extent() * 0.5;
+            for (const std::vector<std::array<int, 3>>& voxels : VoxelsOfBodies(prepared)) {
+                imp::Vec3 low{1e30, 1e30, 1e30};
+                imp::Vec3 high{-1e30, -1e30, -1e30};
+                for (const auto& [x, y, z] : voxels) {
+                    low = {std::min(low.x, x * object.voxelM), std::min(low.y, y * object.voxelM),
+                           std::min(low.z, z * object.voxelM)};
+                    high = {std::max(high.x, (x + 1) * object.voxelM), std::max(high.y, (y + 1) * object.voxelM),
+                            std::max(high.z, (z + 1) * object.voxelM)};
+                }
+
+                const imp::Vec3 center = (low + high) * 0.5;
+                const imp::Vec3 halfExtent = (high - low) * 0.5;
+                const Vec3 offset = plateRotation * FromObject(center - objectCenter);
+                sim::PhysicsSceneBody body = SceneBody({halfExtent.x, halfExtent.y, halfExtent.z},
+                                                       (double)voxels.size() * voxelMass, plate.position + offset,
+                                                       gridRotation);
+                body.velocity = ToUnits(plate.velocity + Cross(plate.angularVelocity, offset));
+                body.angularVelocity = ToUnits(plate.angularVelocity);
+                body.convex = (int32_t)scene.convexShapes.size();
+                scene.convexShapes.push_back(RoundedShape(voxels, object.voxelM, center));
+                scene.bodies.push_back(body);
+                centerOfBody.push_back(center);
+            }
+        }
+
+        // エンジンに渡すつなぎ目: 同じ塊の対は 1 つ(面の大きい方)・欠片ごとに面の大きい順の全域木を先に・残りは両方の物のジョイントが
+        // GPU の上限(物 1 つに 8。PX_GPU_MAX_JOINTS_PER_BODY)に収まる時だけ。硬いジョイントの木で欠片は 1 つの硬い物になる
+        // (試作は全部のつなぎ目を物ごとの直接の解きで解く。エンジンの GPU にはまだ直接の解きが無い = 本 5)
+        std::vector<const imp::Joint*> ChooseEngineJoints(const std::vector<imp::Joint>& joints,
+                                                          const std::vector<int>& bodyOfChunk) {
+            constexpr int MAX_JOINTS_PER_BODY = 8;
+            std::map<std::pair<int, int>, const imp::Joint*> byPair;
+            for (const imp::Joint& joint : joints) {
+                int a = bodyOfChunk[joint.chunkA];
+                int b = bodyOfChunk[joint.chunkB];
+                if (joint.cut || a < 0 || b < 0 || a == b)
+                    continue;
+
+                const auto key = std::minmax(a, b);
+                const auto found = byPair.find(key);
+                if (found == byPair.end() || joint.areaM2 > found->second->areaM2)
+                    byPair[key] = &joint;
+            }
+
+            std::vector<std::pair<std::pair<int, int>, const imp::Joint*>> order(byPair.begin(), byPair.end());
+            rng::stable_sort(order, [](const auto& x, const auto& y) { return x.second->areaM2 > y.second->areaM2; });
+            std::vector<int> parent(bodyOfChunk.size());
+            for (size_t i = 0; i < parent.size(); ++i)
+                parent[i] = (int)i;
+
+            const auto root = [&](int i) {
+                while (parent[(size_t)i] != i)
+                    i = parent[(size_t)i] = parent[(size_t)parent[(size_t)i]];
+
+                return i;
+            };
+            std::vector<int> degree(bodyOfChunk.size(), 0);
+            std::vector<const imp::Joint*> chosen;
+            std::vector<bool> used(order.size(), false);
+            for (size_t k = 0; k < order.size(); ++k) {
+                const auto [a, b] = order[k].first;
+                if (root(a) == root(b))
+                    continue;
+
+                parent[(size_t)root(a)] = root(b);
+                ++degree[(size_t)a];
+                ++degree[(size_t)b];
+                chosen.push_back(order[k].second);
+                used[k] = true;
+            }
+
+            for (size_t k = 0; k < order.size(); ++k) {
+                const auto [a, b] = order[k].first;
+                if (used[k] || degree[(size_t)a] >= MAX_JOINTS_PER_BODY || degree[(size_t)b] >= MAX_JOINTS_PER_BODY)
+                    continue;
+
+                ++degree[(size_t)a];
+                ++degree[(size_t)b];
+                chosen.push_back(order[k].second);
+            }
+
+            return chosen;
+        }
+
+        // 切れていないつなぎ目を硬いジョイントに(試作の AddJoints と同じ留め点 = つなぎ目の重心)
+        void AddEngineJoints(sim::PhysicsScene& scene, const PreparedCase& prepared, bool rounded,
+                             const std::vector<imp::Vec3>& centerOfBody) {
+            const imp::VoxelObject& object = prepared.object;
+            const FragmentScene& fragments = prepared.fragments;
+            const imp::Vec3 objectCenter = object.Extent() * 0.5;
+            const Mat3 plateRotation = RotationMatrix(prepared.splitPlate.rotation);
+            std::vector<int> bodyOfChunk(object.chunks.size(), -1);
+            for (size_t b = 0; b < fragments.chunkOfBody.size(); ++b)
+                bodyOfChunk[fragments.chunkOfBody[b]] = (int)b;
+
+            const auto local = [&](int b, imp::Vec3 anchor) {
+                if (rounded)
+                    return ToUnits(anchor - centerOfBody[(size_t)b]);
+
+                const Vec3 world = prepared.splitPlate.position + plateRotation * FromObject(anchor - objectCenter);
+                return ToUnits(Transpose(RotationMatrix(fragments.rotation[(size_t)b])) *
+                               (world - fragments.position[(size_t)b]));
+            };
+            for (const imp::Joint* chosen : ChooseEngineJoints(prepared.joints, bodyOfChunk)) {
+                const imp::Joint& source = *chosen;
+                const int a = bodyOfChunk[source.chunkA];
+                const int b = bodyOfChunk[source.chunkB];
+                sim::PhysicsSceneJoint joint{.bodyA = (uint32_t)(FIRST_CHUNK + a),
+                                             .bodyB = (uint32_t)(FIRST_CHUNK + b),
+                                             .localA = local(a, source.centroidM),
+                                             .localB = local(b, source.centroidM)};
+                joint.stiffness.fill(sim::SCENE_JOINT_HARD);
+                scene.joints.push_back(joint);
+            }
+        }
+
     }  // namespace
+
+    std::optional<sim::PhysicsScene> MakeImpactEngineScene(int sceneIndex, bool rounded) {
+        std::string name;
+        ImpactOptions options = SceneOptions(ImpactOptions{}, sceneIndex, name);
+        options.fitBoxes = true;
+        const PreparedCase prepared = PrepareCase(options);
+        if (!prepared.split)
+            return std::nullopt;
+
+        sim::PhysicsScene scene = BaseScene();
+        scene.name = std::format("impact_{}_{}", rounded ? "rounded" : "box", sceneIndex);
+        scene.tickCount = RUN_TICKS;
+        std::vector<imp::Vec3> centerOfBody;
+        if (rounded) {
+            AddRoundedBodies(scene, prepared, centerOfBody);
+        } else {
+            const FragmentScene& fragments = prepared.fragments;
+            for (size_t b = 0; b < fragments.chunkOfBody.size(); ++b) {
+                sim::PhysicsSceneBody body = fragments.scene.bodies[FIRST_CHUNK + b];
+                body.velocity = ToUnits(fragments.velocity[b]);
+                body.angularVelocity = ToUnits(fragments.angularVelocity[b]);
+                scene.bodies.push_back(body);
+            }
+        }
+
+        AddEngineJoints(scene, prepared, rounded, centerOfBody);
+        Log(Channel::Physics, Level::Info, "割れた欠片の場面 {}({}): 物 {}・ジョイント {}・凸 {}", scene.name, name,
+            scene.bodies.size(), scene.joints.size(), scene.convexShapes.size());
+        return scene;
+    }
+
+    namespace {}  // namespace
 
     // --fix none|c0|fit|both|fitobj|bothobj|convex|convexpc|all(T-1491b の直し。c0 = (1)・fit = (2)・obj = (3) 物の中の接触を取らない。
     // convex = fit の剛体に塊ごとの凸包の当たり・convexpc = 寄せた塊は寄せる前の塊ごとの凸のまとまり(T-1503)。

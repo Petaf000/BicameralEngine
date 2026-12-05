@@ -17,6 +17,9 @@
 //     許容誤差で比べる(D-709): 区間の終わりの接触の数の差の和 / CPU の接触の数の和 < 1 %・物の位置の差の最大 < --position-tolerance mm
 //     (既定 5)。同じ機械の 2 回の実行はビット一致。convex_heap は丸めた立方八面体 --count 個(既定 64)を格子に積んで落とす(費用の測り)。
 //     --tolerance-report-only: 軌跡の差を出すだけで落とさない(山のように軌跡が分かれていく場面。2 回の一致と overflow は見る)
+//   --scene impact_rounded|impact_box --impact n: 試作 physics_lab --impact の 7 場面の n 番目(0〜6)の割れた直後の欠片(T-1592)。
+//     丸めた凸(塊ごとに凸包 1 つ)か箱。置いた時・積もった後の食い込みと止まった刻みを試作と同じ測りで出す(--segment 1 で刻みごと)
+//   --penetration-trace mm: 食い込みがこれを超えた刻み(CPU は一番深い組の点も)を出す / --pile-rounding-divisor n: convex_pile の丸め(T-1592)
 //   --scene convex_contacts: 当たりの有無の比べ(T-1591)。向きの違う丸めた凸(3 種)を格子に近づけて置き、無重力で 1 刻み進め、
 //     組ができた物の対の集まりを CPU と GPU で比べる(違う対の数 / 両方の和集合 < 1 %)
 #include "sim/gpu_physics.h"
@@ -27,6 +30,7 @@
 #include "gpu/device.h"
 #include "gpu/immediate_queue.h"
 #include "gpu_test_options.h"
+#include "impact_lab.h"
 #include "sim/physics_scene.h"
 #include "sim/physics_world.h"
 #include "sim/world_physics.h"
@@ -77,6 +81,11 @@ namespace {
         double positionToleranceMillimeters = 5.0;                  // 丸めた凸の場面の位置の差の上限(T-1591)
         bool tolerant = false;             // 丸めた凸の場面: CPU とは許容誤差で比べる(場面から決める。T-1591)
         bool toleranceReportOnly = false;  // 軌跡の差を出すだけ(--tolerance-report-only)
+        int impactIndex = 0;  // impact_rounded / impact_box の 7 場面の番号(--impact。T-1592)
+        // convex_pile の丸め = 一番短い半分の辺 / これ(0 = 丸め 0。T-1592 の切り分け)
+        uint32_t pileRoundingDivisor = 4;
+        // 0 より大きければ、食い込みがこれを超えた刻みを出す(T-1592 の切り分け)
+        double penetrationTraceMillimeters = 0;
     };
 
     // 刻み tick の始めに替える重力があれば当てる(GpuPhysics と PhysicsWorld のどちらにも)
@@ -90,21 +99,32 @@ namespace {
 
     // 止まり方(T-1410): 最後の区間の食い込みと、最後の 2 つの区間の境の間の動き
     struct Settling {
-        int64_t maxPenetrationAll = 0;   // 全区間の最大(2^-20 m)
-        int64_t maxPenetrationLast = 0;  // 最後の区間の終わり(2^-20 m)
-        int64_t maxMoveLast = 0;         // 最後の区間に一番動いた物の動き(各軸の最大。2^-20 m)
-        int64_t maxSpeedLast = 0;        // 最後の区間の終わりの一番速い物(各軸の最大。2^-20 m/s)
-        uint32_t overflow = 0;           // 全区間の OR
+        int64_t maxPenetrationAll = 0;    // 全区間の最大(2^-20 m)
+        uint64_t maxPenetrationTick = 0;  // 最大が出た区間の終わりの刻み
+        int64_t maxPenetrationLast = 0;   // 最後の区間の終わり(2^-20 m)
+        int64_t maxMoveLast = 0;          // 最後の区間に一番動いた物の動き(各軸の最大。2^-20 m)
+        int64_t maxSpeedLast = 0;         // 最後の区間の終わりの一番速い物(各軸の最大。2^-20 m/s)
+        uint32_t overflow = 0;            // 全区間の OR
         uint32_t maxColorCount = 0;
         uint32_t maxContactCount = 0;  // 区間の終わりの接触の点の数の最大(費用の測りの組の数の目安。T-1591)
+
+        // --- 割れた欠片の場面の比べ(T-1592。試作 physics_lab --impact と同じ測り。--segment 1 で刻みごと)---
+        int64_t firstPenetration = -1;  // 初めの区間の終わり(= 置いた時の重なり。2^-20 m)
+        int64_t laterPenetration = 0;   // 刻み 30 より後の区間の終わりの最大(積もった後)
+        uint64_t lastMovingTick = 0;    // 一番速い物が 0.02 m/s 以上だった最後の区間の終わり
     };
+
+    constexpr uint64_t POP_WINDOW_TICKS = 30;                  // 割れた直後に弾けを見る刻み(試作の POP_WINDOW)
+    constexpr int64_t SETTLE_SPEED = (int64_t)(1 << 20) / 50;  // 止まったとみなす速さ 0.02 m/s(試作の sleepSpeed)
 
     // 丸めた凸の場面の CPU との差(許容誤差で比べる。T-1591・D-709)
     struct Tolerance {
-        uint64_t contactDifference = 0;     // 区間の終わりの接触の数の差の和
-        uint64_t cpuContacts = 0;           // 区間の終わりの CPU の接触の数の和
-        int64_t maxPositionDifference = 0;  // 物の位置の差(各軸の最大)の最大(2^-20 m)
-        int64_t cpuMaxPenetration = 0;      // 区間の終わりの CPU の食い込みの最大(2^-20 m。GPU は止まり方に出る)
+        uint64_t contactDifference = 0;          // 区間の終わりの接触の数の差の和
+        uint64_t cpuContacts = 0;                // 区間の終わりの CPU の接触の数の和
+        int64_t maxPositionDifference = 0;       // 物の位置の差(各軸の最大)の最大(2^-20 m)
+        int64_t cpuMaxPenetration = 0;           // 区間の終わりの CPU の食い込みの最大(2^-20 m。GPU は止まり方に出る)
+        int64_t cpuMaxPenetrationEveryTick = 0;  // 全部の刻みの CPU の食い込みの最大(2^-20 m。T-1592)
+        uint64_t cpuMaxPenetrationTick = 0;      // それが出た刻み(Step の後の Tick)
     };
 
     struct GpuRun {
@@ -124,9 +144,19 @@ namespace {
 
     // 区間の終わりの読み戻しから止まり方を更新する(previous は前の区間の終わりの物)
     void UpdateSettling(Settling& settling, const sim::GpuPhysicsStats& stats,
-                        const std::vector<sim::PhysicsBody>& bodies, const std::vector<sim::PhysicsBody>& previous) {
+                        const std::vector<sim::PhysicsBody>& bodies, const std::vector<sim::PhysicsBody>& previous,
+                        uint64_t tick) {
+        if (stats.maxPenetration > settling.maxPenetrationAll)
+            settling.maxPenetrationTick = tick;
+
         settling.maxPenetrationAll = std::max(settling.maxPenetrationAll, stats.maxPenetration);
         settling.maxPenetrationLast = stats.maxPenetration;
+        if (settling.firstPenetration < 0)
+            settling.firstPenetration = stats.maxPenetration;
+
+        if (tick > POP_WINDOW_TICKS)
+            settling.laterPenetration = std::max(settling.laterPenetration, stats.maxPenetration);
+
         settling.overflow |= stats.overflow;
         settling.maxColorCount = std::max(settling.maxColorCount, stats.colorCount);
         settling.maxContactCount = std::max(settling.maxContactCount, stats.contactCount);
@@ -134,6 +164,9 @@ namespace {
         settling.maxSpeedLast = 0;
         for (size_t index = 0; index < bodies.size(); ++index) {
             settling.maxSpeedLast = std::max(settling.maxSpeedLast, MaxComponent(bodies[index].velocity));
+            if (MaxComponent(bodies[index].velocity) >= SETTLE_SPEED)
+                settling.lastMovingTick = tick;
+
             if (index >= previous.size())
                 continue;
 
@@ -151,11 +184,18 @@ namespace {
 
     void ReportSettling(const Settling& settling) {
         Log(Channel::Physics, Level::Info,
-            "止まり方: 食い込み 最大 {:.3f} mm / 最後 {:.3f} mm・最後の区間の動き {:.3f} mm・最後の速さ {:.3f} mm/s・"
+            "止まり方: 食い込み 最大 {:.3f} mm(刻み {})/ 最後 {:.3f} mm・最後の区間の動き {:.3f} mm・最後の速さ {:.3f} "
+            "mm/s・"
             "色 最大 {}・接触の点 最大 {}・overflow {:#x}",
-            Millimeters(settling.maxPenetrationAll), Millimeters(settling.maxPenetrationLast),
-            Millimeters(settling.maxMoveLast), Millimeters(settling.maxSpeedLast), settling.maxColorCount,
-            settling.maxContactCount, settling.overflow);
+            Millimeters(settling.maxPenetrationAll), settling.maxPenetrationTick,
+            Millimeters(settling.maxPenetrationLast), Millimeters(settling.maxMoveLast),
+            Millimeters(settling.maxSpeedLast), settling.maxColorCount, settling.maxContactCount, settling.overflow);
+        Log(Channel::Physics, Level::Info,
+            "割れた欠片の測り(T-1592): 食い込み 置いた時 {:.3f} mm・積もった後(刻み {} より後){:.3f} mm・最後に 0.02 "
+            "m/s "
+            "以上で動いた刻み {}",
+            Millimeters(std::max<int64_t>(settling.firstPenetration, 0)), POP_WINDOW_TICKS,
+            Millimeters(settling.laterPenetration), settling.lastMovingTick);
     }
 
     // 試験の値(--iterations)を当てた物理の値
@@ -211,8 +251,9 @@ namespace {
         return scene;
     }
 
-    // 箱の山(pile。50 個・囲いつき)の落ちる箱を、同じ大きさの丸めた直方体に(丸め = 一番短い半分の辺の 1/4。格子 1/1024 m)
-    sim::PhysicsScene MakeConvexPileScene() {
+    // 箱の山(pile。50 個・囲いつき)の落ちる箱を、同じ大きさの丸めた直方体に(丸め = 一番短い半分の辺の 1/roundingDivisor。既定 1/4。
+    // 0 = 丸め 0 の凸。格子 1/1024 m)
+    sim::PhysicsScene MakeConvexPileScene(uint32_t roundingDivisor) {
         constexpr int64_t LATTICE = METER / 1024;
         sim::PhysicsScene scene = sim::MakePileScene(1);
         scene.name = "convex_pile";
@@ -220,7 +261,8 @@ namespace {
             if (body.massMilligrams == 0)
                 continue;
 
-            const int64_t rounding = std::min({body.halfExtent[0], body.halfExtent[1], body.halfExtent[2]}) / 4;
+            const int64_t shortest = std::min({body.halfExtent[0], body.halfExtent[1], body.halfExtent[2]});
+            const int64_t rounding = roundingDivisor == 0 ? 0 : shortest / roundingDivisor;
             sim::PhysicsSceneConvex shape{.latticeStep = LATTICE, .rounding = rounding};
             for (int corner = 0; corner < 8; ++corner) {
                 std::array<int32_t, 3> point{};
@@ -316,6 +358,11 @@ namespace {
     }
 
     sim::PhysicsScene MakeScene(std::string_view name, const PhysicsTestOptions& options) {
+        if (name == "impact_rounded" || name == "impact_box") {
+            auto scene = lab::MakeImpactEngineScene(options.impactIndex, name == "impact_rounded");
+            return scene ? *scene : sim::PhysicsScene{};
+        }
+
         if (name == "convex_contacts")
             return MakeConvexContactsScene();
 
@@ -323,7 +370,7 @@ namespace {
             return MakeConvexDropScene();
 
         if (name == "convex_pile")
-            return MakeConvexPileScene();
+            return MakeConvexPileScene(options.pileRoundingDivisor);
 
         if (name == "convex_heap")
             return MakeConvexHeapScene(options.convexCount);
@@ -517,9 +564,10 @@ namespace {
                                         : (double)tolerance.contactDifference / (double)tolerance.cpuContacts;
         Log(Channel::Physics, Level::Info,
             "丸めた凸の CPU との軌跡の差: 接触の数の差 {} / {}({:.3f} %)・位置の差の最大 {:.3f} mm・CPU "
-            "の食い込みの最大 {:.3f} mm",
+            "の食い込みの最大 {:.3f} mm(全部の刻みでは {:.3f} mm・刻み {})",
             tolerance.contactDifference, tolerance.cpuContacts, contactRatio * 100.0,
-            Millimeters(tolerance.maxPositionDifference), Millimeters(tolerance.cpuMaxPenetration));
+            Millimeters(tolerance.maxPositionDifference), Millimeters(tolerance.cpuMaxPenetration),
+            Millimeters(tolerance.cpuMaxPenetrationEveryTick), tolerance.cpuMaxPenetrationTick);
         if (options.toleranceReportOnly)
             return {};
 
@@ -531,6 +579,62 @@ namespace {
                                options.positionToleranceMillimeters);
 
         return {};
+    }
+
+    // 食い込みが --penetration-trace を超えた刻みを出す(T-1592 の切り分け。0 なら出さない)
+    void TracePenetration(const PhysicsTestOptions& options, std::string_view side, uint64_t tick,
+                          int64_t penetration) {
+        if (options.penetrationTraceMillimeters <= 0 || Millimeters(penetration) <= options.penetrationTraceMillimeters)
+            return;
+
+        Log(Channel::Physics, Level::Info, "食い込み {}: 刻み {} で {:.3f} mm", side, tick, Millimeters(penetration));
+    }
+
+    // 食い込みが --penetration-trace を超えた刻みの、一番深い組の点(特徴・刻みの初めの隙間・硬さ・力)を出す(T-1592 の切り分け)
+    void TraceDeepestManifold(const PhysicsTestOptions& options, const sim::PhysicsWorld& world) {
+        if (options.penetrationTraceMillimeters <= 0 ||
+            Millimeters(world.Stats().maxPenetration) <= options.penetrationTraceMillimeters)
+            return;
+
+        const sim::PhysicsManifold* deepest = nullptr;
+        int64_t deepestGap = 0;
+        for (const auto& [key, manifold] : world.Manifolds()) {
+            for (uint32_t k = 0; k < manifold.count; ++k) {
+                if (manifold.points[k].rows[0].c0 < deepestGap) {
+                    deepestGap = manifold.points[k].rows[0].c0;
+                    deepest = &manifold;
+                }
+            }
+        }
+
+        if (deepest == nullptr)
+            return;
+
+        std::string points;
+        for (uint32_t k = 0; k < deepest->count; ++k) {
+            const physics::PxRow& row = deepest->points[k].rows[0];
+            points += std::format(" [{:08x} 隙間 {:.3f} mm・硬さ {}・力 {:.1f} N・止まり {}]",
+                                  deepest->points[k].feature, (double)row.c0 * 1000.0 / 4294967296.0, row.penalty,
+                                  (double)row.lambda / 65536.0, deepest->points[k].stick);
+        }
+
+        const sim::PhysicsBody& a = world.Bodies()[deepest->bodyA];
+        const sim::PhysicsBody& b = world.Bodies()[deepest->bodyB];
+        Log(Channel::Physics, Level::Info, "  一番深い組 {}–{}(質量 {}/{} kg)・法線 y {:.3f}・点 {}:{}", deepest->bodyA,
+            deepest->bodyB, a.massMilligrams / 1000000, b.massMilligrams / 1000000,
+            (double)deepest->normal.y / (double)(1 << 30), deepest->count, points);
+    }
+
+    // CPU の食い込みを刻みごとに見る(区間の終わりだけでは衝突の瞬間を見落とす。T-1592)
+    void TrackCpuPenetration(Tolerance& tolerance, const PhysicsTestOptions& options, const sim::PhysicsWorld& world) {
+        const int64_t penetration = world.Stats().maxPenetration;
+        TracePenetration(options, "CPU", world.Tick(), penetration);
+        TraceDeepestManifold(options, world);
+        if (penetration <= tolerance.cpuMaxPenetrationEveryTick)
+            return;
+
+        tolerance.cpuMaxPenetrationEveryTick = penetration;
+        tolerance.cpuMaxPenetrationTick = world.Tick();
     }
 
     // GPU で初めから tickCount 刻み走らせる。world を渡したら、区間ごとに CPU も進めて比べる
@@ -577,7 +681,8 @@ namespace {
             const std::vector<sim::PhysicsBody> bodies = physics.ReadBodies();
             const sim::GpuPhysicsStats stats = physics.ReadStats();
             run.hashes.push_back(sim::GpuPhysics::StateHash(end, bodies));
-            UpdateSettling(run.settling, stats, bodies, previousBodies);
+            UpdateSettling(run.settling, stats, bodies, previousBodies, end);
+            TracePenetration(options, "GPU", end, stats.maxPenetration);
             previousBodies = bodies;
             if (world == nullptr)
                 continue;
@@ -585,6 +690,7 @@ namespace {
             while (world->Tick() < end) {
                 ApplyGravityChange(*world, options, world->Tick());
                 world->Step();
+                TrackCpuPenetration(run.tolerance, options, *world);
             }
 
             if (options.tolerant) {
@@ -671,6 +777,12 @@ namespace {
                 options.segmentTicks = std::max<uint64_t>(1, std::stoull(std::string(value)));
             else if (name == "--count")
                 options.convexCount = std::max(1u, (uint32_t)std::stoul(std::string(value)));
+            else if (name == "--impact")
+                options.impactIndex = std::clamp(std::stoi(std::string(value)), 0, lab::IMPACT_SCENE_COUNT - 1);
+            else if (name == "--pile-rounding-divisor")
+                options.pileRoundingDivisor = (uint32_t)std::stoul(std::string(value));
+            else if (name == "--penetration-trace")
+                options.penetrationTraceMillimeters = std::stod(std::string(value));
             else if (name == "--position-tolerance")
                 options.positionToleranceMillimeters = std::stod(std::string(value));
             else if (name == "--gravity")
@@ -686,9 +798,10 @@ namespace {
             arguments.erase(arguments.begin() + (std::ptrdiff_t)index, arguments.begin() + (std::ptrdiff_t)index + 2);
         }
 
-        const std::array<std::string_view, 12> scenes = {
-            "convex_contacts", "stack",  "mass_ratio",   "pile",        "wall",        "pendulum",
-            "chain",           "bridge", "bridge_break", "convex_drop", "convex_pile", "convex_heap"};
+        const std::array<std::string_view, 14> scenes = {
+            "impact_rounded", "impact_box",  "convex_contacts", "stack",      "mass_ratio",
+            "pile",           "wall",        "pendulum",        "chain",      "bridge",
+            "bridge_break",   "convex_drop", "convex_pile",     "convex_heap"};
         if (std::ranges::find(scenes, options.sceneName) == scenes.end())
             return std::nullopt;
 
@@ -808,6 +921,12 @@ namespace {
         }
 
         sim::PhysicsScene scene = MakeScene(physicsOptions->sceneName, *physicsOptions);
+        if (scene.bodies.empty()) {
+            Log(Channel::Physics, Level::Error, "gpu_physics_test: FAILED(場面を作れない: {})",
+                physicsOptions->sceneName);
+            return 1;
+        }
+
         physicsOptions->tolerant = !scene.convexShapes.empty();
         for (sim::PhysicsSceneBody& body : scene.bodies)
             body.rollingResistanceQ16 = physicsOptions->rollingResistanceQ16;
@@ -867,6 +986,11 @@ namespace {
                 Log(Channel::Physics, Level::Error, "gpu_physics_test: FAILED({})", toleranceError);
                 return 1;
             }
+        }
+
+        if (!tolerant && !physicsOptions->profile) {
+            Log(Channel::Physics, Level::Info, "CPU の食い込みの最大(全部の刻み): {:.3f} mm・刻み {}",
+                Millimeters(first->tolerance.cpuMaxPenetrationEveryTick), first->tolerance.cpuMaxPenetrationTick);
         }
 
         const auto second = RunSecond(*parts, device->Get(), *physicsOptions, tickCount, *first);

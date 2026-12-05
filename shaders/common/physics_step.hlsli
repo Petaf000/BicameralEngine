@@ -355,7 +355,25 @@ struct PxPreviousManifold {
     PxContactPoint Point(uint32_t j) { return manifold.points[j]; }
 };
 
-// 前の刻みの同じ特徴の点から λ・硬さ・静止摩擦の接触点を引き継ぐ
+// 丸めた凸の当たりの点の印(physics_convex_contact.hlsli の PX_FEATURE_ROUNDED と同じ値。箱どうしの特徴は使わないビット)
+FX_CONST uint32_t PX_ROUNDED_FEATURE_BIT = 1u << 29;
+
+// 丸めた凸の点の静止摩擦の留め点を捨てる、今の当たりの点とのずれ(2^-20 m。約 1 mm。T-1592)
+FX_CONST int64_t PX_ROUNDED_ANCHOR_DRIFT = 1 << 10;
+
+// 丸めた凸の当たりの点は、丸めた面の上を転がると同じ特徴のまま当たる所が動く(箱の特徴は角 = 物の決まった点)。
+// 前の留め点を保つと、留め点どうしは離れていないのに本当の当たる所が食い込んでいき、解きはそれを見ない(T-1592 の convex_pile の
+// 食い込み 15〜27 mm)。どちらかの物の局所で、今の当たりの点が留め点から PX_ROUNDED_ANCHOR_DRIFT を超えて動いたら留め点を捨てる
+FX_FN bool PxRoundedAnchorMoved(PxContactPoint oldPoint, PxContactPoint contactPoint) {
+    if ((contactPoint.feature & PX_ROUNDED_FEATURE_BIT) == 0)
+        return false;
+
+    const int64_t movedA = (int64_t)PxLength(PxSub(contactPoint.localA, oldPoint.localA));
+    const int64_t movedB = (int64_t)PxLength(PxSub(contactPoint.localB, oldPoint.localB));
+    return movedA >= PX_ROUNDED_ANCHOR_DRIFT || movedB >= PX_ROUNDED_ANCHOR_DRIFT;
+}
+
+// 前の刻みの同じ特徴の点から λ・硬さ・静止摩擦の接触点を引き継ぐ(丸めた凸の点で当たる所が動いたら接触点は今のもの。T-1592)
 template <typename Previous>
 FX_FN PxContactPoint PxInheritFromPrevious(PxContactPoint contactPoint, Previous old) {
     for (uint32_t j = 0; j < old.Count(); ++j) {
@@ -370,6 +388,11 @@ FX_FN PxContactPoint PxInheritFromPrevious(PxContactPoint contactPoint, Previous
         contactPoint.stick = oldPoint.stick;
         if (contactPoint.stick == 0)
             continue;
+
+        if (PxRoundedAnchorMoved(oldPoint, contactPoint)) {
+            contactPoint.stick = 0;
+            continue;
+        }
 
         contactPoint.localA = oldPoint.localA;
         contactPoint.localB = oldPoint.localB;
@@ -602,9 +625,6 @@ FX_FN PxRowBounds PxRowBoundsOf(uint32_t r, int64_t frictionBound, int64_t rolli
 
     return bounds;
 }
-
-// 丸めた凸の当たりの点の印(physics_convex_contact.hlsli の PX_FEATURE_ROUNDED と同じ値。箱どうしの特徴は使わないビット)
-FX_CONST uint32_t PX_ROUNDED_FEATURE_BIT = 1u << 29;
 
 // 行 r を解きに入れるか。転がりの行は、転がりの抵抗のある組の、丸めた凸の当たりの点だけ(D-748。T-1586)。
 // 箱どうし・抵抗 0 の組は転がりの行を足さない(= 前の版の抵抗 0 と同じ 6×6)

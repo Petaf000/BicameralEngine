@@ -37,6 +37,10 @@ namespace bicameral::sim {
         body.position = PxMakeVec3(source.position[0], source.position[1], source.position[2]);
         body.rotation = PxQuatNormalize(
             PxMakeQuat(source.rotation[0], source.rotation[1], source.rotation[2], source.rotation[3]));
+        body.velocity = PxMakeVec3(source.velocity[0], source.velocity[1], source.velocity[2]);
+        body.angularVelocity = PxMakeVec3(source.angularVelocity[0], source.angularVelocity[1],
+                                          source.angularVelocity[2]);
+        body.previousVelocity = body.velocity;  // 初めの刻みの加速度の見積もり(適応の引き継ぎ)を速さの跳びで狂わせない
         body.color = PX_NO_COLOR;
         body.rollingResistanceQ16 = source.rollingResistanceQ16;
 
