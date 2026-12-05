@@ -16,7 +16,7 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
 - [x] 本 2(T-1556 = docs/tickets/T-1556-joint-rows.md・ADR-0609。ブランチ t-1556-joint-rows)
 - [x] 本 3(T-1570 = docs/tickets/T-1570-joint-break.md。ブランチ t-1570-joint-break)
 - [x] 本 4 = T-1585(済。物の連立〔ジョイントでつながった塊を一度に解く (B2)〕の CPU の手本・場面の値 objectDirectSolve で入る・既定 false = 前の版と同じ。docs/tickets/T-1585-object-solve-cpu.md・ADR-0616。2026-12-04 main へ 本体 39 回目)
-- [ ] 本 4b = T-1586(丸めた凸の当たり。wt4 が作業中。docs/tickets/T-1586-rounded-convex-contact.md)
+- [ ] 本 4b = T-1586(① 丸めた凸の当たりの CPU の手本・済)・T-1591(② GPU・済 2026-12-05 = main へ 本体 40 回目・ADR-0624 Proposed・DXIL の float の範囲は Q236)・T-1592(③ 7 場面の比べ・未着手)
 - [ ] 本 5〜7(下の表)
 - [ ] どの本も: 既定の値で前の版と同じハッシュ(gpu_physics_*・physics_*・gpu_probe_physics*)・CPU と GPU がビット一致(D-709 の後も、この票の間は保つ。**本 4b の丸めた凸の当たりは float の当たりの式〔D-749〕なので許容誤差つき**)・release で警告 0・dxil_alloca_check・float_check
 
@@ -48,7 +48,7 @@ tools 側の試作(physics_lab・object_direct_gpu・impact_split_gpu)でしか�
 
 ## 結果(本 1。2026-12-04 wt4・RTX 3070 Ti)
 - 係数 0 で前の版と同じ: physics_*(checked 含む)・gpu_physics_stack/mass_ratio/pile/wall/stack_alternative が通った(CPU と GPU がビット一致・止まり方の合格)。
-- 係数 > 0: gpu_physics_pile_rolling(全部 0.1)で GPU と CPU がビット一致。physics_rolling: 20° 傾けた柱の 3 s 後の向き(四元数 z)が係数 0 で 759250566(= 90° 倒れた)・係数 0.5 で 186453673(20° のまま・速さ 0)。
+- 係数 > 0: gpu_physics_pile_rolling(**2026-12-05 T-1591 で gpu_physics_convex_pile_rolling〔箱の山の箱を丸めた直方体に〕に替えた**。全部 0.1)で GPU と CPU がビット一致。physics_rolling: 20° 傾けた柱の 3 s 後の向き(四元数 z)が係数 0 で 759250566(= 90° 倒れた)・係数 0.5 で 186453673(20° のまま・速さ 0)。
 - **1 ティックの費用(gpu_physics_test --profile・pile 1800 ティック)**: 係数 0 で 2.574 ms(T-1524 の 2.655 ms と同じ程度)・**係数 0.1 で 3.061 ms(+0.49 ms・+19 %)**。
   ほとんどが SolveColor(1.724 → 2.156 ms・1 回 9.8 → 12.3 µs。点ごとの行が 3 → 5 本)。使う色の最大 4 → 5(止まり方が変わって積み方が変わる)。食い込みの最大 5.9 → 1.0 mm・最後の速さ 0。
   → 転がりの抵抗を持つ材料が多い場面では物の物理が約 2 割重い(Q225 の 2 ms / 4 ms の見積もりに足す)。転がりの行を「丸めた凸の丸めの接触だけ」にすれば箱どうしの組では 0 になる(判断待ちの項)。
