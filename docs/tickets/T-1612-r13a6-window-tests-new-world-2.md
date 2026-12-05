@@ -1,6 +1,6 @@
 # T-1612 R-13a-6: 窓の試験の組 2(置く・プレイ・保存点)を新しい世界へ
 
-- Status: Doing(2026-12-05 wt2・t-1612-r13a-6)
+- Status: Done(2026-12-05 wt2・t-1612-r13a-6。main〔65670b49 = t-1609 のマージの記録の後〕へ rebase 済み)
 - 種類: 工学(試験の向け替え。エンジンの機能は変えない)
 - PC: 必須(ビルド・試験)
 - 見積もり: チャット 1 回分
@@ -16,7 +16,7 @@
 - [x] tests/CMakeLists.txt に新しい世界の版(名前は `<元の名前>_newworld`)。仮の世界の版は残す(外すのは R-13a-9)
 - [x] 新しい世界の record/play のハッシュ列が一致(再生の合格は「再生: OK.*一致 [1-9]」= ハッシュを 1 つ以上比べた)
 - [x] image_<名前> の新しい世界の基準(tests/images/probe_*_newworld.png)で差 0
-- [ ] release のビルド(警告 0)・dxil_alloca_check・archmap --check(rebase main の後)
+- [x] release のビルド(警告 0)・dxil_alloca_check・archmap --check(rebase main の後)
 
 ## 新しい世界の版の一覧
 | 仮の世界の版 | 新しい世界の版 | 違い |
@@ -63,3 +63,7 @@
 - 2026-12-05(wt2・t-1612-r13a-6。t-1611-r13a-5 の先頭から): 新しい世界の版 6 本 + 画像 2 組を足した。window_place(_tick0)_newworld_record が
   --auto-place の場所が新しい世界の見る体積の外で落ちたので、場所を両方の世界で同じ手順になる所へ移した。window_place_*(仮の世界 4 本)・
   window_place(_tick0)_newworld_* 4 本・window_regions_play_newworld_* 2 本が通った(新しい世界の再生はハッシュ 一致 50・52 / 不一致 0)。
+- 同日: main(65670b49。t-1576 の描画の質・t-1611 の後)へ rebase。release のビルド(警告 0)・archmap --check・dxil_alloca_check と、GPU の組 3 つ
+  (image_probe_(volume・slice)_newworld(_capture)・window_place_newworld_* / window_place_*・window_place_tick0_*〔仮の世界〕・window_place_tick0_newworld_*・
+  window_regions_play_newworld_* / 先にある新しい世界の版 window_newworld_editor(_play)・window_lab_newworld(_blank)・window_lab_compare_newworld)が通った。
+  画像は rebase の後も差 0(ずれた画素 0・色の差の最大 0)。新しい世界の再生はハッシュ 一致 50〜111 / 不一致 0。
