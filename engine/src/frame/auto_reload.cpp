@@ -35,6 +35,13 @@ namespace bicameral::frame {
             "        thermal_conductivity_mw_per_m_k = units.gas_conductivity(19),\n"
             "    },\n";
         constexpr std::string_view OZONE = "ozone";
+
+        // 木(セルロース)の比熱を 1 J/(mol·K) 上げる(--auto-play-table。T-1611)。月の重力は物と流れが読む値で、新しい世界
+        // (反応 + 熱の伝導だけ)には効かない。置く時のエネルギーは今の表の比熱で決まる(common/cell_edit.hlsli)ので、比熱を変えれば
+        // どちらの世界でも、表を書き換えた後のプレイが書き換える前と違う
+        constexpr std::string_view SPECIES_RETURN = "\nreturn species";
+        constexpr std::string_view CELLULOSE_HEAT_CAPACITY =
+            "\nspecies.cellulose.heat_capacity_mj_per_mol_k += 1000 -- --auto-play-table が足した(T-1611)\n";
         constexpr uint64_t RUN_TICKS_AFTER_SPECIES = 10;  // 物質を足した・消した表で流す刻み
 
         // 環境の値のホットリロード(T-0444): 重力を月の値(1.62 m/s²)に。地球の重力は標準パッケージ earth_environment にあるので、
@@ -56,28 +63,34 @@ namespace bicameral::frame {
     }  // namespace
 
     std::expected<std::vector<PackageEdit>, std::string> MakeSpeciesAndGravityEdit(const fs::path& packageRoot) {
-        const std::array<std::tuple<std::string_view, std::string_view, std::string_view, bool>, 2> places = {
+        // 同じファイルを 2 か所書き換える時は、1 つの書き換えにまとめる(書く時に後のものが前のものを消さないように)
+        const std::array<std::tuple<std::string_view, std::string_view, std::string_view, bool>, 3> places = {
             std::tuple{SPECIES_FILE, SPECIES_ANCHOR, OZONE_SPECIES, true},
+            std::tuple{SPECIES_FILE, SPECIES_RETURN, CELLULOSE_HEAT_CAPACITY, true},
             std::tuple{ENVIRONMENT_FILE, GRAVITY_BEFORE, GRAVITY_AFTER, false}};
 
         std::vector<PackageEdit> edits;
         for (const auto& [name, anchor, text, insert] : places) {
             const fs::path file = packageRoot / name;
-            auto original = ReadWhole(file);
-            if (!original)
-                return std::unexpected(original.error());
+            auto found = rng::find(edits, file, &PackageEdit::file);
+            if (found == edits.end()) {
+                auto original = ReadWhole(file);
+                if (!original)
+                    return std::unexpected(original.error());
 
-            const size_t at = original->find(anchor);
+                edits.push_back({.file = file, .original = *original, .edited = std::move(*original)});
+                found = std::prev(edits.end());
+            }
+
+            std::string& edited = found->edited;
+            const size_t at = edited.find(anchor);
             if (at == std::string::npos)
                 return std::unexpected(std::format("{} に書き換える所({})が無い", file.string(), anchor));
 
-            std::string edited = *original;
             if (insert)
                 edited.insert(at, text);
             else
                 edited.replace(at, anchor.size(), text);
-
-            edits.push_back({.file = file, .original = std::move(*original), .edited = std::move(edited)});
         }
 
         return edits;

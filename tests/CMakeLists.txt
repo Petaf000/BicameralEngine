@@ -1436,6 +1436,95 @@ set_tests_properties(window_table_edit_copy PROPERTIES FIXTURES_SETUP window_tab
 set_tests_properties(window_table_edit PROPERTIES LABELS gpu TIMEOUT 600 FIXTURES_REQUIRED window_table_edit_packages
   PASS_REGULAR_EXPRESSION "--auto-table-edit: 元の版 [0-9a-f]+ の表に戻った。OK")
 
+# --- 窓の試験の組 1(表と編集の流れ)の新しい世界の版(R-13a-5・T-1611) ---
+# 上の仮の世界の版(window_replay_*・window_blank_*・window_mixer_*・window_rebuild_*・window_mix_start・window_table_edit・
+# window_play_table_*)と同じ手順を --new-world で流す。仮の世界の版は R-13a-9 で外す(D-750 = 既定の世界の切り替えは気体・液体・物が
+# 新しい世界に入ってから)。再生ファイルの版 3 が世界の作りを持つので、再生には --new-world を付けない。
+# 新しい世界は物を持たないので --auto-push は外した。空回し(--sim-load・--sim-split)も新しい世界に無い(R-13a-7)ので、
+# 再生の分け方は目標 fps だけを変える
+set(WINDOW_REPLAY_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_replay_newworld.bcreplay)
+add_test(NAME window_replay_newworld_record
+         COMMAND bicameral --new-world --world sample --frames 300 --auto-click --record ${WINDOW_REPLAY_NEWWORLD_FILE})
+add_test(NAME window_replay_newworld_play COMMAND bicameral --replay ${WINDOW_REPLAY_NEWWORLD_FILE} --target-fps 30)
+set_tests_properties(window_replay_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_replay_newworld TIMEOUT 600)
+set_tests_properties(window_replay_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_replay_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "再生: OK.*一致 [1-9]")
+add_test(NAME window_replay_newworld_editor COMMAND bicameral --replay ${WINDOW_REPLAY_NEWWORLD_FILE} --editor --auto-time)
+set_tests_properties(window_replay_newworld_editor PROPERTIES LABELS gpu FIXTURES_REQUIRED window_replay_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "再生: OK")
+add_test(NAME window_replay_newworld_rewind
+         COMMAND bicameral --replay ${WINDOW_REPLAY_NEWWORLD_FILE} --editor --auto-rewind --save-interval 40)
+set_tests_properties(window_replay_newworld_rewind PROPERTIES LABELS gpu FIXTURES_REQUIRED window_replay_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "巻き戻し: 刻み [0-9]+.*→ 保存点の刻み 0.*再生: OK")
+add_test(NAME window_replay_newworld_no_packages
+         COMMAND bicameral --replay ${WINDOW_REPLAY_NEWWORLD_FILE} --packages ${CMAKE_CURRENT_BINARY_DIR}/no_such_packages)
+set_tests_properties(window_replay_newworld_no_packages PROPERTIES LABELS gpu FIXTURES_REQUIRED window_replay_newworld
+  TIMEOUT 600 PASS_REGULAR_EXPRESSION "再生ファイルの表を使う.*再生: OK")
+# ブランクの世界(D-455)の新しい世界: 何も起きない世界の記録 → 再生・刻み 0 の保存点へ戻して再生し直しても同じ
+set(WINDOW_BLANK_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_blank_newworld.bcreplay)
+add_test(NAME window_blank_newworld_record
+         COMMAND bicameral --new-world --editor --play --frames 120 --record ${WINDOW_BLANK_NEWWORLD_FILE})
+add_test(NAME window_blank_newworld_play COMMAND bicameral --replay ${WINDOW_BLANK_NEWWORLD_FILE} --target-fps 30)
+add_test(NAME window_blank_newworld_rewind
+         COMMAND bicameral --replay ${WINDOW_BLANK_NEWWORLD_FILE} --editor --auto-rewind --save-interval 40)
+set_tests_properties(window_blank_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_blank_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "世界: ブランクの世界")
+set_tests_properties(window_blank_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_blank_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "再生: OK.*一致 [1-9]")
+set_tests_properties(window_blank_newworld_rewind PROPERTIES LABELS gpu FIXTURES_REQUIRED window_blank_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "巻き戻し: 刻み [0-9]+.*→ 保存点の刻み 0.*再生: OK")
+# 環境ミキサー(T-0452)の新しい世界: 標準パッケージを全部足す → 当たる → 元素を外す → 初めの表。再生は棚なしで表を作る
+set(WINDOW_MIXER_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_mixer_newworld.bcreplay)
+add_test(NAME window_mixer_newworld_record
+         COMMAND bicameral --new-world --editor --play --auto-mixer --frames 3000 --record ${WINDOW_MIXER_NEWWORLD_FILE})
+add_test(NAME window_mixer_newworld_play COMMAND bicameral --replay ${WINDOW_MIXER_NEWWORLD_FILE} --target-fps 30)
+set_tests_properties(window_mixer_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_mixer_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "--auto-mixer: 外して初めの表")
+set_tests_properties(window_mixer_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_mixer_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "再生: OK.*一致 [1-9]")
+# 世界を作り直す(T-0453)の新しい世界: 空気で満たす(と依存)を足す → 当たる → 作り直す → 60 刻み。記録は作り直した所から
+set(WINDOW_REBUILD_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_rebuild_newworld.bcreplay)
+add_test(NAME window_rebuild_newworld_record
+         COMMAND bicameral --new-world --editor --play --auto-rebuild --frames 3000 --record ${WINDOW_REBUILD_NEWWORLD_FILE})
+add_test(NAME window_rebuild_newworld_play COMMAND bicameral --replay ${WINDOW_REBUILD_NEWWORLD_FILE} --target-fps 30)
+set_tests_properties(window_rebuild_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_rebuild_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "--auto-rebuild: 作り直した世界.*OK")
+set_tests_properties(window_rebuild_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_rebuild_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "再生: OK.*一致 [1-9]")
+# 標準パッケージを足して起動(--mix。T-0373)の新しい世界
+add_test(NAME window_mix_start_newworld
+         COMMAND bicameral --new-world --editor --play --frames 120
+                 --mix real_elements,real_matter,real_reactions,earth_environment,earth_air)
+set_tests_properties(window_mix_start_newworld PROPERTIES LABELS gpu TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "反応表: パッケージ .*earth_air")
+# 反応表のパネル(T-0219)の新しい世界: 写しの木の燃焼の速さを書き戻す → 当たる → 元に戻す → 元の版の表で終える
+set(WINDOW_TABLE_EDIT_NEWWORLD_PACKAGES ${CMAKE_CURRENT_BINARY_DIR}/table_edit_newworld_packages)
+add_test(NAME window_table_edit_newworld_copy
+         COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/data/packages ${WINDOW_TABLE_EDIT_NEWWORLD_PACKAGES})
+add_test(NAME window_table_edit_newworld
+         COMMAND bicameral --new-world --world sample --editor --play --auto-table-edit
+                 --packages ${WINDOW_TABLE_EDIT_NEWWORLD_PACKAGES} --frames 3000)
+set_tests_properties(window_table_edit_newworld_copy PROPERTIES FIXTURES_SETUP window_table_edit_newworld_packages)
+set_tests_properties(window_table_edit_newworld PROPERTIES LABELS gpu TIMEOUT 600
+  FIXTURES_REQUIRED window_table_edit_newworld_packages
+  PASS_REGULAR_EXPRESSION "--auto-table-edit: 元の版 [0-9a-f]+ の表に戻った。OK")
+# 表の差し替えを編集として扱う(T-0548)の新しい世界: --auto-play-table の手順 → 写しのフォルダ無しで再生ファイルの表だけで再生
+set(WINDOW_PLAY_TABLE_NEWWORLD_PACKAGES ${CMAKE_CURRENT_BINARY_DIR}/play_table_newworld_packages)
+set(WINDOW_PLAY_TABLE_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_play_table_newworld.bcreplay)
+add_test(NAME window_play_table_newworld_copy
+         COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/data/packages ${WINDOW_PLAY_TABLE_NEWWORLD_PACKAGES})
+add_test(NAME window_play_table_newworld_record
+         COMMAND bicameral --new-world --world sample --editor --auto-play-table --packages ${WINDOW_PLAY_TABLE_NEWWORLD_PACKAGES}
+                 --frames 2400 --record ${WINDOW_PLAY_TABLE_NEWWORLD_FILE})
+add_test(NAME window_play_table_newworld_play
+         COMMAND bicameral --replay ${WINDOW_PLAY_TABLE_NEWWORLD_FILE} --packages ${CMAKE_CURRENT_BINARY_DIR}/no_such_packages)
+set_tests_properties(window_play_table_newworld_copy PROPERTIES FIXTURES_SETUP window_play_table_newworld_packages)
+set_tests_properties(window_play_table_newworld_record PROPERTIES LABELS gpu TIMEOUT 600
+  FIXTURES_REQUIRED window_play_table_newworld_packages FIXTURES_SETUP window_play_table_newworld
+  PASS_REGULAR_EXPRESSION "--auto-play: .*OK")
+set_tests_properties(window_play_table_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_play_table_newworld
+  TIMEOUT 600 PASS_REGULAR_EXPRESSION "再生ファイルの表を使う.*再生: OK.*一致 [1-9]")
+
 # 画像の比較(T-0025、16 §5): 決まった刻みの始めで世界を止め、S(その刻み) を描いた画面を基準の画像(tests/images/)と比べる。
 # 写す(ランタイム)→ 比べる(tools/image_compare)の 2 つのテスト。実際の画像と差の画像はビルドのフォルダの images/ に出る。
 # 基準の作り方・置き換え方は 16 §5。窓を開くのでラベル gpu(CI は外す)。--frames は刻みに届かなかった時の上限
