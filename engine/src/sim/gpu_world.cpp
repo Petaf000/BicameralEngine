@@ -580,6 +580,16 @@ namespace bicameral::sim {
 
     // --- フレームを記録する ---
 
+    // 前のティックの境界 (E − 1, 0) が単位の中にあり、書き先が別か(T-1593。E = 単位の後ろのカーソルの刻み)
+    bool GpuWorld::PreviousExtractionFits(const WorldFrameInput& input) const {
+        const uint64_t endTick = AdvanceUnits(input.firstTick, input.firstUnit, input.unitCount).tick;
+        const bool startsBefore = endTick >= 1 && (input.firstTick < endTick - 1 ||
+                                                   (input.firstTick == endTick - 1 && input.firstUnit == 0));
+
+        return input.extract && startsBefore && input.previousExtractionTarget < VIEW_TARGET_COUNT &&
+               input.previousExtractionTarget != input.extractionTarget;
+    }
+
     bool GpuWorld::ValidateInput(uint32_t slot, const WorldFrameInput& input) const {
         const bool inRange = slot < FRAME_SLOT_COUNT && input.firstUnit < UNITS_PER_TICK &&
                              input.unitCount <= MAX_UNITS_PER_FRAME && input.extractionTarget < VIEW_TARGET_COUNT &&
@@ -588,6 +598,13 @@ namespace bicameral::sim {
             Log(Channel::Sim, Level::Error,
                 "GpuWorld のフレームの入力が範囲外: slot {} 単位 {}+{} コマンド {} 書き先 {}", slot, input.firstUnit,
                 input.unitCount, input.commands.size(), input.extractionTarget);
+            return false;
+        }
+
+        if (input.extractPrevious && !PreviousExtractionFits(input)) {
+            Log(Channel::Sim, Level::Error, "GpuWorld の前のティックの抽出が範囲外: 単位 ({}, {})+{} 書き先 {} / {}",
+                input.firstTick, input.firstUnit, input.unitCount, input.previousExtractionTarget,
+                input.extractionTarget);
             return false;
         }
 
@@ -999,9 +1016,18 @@ namespace bicameral::sim {
     bool GpuWorld::RecordUnits(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input) {
         FrameSlot& frame = m_slots[slot];
         uint32_t summaryIndex = 0;
+        const uint64_t endTick = AdvanceUnits(input.firstTick, input.firstUnit, input.unitCount).tick;
         for (uint32_t index = 0; index < input.unitCount; ++index) {
             const UnitPosition position = AdvanceUnits(input.firstTick, input.firstUnit, index);
             const uint64_t tick = position.tick;
+            // 前のティックの境界 S(E − 1)(T-1593): その境界の単位の前 = 前のティックの刻む単位の後ろで見る体積へ。
+            // 次の単位がセルを書く前に、見る体積の段の読みを終える
+            if (input.extractPrevious && position.unit == 0 && tick + 1 == endTick) {
+                RecordViewVolume(list, input.previousExtractionTarget, false);
+                m_box.Nest().SetExternalViews(0, 0);
+                GlobalUavBarrier(list);
+            }
+
             if (position.unit == TICK_UNIT) {
                 // (E, 1) から始めるフレーム: 前の段(足したコマンド・保存点の置き場)を読み書きし終えてから刻む
                 if (index == 0)
@@ -1152,10 +1178,25 @@ namespace bicameral::sim {
     }
 
     void GpuWorld::RecordExtract(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input) {
+        RecordViewVolume(list, input.extractionTarget, input.writeSolidMark);
+        if (!input.afterExtract)
+            return;
+
+        // 書いた刻みの境界: 単位の後ろのカーソルの刻み((E, 1) で止めたなら E = 当てた後・刻む前の状態)
+        WorldExtractContext context{.tick = AdvanceUnits(input.firstTick, input.firstUnit, input.unitCount).tick,
+                                    .slot = slot,
+                                    .view = m_views[input.extractionTarget].Get(),
+                                    .debugRing = m_ring.GpuAddress(),
+                                    .keepAlive = &m_slots[slot].keepAlive};
+        input.afterExtract(list, context);
+    }
+
+    // 見る体積を書く(前の段が書いたセルを読む)。固い物の印は頼まれた時だけ
+    void GpuWorld::RecordViewVolume(ID3D12GraphicsCommandList10* list, uint32_t target, bool writeSolidMark) {
         GlobalUavBarrier(list);
 
         GpuMultires& nest = m_box.Nest();
-        ID3D12Resource* view = m_views[input.extractionTarget].Get();
+        ID3D12Resource* view = m_views[target].Get();
         const uint32_t side = ViewCellsPerSide();
         const std::array<uint32_t, 3> offset = BoxOffsetInView();
         const std::array<uint32_t, VIEW_VOLUME_SPECIES_COUNT>& species = m_viewSpecies;
@@ -1167,21 +1208,10 @@ namespace bicameral::sim {
                                     DivideUp(side * side * side, gpuworld::GW_GROUP_THREADS), external);
 
         // 固い物の印(頼まれたフレームだけ。区画は別の語なので見る体積の段と並んでよい。T-1441・D-733)
-        if (input.writeSolidMark && m_extractSolidPipeline) {
+        if (writeSolidMark && m_extractSolidPipeline) {
             nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_extractSolidPipeline.Get(),
                                         DivideUp(ViewVolumeSolidMarkWords(side), gpuworld::GW_GROUP_THREADS), external);
         }
-
-        if (!input.afterExtract)
-            return;
-
-        // 書いた刻みの境界: 単位の後ろのカーソルの刻み((E, 1) で止めたなら E = 当てた後・刻む前の状態)
-        WorldExtractContext context{.tick = AdvanceUnits(input.firstTick, input.firstUnit, input.unitCount).tick,
-                                    .slot = slot,
-                                    .view = view,
-                                    .debugRing = m_ring.GpuAddress(),
-                                    .keepAlive = &m_slots[slot].keepAlive};
-        input.afterExtract(list, context);
     }
 
     void GpuWorld::RecordReadbacks(ID3D12GraphicsCommandList10* list, uint32_t slot) {

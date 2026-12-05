@@ -19,7 +19,9 @@ StructuredBuffer<uint32_t> extraction1 : register(t1);
 StructuredBuffer<uint32_t> extraction2 : register(t2);
 StructuredBuffer<uint32_t> extraction3 : register(t3);
 StructuredBuffer<uint32_t> extraction4 : register(t4);
-ByteAddressBuffer frame : register(t5);  // DebugViewConstants(148 バイト)
+StructuredBuffer<uint32_t> extraction5 : register(t5);
+StructuredBuffer<uint32_t> extraction6 : register(t6);
+ByteAddressBuffer frame : register(t7);  // DebugViewConstants(148 バイト)
 
 // --- 表示の仕方と重ね書き(render/debug_view_constants.h の DebugViewMode・VIEW_FLAG_*)---
 static const uint32_t VIEW_MODE_VOLUME = 0;
@@ -65,7 +67,7 @@ static const float LINE_WIDTH_PIXELS = 1.2;
 // フレームの定数(render/debug_view_constants.h の DebugViewConstants と同じ並び。148 バイト)
 struct ViewConstants {
     // --- 何をどこに描くか ---
-    uint32_t extraction;  // 読む抽出(0〜4。補間する時は新しい方)
+    uint32_t extraction;  // 読む抽出(0〜6。補間する時は新しい方)
     float2 viewport;      // 描く大きさ(画素)
     uint32_t flags;       // VIEW_FLAG_* の組み合わせ
 
@@ -161,7 +163,13 @@ uint32_t LoadExtraction(uint32_t extraction, uint32_t index) {
     if (extraction == 3)
         return extraction3[index];
 
-    return extraction4[index];
+    if (extraction == 4)
+        return extraction4[index];
+
+    if (extraction == 5)
+        return extraction5[index];
+
+    return extraction6[index];
 }
 
 // 世界のセルの 4 語の始まり

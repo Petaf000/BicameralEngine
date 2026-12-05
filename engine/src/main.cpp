@@ -16,6 +16,8 @@
 //                                    補間する。先に進めた分は入力の遅れになる。結果は変えない。T-1575・D-745)
 //   --sim-load <n>                   重さの試験: 刻みに結果に入らない計算を n 回足す(世界が遅くなるのを見る。D-202)
 //   --sim-split <k>                  重さの試験を k 個の単位に分ける(1 フレームに予算ぶんの単位だけ投げる。既定 1)
+//   --sim-load-period <p>            重さの試験を p ティックごとの山にする(tick % p < --sim-load-burst のティックだけ重い。既定 0 = 毎ティック。
+//   --sim-load-burst <b>             仮の世界だけ。割れた瞬間のような山をならせるかの測り。T-1593。b の既定 1)
 //   --render-normal                  描画のキューの優先度を NORMAL にする(既定 HIGH。比較用)
 //   --world-speed <x>                作り手が決める世界の時間の速さ(0 = 止める・0.25 = スロー・2 = 早送り。0 か 1/64〜16。既定 1。
 //                                    結果は変えない。早送りは 1 ティックの予算が ÷ 速さになる。T-1578・D-754)
@@ -330,6 +332,12 @@ namespace {
         if (argument == L"--sim-split")
             loop.simSplit = *value;
 
+        if (argument == L"--sim-load-period")
+            loop.simLoadPeriod = *value;
+
+        if (argument == L"--sim-load-burst")
+            loop.simLoadBurst = *value;
+
         if (argument == L"--screenshot-tick")
             loop.screenshotTick = *value;
 
@@ -433,6 +441,7 @@ namespace {
                 continue;
             else if ((argument == L"--frames" || argument == L"--latency" || argument == L"--target-fps" ||
                       argument == L"--sim-lead" || argument == L"--sim-load" || argument == L"--sim-split" ||
+                      argument == L"--sim-load-period" || argument == L"--sim-load-burst" ||
                       argument == L"--screenshot-tick" || argument == L"--save-points" ||
                       argument == L"--save-interval") &&
                      hasValue) {

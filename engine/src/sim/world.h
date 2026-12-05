@@ -48,6 +48,12 @@ namespace bicameral::sim {
         // 固い物の印の区画も書くか(extract のフレームだけ。区画を持たない世界〔ViewVolume().solidMark が偽〕は何もしない。
         // 筆が「面に沿って」の時だけ頼む = エディタでも使わない時は費用 0。T-1441・D-733)
         bool writeSolidMark = false;
+        // 1 つ前のティックの境界も抽出する(T-1593・ADR-0623): E = 単位の後ろのカーソルの刻みのとき、単位の途中でカーソルが
+        // (E − 1, 0) に来た所の状態 S(E − 1) を previousExtractionTarget へ(extractionTarget とは別の書き先)。
+        // 呼ぶ側の約束: extract が真・ExtractsPreviousTick() が真・E ≥ 1・最初の単位の場所が (E − 1, 0) 以前。
+        // 1 フレームで 2 ティック以上進んでも、描画が隣り合う 2 ティックの間を混ぜられるように(ティックごとに抽出すると費用が増えるので最後の 2 つだけ)
+        bool extractPrevious = false;
+        uint32_t previousExtractionTarget = 0;
 
         // GPU のキューへ足す新しいコマンド。(targetTick, sequence) の昇順・targetTick は NextApplyTick 以上・数は FreeCommandSlots() 以下
         std::span<const Command> commands;
@@ -89,6 +95,8 @@ namespace bicameral::sim {
         // 次に記録する単位が (tick, unit) のとき、まだ記録していない最初の適用の単位の刻み
         [[nodiscard]] virtual uint64_t NextApplyTick(uint64_t tick, uint32_t unit) const = 0;
         [[nodiscard]] virtual uint32_t FreeCommandSlots() const = 0;
+        // WorldFrameInput::extractPrevious を受けるか(作れない世界は偽 = 呼ぶ側は最後の 1 ティックだけを抽出する。T-1593)
+        [[nodiscard]] virtual bool ExtractsPreviousTick() const { return false; }
 
         // slot のリストに単位を記録して返す。呼ぶ側の約束: slot の前のリストを GPU が終えている。失敗なら nullptr(理由はログ)
         [[nodiscard]] virtual ID3D12CommandList* RecordFrame(uint32_t slot, const WorldFrameInput& input) = 0;

@@ -11,7 +11,7 @@
 namespace bicameral::render {
     namespace {
 
-        // t0〜t4 抽出の 5 組・t5 フレームの定数(debug_view.hlsl)
+        // t0〜t6 抽出の 7 組・t7 フレームの定数(debug_view.hlsl)
         constexpr gpu::RootSignatureLayout ROOT_LAYOUT{.srvCount = DEBUG_VIEW_EXTRACTION_COUNT + 1};
         constexpr std::array<float, 4> CLEAR_COLOR = {0.02f, 0.02f, 0.03f, 1.0f};
 

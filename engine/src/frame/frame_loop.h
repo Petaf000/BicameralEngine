@@ -62,6 +62,9 @@ namespace bicameral::frame {
         // --- 重さの試験(R-LOOP-2)---
         uint32_t simLoad = 0;   // 1 刻みに足す繰り返し(0 なら無し)
         uint32_t simSplit = 1;  // 何個の単位に分けるか
+        // 重さを足すティックを間引く(T-1593。山を作る): 0 なら毎ティック・P なら tick % P < simLoadBurst のティックだけ(仮の世界だけ)
+        uint32_t simLoadPeriod = 0;
+        uint32_t simLoadBurst = 1;
 
         // --- 入力・記録・再生 ---
         bool autoClick = false;  // 自動でクリックを入れる(人がいない自動の確認でイベントの流れを通す)
