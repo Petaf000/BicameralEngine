@@ -62,3 +62,5 @@
 - 2026-12-05(wt4): T-1591 の後の引き継ぎを書いた(着手は次の巡)。
 - 2026-12-05(wt4・t-1592-convex-scenes): convex_pile の沈み込みの原因(丸めた凸の静止摩擦の留め点)を直した・欠片の場面の道具(lab::MakeImpactEngineScene・場面の初めの速さ)・
   7 場面のうち 2・6 番を GPU で比べた・費用の分け(SolveColor・広域の選別)と 4 ms への道の案。T-1602(GPU の固定の数)・ADR-0629 を起こした。
+- 2026-12-05(wt4): rebase main(120a370e)の後に release 警告 0 で、dxil_alloca_check・float_check_*・physics_*(physics_lab_impact・_convex を含む 26 本)・
+  gpu_physics_convex_*(5 本)・gpu_physics_impact_*(3 本)・gpu_physics_(stack|mass_ratio|pile|stack_warp|stack_alternative|pendulum|bridge_break)・gpu_probe_physics が通った。archmap --check OK。
