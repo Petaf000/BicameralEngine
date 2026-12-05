@@ -10,7 +10,7 @@
 // 確かめ(合わなければ終了コード 1): 2 つの形のページがビット単位で同じ / 液体の総量・煙の総量が同じ(落ちた包み 0)/
 // まとめた形を 2 回でビット単位で同じ / 水と煙と熱が動いた。
 // 走らせ方: job.py run -Preset release -Exe gpu_cell_same_pass_bench [-- --ticks 120] [--sides 1,11,22]
-// 眠る段(T-1535 3 本目): 既定は眠る段のコードを回し(LQ_FLAG_SLEEP・Sleep のパス)、全部のページを CP_WAKE_FORCED で起こしたままにする
+// 眠る段(T-1535 3 本目・4 本目): 既定は眠る段と起きる段のコードを回し(LQ_FLAG_SLEEP・Sleep・Wake のパス)、全部のページを CP_WAKE_FORCED で起こしたままにする
 // (何も眠らない場面の費用)。`--no-sleep` は眠る段を切る(比べ)。
 // --lists(T-1547 (b)): まとめた形を、窓のループと同じく枠 4 つのリストで待たずに投げ、1 本に 1 ティックと 2 ティックで
 // 1 ティックあたりの GPU の幅(リストの間の空きを含む)・リストの中・記録の CPU・壁時計を比べる([--rounds 7] [--warm 3])。
@@ -53,6 +53,7 @@ namespace {
     constexpr uint32_t DISPATCH_ARGS_BYTES = 12;  // 間接の Dispatch の引数(x・y・z)
     constexpr uint64_t BORDER_ARGS_OFFSET = 16;   // listArgs の境の引数(liquid_pressure.hlsli。T-1535 2 本目)
     constexpr uint64_t ALL_ARGS_OFFSET = 32;      // listArgs の起きた全部の一覧の引数(T-1535 3 本目)
+    constexpr uint64_t DEPOSIT_ARGS_OFFSET = 48;  // listArgs の起こすページの引数(WakeList が書く。T-1535 4 本目)
     constexpr uint32_t FLAG_SLEEP = 64;           // 眠る段(liquid_pressure.hlsli の LQ_FLAG_SLEEP)
     constexpr uint32_t SIDE_WORDS_PER_PAGE = cell_page::CP_SIDE_WORDS;  // ページの見出し + 密な並び(T-1535)
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
@@ -92,6 +93,8 @@ namespace {
         ApplyBorder,
         Settle,
         Sleep,
+        WakeList,
+        Wake,
         Count
     };
 
@@ -113,7 +116,9 @@ namespace {
                                             "apply_interior",
                                             "apply_border",
                                             "settle",
-                                            "sleep"};
+                                            "sleep",
+                                            "wake_list",
+                                            "wake"};
 
     // cell_same_pass の入口(液体の ② ④ を含む Face・Apply は内側と境の 2 つの版)
     enum class Same : uint8_t {
@@ -367,7 +372,8 @@ namespace {
         return {pages * PAGE_BYTES,
                 pages * PAGE_BYTES,
                 (pages + LEVEL_HEADER) * 4,
-                pages * 3 * 4,  // 起きた全部の一覧 + 内側・境(Split が書く)+ 器の液体のページ(T-1535 3 本目)
+                pages * 4 *
+                    4,  // 起きた全部の一覧 + 内側・境 + 器の液体のページ + 預かりを配るページ(T-1535 3 本目・4 本目)
                 cells * 4,
                 cells * 12,
                 cells * 16,
@@ -453,6 +459,16 @@ namespace {
         void Run(Liquid entry, uint32_t groups) { Run(context->liquid[static_cast<uint32_t>(entry)].Get(), groups); }
 
         // 起きた全部の一覧を Split が書いた引数で回す(T-1535 3 本目。--unsplit は直接)
+        // 起きたページを整える・預かりを配る(T-1535 4 本目。WakeList が書いた数 = 何も眠らなければ 0 グループ)
+        void RunDeposits(ID3D12Resource* listArgs) {
+            list->SetPipelineState(context->liquid[static_cast<uint32_t>(Liquid::Wake)].Get());
+            list->ExecuteIndirect(context->dispatchSignature.Get(), 1, listArgs, DEPOSIT_ARGS_OFFSET, nullptr, 0);
+
+            const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
+            list->ResourceBarrier(1, &barrier);
+            ++dispatches;
+        }
+
         void RunAll(Liquid entry, ID3D12Resource* listArgs) {
             if (context->unsplit) {
                 Run(entry, pages);
@@ -562,6 +578,14 @@ namespace {
     void RecordLiquidSolve(Recorder& recorder, const World& world) {
         ID3D12Resource* listArgs = world.buffers[ListArgs].Get();
         // 器の一覧から起きたページを集めて内側と境に分ける(T-1535 2 本目・3 本目。引数を UAV へ戻すのは ④ の後 = RecordTick)
+        if (recorder.context->sleep) {
+            // 要求のあるページを起こす・預かりを配る(T-1535 4 本目。全部が起きているので 0 グループ)
+            recorder.Run(Liquid::WakeList, 1);
+            TransitionArgs(recorder, world, true);
+            recorder.RunDeposits(listArgs);
+            TransitionArgs(recorder, world, false);
+        }
+
         recorder.Run(Liquid::Split, 1);
         TransitionArgs(recorder, world, true);
 

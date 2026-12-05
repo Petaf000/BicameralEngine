@@ -64,12 +64,19 @@ static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
 // 変わった量は「ε を 16 とする整数」(C-5 の SL_H_CHANGE と同じ単位)。ページの最大が 16 未満のティックが N_s 続き、その間の和が
 // LQ_SLEEP_DRIFT_LIMIT 未満なら眠る(ゆっくり変わり続ける所は眠らない)。眠る条件は「止まっている」ではなく「状態が変わらない」(claude/54 の広い水の作戦)
 #define LQ_SLEEP_QUIET_TICKS 32u  // N_s
-#define LQ_SLEEP_DRIFT_LIMIT 32u  // 静かな窓の変わった量の和(× 16)の上限 = ε の 2 倍
-#define LQ_SLEEP_EPS_AMOUNT 16u   // 量の ε(単位。満ち = 60000。C-5 の 16)
-#define LQ_SLEEP_GROUP 64u        // LqSleep のスレッドの数(ページの写し = 64 × 24 × 16 B)
-#define LQ_CHANGE_STILL 16u       // ε の 1 倍
+// 静かな窓の変わった量の和(× 16)の上限 = 1 ティックあたり平均 ε の 3/4(T-1535 4 本目で 32 = ε の 2 倍から広げた。仮・ADR-0628:
+// 動いた後の水は数値の揺れ〔量 7 単位・面の速さ 0.0017 m/s / ティック〕が残り、ε の 2 倍では 60 秒たっても 1 ページも眠らなかった)
+#define LQ_SLEEP_DRIFT_LIMIT 384u
+#define LQ_SLEEP_EPS_AMOUNT 16u  // 量の ε(単位。満ち = 60000。C-5 の 16)
+#define LQ_SLEEP_GROUP 64u       // LqSleep のスレッドの数(ページの写し = 64 × 24 × 16 B)
+#define LQ_CHANGE_STILL 16u      // ε の 1 倍
 // P のずれ(面 C の暖めた始まり)の ε(m²/s²。C-5 の εp。液体の値は未確認)
 static const float LQ_SLEEP_EPS_PRESSURE = 0.02f;
+
+// --- 起きる段の値(T-1535 4 本目・ADR-0628。仮 = 測って直す)---
+// 預かり(6 面の |液体の体積| の和)がこの量に届いたら起こす(量の ε と同じ。届かない預かりは見出しに溜めたまま眠り続ける)
+#define LQ_WAKE_DEPOSIT_UNITS LQ_SLEEP_EPS_AMOUNT
+#define LQ_WAKE_GROUP 64u  // LqWake のスレッドの数(面の 1 層 = 8 × 8 セル)
 
 static const uint LQ_FULL = 60000u;      // 量の 1.0(design-cells §1 の注)
 static const uint LQ_HOLD_MAX = 65535u;  // 天井(壁)の下のセルが持てる量(u16 の上限 = 9 % まで溢れて持つ。T-1526)
@@ -116,8 +123,9 @@ RWByteAddressBuffer pagesWrite : register(u1);
 // 頭の LQ_LEVELS 語 = レベルごとの表の始まり(無いレベルは LQ_NONE)。表 = レベルの中のページの位置(x + X (z + Z y)。
 // X・Z はそのレベルのページの数)→ プールの番号(無ければ LQ_NONE。プールの番号は全部のレベルで共通)
 RWStructuredBuffer<uint> pageOf : register(u2);
-// 液体のページの一覧(位置 | レベル << LQ_LEVEL_SHIFT。プールの大きさ × 3): [0, …) = 起きた全部の一覧・[poolPages, 2 × poolPages) = 内側と境・
-// [2 × poolPages, 2 × poolPages + listCount) = 器の液体のページ(スリープしたページも。器 / CPU が書く)。前の 2 つは LqSplit が書く
+// 液体のページの一覧(位置 | レベル << LQ_LEVEL_SHIFT。プールの大きさ × 4): [0, …) = 起きた全部の一覧・[poolPages, 2 × poolPages) = 内側と境・
+// [2 × poolPages, 2 × poolPages + listCount) = 器の液体のページ(スリープしたページも。器 / CPU が書く)・
+// [3 × poolPages, …) = 起こす一覧(起きたばかり・配り残しのある起きたページ。LqWakeList が書く。T-1535 4 本目)。前の 2 つは LqSplit が書く
 RWStructuredBuffer<uint> awakeList : register(u3);
 RWStructuredBuffer<float> etaRun : register(u4);  // セルの局所の水面の高さ η_run(m。セルの番号で引く)
 RWByteAddressBuffer velocity : register(u5);      // セルの +x・+y・+z の面の速さ(f32 × 3)
@@ -146,8 +154,8 @@ RWStructuredBuffer<uint> pageStore : register(u19);
 // ページの見出しと見出しの隣の密な並び(cell_page_store.hlsli の CP_SIDE_*。ページのプールの番号で引く。T-1535):
 // スリープの印(CP_FLAG_ASLEEP)を読み、スリープしたページの預かり(CP_FACE_LIQUID)とウェイクの要求(CP_H_WAKE)へ原子的に足す
 RWStructuredBuffer<uint> pageSide : register(u20);
-// 間接の Dispatch の引数(LqSplit が書く。[0] 内側のページの数・1・1 / [16] 境のページの数・1・1 / [32] 起きた全部のページの数・1・1。
-// T-1535 2 本目・3 本目)。
+// 間接の Dispatch の引数(LqSplit が書く。[0] 内側のページの数・1・1 / [16] 境のページの数・1・1 / [32] 起きた全部のページの数・1・1 /
+// [48] 起こす一覧のページの数・1・1 = LqWakeList が書く。T-1535 2 本目・3 本目・4 本目)。
 // 間接の引数の状態に移すので、シェーダーが読む一覧(awakeList の後ろ半分)とは別のバッファ
 RWByteAddressBuffer listArgs : register(u21);
 
@@ -548,6 +556,28 @@ float FrozenPressure(uint cell) {
 
 void RequestWake(uint slot, uint reason) {
     InterlockedOr(pageSide[CpSideWord(slot, CP_H_WAKE)], reason);
+}
+
+// --- 起きる段(T-1535 4 本目・ADR-0628)---
+// スリープしたページの預かりの大きさ(6 面の |液体の体積| の和。LQ_WAKE_DEPOSIT_UNITS で止める = 足しても溢れない)
+uint DepositMagnitude(uint slot) {
+    uint total = 0;
+
+    [unroll] for (uint face = 0; face < CP_FACES; ++face) {
+        const uint bits = pageSide[CpDepositWord(slot, face, CP_FACE_LIQUID)];
+        const uint magnitude = (bits & 0x80000000u) != 0u ? 0u - bits : bits;
+        total = min(total + min(magnitude, LQ_WAKE_DEPOSIT_UNITS), LQ_WAKE_DEPOSIT_UNITS);
+    }
+
+    return total;
+}
+
+// スリープしたページを起こすか: 預かりのほかの要求(境の面の速さ・コマンド・強制・見回り・日)はいつも、預かりは閾値に届いた時だけ
+bool WakeRequested(uint slot, uint wake) {
+    if ((wake & ~CP_WAKE_DEPOSIT) != 0u)
+        return true;
+
+    return (wake & CP_WAKE_DEPOSIT) != 0u && DepositMagnitude(slot) >= LQ_WAKE_DEPOSIT_UNITS;
 }
 
 // --- 静かの判定(T-1535 3 本目・design-cells §5.1): セルの変わった量を「ε を 16 とする整数」でページの最大(CP_H_CHANGE)へ ---

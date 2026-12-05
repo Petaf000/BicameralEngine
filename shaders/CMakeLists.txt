@@ -493,7 +493,7 @@ bicameral_add_shader(sim/placement_refine_check.hlsl PROFILE cs_6_8 ENTRY Main)
 # 液体の陰解法の圧力(C3)をページの上で(T-1476・T-1477 局所の水面と運動量の移流・float_check の例外 = BICAMERAL_FLOAT_ALLOWED)。呼ぶ順は tests/gpu_liquid_pages_test.cpp。
 # liquid_pages_* = liquid_pressure.hlsli の LIQUID_SOLVE_INT64 の既定(Q215 仮 = (c) 32bit)・liquid_pages_int_* = 比べのための (b) 64bit の整数
 foreach(_entry IN ITEMS Split:split Capture:capture Height:height Resolve:resolve Residual:residual Direction:direction
-                       Update:update Reduce:reduce Outflow:outflow Settle:settle Sleep:sleep)
+                       Update:update Reduce:reduce Outflow:outflow Settle:settle Sleep:sleep WakeList:wake_list Wake:wake)
   string(REPLACE ":" ";" _pair "${_entry}")
   list(GET _pair 0 _function)
   list(GET _pair 1 _name)

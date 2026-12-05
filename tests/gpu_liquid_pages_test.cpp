@@ -63,6 +63,7 @@ namespace {
     constexpr uint32_t DISPATCH_ARGS_BYTES = 12;  // 間接の Dispatch の引数(x・y・z)
     constexpr uint64_t BORDER_ARGS_OFFSET = 16;   // listArgs の境の引数(liquid_pressure.hlsli。T-1535 2 本目)
     constexpr uint64_t ALL_ARGS_OFFSET = 32;      // listArgs の起きた全部の一覧の引数(T-1535 3 本目)
+    constexpr uint64_t DEPOSIT_ARGS_OFFSET = 48;  // listArgs の起こすページの引数(WakeList が書く。T-1535 4 本目)
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t LEVEL_SHIFT = 30;  // awakeList の値 = 位置 | レベル << 30
     constexpr uint32_t NO_PAGE = 0xFFFFFFFFu;
@@ -108,6 +109,8 @@ namespace {
         ApplyBorder,
         Settle,
         Sleep,
+        WakeList,
+        Wake,
         Count
     };
 
@@ -129,7 +132,9 @@ namespace {
                                            "apply_interior",
                                            "apply_border",
                                            "settle",
-                                           "sleep"};
+                                           "sleep",
+                                           "wake_list",
+                                           "wake"};
 
     enum class Solve : uint8_t { Float32, Int64 };
 
@@ -316,7 +321,7 @@ namespace {
         uint32_t readIndex = 0;
         ComPtr<ID3D12Resource> pages[2];
         ComPtr<ID3D12Resource> pageOf;
-        // 起きた全部の一覧 + 内側・境(Split が書く)+ 器の液体のページ(プールの大きさ × 3。T-1535 3 本目)
+        // 起きた全部の一覧 + 内側・境(Split が書く)+ 器の液体のページ + 預かりを配るページ(プールの大きさ × 4。T-1535 3 本目・4 本目)
         ComPtr<ID3D12Resource> awakeList;
         ComPtr<ID3D12Resource> listArgs;  // 内側・境・起きた全部の間接の Dispatch の引数(Split が書く)
         ComPtr<ID3D12Resource> etaRun;
@@ -473,7 +478,7 @@ namespace {
         world.pages[0] = make(uint64_t{world.scene.PoolPages()} * PAGE_BYTES);
         world.pages[1] = make(uint64_t{world.scene.PoolPages()} * PAGE_BYTES);
         world.pageOf = make((uint64_t{LEVEL_HEADER} + world.scene.PoolPages()) * 4);
-        world.awakeList = make(uint64_t{world.scene.PoolPages()} * 3 * 4);
+        world.awakeList = make(uint64_t{world.scene.PoolPages()} * 4 * 4);
         world.listArgs = make(256);
         world.etaRun = make(cells * 4);
         world.velocity = make(cells * VELOCITY_BYTES);
@@ -544,11 +549,11 @@ namespace {
             list->ResourceBarrier(1, &barrier);
         }
 
-        // 起きた全部の一覧を Split が書いた引数で回す(T-1535 3 本目)
-        void DispatchAll(Entry entry, ID3D12Resource* listArgs) {
+        // 起きた全部の一覧(預かりを配る一覧は offset = DEPOSIT_ARGS_OFFSET)を Split が書いた引数で回す(T-1535 3 本目・4 本目)
+        void DispatchAll(Entry entry, ID3D12Resource* listArgs, uint64_t offset = ALL_ARGS_OFFSET) {
             const auto variant = static_cast<uint32_t>(solve);
             list->SetPipelineState(context->pipelines[variant][static_cast<uint32_t>(entry)].Get());
-            list->ExecuteIndirect(context->dispatchSignature.Get(), 1, listArgs, ALL_ARGS_OFFSET, nullptr, 0);
+            list->ExecuteIndirect(context->dispatchSignature.Get(), 1, listArgs, offset, nullptr, 0);
 
             const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
             list->ResourceBarrier(1, &barrier);
@@ -651,6 +656,14 @@ namespace {
         recorder.Stamp();
 
         // 器の一覧から起きたページを集めて内側と境に分ける(T-1535 2 本目・3 本目。全部の一覧のパスも間接の Dispatch で)
+        if ((recorder.context->flags & FLAG_SLEEP) != 0) {
+            // 要求のあるページを起こし、面 E を戻して預かりを配る(T-1535 4 本目)
+            recorder.Dispatch(Entry::WakeList, 1);
+            TransitionArgs(recorder, world, true);
+            recorder.DispatchAll(Entry::Wake, args, DEPOSIT_ARGS_OFFSET);
+            TransitionArgs(recorder, world, false);
+        }
+
         recorder.Dispatch(Entry::Split, 1);
         TransitionArgs(recorder, world, true);
 
@@ -2847,6 +2860,359 @@ namespace {
         return {};
     }
 
+    // ===== T-1535 4 本目: 起きる段(ウェイクの要求 → Split が起こす・LqWake が預かりを配る)と場面と合格 =====
+    // D-709(寝て時間を飛ばす時の差は見て分からなければよい・量の帳簿は厳密)を、眠る段を入れた世界と何も眠らない世界を並べて確かめる
+    std::expected<World, std::string> StartWorld(Context& context, const Scene& scene) {
+        auto world = CreateWorld(context, scene);
+        if (!world)
+            return world;
+        if (!InitWorld(context, *world, Solve::Float32))
+            return std::unexpected("初めの段に失敗");
+
+        return world;
+    }
+
+    // flags(眠る段の有無)で ticks ティック回す(context.flags は戻す)
+    std::expected<void, std::string> RunWith(Context& context, World& world, uint32_t flags, uint32_t ticks) {
+        const uint32_t saved = context.flags;
+        context.flags = flags;
+        auto run = RunTicks(context, world, Solve::Float32, ticks, false);
+        context.flags = saved;
+        if (!run)
+            return std::unexpected(run.error());
+
+        return {};
+    }
+
+    // 堰(壁の列 x = damX)を外す = 世界のコマンドで物を動かした時と同じ形: 壁のセルを空にし(読みと書きの 2 枚の面 A・B)、
+    // そのページの見出しにコマンドのウェイクの要求(CP_WAKE_COMMAND)
+    std::expected<void, std::string> RemoveDam(Context& context, World& world, uint32_t damX) {
+        using namespace bicameral::cell_page;
+        auto snapshot = ReadWorld(context, world, false);
+        auto side = ReadSide(context, world);
+        if (!snapshot || !side)
+            return std::unexpected(!snapshot ? snapshot.error() : side.error());
+
+        Scene& scene = world.scene;
+        std::vector<bool> touched(scene.PoolPages(), false);
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                if (scene.walls[scene.Index(damX, y, z)] == 0)
+                    continue;
+
+                scene.walls[scene.Index(damX, y, z)] = 0;
+                std::memset(&snapshot->pages[scene.Address(damX, y, z, PLANE_A, 8)], 0, 8);
+                std::memset(&snapshot->pages[scene.Address(damX, y, z, PLANE_B, 16)], 0, 16);
+                touched[scene.SlotOf((damX / 8) + scene.pagesX * ((z / 8) + scene.pagesZ * (y / 8)))] = true;
+            }
+        }
+
+        for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot) {
+            if (!touched[slot])
+                continue;
+
+            const uint64_t first = uint64_t{slot} * PAGE_BYTES;
+            const std::span<const std::byte> planes(snapshot->pages.data() + first, PLANE_C);  // 面 A・B
+            if (!Upload(context, world.pages[0].Get(), planes, first) ||
+                !Upload(context, world.pages[1].Get(), planes, first))
+                return std::unexpected("堰を外せない");
+
+            (*side)[CpSideWord(slot, CP_H_WAKE)] |= CP_WAKE_COMMAND;
+        }
+
+        if (!Upload(context, world.pageSide.Get(), std::as_bytes(std::span(*side))))
+            return std::unexpected("コマンドのウェイクの要求を送れない");
+
+        return {};
+    }
+
+    // ページ(位置)ごとの、base からの量の変わりの最大(単位)
+    std::vector<uint32_t> PageChange(const Scene& scene, const Snapshot& now, const Snapshot& base) {
+        std::vector<uint32_t> change(scene.PageCount(), 0);
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = 0; x < scene.X(); ++x) {
+                    const uint64_t index = scene.Index(x, y, z);
+                    const uint32_t before = base.amounts[index];
+                    const uint32_t after = now.amounts[index];
+                    const uint32_t coord = (x / 8) + scene.pagesX * ((z / 8) + scene.pagesZ * (y / 8));
+                    change[coord] = std::max(change[coord], before > after ? before - after : after - before);
+                }
+            }
+        }
+
+        return change;
+    }
+
+    // 水面の差の最大(m)と、その柱 x
+    std::pair<double, uint32_t> EtaGapAt(const Scene& scene, const Snapshot& first, const Snapshot& second) {
+        const std::vector<double> a = RowEta(scene, first);
+        const std::vector<double> b = RowEta(scene, second);
+        std::pair<double, uint32_t> gap{0.0, 0};
+        for (size_t x = 0; x < a.size(); ++x) {
+            if (std::abs(a[x] - b[x]) > gap.first)
+                gap = {std::abs(a[x] - b[x]), static_cast<uint32_t>(x)};
+        }
+
+        return gap;
+    }
+
+    double EtaGap(const Scene& scene, const Snapshot& first, const Snapshot& second) {
+        return EtaGapAt(scene, first, second).first;
+    }
+
+    // 堰を壊す: 32 m × 4 m の水路(左 2.5 m・右 1 m・x = 8 m の壁の堰)。全部が眠った後(60 ティック)に堰を外し(コマンド)、4 秒。
+    constexpr uint32_t WAKE_DAM_X = 16;
+    constexpr uint32_t DAM_SETTLE_TICKS = 60;
+    constexpr uint32_t DAM_TICKS = 240;
+    constexpr uint32_t VISIBLE_UNITS = 600;      // ページが「見て分かるほど変わった」= セルの 1 %(水面 5 mm)
+    constexpr double WAKE_ETA_GAP_LIMIT = 0.01;  // 何も眠らない世界との水面の差の上限(m = 1 cm。セルの辺 0.5 m の 2 %)
+    // 堰を開けた瞬間の後(1 秒 = 60 ティックから)の水面の差の上限(m)。開けた瞬間は眠った隣が 1 ティック凍ったまま吸われる分の段差が出る(判断待ち)
+    constexpr double WAKE_ETA_GAP_SETTLED = 0.05;
+
+    Scene DamScene() {
+        Scene scene{.pagesX = 8, .pagesY = 1, .pagesZ = 1, .dx = 0.5, .frictionShift = 7, .listStride = 3};
+        FillScene(scene, [](double x, double) { return x < 8.0 ? 2.5 : 1.0; });
+        MarkWalls(scene, [](uint32_t x, uint32_t, uint32_t) { return x == WAKE_DAM_X; });
+        return scene;
+    }
+
+    std::expected<void, std::string> CheckWakeDam(Context& context) {
+        const Scene scene = DamScene();
+        auto slept = StartWorld(context, scene);
+        auto plain = StartWorld(context, scene);
+        if (!slept || !plain)
+            return std::unexpected(!slept ? slept.error() : plain.error());
+        if (auto run = RunWith(context, *slept, FLAG_SLEEP, DAM_SETTLE_TICKS); !run)
+            return run;
+        if (auto run = RunWith(context, *plain, 0, DAM_SETTLE_TICKS); !run)
+            return run;
+
+        auto settled = ReadSide(context, *slept);
+        if (!settled)
+            return std::unexpected(settled.error());
+
+        const auto asleepBefore = static_cast<uint32_t>(rng::count(AsleepSlots(scene, *settled), true));
+        if (auto removed = RemoveDam(context, *slept, WAKE_DAM_X); !removed)
+            return removed;
+        if (auto removed = RemoveDam(context, *plain, WAKE_DAM_X); !removed)
+            return removed;
+
+        auto sleptBase = ReadWorld(context, *slept, false);
+        auto plainBase = ReadWorld(context, *plain, false);
+        auto baseSide = ReadSide(context, *slept);
+        if (!sleptBase || !plainBase || !baseSide)
+            return std::unexpected("堰を外した後を読めない");
+
+        const int64_t sleptTotal = static_cast<int64_t>(TotalAmount(*sleptBase)) + DepositTotal(scene, *baseSide);
+        const uint64_t plainTotal = TotalAmount(*plainBase);
+        std::vector<uint32_t> firstSlept(scene.PageCount(), 0);
+        std::vector<uint32_t> firstPlain(scene.PageCount(), 0);
+        std::vector<uint32_t> wokeAt(scene.PageCount(), 0);
+        bool conserved = true;
+        double etaGap = 0;
+        uint32_t gapTick = 0;
+        uint32_t gapColumn = 0;
+        double lastGap = 0;
+        double settledGap = 0;  // 1 秒の後の最大
+        std::string gaps;       // 20 ティックごとの水面の差(cm)
+        for (uint32_t tick = 1; tick <= DAM_TICKS; ++tick) {
+            if (auto run = RunWith(context, *slept, FLAG_SLEEP, 1); !run)
+                return run;
+            if (auto run = RunWith(context, *plain, 0, 1); !run)
+                return run;
+
+            auto sleptNow = ReadWorld(context, *slept, false);
+            auto plainNow = ReadWorld(context, *plain, false);
+            auto side = ReadSide(context, *slept);
+            if (!sleptNow || !plainNow || !side)
+                return std::unexpected("堰を壊す場面を読めない");
+
+            conserved = conserved &&
+                        static_cast<int64_t>(TotalAmount(*sleptNow)) + DepositTotal(scene, *side) == sleptTotal &&
+                        TotalAmount(*plainNow) == plainTotal;
+            const std::vector<bool> asleep = AsleepSlots(scene, *side);
+            const std::vector<uint32_t> sleptChange = PageChange(scene, *sleptNow, *sleptBase);
+            const std::vector<uint32_t> plainChange = PageChange(scene, *plainNow, *plainBase);
+            for (uint32_t coord = 0; coord < scene.PageCount(); ++coord) {
+                if (!asleep[scene.SlotOf(coord)] && wokeAt[coord] == 0)
+                    wokeAt[coord] = tick;
+                if (sleptChange[coord] >= VISIBLE_UNITS && firstSlept[coord] == 0)
+                    firstSlept[coord] = tick;
+                if (plainChange[coord] >= VISIBLE_UNITS && firstPlain[coord] == 0)
+                    firstPlain[coord] = tick;
+            }
+
+            const auto [gap, column] = EtaGapAt(scene, *sleptNow, *plainNow);
+            if (gap > etaGap) {
+                etaGap = gap;
+                gapTick = tick;
+                gapColumn = column;
+            }
+
+            lastGap = gap;
+            if (tick >= 60)
+                settledGap = std::max(settledGap, gap);
+            if (tick % 20 == 0)
+                gaps += std::format(" {:.1f}", gap * 100.0);
+        }
+
+        // 遅れ = 眠る段のある世界でページが見て分かるほど変わったティック − 何も眠らない世界のそれ(何も眠らない世界で変わったページだけ)
+        int32_t maxDelay = 0;
+        std::string table;
+        for (uint32_t coord = 0; coord < scene.PageCount(); ++coord) {
+            table += std::format(" {}:{}/{}/{}", coord, firstPlain[coord], firstSlept[coord], wokeAt[coord]);
+            if (firstPlain[coord] == 0)
+                continue;
+
+            const int32_t delay = firstSlept[coord] == 0 ? static_cast<int32_t>(DAM_TICKS)
+                                                         : static_cast<int32_t>(firstSlept[coord]) -
+                                                               static_cast<int32_t>(firstPlain[coord]);
+            maxDelay = std::max(maxDelay, delay);
+        }
+
+        Log(Channel::Gpu, Level::Info,
+            "起きる段: 堰を壊す ページ:眠らない世界で変わった/眠る世界で変わった/起きた ティック{}", table);
+        Log(Channel::Gpu, Level::Info,
+            "起きる段: 堰を壊す 水面の差 最大 {:.4f} m(ティック {}・柱 x = {})・最後 {:.4f} m・20 ティックごと(cm){}",
+            etaGap, gapTick, gapColumn, lastGap, gaps);
+        Expect(asleepBefore == scene.PageCount(),
+               std::format("起きる段: 堰を壊す前に全部のページが眠る({} / {})", asleepBefore, scene.PageCount()));
+        Expect(conserved, "起きる段: 堰を壊す 4 秒の量(セル + 預かり)が毎ティック厳密(眠らない世界も)");
+        Expect(maxDelay <= 1,
+               std::format("起きる段: 堰を壊す波が届いたページが見て分かるほど変わるまでの遅れ ≤ 1 ティック(最大 {})",
+                           maxDelay));
+        Expect(settledGap <= WAKE_ETA_GAP_SETTLED && lastGap <= WAKE_ETA_GAP_LIMIT,
+               std::format("起きる段: 堰を壊す水面が何も眠らない世界と見て分からない(1 秒の後の差の最大 {:.4f} m ≤ {} "
+                           "m・4 秒の終わり "
+                           "{:.4f} m ≤ {} m。開けた瞬間の差の最大 {:.4f} m は判断待ち)",
+                           settledGap, WAKE_ETA_GAP_SETTLED, lastGap, WAKE_ETA_GAP_LIMIT, etaGap));
+        return {};
+    }
+
+    // 1 ティックの変わりの最大(静かの判定の 3 つ = 量・面の速さ・P のずれ。眠る値を測る計器。T-1535 4 本目)
+    struct TickChange {
+        uint32_t amount = 0;  // 単位
+        double speed = 0;     // m/s
+        double warm = 0;      // m²/s²
+    };
+
+    TickChange ChangeBetween(const Scene& scene, const Snapshot& before, const Snapshot& after) {
+        TickChange change;
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = 0; x < scene.X(); ++x) {
+                    const uint64_t index = scene.Index(x, y, z);
+                    const uint32_t a = before.amounts[index];
+                    const uint32_t b = after.amounts[index];
+                    change.amount = std::max(change.amount, a > b ? a - b : b - a);
+                    for (uint32_t axis = 0; axis < 3; ++axis) {
+                        const uint64_t address = scene.Address(x, y, z, PLANE_E, 8) + axis * 2;
+                        const double speed = HalfToFloat(LoadAt<uint16_t>(after.pages, address)) -
+                                             HalfToFloat(LoadAt<uint16_t>(before.pages, address));
+                        change.speed = std::max(change.speed, std::abs(speed));
+                    }
+
+                    const uint64_t warm = scene.Address(x, y, z, PLANE_C, 8) + WARM_OFFSET;
+                    const double difference = HalfToFloat(LoadAt<uint16_t>(after.pages, warm)) -
+                                              HalfToFloat(LoadAt<uint16_t>(before.pages, warm));
+                    change.warm = std::max(change.warm, std::abs(difference));
+                }
+            }
+        }
+
+        return change;
+    }
+
+    // 水路 60 秒: 32 m × 4 m × 8 m の水路のゆっくり減る揺れ(深さ 2 m・振れ 0.25 m・波長 16 m・摩擦 2^-8 = 約 4.3 秒で 1/e)。
+    // 揺れが ε を下回る終わりの方でページが眠る。ゆっくりした流れを眠らせて止めてしまわないか(何も眠らない世界との差)・量が厳密か・眠りと起きの回数
+    constexpr uint32_t CHANNEL_SAMPLES = 120;
+    constexpr uint32_t CHANNEL_SAMPLE_TICKS = 30;
+
+    std::expected<void, std::string> CheckWakeChannel(Context& context) {
+        Scene scene{.pagesX = 8, .pagesY = 1, .pagesZ = 2, .dx = 0.5, .frictionShift = 8, .listStride = 3};
+        const double k = 2.0 * PI / 16.0;
+        FillScene(scene, [&](double x, double) { return 2.0 + 0.25 * std::cos(k * x); });
+        auto slept = StartWorld(context, scene);
+        auto plain = StartWorld(context, scene);
+        if (!slept || !plain)
+            return std::unexpected(!slept ? slept.error() : plain.error());
+
+        auto start = ReadWorld(context, *slept, false);
+        if (!start)
+            return std::unexpected(start.error());
+
+        const uint64_t startTotal = TotalAmount(*start);
+        bool conserved = true;
+        double etaGap = 0;
+        double lastGap = 0;
+        uint32_t sleeps = 0;
+        uint32_t wakes = 0;
+        uint32_t firstAsleep = 0;  // 最初にページが眠った読みのティック
+        uint32_t allAsleep = 0;    // 最初に全部が眠った読みのティック
+        std::vector<bool> before(scene.PoolPages(), false);
+        std::string counts;  // 読みごとの眠ったページの数
+        for (uint32_t sample = 1; sample <= CHANNEL_SAMPLES; ++sample) {
+            if (auto run = RunWith(context, *slept, FLAG_SLEEP, CHANNEL_SAMPLE_TICKS); !run)
+                return run;
+            if (auto run = RunWith(context, *plain, 0, CHANNEL_SAMPLE_TICKS); !run)
+                return run;
+
+            auto sleptNow = ReadWorld(context, *slept, false);
+            auto plainNow = ReadWorld(context, *plain, false);
+            auto side = ReadSide(context, *slept);
+            if (!sleptNow || !plainNow || !side)
+                return std::unexpected("水路の場面を読めない");
+
+            conserved = conserved &&
+                        static_cast<int64_t>(TotalAmount(*sleptNow)) + DepositTotal(scene, *side) ==
+                            static_cast<int64_t>(startTotal) &&
+                        TotalAmount(*plainNow) == startTotal;
+            const std::vector<bool> asleep = AsleepSlots(scene, *side);
+            for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot) {
+                sleeps += asleep[slot] && !before[slot] ? 1 : 0;
+                wakes += !asleep[slot] && before[slot] ? 1 : 0;
+            }
+
+            const auto count = static_cast<uint32_t>(rng::count(asleep, true));
+            if (count != 0 && firstAsleep == 0)
+                firstAsleep = sample * CHANNEL_SAMPLE_TICKS;
+            if (count == scene.PoolPages() && allAsleep == 0)
+                allAsleep = sample * CHANNEL_SAMPLE_TICKS;
+
+            before = asleep;
+            counts += std::format(" {}", count);
+            lastGap = EtaGap(scene, *sleptNow, *plainNow);
+            etaGap = std::max(etaGap, lastGap);
+        }
+
+        Log(Channel::Gpu, Level::Info,
+            "起きる段: 水路 60 秒 最初に眠った {} ティック・全部が眠った {} ティック・眠った回数 {}・起きた回数 "
+            "{}(読みの間 30 ティック)・"
+            "水面の差 最大 {:.4f} m / 最後 {:.4f} m・眠ったページの数{}",
+            firstAsleep, allAsleep, sleeps, wakes, etaGap, lastGap, counts);
+        // 何も眠らない世界の最後の 1 ティックの変わり(静かの判定の ε と比べる: 量 16 単位・速さ 0.004 m/s・P 0.02 m²/s²)
+        auto last = ReadWorld(context, *plain, false);
+        const bool stepped = last && RunWith(context, *plain, 0, 1).has_value();
+        auto next = stepped ? ReadWorld(context, *plain, false)
+                            : std::expected<Snapshot, std::string>(std::unexpected("回せない"));
+        if (!last || !next)
+            return std::unexpected("水路の最後の変わりを読めない");
+
+        const TickChange tail = ChangeBetween(scene, *last, *next);
+        Log(Channel::Gpu, Level::Info,
+            "起きる段: 水路 60 秒の後の 1 ティックの変わり(眠らない世界)量 {} 単位 / 16・面の速さ {:.5f} / 0.004 "
+            "m/s・P のずれ {:.5f} / 0.02 m²/s²",
+            tail.amount, tail.speed, tail.warm);
+        Expect(firstAsleep != 0,
+               std::format("起きる段: 揺れの収まった水路が 60 秒の中で眠る(最初 {} ティック)", firstAsleep));
+        Expect(conserved, "起きる段: 水路 60 秒の量(セル + 預かり)が毎秒の半分ごとに厳密(眠らない世界も)");
+        Expect(etaGap <= WAKE_ETA_GAP_LIMIT,
+               std::format("起きる段: 水路 60 秒の水面が何も眠らない世界と見て分からない(差の最大 {:.4f} m ≤ {} m)",
+                           etaGap, WAKE_ETA_GAP_LIMIT));
+        return {};
+    }
+
     // 眠る段の費用(--measure): 静かな水(22 × 2 × 22 ページ)を、全部が起きている間と全部が眠った後で 1 ティックの時間を比べ、
     // 半分(壁で分けた右の溜めが揺れる)の場面も測る。docs/perf.md へ
     std::expected<void, std::string> MeasureSleep(Context& context, uint32_t pagesSide, bool half) {
@@ -2940,6 +3306,10 @@ namespace {
             return sleep;
         if (auto stage = CheckSleepStage(context); !stage)
             return stage;
+        if (auto dam = CheckWakeDam(context); !dam)
+            return dam;
+        if (auto channel = CheckWakeChannel(context); !channel)
+            return channel;
 
         if (!arguments.measure)
             return {};
