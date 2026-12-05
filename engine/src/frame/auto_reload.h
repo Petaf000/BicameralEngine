@@ -30,7 +30,8 @@ namespace bicameral::frame {
         std::string edited;
     };
 
-    // サンプルのパッケージに物質(オゾン。水蒸気・木などの ID がずれる)と環境の値(月の重力)を足す書き換え(--auto-play-table。T-0548)。
+    // サンプルのパッケージに物質(オゾン。水蒸気・木などの ID がずれる)と環境の値(月の重力)を足し、木(セルロース)の比熱を
+    // 少し上げる書き換え(--auto-play-table。T-0548。比熱は重力の効かない新しい世界でも結果が変わるように足した。T-1611)。
     // --auto-reload の --species-remap・--auto-reload-environment と同じ所を書き換える。読めない・書き換える所が無ければ error
     [[nodiscard]] std::expected<std::vector<PackageEdit>, std::string> MakeSpeciesAndGravityEdit(
         const fs::path& packageRoot);
