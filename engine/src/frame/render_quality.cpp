@@ -7,13 +7,19 @@
 namespace bicameral::frame {
     namespace {
 
-        // 今の描画(見る体積の光線)の段。読む間隔を広げるほど、細い(1〜数セル幅の)濃さの変化が粗く・ぼやけて見える。
-        // 解像度と間接光の欄は描画の研究(M7)が中身を入れる(順は「間接光の追従 → 解像度 → 細部」の予定。10 §7)
-        constexpr std::array<RenderQualityLevel, 4> DEBUG_VIEW_LEVELS = {{
+        // 今の描画(見る体積の光線)の段(T-1599・ADR-0630 の順。仮 = ユーザー未確認)。画素ごとの費用 ∝ 描く画素の数 × 読むセルの数なので、
+        // 1 段ごとに費用がおよそ半分になるように並べる(1 → 1/2 → 1/3.6 → 1/8 → 1/16)。順は「絵として気にならない所から」(D-652):
+        //   ① 読む間隔 2(1 セル幅の縞だけが消える)→ ② 解像度 75 %(全体が少し柔らかい)→ ③ 解像度 50 %(全体がぼやける)
+        //   → ④ 読む間隔 4(薄い煙の縁が段になる = 形が崩れて見えるので最後)。読む間隔 3 の段は ② と ③ の間の費用で、絵の崩れ方が ④ と同じ種類なので外した。
+        // 間接光の欄は描画の研究(M7)が中身を入れる(順は「間接光の追従 → 解像度 → 細部」の予定。10 §7)
+        constexpr std::array<RenderQualityLevel, 5> DEBUG_VIEW_LEVELS = {{
             {.name = "全部", .marchStride = 1},
             {.name = "見る体積を 2 セルごと(1 セル幅の縞が見えにくい)", .marchStride = 2},
-            {.name = "見る体積を 3 セルごと", .marchStride = 3},
-            {.name = "見る体積を 4 セルごと(薄い煙の縁が段になる)", .marchStride = 4},
+            {.name = "解像度 75 %・2 セルごと(全体が少し柔らかい・線が太る)",
+             .resolutionPercent = 75,
+             .marchStride = 2},
+            {.name = "解像度 50 %・2 セルごと(全体がぼやける)", .resolutionPercent = 50, .marchStride = 2},
+            {.name = "解像度 50 %・4 セルごと(薄い煙の縁が段になる)", .resolutionPercent = 50, .marchStride = 4},
         }};
 
         constexpr double MAX_UPPER_RATIO = 8.0;  // 1 段上げた時の費用の比の上限(測りの揺れで極端な値を覚えない)
@@ -26,6 +32,17 @@ namespace bicameral::frame {
 
     std::span<const RenderQualityLevel> DebugViewQualityLevels() {
         return DEBUG_VIEW_LEVELS;
+    }
+
+    std::vector<uint32_t> ResolutionPercents(std::span<const RenderQualityLevel> levels) {
+        std::vector<uint32_t> percents;
+        for (const RenderQualityLevel& level : levels)
+            percents.push_back(std::clamp(level.resolutionPercent, 1u, 100u));
+
+        std::ranges::sort(percents);
+        percents.erase(std::ranges::unique(percents).begin(), percents.end());
+
+        return percents;
     }
 
     RenderQualityGovernor::RenderQualityGovernor(std::span<const RenderQualityLevel> levels,

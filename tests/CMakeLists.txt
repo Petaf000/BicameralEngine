@@ -1632,6 +1632,9 @@ add_test(NAME image_newworld_slice_capture
          COMMAND bicameral --new-world --world sample --frames 3000 --auto-ignite --screenshot-tick 240
                  --screenshot ${IMAGE_ACTUAL_DIR}/newworld_slice.bmp --view slice --camera 0,0,40)
 set_tests_properties(image_newworld_fire_capture image_newworld_slice_capture PROPERTIES LABELS gpu TIMEOUT 600)
+# 描画の質を下げた時の絵(T-1599・ADR-0630。D-652 = 絵として気にならない所から削る、を見比べる 1 枚): image_newworld_fire と同じ場面を
+# 段 3(解像度 50 %・2 セルごと = 小さい的に描いて線形に引き伸ばす)に固定して写し、基準と比べる。段 0 の絵(ほかの image_*)は変えない
+bicameral_add_image_test(newworld_fire_half 240 --new-world --auto-ignite --view volume --camera 35,25,75 --render-quality 3)
 # 新しい世界の窓の操作の記録 → 再生(window_replay_* と同じ形。目標 fps を変えた別の起動で、刻みごとのハッシュが全部一致)。
 # 再生ファイルの版 3(R-10・T-1516)が世界の作りを持つので、再生には --new-world を付けない(ファイルが新しい世界を選ぶ)
 set(WINDOW_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld.bcreplay)
@@ -1671,10 +1674,15 @@ set_tests_properties(window_newworld_render_quality PROPERTIES LABELS gpu FIXTUR
 add_test(NAME window_newworld_quality_mode COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --quality-mode)
 set_tests_properties(window_newworld_quality_mode PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "記録と同じ機械.*画質優先のモード.*前のティックの抽出 [1-9].*再生: OK.*一致 [1-9]")
-# 負荷が去ると元の段に戻る(T-1576): 最初の 300 フレームだけ重い描画(仮の世界)→ 終わりは段 0・途中で下げた
-add_test(NAME window_render_quality_recover COMMAND bicameral --frames 900 --render-load 700 --render-load-frames 300)
+# 負荷が去ると元の段に戻る(T-1576・T-1599): 最初の 300 フレームだけ重い描画(仮の世界。読む間隔 2 の段 1 では入らない重さ)
+# → 解像度を下げる段(2 以上)まで下げ・終わりは段 0。fps の値は見ない(ほかのランナーと GPU を分けると重くなるが、その時は深く下がるだけ)
+add_test(NAME window_render_quality_recover COMMAND bicameral --frames 900 --render-load 3000 --render-load-frames 300)
 set_tests_properties(window_render_quality_recover PROPERTIES LABELS gpu TIMEOUT 600
-  PASS_REGULAR_EXPRESSION "全体: 描画の質 今の段 0「全部」  いちばん下げた段 [1-9]")
+  PASS_REGULAR_EXPRESSION "全体: 描画の質 今の段 0「全部」  いちばん下げた段 [2-9]")
+# 解像度を下げる段に固定しても(T-1599・ADR-0630。段 3 = 解像度 50 %・2 セルごと = 小さい的に描いて引き伸ばす)、ハッシュは記録(段 0)と全部一致
+add_test(NAME window_newworld_render_resolution COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --render-quality 3)
+set_tests_properties(window_newworld_render_resolution PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: 描画の質 今の段 3「解像度 50 %.*再生: OK.*一致 [1-9]")
 # 別の機械の記録(D-709・T-1516): 指紋を変えて真ん中のハッシュを 1 つ変えた記録を流すと、止まらずに最後まで進み「ティック t からずれた」を出す。
 # --replay-strict なら今まで通り失敗(終了コードを見ない形で、FAILED と不一致の数を見る)
 set(WINDOW_NEWWORLD_OTHER_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_other.bcreplay)

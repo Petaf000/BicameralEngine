@@ -19,17 +19,21 @@
 namespace bicameral::frame {
 
     // 描画の質の 1 段。段 0 がいちばん良く、番号が大きいほど「絵として気にならない所から」削る(D-652)。
-    // 描画の研究(M7)が欄を足していく。今の描画(render/debug_view = 見る体積の光線)が読むのは marchStride だけ
+    // 描画の研究(M7)が欄を足していく。今の描画(render/debug_view = 見る体積の光線)が読むのは resolutionPercent と marchStride
     struct RenderQualityLevel {
-        std::string_view name;             // ログ用(何が見えなくなるか)
-        uint32_t resolutionPercent = 100;  // 描く解像度(%)。今の描画は使わない(M7 で足す)
-        uint32_t indirectInterval = 1;     // 間接光の解き直しの間隔(フレーム)。今の描画は間接光が無い(M7 で足す)
+        std::string_view name;  // ログ用(何が見えなくなるか)
+        uint32_t resolutionPercent =
+            100;  // 描く解像度(縦横それぞれの %。1〜100。小さい的に描いて引き伸ばす。T-1599・ADR-0630)
+        uint32_t indirectInterval = 1;  // 間接光の解き直しの間隔(フレーム)。今の描画は間接光が無い(M7 で足す)
         uint32_t
             marchStride = 1;  // 見る体積の光線がセルを読む間隔(1 = 毎セル。k = k セルごとに読んで間を同じ値で埋める)
     };
 
-    // 今の描画の段(順と、段ごとに何が見えなくなるか。T-1576 のチケットと 10 §7)
+    // 今の描画の段(順と、段ごとに何が見えなくなるか。T-1576・T-1599 のチケットと 10 §7)
     [[nodiscard]] std::span<const RenderQualityLevel> DebugViewQualityLevels();
+
+    // 段の一覧に出てくる解像度(%)を重ねずに小さい順で(描画のリストを解像度ごとに前もって記録する。frame/frame_loop)
+    [[nodiscard]] std::vector<uint32_t> ResolutionPercents(std::span<const RenderQualityLevel> levels);
 
     struct RenderQualitySettings {
         double frameMilliseconds = 1000.0 / 60.0;  // 絵の 1 フレーム(D-745 = 60 fps。画質優先のモードは 30 fps)

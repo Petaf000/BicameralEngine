@@ -300,6 +300,9 @@ bicameral_add_shader(sim/gpu_world_cell_pages.hlsl PROFILE cs_6_8 ENTRY GwCellCo
 bicameral_add_shader(sim/gpu_world_cell_pages.hlsl PROFILE cs_6_8 ENTRY GwCellPageClearRequests NAME gpu_world_cell_page_clear_requests)
 bicameral_add_shader(render/debug_view.hlsl PROFILE vs_6_8 ENTRY VSMain NAME debug_view_vs)
 bicameral_add_shader(render/debug_view.hlsl PROFILE ps_6_8 ENTRY PSMain NAME debug_view_ps)
+# 描画の質の段で解像度を下げた時の引き伸ばし(T-1599・ADR-0630。render/upscale.cpp)
+bicameral_add_shader(render/upscale.hlsl PROFILE vs_6_8 ENTRY UpscaleVS NAME upscale_vs)
+bicameral_add_shader(render/upscale.hlsl PROFILE ps_6_8 ENTRY UpscalePS NAME upscale_ps)
 
 # 整数のルーチンの費用のマイクロベンチ(T-0010、04 §6)。1 つのソースを計測する演算ごとにコンパイルする。
 # 一覧は tests/gpu_fixed_bench.cpp の BENCH_OPERATIONS と同じ順・同じ名前にする(番号 = BENCH_OP)。

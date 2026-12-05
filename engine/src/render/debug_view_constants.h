@@ -74,6 +74,14 @@ namespace bicameral::render {
             renderLoadIterations = 0;  // 試験用の描画の負荷(読んだセルごとに足す計算の回数。--render-load。0 = 無し)
     };
 
+    // 描画の質の段で解像度を下げた時に描く画素の数(T-1599・ADR-0630。percent は 1〜100。切り上げ・1 画素より小さくしない)。
+    // 描画のリストの的(render/debug_view)と、フレームの定数の width・height(frame/frame_loop)の両方がこれで決める
+    [[nodiscard]] inline constexpr uint32_t ScaledPixels(uint32_t pixels, uint32_t percent) {
+        const uint64_t scaled = (uint64_t{pixels} * percent + 99) / 100;
+
+        return scaled == 0 ? 1 : static_cast<uint32_t>(scaled);
+    }
+
     // 抽出の組の数(debug_view.hlsl の extraction0〜6。世界の見る体積の書き先の数と同じ。frame/frame_loop が確かめる。T-1593 で 5 → 7)
     inline constexpr uint32_t DEBUG_VIEW_EXTRACTION_COUNT = 7;
 

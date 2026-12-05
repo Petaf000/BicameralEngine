@@ -13,7 +13,6 @@ namespace bicameral::render {
 
         // t0〜t6 抽出の 7 組・t7 フレームの定数(debug_view.hlsl)
         constexpr gpu::RootSignatureLayout ROOT_LAYOUT{.srvCount = DEBUG_VIEW_EXTRACTION_COUNT + 1};
-        constexpr std::array<float, 4> CLEAR_COLOR = {0.02f, 0.02f, 0.03f, 1.0f};
 
     }  // namespace
 
@@ -51,18 +50,42 @@ namespace bicameral::render {
         if (FAILED(result))
             return std::unexpected("描画のパイプラインを作れない: " + DescribeHresult(result));
 
+        auto upscale = Upscale::Create(device, renderTargetFormat);
+        if (!upscale)
+            return std::unexpected(upscale.error());
+
+        view.m_upscale = std::move(*upscale);
+
         return view;
     }
 
+    bool DebugView::Resize(ID3D12Device* device, uint32_t width, uint32_t height) {
+        return m_upscale.Resize(device, width, height);
+    }
+
+    // 解像度を下げる段(T-1599・ADR-0630): 小さい的の左上へ描き、target いっぱいに引き伸ばす。100 % は今までどおり直接描く
     void DebugView::Record(ID3D12GraphicsCommandList* list, const DebugViewTarget& target,
-                           const DebugViewInputs& inputs) const {
-        const D3D12_RESOURCE_BARRIER toRenderTarget = gpu::Transition(target.backBuffer, D3D12_RESOURCE_STATE_PRESENT,
+                           const DebugViewInputs& inputs, uint32_t resolutionPercent) const {
+        if (resolutionPercent >= 100) {
+            RecordVolume(list, target, inputs);
+            return;
+        }
+
+        const DebugViewTarget scaled = m_upscale.Target(ScaledPixels(target.width, resolutionPercent),
+                                                        ScaledPixels(target.height, resolutionPercent));
+        RecordVolume(list, scaled, inputs);
+        m_upscale.Record(list, target, scaled.width, scaled.height);
+    }
+
+    void DebugView::RecordVolume(ID3D12GraphicsCommandList* list, const DebugViewTarget& target,
+                                 const DebugViewInputs& inputs) const {
+        const D3D12_RESOURCE_BARRIER toRenderTarget = gpu::Transition(target.backBuffer, target.restingState,
                                                                       D3D12_RESOURCE_STATE_RENDER_TARGET);
         list->ResourceBarrier(1, &toRenderTarget);
 
         // --- 描く ---
         list->OMSetRenderTargets(1, &target.renderTargetView, FALSE, nullptr);
-        list->ClearRenderTargetView(target.renderTargetView, CLEAR_COLOR.data(), 0, nullptr);
+        list->ClearRenderTargetView(target.renderTargetView, DEBUG_VIEW_CLEAR_COLOR.data(), 0, nullptr);
         const D3D12_VIEWPORT viewport{
             .Width = static_cast<float>(target.width), .Height = static_cast<float>(target.height), .MaxDepth = 1.0f};
         const D3D12_RECT scissor{
@@ -78,9 +101,9 @@ namespace bicameral::render {
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list->DrawInstanced(3, 1, 0, 0);
 
-        const D3D12_RESOURCE_BARRIER toPresent = gpu::Transition(target.backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                                                                 D3D12_RESOURCE_STATE_PRESENT);
-        list->ResourceBarrier(1, &toPresent);
+        const D3D12_RESOURCE_BARRIER toResting = gpu::Transition(target.backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                                                 target.restingState);
+        list->ResourceBarrier(1, &toResting);
     }
 
 }  // namespace bicameral::render

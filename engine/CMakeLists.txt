@@ -309,6 +309,7 @@ add_executable(bicameral
   src/platform/window.cpp
   src/render/debug_view.cpp
   src/render/screenshot.cpp
+  src/render/upscale.cpp  # 描画の質の段で解像度を下げた時の的と引き伸ばし(T-1599)
 )
 target_include_directories(bicameral PRIVATE src)
 target_precompile_headers(bicameral PRIVATE src/pch.h)  # 重い外部ヘッダをまとめる(docs/style.md)
