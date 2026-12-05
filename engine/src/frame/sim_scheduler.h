@@ -8,7 +8,8 @@
 //   単位の見積もり = その単位の GPU 時間の平均(数フレーム遅れで届くタイムスタンプ)。まだ測っていない単位は予算いっぱいと見なす
 //   刻みを始めてよいのは、現実の時間 × 60 刻み/秒 × ゲーム側の速さ(D-409)で「進めてよい刻み」が 1 以上あるときだけ
 //   追いつけない分(未処理が上限を超えた分)は捨てる → 世界の時間が遅くなる(D-202)
-//   先に進める(T-1575・D-745・ADR-0621): 静かなフレーム(1 ティックの見積もりが丸ごと予算の余りに入る時)は、現実の時間より
+//   先に進める(T-1575・D-745・ADR-0621): 静かなフレーム(1 ティックの見積もりが丸ごと予算の余りに入る時。この判断だけは平均ではなく
+//   単位ごとの最近の山で見る = たまに来る重いティックと重ならない。T-1593・ADR-0623)は、現実の時間より
 //   最大 SetLeadTicks(既定 0・窓は 2)ティック先まで始めてよい。重い瞬間はその貯めの分だけ描画が待たずに済む(山をならす)。
 //   先に進めた分は入力の遅れになる(コマンドは次の適用のティックに当たる)ので 2 ティックまで(MAX_LEAD_TICKS)
 // どう分けて投げても世界の結果は変わらない(06 §1)ので、ここの判断は世界の結果に入らない(View と Controller の仕事。D-107)。
@@ -30,6 +31,10 @@ namespace bicameral::frame {
         double marginMilliseconds = 1.0;     // 予算から引く余裕(見積もりの外れ・フレームの切れ目の隙間)
         double minBudgetMilliseconds = 0.5;  // 描画が重すぎても、これだけはシミュに回す
         double smoothing = 0.1;              // 計測の平均の重み(指数移動平均)
+        // 先に進めるティックの見積もりに使う山(単位ごとの最近の最大)の減り方(届いた時間 1 つごとに掛ける。0.97 = 約 23 回 ≈ 0.4 秒で半分)。
+        // 平均だと、たまに来る重いティック(割れた瞬間など)を先に進める分として静かなフレームに足してしまい、
+        // 1 フレームに 2 ティックの重さが乗って 60 fps を割った(T-1593 の測り。docs/perf.md 2026-12-05)
+        double peakDecay = 0.97;
 
         // --- 上限 ---
         // 未処理の刻みの上限(等速で約 133 ms 分)。超えた分は捨てる(世界が遅くなる)。早送り(速さ > 1)の間は速さを掛ける
@@ -128,6 +133,7 @@ namespace bicameral::frame {
             return std::max(BudgetMilliseconds() - m_lastUsedMilliseconds, 0.0);
         }
         [[nodiscard]] double UnitMilliseconds(uint32_t unit) const { return m_unitMilliseconds[unit]; }  // 0 = 未計測
+        [[nodiscard]] double UnitPeakMilliseconds(uint32_t unit) const { return m_unitPeakMilliseconds[unit]; }
         [[nodiscard]] double RenderMilliseconds() const { return m_renderMilliseconds; }
         [[nodiscard]] double PendingTicks() const { return m_pendingTicks; }
         [[nodiscard]] uint64_t DroppedTicks() const { return m_droppedTicks; }  // 追いつけず捨てた刻み(世界が遅れた分)
@@ -153,6 +159,8 @@ namespace bicameral::frame {
         // --- 計測の平均 ---
         double m_renderMilliseconds = 0.0;
         std::vector<double> m_unitMilliseconds;  // 刻みの中の単位ごとの GPU 時間の平均
+        std::vector<double>
+            m_unitPeakMilliseconds;  // 単位ごとの最近の最大(peakDecay で減る。先に進めるかの判断だけ。T-1593)
     };
 
 }  // namespace bicameral::frame

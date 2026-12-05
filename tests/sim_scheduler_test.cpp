@@ -301,6 +301,18 @@ namespace {
         RunFrames(heavyLead, 120, 1.0 / 60.0, heavy);
         EXPECT(heavyLead.AheadTicks() == 0.0);
 
+        // たまに重いティックが来る(山)なら、平均が軽くても、山が減るまで先に進めない(T-1593)
+        SimScheduler spiky(2);
+        spiky.SetLeadTicks(2);
+        RunFrames(spiky, 120, 1.0 / 60.0, light);
+        EXPECT(spiky.AheadTicks() > 1.0);
+        spiky.ReportUnitTime(1, 14.0);  // 1 回だけ重い(平均は約 2.3 ms のまま・山 0.5 + 14 > 予算 16.7 − 2 − 1)
+        EXPECT(spiky.UnitMilliseconds(1) < 3.0);
+        const uint64_t before = spiky.Cursor().tick;
+        spiky.AddRealTime(1.0 / 60.0);
+        EXPECT(spiky.TakeUnits() == 0);  // 先に進めてあった分を使う(山が減るまで新しいティックを先に足さない)
+        EXPECT(spiky.Cursor().tick == before);
+
         // 止まる刻みは越えない
         SimScheduler stopping(2);
         stopping.SetLeadTicks(2);

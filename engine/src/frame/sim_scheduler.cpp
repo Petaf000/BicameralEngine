@@ -14,7 +14,10 @@ namespace bicameral::frame {
     }  // namespace
 
     SimScheduler::SimScheduler(uint32_t unitsPerTick, const SimSchedulerSettings& settings)
-        : m_settings(settings), m_unitsPerTick(std::max(unitsPerTick, 1u)), m_unitMilliseconds(m_unitsPerTick, 0.0) {}
+        : m_settings(settings),
+          m_unitsPerTick(std::max(unitsPerTick, 1u)),
+          m_unitMilliseconds(m_unitsPerTick, 0.0),
+          m_unitPeakMilliseconds(m_unitsPerTick, 0.0) {}
 
     void SimScheduler::AddRealTime(double seconds, double speedScale) {
         if (seconds <= 0.0)
@@ -34,7 +37,12 @@ namespace bicameral::frame {
     }
 
     void SimScheduler::ReportUnitTime(uint32_t unit, double gpuMilliseconds) {
-        if (unit >= m_unitsPerTick || gpuMilliseconds <= 0.0)
+        if (unit >= m_unitsPerTick)
+            return;
+
+        // 山は 0 の時間(何も投げなかった単位)でも減る(でないと、たまに重い単位の山が減らずに先に進めなくなる)
+        m_unitPeakMilliseconds[unit] = std::max(gpuMilliseconds, m_unitPeakMilliseconds[unit] * m_settings.peakDecay);
+        if (gpuMilliseconds <= 0.0)
             return;
 
         m_unitMilliseconds[unit] = Blend(m_unitMilliseconds[unit], gpuMilliseconds, m_settings.smoothing);
@@ -59,11 +67,12 @@ namespace bicameral::frame {
         return measured > 0.0 ? measured : budgetMilliseconds;
     }
 
-    // 1 ティックの全部の単位の見積もり(先に進めるティックが丸ごと予算に入るか。T-1575)
+    // 1 ティックの全部の単位の見積もり(先に進めるティックが丸ごと予算に入るか。T-1575)。平均ではなく最近の山で見る
+    // (たまに来る重いティックを先に進める分として足さない。T-1593)
     double SimScheduler::EstimateTickMilliseconds(double budgetMilliseconds) const {
         double sum = 0.0;
         for (uint32_t unit = 0; unit < m_unitsPerTick; ++unit)
-            sum += EstimateMilliseconds(unit, budgetMilliseconds);
+            sum += std::max(EstimateMilliseconds(unit, budgetMilliseconds), m_unitPeakMilliseconds[unit]);
 
         return sum;
     }
@@ -71,6 +80,7 @@ namespace bicameral::frame {
     uint32_t SimScheduler::TakeUnits() {
         const double budget = BudgetMilliseconds();
         double used = 0.0;
+        double usedPeak = 0.0;  // 同じ単位を最近の山で見積もった和(先に進めるかの判断だけ。T-1593)
         uint32_t count = 0;
 
         while (count < m_settings.maxUnitsPerFrame) {
@@ -99,16 +109,18 @@ namespace bicameral::frame {
             if (count > 0 && used + estimate > budget)
                 break;
 
-            // 先に進めるティック(現実の時間ではまだ始めなくてよい)は、ティックの全部の単位が予算の余りに収まる静かなフレームだけ
+            // 先に進めるティック(現実の時間ではまだ始めなくてよい)は、ティックの全部の単位が予算の余りに収まる静かなフレームだけ。
+            // このフレームに積んだ単位も先に進めるティックも、平均ではなく最近の山で見る(重いティックと重なって 60 fps を割らない。T-1593)
             // (まだ測っていない単位は予算いっぱいと見なす = 測るまでは先に進めない。T-1575)
             const bool ahead = startsTick && !catchingUp && m_pendingTicks < 1.0;
-            if (ahead && used + EstimateTickMilliseconds(budget) > budget)
+            if (ahead && usedPeak + EstimateTickMilliseconds(budget) > budget)
                 break;
 
             if (startsTick && !catchingUp)
                 m_pendingTicks -= 1.0;
 
             used += estimate;
+            usedPeak += std::max(estimate, m_unitPeakMilliseconds[m_cursor.unit]);
             ++count;
             if (++m_cursor.unit == m_unitsPerTick) {
                 m_cursor.unit = 0;
