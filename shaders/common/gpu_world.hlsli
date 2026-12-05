@@ -13,6 +13,11 @@
 //         (足す順に依らない = 同じ機械で同じ値。D-709)。CPU が区画の一覧の順に混ぜて 1 つの状態のハッシュにする(GpuWorld::ReadFrame)
 //   [32..33] エネルギーの余りの下位・上位・[34..35] 液体の量の余りの下位・上位(8^-GW_SUMMARY_REMAINDER_LEVEL の単位。細かくしない世界は 0。
 //         CPU が GwJoinLevelAmount で整数部に足す = 本当の和の切り捨て。T-1582・ADR-0619)
+//   [36..37] 押す物質の量の合計の下位・上位(表の押す物質〔パッケージの pushed。D-701〕の µmol の和。D-709 の帳簿の量。液体と同じ数え方)
+//   [38..39] 押す物質の量の余りの下位・上位(8^-GW_SUMMARY_REMAINDER_LEVEL の単位。T-1596・ADR-0622)
+//   [40..41] 体のエネルギーの合計の下位・上位(mJ。体ごとの帳簿の和。D-708 の土台なので D-709 で特に厳しく守る = CPU の参照と差 0)。
+//         口だけ(T-1596・ADR-0622): 体の状態はまだ無い。体の段が入ったら、その段が体ごとの帳簿の合計を GwAddWide で足す
+//         (セルではないのでレベルの余りは無い)。体を持たない世界は 0
 // コマンドのリング(T-1436。GpuWorld が持つ UAV。仮の世界の commandQueue と同じ形。段は gpu_world.hlsl の EnqueueWorldCommands・ApplyWorldCommands):
 //   見出し GW_RING_HEADER_WORDS 語([0] 先頭 = 次に当てるコマンドの通し番号・[1] 末尾 = 次に足す通し番号。通し番号は 2^32 で一周)
 //   + GW_RING_CAPACITY 個 × GW_COMMAND_WORDS 語(sim::Command の 64 バイト。場所は通し番号 & (容量 - 1))。
@@ -50,7 +55,7 @@ namespace bicameral::gpuworld {
 #endif
 
     // --- 刻みの要約 ---
-    FX_CONST uint32_t GW_SUMMARY_WORDS = 36;
+    FX_CONST uint32_t GW_SUMMARY_WORDS = 42;
     FX_CONST uint32_t GW_SUMMARY_ENERGY_LOW = 0;
     FX_CONST uint32_t GW_SUMMARY_ENERGY_HIGH = 1;
     FX_CONST uint32_t GW_SUMMARY_LIQUID_LOW = 2;
@@ -66,6 +71,12 @@ namespace bicameral::gpuworld {
     FX_CONST uint32_t GW_SUMMARY_ENERGY_REMAINDER_HIGH = 33;
     FX_CONST uint32_t GW_SUMMARY_LIQUID_REMAINDER_LOW = 34;
     FX_CONST uint32_t GW_SUMMARY_LIQUID_REMAINDER_HIGH = 35;
+    FX_CONST uint32_t GW_SUMMARY_PUSHED_LOW = 36;  // 押す物質の量(T-1596・ADR-0622)
+    FX_CONST uint32_t GW_SUMMARY_PUSHED_HIGH = 37;
+    FX_CONST uint32_t GW_SUMMARY_PUSHED_REMAINDER_LOW = 38;
+    FX_CONST uint32_t GW_SUMMARY_PUSHED_REMAINDER_HIGH = 39;
+    FX_CONST uint32_t GW_SUMMARY_BODY_ENERGY_LOW = 40;  // 体のエネルギー(口だけ。T-1596・ADR-0622)
+    FX_CONST uint32_t GW_SUMMARY_BODY_ENERGY_HIGH = 41;
 
     // 区画の要約の段(SummarizeWorldRegion)の読み方: 語の並び(u5)か、セルの密な並び(u1。GPU と同じ並びの列 DenseCellImage)
     FX_CONST uint32_t GW_REGION_WORDS = 0;
@@ -74,8 +85,11 @@ namespace bicameral::gpuworld {
     // 区画の要約の段の 1 スレッドが受け持つ語(セル)の数(原子的な足し算を波 × これの分だけ減らす。T-1435)
     FX_CONST uint32_t GW_REGION_ITEMS_PER_THREAD = 4;
 
-    // 液体の物質の印(1 物質 1 ビット。要約の段が u5 で読む)の語の数の上限
+    // 帳簿の物質の印(1 物質 1 ビット。要約の段が u5 で読む): [0, GW_LIQUID_MASK_WORDS) 液体・
+    // [GW_PUSHED_MASK_BASE, + GW_LIQUID_MASK_WORDS) 押す物質(T-1596)。印 1 つの語の数 = 物質の数の上限 / 32
     FX_CONST uint32_t GW_LIQUID_MASK_WORDS = 64;
+    FX_CONST uint32_t GW_PUSHED_MASK_BASE = GW_LIQUID_MASK_WORDS;
+    FX_CONST uint32_t GW_LEDGER_MASK_WORDS = 2 * GW_LIQUID_MASK_WORDS;
 
     // 見る体積の並びは common/view_volume.hlsli(VIEW_VOLUME_*・ViewVolume*。T-1572 で GW_VIEW_* の写しを 1 つにした)
     FX_CONST uint32_t GW_VIEW_MAX_SIDE = 255;  // 見る体積の 1 辺(段の定数の 8 bit)
@@ -176,14 +190,15 @@ namespace bicameral::gpuworld {
         return GwFinish(state);
     }
 
-    // セルの液体の物質の量(µmol の和)。mask = 液体の印(物質 s は mask[s / 32] の s % 32 ビット)を読む関数の約束: Liquid(s)
+    // セルの印の付いた物質の量(µmol の和。液体・押す物質の帳簿)。mask = 帳簿の印の 1 つ(物質 s は印の語 s / 32 の s % 32 ビット)
+    // を読む関数の約束: Marked(s)
     template <typename Mask>
-    FX_FN uint64_t GwLiquidAmount(Mask mask, RxCell cell) {
+    FX_FN uint64_t GwMarkedAmount(Mask mask, RxCell cell) {
         uint64_t total = 0;
 
         FX_UNROLL
         for (uint32_t i = 0; i < RX_MAX_CELL_SPECIES; ++i) {
-            if (i < cell.speciesCount && mask.Liquid(cell.species[i]))
+            if (i < cell.speciesCount && mask.Marked(cell.species[i]))
                 total += cell.amounts[i];
         }
 

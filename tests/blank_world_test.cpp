@@ -89,7 +89,8 @@ namespace {
             return;
         }
 
-        EXPECT(initial->energy == 0 && initial->liquidAmount == 0);
+        EXPECT(initial->energy == 0 && initial->liquidAmount == 0 && initial->pushedAmount == 0 &&
+               initial->bodyEnergy == 0);
         EXPECT(NoSpecies(reference));
 
         // ブロックの見出しの区画(blocks)は比べない: 世界の中身ではなく刻みの段取りの印(最後に活性で刻んだ刻み・最後に変わった刻み・
@@ -100,7 +101,7 @@ namespace {
             reference.Advance(tick, {});
             const auto state = reference.Summary();
             bool same = state.has_value() && state->regionNames == initial->regionNames && state->energy == 0 &&
-                        state->liquidAmount == 0;
+                        state->liquidAmount == 0 && state->pushedAmount == 0 && state->bodyEnergy == 0;
             for (size_t region = 0; same && region < state->regionHashes.size(); ++region) {
                 if (state->regionNames[region] == "blocks" ||
                     state->regionHashes[region] == initial->regionHashes[region])

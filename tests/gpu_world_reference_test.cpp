@@ -13,11 +13,15 @@
 // 立方体でない箱を細かくする場面(T-1582・T-1583・ADR-0619): 根 2 × 1 × 1 の細かくできる箱で、細かくする印・世界の長さのコマンド
 // (根の境をまたいで置く = CPU の参照 ApplyBoxCellCommand の立方体でない形)を CPU の参照(StepGpuWorldReference)と比べ、
 // 帳簿の量(エネルギー・液体)が細かくする前と後で同じ(細かいセルを 8^レベル 倍に数えない。CPU は液体を入れた表でも)かを見る。
+// 帳簿の残り(T-1596・ADR-0622): 窒素を押す物質の印の付いた物質として表に書き(試験だけの印。押す物質の中身ではない)、押す物質の量が
+// 液体と同じ数え方で GPU の要約・CPU の参照・細かくする前と後で合う・何もしない刻みで帳簿(液体・押す物質・体のエネルギー)が動かない・
+// 体のエネルギーは口だけ(体の状態が無いので GPU は 0・CPU の参照は渡した体ごとの帳簿の和をそのまま。差 0 で比べる)。
 #include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <format>
 #include <span>
+#include <string_view>
 #include <vector>
 
 #include "core/log.h"
@@ -76,6 +80,14 @@ namespace {
         std::vector<uint64_t> lastRegionHashes;  // 最後の刻みの区画ごとの要約
     };
 
+    // 物質 name に押す物質の印を付ける(帳簿の試験だけ。T-1596)
+    void MarkPushed(sim::ReactionTableDefinition& definition, std::string_view name) {
+        for (sim::SpeciesDefinition& species : definition.species) {
+            if (species.name == name)
+                species.pushed = true;
+        }
+    }
+
     std::expected<Scene, std::string> MakeScene() {
         // --- 木の材料を表から(名前に直して組み立てに書く)---
         sim::ReactionTableDefinition definition = sim::MakeCombustionTestTable();
@@ -108,6 +120,7 @@ namespace {
                                                .sizeCells = {WOOD_EDGE, WOOD_EDGE, WOOD_EDGE},
                                                .contents = woodContents,
                                                .temperatureMilliKelvin = ROOM_MILLIKELVIN}};
+        MarkPushed(definition, "nitrogen");
         auto baked = sim::BakeReactionTable(definition);
         if (!baked)
             return std::unexpected("組み立てつきの表を作れない");
@@ -360,7 +373,8 @@ namespace {
         }
 
         if (last.cellHash != state->stateHash || last.energy != state->energy ||
-            last.liquidAmount != state->liquidAmount || last.scheduledBlocks != state->realBlocks) {
+            last.liquidAmount != state->liquidAmount || last.pushedAmount != state->pushedAmount ||
+            last.bodyEnergy != state->bodyEnergy || last.scheduledBlocks != state->realBlocks) {
             return std::unexpected("最後の要約が読み戻した木の要約と違う");
         }
 
@@ -381,7 +395,71 @@ namespace {
                 std::format("帳簿の量が CPU の参照と許容の外(エネルギーの差 {} mJ・液体 {} / {} µmol)",
                             energyDifference, state->liquidAmount, cpu->liquidAmount));
 
+        // 押す物質は液体と同じ許容・体のエネルギーは差 0(D-708 の土台なので D-709 で特に厳しく。T-1596)
+        const uint64_t pushedLimit = std::max(AMOUNT_TOLERANCE_MICROMOLES,
+                                              cpu->pushedAmount / RELATIVE_TOLERANCE_DIVISOR);
+        if (cpu->pushedAmount == 0 || Difference(state->pushedAmount, cpu->pushedAmount) > pushedLimit ||
+            state->bodyEnergy != cpu->bodyEnergy || last.bodyEnergy != 0)
+            return std::unexpected(std::format(
+                "帳簿の残りが CPU の参照と合わない(押す物質 {} / {} µmol・体のエネルギー GPU {}・CPU {} mJ)",
+                state->pushedAmount, cpu->pushedAmount, last.bodyEnergy, cpu->bodyEnergy));
+
         return {};
+    }
+
+    // 何もしない刻み(最初のコマンドの刻みまで)で帳簿(液体・押す物質・体のエネルギー)が初めの世界から動かない(T-1596。GPU)。
+    // S(1)〜S(IDLE_TICKS) は刻み 0〜IDLE_TICKS - 1 の後 = コマンドを当てる前
+    constexpr uint32_t IDLE_TICKS = 3;
+
+    std::expected<void, std::string> CheckIdleLedger(const RunResult& run, const sim::MultiresNest& initial,
+                                                     const Scene& scene) {
+        const auto start = sim::SummarizeGpuWorldNest(initial, scene.table);
+        if (!start)
+            return std::unexpected(start.error());
+
+        if (start->pushedAmount == 0)
+            return std::unexpected("初めの世界に押す物質が無い(試験の場面の誤り)");
+
+        for (uint32_t i = 0; i < IDLE_TICKS && i < run.summaries.size(); ++i) {
+            const sim::WorldTickSummary& summary = run.summaries[i];
+            if (summary.liquidAmount != start->liquidAmount || summary.pushedAmount != start->pushedAmount ||
+                summary.bodyEnergy != start->bodyEnergy)
+                return std::unexpected(
+                    std::format("何もしない刻み {} で帳簿が動いた(液体 {} → {}・押す物質 {} → {} µmol・体 {} → {} mJ)",
+                                summary.tick, start->liquidAmount, summary.liquidAmount, start->pushedAmount,
+                                summary.pushedAmount, start->bodyEnergy, summary.bodyEnergy));
+        }
+
+        return {};
+    }
+
+    // 何もしない世界(CPU の参照 StepGpuWorldReference をコマンドなしで回す)で帳簿が動かない・体のエネルギーの口(体ごとの帳簿の和が
+    // そのまま要約に載る。丸めなし)(T-1596)
+    constexpr uint32_t IDLE_CPU_TICKS = 16;
+
+    std::expected<std::string, std::string> CheckIdleLedgerCpu(const test::GpuTestOptions& options,
+                                                               const Scene& scene) {
+        const sim::GpuWorldOptions worldOptions = WorldOptions(options, scene);
+        sim::MultiresNest nest = sim::MakeGpuWorldNest(scene.table, worldOptions);
+        const std::array<uint64_t, 3> bodies = {123456789012, 1, 0x7FFFFFFFull};
+        const auto start = sim::SummarizeGpuWorldNest(nest, scene.table, bodies);
+        if (!start)
+            return std::unexpected(start.error());
+
+        if (start->pushedAmount == 0 || start->bodyEnergy != bodies[0] + bodies[1] + bodies[2])
+            return std::unexpected(std::format("CPU の帳簿の口: 押す物質 {} µmol・体のエネルギー {} mJ",
+                                               start->pushedAmount, start->bodyEnergy));
+
+        for (uint64_t tick = 0; tick < IDLE_CPU_TICKS; ++tick) {
+            sim::StepGpuWorldReference(nest, scene.table, tick, {}, worldOptions);
+            const auto state = sim::SummarizeGpuWorldNest(nest, scene.table, bodies);
+            if (!state || state->liquidAmount != start->liquidAmount || state->pushedAmount != start->pushedAmount ||
+                state->bodyEnergy != start->bodyEnergy)
+                return std::unexpected(std::format("何もしない世界の刻み {} で帳簿が動いた(CPU)", tick));
+        }
+
+        return std::format("{} 刻みで押す物質 {} µmol・体のエネルギー {} mJ のまま", IDLE_CPU_TICKS,
+                           start->pushedAmount, start->bodyEnergy);
     }
 
     // --- 立方体でない箱を細かくする場面(T-1582・T-1583・ADR-0619)---
@@ -473,6 +551,7 @@ namespace {
     struct ExactLedger {
         int64_t energy = 0;
         int64_t liquid = 0;
+        int64_t pushed = 0;
         bool valid = true;
     };
 
@@ -481,10 +560,11 @@ namespace {
         return (value % divisor != 0 && value < 0) ? quotient - 1 : quotient;
     }
 
-    ExactLedger ExactLedgerOf(const sim::MultiresNest& nest, uint32_t liquidSpecies) {
+    ExactLedger ExactLedgerOf(const sim::MultiresNest& nest, uint32_t liquidSpecies, uint32_t pushedSpecies) {
         constexpr uint32_t DEEPEST = lab::LAB_MAX_REFINE_LEVELS;
         std::array<int64_t, DEEPEST + 1> energy{};
         std::array<int64_t, DEEPEST + 1> liquid{};
+        std::array<int64_t, DEEPEST + 1> pushed{};
         ExactLedger result;
         for (uint32_t slot = 0; slot < nest.blocks.size(); ++slot) {
             const multires::MrBlock& block = nest.blocks[slot];
@@ -500,20 +580,24 @@ namespace {
                 const reaction::RxCell cell = sim::LoadNestCell(nest, slot, index);
                 energy[block.level] += cell.energy;
                 liquid[block.level] += static_cast<int64_t>(AmountOf(cell, liquidSpecies));
+                pushed[block.level] += static_cast<int64_t>(AmountOf(cell, pushedSpecies));
             }
         }
 
         int64_t energySum = 0;
         int64_t liquidSum = 0;
+        int64_t pushedSum = 0;
         for (uint32_t level = 0; level <= DEEPEST; ++level) {
             const int64_t scale = int64_t{1} << (3 * (DEEPEST - level));
             energySum += energy[level] * scale;
             liquidSum += liquid[level] * scale;
+            pushedSum += pushed[level] * scale;
         }
 
         const int64_t deepest = int64_t{1} << (3 * DEEPEST);
         result.energy = DivideDown(energySum, deepest);
         result.liquid = DivideDown(liquidSum, deepest);
+        result.pushed = DivideDown(pushedSum, deepest);
 
         return result;
     }
@@ -531,6 +615,7 @@ namespace {
                                       .thermalConductivity = 600,
                                       .phase = sim::SpeciesPhase::Liquid,
                                       .density = 1000});
+        MarkPushed(definition, "nitrogen");
         const auto table = sim::BakeReactionTable(definition);
         if (!table)
             return std::unexpected("液体を足した表を作れない");
@@ -556,13 +641,19 @@ namespace {
         if (!before || !after)
             return std::unexpected("要約できない");
 
-        const ExactLedger exact = ExactLedgerOf(nest, table->SpeciesId("liquid_water"));
+        const ExactLedger exact = ExactLedgerOf(nest, table->SpeciesId("liquid_water"), table->SpeciesId("nitrogen"));
         if (!exact.valid || after->energy != static_cast<uint64_t>(exact.energy) ||
-            after->liquidAmount != static_cast<uint64_t>(exact.liquid)) {
-            return std::unexpected(
-                std::format("要約が別に数えた厳密な値と違う(エネルギー {} / {} mJ・液体 {} / {} µmol)",
-                            static_cast<int64_t>(after->energy), exact.energy, after->liquidAmount, exact.liquid));
+            after->liquidAmount != static_cast<uint64_t>(exact.liquid) ||
+            after->pushedAmount != static_cast<uint64_t>(exact.pushed)) {
+            return std::unexpected(std::format(
+                "要約が別に数えた厳密な値と違う(エネルギー {} / {} mJ・液体 {} / {}・押す物質 {} / {} µmol)",
+                static_cast<int64_t>(after->energy), exact.energy, after->liquidAmount, exact.liquid,
+                after->pushedAmount, exact.pushed));
         }
+
+        if (after->pushedAmount != before->pushedAmount || before->pushedAmount == 0)
+            return std::unexpected(std::format("細かくする前と後で押す物質が違う(CPU。{} → {} µmol)",
+                                               before->pushedAmount, after->pushedAmount));
 
         if (after->realBlocks <= before->realBlocks || before->liquidAmount == 0)
             return std::unexpected(std::format("CPU の帳簿の場面が細かくならない(ブロック {} → {}・液体 {})",
@@ -573,9 +664,10 @@ namespace {
                 std::format("細かくする前と後で帳簿が違う(CPU。エネルギー {} → {} mJ・液体 {} → {} µmol)",
                             before->energy, after->energy, before->liquidAmount, after->liquidAmount));
 
-        return std::format("ブロック {} → {}・液体 {} µmol・エネルギー {} mJ が同じで、別に数えた厳密な値とも同じ",
-                           before->realBlocks, after->realBlocks, after->liquidAmount,
-                           static_cast<int64_t>(after->energy));
+        return std::format(
+            "ブロック {} → {}・液体 {} µmol・押す物質 {} µmol・エネルギー {} mJ が同じで、別に数えた厳密な値とも同じ",
+            before->realBlocks, after->realBlocks, after->liquidAmount, after->pushedAmount,
+            static_cast<int64_t>(after->energy));
     }
 
     [[nodiscard]] uint64_t CelluloseAt(const sim::MultiresNest& nest, const Scene& scene, uint32_t x) {
@@ -603,10 +695,12 @@ namespace {
             return std::unexpected(
                 std::format("細かくならない(ブロック {} → {})", before.scheduledBlocks, after.scheduledBlocks));
 
-        if (after.energy != before.energy || after.liquidAmount != before.liquidAmount)
-            return std::unexpected(std::format("細かくする前と後で帳簿が違う(GPU。エネルギー {} → {} mJ・液体 {} → {})",
-                                               static_cast<int64_t>(before.energy), static_cast<int64_t>(after.energy),
-                                               before.liquidAmount, after.liquidAmount));
+        if (after.energy != before.energy || after.liquidAmount != before.liquidAmount ||
+            after.pushedAmount != before.pushedAmount || before.pushedAmount == 0)
+            return std::unexpected(
+                std::format("細かくする前と後で帳簿が違う(GPU。エネルギー {} → {} mJ・液体 {} → {}・押す物質 {} → {})",
+                            static_cast<int64_t>(before.energy), static_cast<int64_t>(after.energy),
+                            before.liquidAmount, after.liquidAmount, before.pushedAmount, after.pushedAmount));
 
         const uint32_t gpuRefined = sim::LabRefinedBlockCount(run.nest);
         const uint32_t cpuRefined = sim::LabRefinedBlockCount(reference);
@@ -705,6 +799,18 @@ namespace {
             return 1;
         }
 
+        // --- 何もしない刻みで帳簿が動かない(GPU・CPU の参照。T-1596)---
+        if (auto idle = CheckIdleLedger(runs[0], initial, *scene); !idle) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_reference_test: FAILED({})", idle.error());
+            return 1;
+        }
+
+        const auto idleCpu = CheckIdleLedgerCpu(*options, *scene);
+        if (!idleCpu) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_reference_test: FAILED({})", idleCpu.error());
+            return 1;
+        }
+
         // --- 帳簿の量の数え方(CPU)と、立方体でない箱を細かくする場面(T-1582・T-1583)---
         const auto ledger = CheckLedgerCpu();
         if (!ledger) {
@@ -729,15 +835,17 @@ namespace {
             return 1;
 
         Log(Channel::Gpu, Level::Info, "gpu_world_reference_test: 帳簿の数え方(CPU): {}", *ledger);
+        Log(Channel::Gpu, Level::Info, "gpu_world_reference_test: 何もしない世界の帳簿(CPU): {}", *idleCpu);
         Log(Channel::Gpu, Level::Info, "gpu_world_reference_test: 立方体でない箱 2 × 1 × 1 を細かくする: {}",
             *refineChecked);
 
         const sim::WorldTickSummary& last = runs[0].summaries.back();
         Log(Channel::Gpu, Level::Info,
             "gpu_world_reference_test: OK(組み立ての世界 {}³ を {} 刻み。CPU の参照との差: エネルギー最大 {} mJ・"
-            "量の最大 {} µmol(許容の内)・2 回で同じ・要約は区画 {} 個で読み戻した木と同じ。最後のハッシュ {:016x})",
+            "量の最大 {} µmol(許容の内)・2 回で同じ・要約は区画 {} 個で読み戻した木と同じ・押す物質 {} µmol・"
+            "体のエネルギー {} mJ。最後のハッシュ {:016x})",
             SIDE, TICK_COUNT, comparison.maxEnergyDifference, comparison.maxAmountDifference, runs[0].regions.size(),
-            last.WorldHash());
+            last.pushedAmount, last.bodyEnergy, last.WorldHash());
 
         return 0;
     }
