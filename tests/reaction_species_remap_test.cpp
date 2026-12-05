@@ -1,5 +1,5 @@
 // reaction_species_remap_test.cpp — 物質を足す・消す反応表の差し替えで、セルの物質 ID を名前で付け替える規則(T-0223・ADR-0065)を
-// CPU だけで確かめる(GPU の世界の付け替えとのビット一致は gpu_probe_sim_test)。
+// CPU だけで確かめる(GPU の新しい世界〔GpuWorld〕の付け替えと CPU の参照の一致は gpu_lab_world_test・T-1542)。
 //
 // 確かめること:
 //   - 同じ表なら何もしない・物質を足すと後ろの ID がずれ、セルは名前で同じ中身になる(並びもそのまま)
@@ -7,7 +7,8 @@
 //   - 組み立てが変わった同じ名前の物質は「消して足した」扱い・セルの成分の上限に入らない分は報告する
 //   - 単体の無い元素は原子を捨てて当て、捨てた分を報告する(D-484): 元素ごとの原子は「捨てた分」込みで合う・熱は保つ
 //   - ホットリロードの検査(script::CheckHotReloadCompatible)の 2 つの方針
-//   - 世界(ProbeReference): 足すだけの差し替えは、同じ表への差し替えと名前で見て毎刻み同じ・消す差し替えは元素を保ち、その後も進む
+//   - 世界(新しい世界の CPU の参照 = tests/new_world_reference.h。R-13a-8・T-1610 で仮の世界の ProbeReference から移した):
+//     足すだけの差し替えは、同じ表への差し替えと名前で見て毎刻み同じ・消す差し替えは元素を保ち、その後も進む
 // 失敗すると失敗した条件を表示して 1 を返す(ctest が落ちる)。
 #include <algorithm>
 #include <array>
@@ -20,17 +21,17 @@
 #include <vector>
 
 #include "core/aliases.h"
+#include "new_world_reference.h"
 #include "reaction_test_table.h"
 #include "script/reaction_hot_reload.h"
-#include "sim/probe_sim.h"
 #include "sim/species_remap.h"
 
 using namespace bicameral;
-using namespace bicameral::sim;  // probe_sim.hlsli の定数(PROBE_*)
+using namespace bicameral::sim;
 
 namespace {
 
-    constexpr uint64_t SWAP_TICK = 4;  // debug の CPU リファレンスは 1 刻み約 5 秒(全部のセルを毎刻み計算する)
+    constexpr uint64_t SWAP_TICK = 4;  // 新しい世界の CPU の参照は全部のセルを毎刻み計算する(release で 1 刻み約 40 ms)
     constexpr uint64_t TOTAL_TICKS = 10;
     constexpr int32_t ROOM_MILLIKELVIN = 300000;
     constexpr uint32_t GAS_CONDUCTIVITY = 180;  // 現実の値(試験の倍率は T-1066 で外した)
@@ -289,10 +290,11 @@ namespace {
 
     // --- 世界(CPU リファレンス)---
 
-    std::vector<ProbeCommand> FireCommands() {
-        std::vector<ProbeCommand> commands = {MakePokeCommand(0, 0, 28, 32, PROBE_VIEW_Z),
-                                              MakePokeCommand(0, 1, 28, 33, PROBE_VIEW_Z),
-                                              MakePokeCommand(2, 2, 28, 32, PROBE_VIEW_Z)};
+    // 木箱の壁(世界のセル (28, 32, 32)・(28, 33, 32)。仮の世界の格子の同じ場所)をつつく
+    std::vector<Command> FireCommands() {
+        std::vector<Command> commands = {MakeWorldPokeCommand(0, 0, WorldCellCenter(28, 32, 32)),
+                                         MakeWorldPokeCommand(0, 1, WorldCellCenter(28, 33, 32)),
+                                         MakeWorldPokeCommand(2, 2, WorldCellCenter(28, 32, 32))};
         rng::sort(commands, CommandPrecedes);
 
         return commands;
@@ -300,16 +302,16 @@ namespace {
 
     // 刻み SWAP_TICK に swapped へ差し替えて TOTAL_TICKS まで進め、刻みごとのセルを名前で返す(差し替えの後の刻みだけ)
     std::vector<std::vector<NamedCell>> RunNamed(const BakedReactionTable& base, const BakedReactionTable& swapped) {
-        const std::vector<ProbeCommand> commands = FireCommands();
-        ProbeReference reference(base);
+        const std::vector<Command> commands = FireCommands();
+        NewWorldReference reference(base);
         std::vector<std::vector<NamedCell>> states;
         for (uint64_t tick = 0; tick < TOTAL_TICKS; ++tick) {
-            reference.Advance(tick, commands, tick == SWAP_TICK ? &swapped : nullptr);
+            EXPECT(reference.Advance(tick, commands, tick == SWAP_TICK ? &swapped : nullptr));
             if (tick < SWAP_TICK)
                 continue;
 
             std::vector<NamedCell> cells;
-            for (const reaction::RxCell& cell : reference.State(tick + 1))
+            for (const reaction::RxCell& cell : reference.Cells())
                 cells.push_back(Named(swapped, cell));
             states.push_back(std::move(cells));
         }
@@ -332,8 +334,8 @@ namespace {
     // 消す差し替え: 差し替えの刻みの前後で元素の数が保たれ(O は単体の端数だけ減る)、その後も新しい表で進む
     void RunRemoval(const BakedReactionTable& base, const BakedReactionTable& removed) {
         constexpr std::array<std::string_view, 4> ELEMENTS = {"C", "H", "N", "O"};
-        const std::vector<ProbeCommand> commands = FireCommands();
-        ProbeReference reference(base);
+        const std::vector<Command> commands = FireCommands();
+        NewWorldReference reference(base);
         for (uint64_t tick = 0; tick < TOTAL_TICKS; ++tick) {
             const bool swap = tick == SWAP_TICK;
             if (!swap) {
@@ -341,11 +343,13 @@ namespace {
                 continue;
             }
 
-            const std::vector<uint64_t> before = WorldElements(base, reference.State(tick), ELEMENTS);
-            reference.Advance(tick, commands, &removed);
+            // 差し替えの刻みの前(S(t))と後(付け替え → コマンド → 刻んだ S(t + 1))で比べる。反応と伝導は元素を変えず、
+            // 新しい世界には気体の流れがまだ無い(T-1500)ので、開いた箱の端からも物は出入りしない
+            const std::vector<uint64_t> before = WorldElements(base, reference.Cells(), ELEMENTS);
+            EXPECT(reference.Advance(tick, commands, &removed));
 
             const SpeciesRemapReport& report = reference.LastRemapReport();
-            const std::vector<uint64_t> after = WorldElements(removed, reference.State(tick + 1), ELEMENTS);
+            const std::vector<uint64_t> after = WorldElements(removed, reference.Cells(), ELEMENTS);
             EXPECT(report.decomposedMicromoles > 0 && report.overflowAtomMicromoles == 0);
             EXPECT(before[0] == after[0] && before[1] == after[1] && before[2] == after[2]);
             EXPECT(before[3] == after[3] + report.remainderAtomMicromoles);
