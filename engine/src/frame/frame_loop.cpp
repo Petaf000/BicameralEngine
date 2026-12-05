@@ -38,6 +38,7 @@
 #include "editor/time_control.h"
 #include "frame/auto_play.h"
 #include "frame/play_metric_runner.h"
+#include "frame/render_quality.h"
 #include "frame/replay_machine.h"
 #include "frame/sim_scheduler.h"
 #include "frame/table_hot_reload.h"
@@ -84,6 +85,8 @@ namespace bicameral::frame {
         static_assert(VIEW_TARGET_COUNT >= EXTRACTIONS_IN_FLIGHT + 3, "描画が補間に選べる組を 3 つ以上残す");
         // 表示する時刻 = 現実の時間のティック − これ(補間する 2 組が終わっているように、1 ティック遅らせて見せる。T-1575)
         constexpr double DISPLAY_DELAY_TICKS = 1.0;
+        // 画質優先のモードの 1 フレーム(描画 30 fps。D-745・T-1576)
+        constexpr auto QUALITY_MODE_FRAME = chr::duration_cast<Clock::duration>(chr::duration<double>(1.0 / 30.0));
         // 新しい世界(--new-world。T-1500): 箱 32³ セル(16 m 角。今の箱の上限 = 1 軸 4 根)を、世界のセル 16〜47(仮の世界の 64³ の
         // 真ん中と同じ世界の場所)に置く。見る体積は箱そのもの(N = 32・原点は箱の角。T-1501・ADR-0579。描画は N を定数から読む = T-1441)。
         // サンプルの世界の木箱(中央 8³)は箱に入る
@@ -244,7 +247,8 @@ namespace bicameral::frame {
             ComPtr<ID3D12GraphicsCommandList10> list;  // 大きさが変わったときだけ記録し直す
             ComPtr<ID3D12Resource> constants;          // アップロード(render::DebugViewConstants)
             render::DebugViewConstants* mappedConstants = nullptr;
-            uint64_t renderFence = 0;  // このリストを最後に投げた direct のフェンスの値(0 = まだ)
+            uint64_t renderFence = 0;   // このリストを最後に投げた direct のフェンスの値(0 = まだ)
+            uint32_t qualityLevel = 0;  // そのリストを描いた描画の質の段(届いた時間をその段の分として数える。T-1576)
         };
 
         // 投げたシミュのリスト(ProbeSim のフレームの枠ごと)。フェンスが fence に届いたら読む
@@ -312,6 +316,10 @@ namespace bicameral::frame {
             uint64_t slowFrames = 0;  // 間隔が 1000 / 60 ms の 1.25 倍を超えたフレーム(60 fps を割った。D-745)
             double frameIntervalMaxMilliseconds = 0.0;
 
+            // --- 描画の質(T-1576)---
+            uint32_t qualityMaxLevel = 0;       // いちばん下げた段
+            uint64_t qualityReducedFrames = 0;  // 段 0 より下げて描いたフレーム
+
             // --- GPU の時間 ---
             double simGpuMilliseconds = 0.0;  // シミュのリスト全体(抽出と読み戻しを含む)
             uint64_t simSubmissionsMeasured = 0;
@@ -323,6 +331,39 @@ namespace bicameral::frame {
 
             // 刻みの中の単位ごとの GPU 時間の合計(番号 = 刻みの中の単位。エディタの性能のパネル。T-0143)
             std::vector<double> unitGpuMilliseconds;
+        };
+
+        // 画質優先のモードの歩調(T-1576): 高い分解能の待ち受けタイマーで待つ。std::this_thread::sleep_until は Windows の
+        // 15.6 ms 刻みで、1/30 秒を待つと約 47 ms になり 21 fps に落ちた。タイマーが作れなければ sleep_until に戻る
+        class FramePacer {
+        public:
+            FramePacer()
+                : m_timer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                 TIMER_ALL_ACCESS)) {}
+
+            void WaitUntil(Clock::time_point target) const {
+                const auto remaining = target - Clock::now();
+                if (remaining <= Clock::duration::zero())
+                    return;
+
+                // 100 ns 単位・負 = 今からの相対
+                using Ticks100ns = chr::duration<int64_t, std::ratio<1, 10'000'000>>;
+                LARGE_INTEGER due{};
+                due.QuadPart = -chr::duration_cast<Ticks100ns>(remaining).count();
+                if (!m_timer || !SetWaitableTimer(m_timer.get(), &due, 0, nullptr, nullptr, FALSE)) {
+                    std::this_thread::sleep_until(target);
+                    return;
+                }
+
+                WaitForSingleObject(m_timer.get(), INFINITE);
+            }
+
+        private:
+            struct HandleCloser {
+                void operator()(HANDLE handle) const { CloseHandle(handle); }
+            };
+
+            std::unique_ptr<void, HandleCloser> m_timer;
         };
 
         // 見る体積の書き先の GPU のアドレス(描画のリストが組ごとに持つ。T-1575)
@@ -466,6 +507,12 @@ namespace bicameral::frame {
                 if (options.screenshotTick)
                     m_scheduler.SetStopTick(*options.screenshotTick);
 
+                // 描画の質の段(T-1576・D-745): 線は絵の 1 フレーム(既定 60 fps・画質優先のモードは 30 fps)。--render-quality なら固定
+                m_quality = RenderQualityGovernor(
+                    DebugViewQualityLevels(), {.frameMilliseconds = 1000.0 / static_cast<double>(options.targetFps)});
+                if (options.renderQuality >= 0)
+                    m_quality.Fix(static_cast<uint32_t>(options.renderQuality));
+
                 // --trace: 起動時の範囲(ProbeSim を作った時に GPU へ渡した)を集める
                 if (!options.tracePath.empty())
                     m_traceCapture.emplace_back(options.tracePath, options.trace);
@@ -517,6 +564,8 @@ namespace bicameral::frame {
                                                        uint64_t extraction);
             [[nodiscard]] bool TimeFlows() const;
             void CountFrameInterval(Clock::time_point presentEnd);
+            void ApplyRenderQuality(render::DebugViewConstants& constants, FrameSlot& slot);
+            [[nodiscard]] double SimDemandMilliseconds() const;
             [[nodiscard]] ViewBlend ChooseViewBlend() const;
             void CountViewBlend(const ViewBlend& blend);
 
@@ -665,6 +714,8 @@ namespace bicameral::frame {
 
             // --- シミュの投入と抽出 ---
             SimScheduler m_scheduler;
+            RenderQualityGovernor m_quality{DebugViewQualityLevels()};  // 描画の質の段(T-1576・D-745)
+            FramePacer m_pacer;                                          // 画質優先のモードの歩調(T-1576)
             std::array<SimSubmission, MAX_SIM_SLOT_COUNT> m_simSubmissions;
             uint32_t m_simSlotCount = 1;  // 使う枠の数(世界の FrameSlotCount())
             uint64_t m_simSubmissionCount = 0;
@@ -1412,6 +1463,7 @@ namespace bicameral::frame {
                 const double milliseconds = TimestampMilliseconds(timestamps[first], timestamps[first + 1],
                                                                   m_directFrequency);
                 m_scheduler.ReportRenderTime(milliseconds);
+                m_quality.Report(slot.qualityLevel, milliseconds, SimDemandMilliseconds());
                 m_interval.renderGpuMilliseconds += milliseconds;
                 ++m_interval.renderFramesMeasured;
             }
@@ -1847,6 +1899,7 @@ namespace bicameral::frame {
             SetViewVolume(constants, m_world->ViewVolume());
             constants.previousExtractionIndex = blend.previous;
             constants.previousWeight = blend.previousWeight;
+            ApplyRenderQuality(constants, slot);
             *slot.mappedConstants = constants;
             m_direct.GpuWait(m_compute, m_completedExtraction.fence);
             slot.renderFence = m_direct.Submit(slot.list.Get());
@@ -1877,6 +1930,23 @@ namespace bicameral::frame {
             }
 
             return true;
+        }
+
+        // 描画の質の段を定数へ(T-1576)。試験用の負荷(--render-load)は最初の --render-load-frames フレームだけ(0 = ずっと)
+        void FrameLoop::ApplyRenderQuality(render::DebugViewConstants& constants, FrameSlot& slot) {
+            const RenderQualityLevel& level = m_quality.Current();
+            constants.marchStride = level.marchStride;
+            const bool loaded = m_options.renderLoadFrames == 0 || m_frameNumber < m_options.renderLoadFrames;
+            constants.renderLoadIterations = loaded ? m_options.renderLoad : 0;
+            slot.qualityLevel = m_quality.Level();
+            m_interval.qualityMaxLevel = std::max(m_interval.qualityMaxLevel, m_quality.Level());
+            if (m_quality.Level() > 0)
+                ++m_interval.qualityReducedFrames;
+        }
+
+        // シミュが絵の 1 フレームに要る GPU の時間(1 ティックの平均 × 1 フレームのティックの数 = 60 ÷ 目標 fps。描画の質の段の判断。T-1576)
+        double FrameLoop::SimDemandMilliseconds() const {
+            return m_scheduler.TickMilliseconds() * 60.0 / static_cast<double>(m_options.targetFps);
         }
 
         // 時間が流れている(止めていない・編集の状態でない・流し直しでも止まる場所でもない)。この間だけシミュを先に進め、描画は補間する
@@ -3265,6 +3335,8 @@ namespace bicameral::frame {
             m_total.previousExtractions += frame.previousExtractions;
             m_total.skippedPreviousExtractions += frame.skippedPreviousExtractions;
             m_total.slowFrames += frame.slowFrames;
+            m_total.qualityMaxLevel = std::max(m_total.qualityMaxLevel, frame.qualityMaxLevel);
+            m_total.qualityReducedFrames += frame.qualityReducedFrames;
             m_total.frameIntervalMaxMilliseconds = std::max(m_total.frameIntervalMaxMilliseconds,
                                                             frame.frameIntervalMaxMilliseconds);
             m_total.events += frame.events;
@@ -3314,6 +3386,12 @@ namespace bicameral::frame {
             Log(Channel::Core, Level::Info,
                 "{}: 60 fps を割ったフレーム(間隔 > 20.8 ms){} / {}  最大のフレームの間隔 {:.2f} ms", label,
                 stats.slowFrames, stats.frames, stats.frameIntervalMaxMilliseconds);
+
+            // 描画の質の段(T-1576・D-745): 今の段・いちばん下げた段・段を変えた回数(起動から)・下げて描いたフレーム
+            Log(Channel::Render, Level::Info,
+                "{}: 描画の質 今の段 {}「{}」  いちばん下げた段 {}  段を変えた {} 回  下げて描いたフレーム {} / {}",
+                label, m_quality.Level(), m_quality.Current().name, stats.qualityMaxLevel, m_quality.Changes(),
+                stats.qualityReducedFrames, stats.frames);
 
             if (m_probe != nullptr && !stats.conductGraph.nodes.empty()) {
                 Log(Channel::WorkGraph, Level::Info, "{}: {}", label,
@@ -3380,6 +3458,9 @@ namespace bicameral::frame {
             }
 
             SetWorldSpeed(m_options.worldSpeed);  // 作り手の起動の時の速さ(--world-speed。既定 1。T-1578)
+            if (m_options.qualityMode)
+                Log(Channel::Render, Level::Info,
+                    "画質優先のモード: 描画 30 fps・シミュ 60 Hz(1 フレーム 2 ティック。D-745)");
 
             const auto start = Clock::now();
             auto lastFrame = start;
@@ -3442,6 +3523,10 @@ namespace bicameral::frame {
                 }
 
                 m_swapChain.WaitForFrame(FRAME_WAIT_TIMEOUT_MS);  // フレームの歩調(CPU が GPU より先に行き過ぎない)
+                // 画質優先のモード(--quality-mode。描画 30 fps・シミュ 60 Hz = 1 フレーム 2 ティック。D-745): 1/30 秒より速く回さない
+                if (m_options.qualityMode)
+                    m_pacer.WaitUntil(lastFrame + QUALITY_MODE_FRAME);
+
                 const auto frameStart = Clock::now();
                 m_timeControl.AdvanceRealTime(chr::duration<double>(frameStart - lastFrame).count(), m_scheduler,
                                               m_worldSpeed);

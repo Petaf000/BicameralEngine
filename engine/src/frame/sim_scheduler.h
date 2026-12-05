@@ -134,6 +134,14 @@ namespace bicameral::frame {
         }
         [[nodiscard]] double UnitMilliseconds(uint32_t unit) const { return m_unitMilliseconds[unit]; }  // 0 = 未計測
         [[nodiscard]] double UnitPeakMilliseconds(uint32_t unit) const { return m_unitPeakMilliseconds[unit]; }
+        // 1 ティックの全部の単位の GPU 時間の平均の和(まだ測っていない単位は 0。描画の質の段の判断。T-1576)
+        [[nodiscard]] double TickMilliseconds() const {
+            double sum = 0.0;
+            for (const double unit : m_unitMilliseconds)
+                sum += unit;
+
+            return sum;
+        }
         [[nodiscard]] double RenderMilliseconds() const { return m_renderMilliseconds; }
         [[nodiscard]] double PendingTicks() const { return m_pendingTicks; }
         [[nodiscard]] uint64_t DroppedTicks() const { return m_droppedTicks; }  // 追いつけず捨てた刻み(世界が遅れた分)

@@ -22,6 +22,10 @@ add_test(NAME log COMMAND log_test)
 add_executable(sim_scheduler_test sim_scheduler_test.cpp)
 target_link_libraries(sim_scheduler_test PRIVATE bicameral_frame)
 add_test(NAME sim_scheduler COMMAND sim_scheduler_test)
+# 描画の質を下げてフレームに収める段の決め方(T-1576・D-745。CPU だけ)
+add_executable(render_quality_test render_quality_test.cpp)
+target_link_libraries(render_quality_test PRIVATE bicameral_frame)
+add_test(NAME render_quality COMMAND render_quality_test)
 
 # 重さの検査(T-0413・ADR-0204): 予算・スローの窓の判定と、単位の GPU 時間を刻みにまとめる部品(GPU を使わない)
 add_executable(weight_check_test weight_check_test.cpp)
@@ -1497,6 +1501,18 @@ set_tests_properties(window_newworld_no_lead PROPERTIES LABELS gpu FIXTURES_REQU
 add_test(NAME window_newworld_two_tick_extract COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --world-speed 4)
 set_tests_properties(window_newworld_two_tick_extract PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: シミュの先行.*前のティックの抽出 [1-9].*再生: OK.*一致 [1-9]")
+# 描画の質を下げてフレームに収める(T-1576・D-745): 重い描画(試験用の負荷)で段を下げても、ハッシュは記録(段 0)と全部一致(描画は世界に入らない)
+add_test(NAME window_newworld_render_quality COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --render-load 1500)
+set_tests_properties(window_newworld_render_quality PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: 描画の質 今の段 [0-9]+.*いちばん下げた段 [1-9].*再生: OK.*一致 [1-9]")
+# 画質優先のモード(描画 30 fps・シミュ 60 Hz。T-1576・D-745): 1 フレーム 2 ティックで、前のティックの抽出が出て・ハッシュは記録と一致
+add_test(NAME window_newworld_quality_mode COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --quality-mode)
+set_tests_properties(window_newworld_quality_mode PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*画質優先のモード.*全体: (2[7-9]|3[0-1])\\.[0-9] fps.*前のティックの抽出 [1-9].*再生: OK.*一致 [1-9]")
+# 負荷が去ると元の段に戻る(T-1576): 最初の 300 フレームだけ重い描画(仮の世界)→ 終わりは段 0・途中で下げた
+add_test(NAME window_render_quality_recover COMMAND bicameral --frames 900 --render-load 700 --render-load-frames 300)
+set_tests_properties(window_render_quality_recover PROPERTIES LABELS gpu TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "全体: 描画の質 今の段 0「全部」  いちばん下げた段 [1-9]")
 # 別の機械の記録(D-709・T-1516): 指紋を変えて真ん中のハッシュを 1 つ変えた記録を流すと、止まらずに最後まで進み「ティック t からずれた」を出す。
 # --replay-strict なら今まで通り失敗(終了コードを見ない形で、FAILED と不一致の数を見る)
 set(WINDOW_NEWWORLD_OTHER_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_other.bcreplay)
