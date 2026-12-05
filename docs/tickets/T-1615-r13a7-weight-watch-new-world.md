@@ -30,3 +30,6 @@ T-1563 の道は 2 つ: (1) GpuWorld に空回しの段を足す(既定 0 でハ
 ## 作業ログ
 - 2026-12-05(wt6・t-1615-r13a-7 = t-1610-r13a-8 から。t-1610 はまだ main に入っていなかった): 新しい世界の重さを 3 つの場面で測った(負荷なし ×16・負荷 1500 ×16・
   負荷 6000 ×16)。ctest の window_weight_warn を負荷 1500 ×16 の場面へ、仮の世界の版を window_weight_warn_probe へ。
+- 同日: main(dc3f5abe = t-1577 のマージ)へ `rebase --onto main t-1610-r13a-8`(t-1610 のコミットは含めない = t-1610 と独立にマージできる)。release のビルド(警告 0・
+  multires_peek_*.asm の残りなし)・試験(release)window_weight_warn(3.1 秒・×16 の予算 0.45 ms を 57 + 72 + 8 刻みが超えた)・window_weight_warn_probe・
+  dxil_alloca_check・slope_check が通った。
