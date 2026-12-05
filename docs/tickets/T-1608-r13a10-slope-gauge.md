@@ -1,6 +1,6 @@
 # T-1608 R-13a-10: 坂の計器 `--slope-gauge` と試験 slope_check を新しい世界の CPU の参照へ
 
-- Status: Doing
+- Status: Done(2026-12-05 wt6・t-1608-r13a-10-slope-gauge。main〔18ae18a4 = t-1596 のマージの記録の後〕へ rebase 済み)
 - 種類: 工学(道具と試験の乗り換え。シミュの結果は変えない)
 - PC: 必須(ビルド・試験)
 - 見積もり: チャット 1 回分
@@ -25,7 +25,7 @@ CPU の 1 セルの刻み(ProbeWorldSeed・ProbeStepCell・ProbeReference)から
       箱の端に触れない内側のセルで「刻む前 − 流れの和 = 刻んだ後のエネルギー」を確かめる(仮の世界の「エネルギーの合計が保存される」の代わり。
       新しい世界の箱の端は開いた世界の端で外と熱をやりとりするので、合計の保存は見ない)
 - [x] 合格: 同じ表で「坂を上る / 上らない」の判定が前と同じ(作業ログ)・release 警告 0
-- [ ] rebase main・dxil_alloca_check を含む試験・archmap --check・ready の印
+- [x] rebase main・dxil_alloca_check を含む試験・archmap --check・ready の印
 
 ## 判断待ち(仮で進めたもの。ユーザー未確認)
 - なし(D-752 で移すと決まっている)。作り手から見た違いは次の「メモ」の 1・2。
@@ -55,3 +55,6 @@ CPU の 1 セルの刻み(ProbeWorldSeed・ProbeStepCell・ProbeReference)から
   (火が木箱に燃え広がらず、反応するセルは 600〜6000 刻みで 3 つ。セルロースは 11,426 mol のうち 11,387 mol 残る)。
   坂を上る判定を確かめる場面としては弱い(どちらの世界も「上らない」で一致するだけ)。燃え広がらないのがいつからか・意図かはこのチケットでは調べていない。
   新しい世界で sealed_fire_out が 6,000 刻みで止まらないのは、熱い 1 セルが冷めない(新しい世界に熱の放射が無い)ためと見ている(未確認)。
+- 同日: main(18ae18a4)へ rebase。release のビルド(警告 0)・archmap --check。試験(release): CPU 7 本(slope_check・play_metric・dxil_alloca_check・
+  world_port・blank_world・reaction_package_scene・reaction_replay_table)と GPU 5 本(gpu_world・gpu_world_reference・gpu_play_metric・
+  window_newworld_record・window_newworld_play)が通った。R-13a-8(hot_reload・reaction_species_remap を新しい世界へ)には時間が足りず進んでいない(T-1609 は作っていない)。
