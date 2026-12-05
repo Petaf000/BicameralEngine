@@ -287,7 +287,8 @@ namespace {
         uint64_t maxTemperatureTick = 0;
         uint64_t hotCellsPeak = 0;  // 1000 K 以上のセルの数の最大
         uint64_t hotCellsPeakTick = 0;
-        uint64_t lastHotTick = 0;  // 1000 K 以上のセルがあった最後の刻み
+        uint64_t lastHotTick = 0;            // 1000 K 以上のセルがあった最後の刻み
+        uint32_t currentMaxTemperature = 0;  // mK(最後に見た刻みの一番熱いセル。冷め方を見る。T-1609)
 
         // --- 最後の刻みの物質量(µmol。FINAL_SPECIES の順)---
         std::array<uint64_t, 5> finalAmounts{};
@@ -508,8 +509,10 @@ namespace {
 
     void GaugeBurn(const BakedReactionTable& table, const BoxState& box, uint64_t tick, BurnGauge& gauge) {
         uint64_t hotCells = 0;
+        gauge.currentMaxTemperature = 0;
         for (const reaction::HcThermalCache& cache : box.sides) {
             hotCells += cache.temperature >= HOT_MILLIKELVIN ? 1 : 0;
+            gauge.currentMaxTemperature = std::max(gauge.currentMaxTemperature, cache.temperature);
             if (cache.temperature > gauge.maxTemperature) {
                 gauge.maxTemperature = cache.temperature;
                 gauge.maxTemperatureTick = tick;
@@ -646,9 +649,10 @@ namespace {
             CountWorldSlopeTick(table, gaugeTable, beforeNest, nest, options.shape, tick, tally.gauge);
             GaugeBurn(table, after, tick + 1, tally.burn);
             if ((tick + 1) % PROGRESS_TICKS == 0) {
-                std::printf("  刻み %llu: 最高温度 %.1f K・最後に 1000 K 以上があった刻み %llu\n",
-                            static_cast<unsigned long long>(tick + 1), Kelvin(tally.burn.maxTemperature),
-                            static_cast<unsigned long long>(tally.burn.lastHotTick));
+                std::printf(
+                    "  刻み %llu: 最高温度 %.1f K・今の一番熱いセル %.1f K・最後に 1000 K 以上があった刻み %llu\n",
+                    static_cast<unsigned long long>(tick + 1), Kelvin(tally.burn.maxTemperature),
+                    Kelvin(tally.burn.currentMaxTemperature), static_cast<unsigned long long>(tally.burn.lastHotTick));
                 std::fflush(stdout);  // 長い --burn の途中経過をログへ(パイプは溜めるので)
             }
         }
