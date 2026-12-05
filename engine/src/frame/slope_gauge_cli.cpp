@@ -1,9 +1,11 @@
-// slope_gauge_cli.cpp — bicameral --slope-gauge(slope_gauge_cli.h。T-0518・ADR-0230)。
+// slope_gauge_cli.cpp — bicameral --slope-gauge(slope_gauge_cli.h。T-0518・ADR-0230。T-1608 で新しい世界の CPU の参照へ)。
 #include "frame/slope_gauge_cli.h"
 
 #include <algorithm>
 
 #include "core/log.h"
+#include "sim/gpu_world.h"
+#include "sim/multires_nest.h"
 #include "sim/play_metric_measure.h"
 #include "sim/slope_gauge.h"
 
@@ -15,18 +17,18 @@ namespace bicameral::frame {
         sim::SlopeGaugeTally GaugeMetric(const sim::BakedReactionTable& table, const sim::SlopeGaugeTable& gauge,
                                          sim::PlayMetric metric, uint64_t maxTicks) {
             metric.maxTicks = std::min(metric.maxTicks, maxTicks);
+            const sim::GpuWorldOptions options = NewWorldOptions(table);  // 窓の --new-world と同じ箱
             sim::SlopeGaugeTally tally;
-            const auto watch = [&](uint64_t tick, std::span<const uint64_t> marksBefore,
-                                   const sim::ProbeReference& reference) {
+            const auto watch = [&](uint64_t tick, const sim::MultiresNest& before, const sim::MultiresNest& after) {
                 const uint64_t uphillBefore = tally.uphillTicks;
-                sim::CountProbeSlopeTick(table, gauge, reference.State(tick), reference.Caches(tick),
-                                         reference.State(tick + 1), marksBefore, tick, tally);
+                sim::CountWorldSlopeTick(table, gauge, before, after, options.shape, tick, tally);
                 if (tally.uphillTicks != uphillBefore)
                     Log(Channel::Sim, Level::Debug, "坂の計器: 指標 {} の刻み {} で坂を上った反応があった", metric.key,
                         tick);
             };
 
-            const sim::PlayMetricValue value = sim::MeasurePlayMetricReference(table, metric, nullptr, watch);
+            const sim::PlayMetricValue value = sim::MeasurePlayMetricNewWorldReference(table, metric, options, nullptr,
+                                                                                       watch);
             Log(Channel::Sim, Level::Info, "坂の計器: 指標 {}({})の場面を {} 刻み流した", metric.key, metric.label,
                 value.ticks);
 

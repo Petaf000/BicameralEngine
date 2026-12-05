@@ -6,7 +6,7 @@
 //                                    (--packages・--mix・--world・--no-physics・--warp が効く。T-0432・ADR-0206)
 //   --metrics-baseline <file>        前の版の値のファイル(--measure-metrics と。無いファイルは「前の版なし」)
 //   --metrics-save                   測った値で --metrics-baseline を書き直す
-//   bicameral --slope-gauge <刻み>   窓を開かずに遊びの指標の場面を CPU リファレンスで流し、反応が坂を上った量を刻みごとに数えて
+//   bicameral --slope-gauge <刻み>   窓を開かずに遊びの指標の場面を新しい世界の CPU の参照で流し、反応が坂を上った量を刻みごとに数えて
 //                                    ログに出して終了(開発ビルドの坂の計器。場面ごとに <刻み> まで。T-0518・ADR-0230)
 //   --frames <n>                     n フレームで終える(自動の確認用。既定は窓を閉じるまで)
 //   --no-vsync                       垂直同期を待たずに Present する

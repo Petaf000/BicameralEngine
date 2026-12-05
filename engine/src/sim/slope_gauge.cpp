@@ -1,18 +1,24 @@
 // slope_gauge.cpp — 開発ビルドの坂の計器(slope_gauge.h。T-0518・ADR-0230)。整数だけで数える(04 §4)。
-// なぞりの手順は CPU リファレンスの刻みの核(probe_world.hlsli の RxStepCellWait の呼び方)と同じで、
-// 試験 slope_check(倍精度の物差し。T-0491)の数え上げと、進行度・坂を上った回が同じことを確かめている。
+// なぞりの手順は新しい世界の刻みの核(multires.hlsli の MrStepCellWait → reaction.hlsli の RxStepCellWait)と同じで
+// (T-1608・R-13a-10。前は仮の世界の ProbeStepCell をなぞっていた)、試験 slope_check(倍精度の物差し。T-0491)の数え上げと、
+// 進行度・坂を上った回が同じことを確かめている。
 #include "sim/slope_gauge.h"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <limits>
+#include <optional>
 
-#include "sim/probe_sim.h"
+#include "sim/gpu_world.h"
+#include "sim/lab_box.h"
+#include "sim/multires_nest.h"
 #include "sim/reaction_table.h"
 
 namespace bicameral::sim {
 
     using namespace bicameral::fx;
+    using namespace bicameral::multires;
     using namespace bicameral::reaction;
 
     namespace {
@@ -66,27 +72,7 @@ namespace bicameral::sim {
             rule.compositionUphillExtentMicromoles = SaturatingAdd(rule.compositionUphillExtentMicromoles, extent);
         }
 
-        // --- 仮の世界のなぞり(probe_world.hlsli の ProbeStepCell と同じ手順)---
-
-        // セルの伝導の後の状態(格子の外の面は自分 = 断熱)
-        RxCell ConductedCell(std::span<const RxCell> cells, std::span<const HcThermalCache> caches, uint32_t index) {
-            const uint32_t x = index % PROBE_GRID_SIZE;
-            const uint32_t y = (index / PROBE_GRID_SIZE) % PROBE_GRID_SIZE;
-            const uint32_t z = index / PROBE_SLICE_CELL_COUNT;
-            const HcThermalCache& self = caches[index];
-            const auto flow = [&](bool inside, uint32_t nx, uint32_t ny, uint32_t nz) {
-                return inside ? HcFaceFlow(self, caches[ProbeCellIndex(nx, ny, nz)]) : int64_t{0};
-            };
-
-            constexpr uint32_t LAST = PROBE_GRID_SIZE - 1;
-            const int64_t outflow = flow(x > 0, x - 1, y, z) + flow(x < LAST, x + 1, y, z) + flow(y > 0, x, y - 1, z) +
-                                    flow(y < LAST, x, y + 1, z) + flow(z > 0, x, y, z - 1) +
-                                    flow(z < LAST, x, y, z + 1);
-            RxCell conducted = cells[index];
-            conducted.energy -= outflow;
-
-            return conducted;
-        }
+        // --- 新しい世界のなぞり(multires.hlsli の MrStepCellWait → RxStepCellWait と同じ手順)---
 
         bool SameSpecies(const RxCell& a, const RxCell& b) {
             if (a.speciesCount != b.speciesCount)
@@ -100,32 +86,27 @@ namespace bicameral::sim {
             return true;
         }
 
-        struct Replayed {
-            RxCandidates extents{};
-            RxCell cell{};
-            uint32_t kelvin = 0;  // 1 K に切り捨て、速さの表の端で止めた温度
-        };
-
-        // 刻みの核(RxStepCellWait)と同じ手順で、規則ごとの進行度(取り合いの後・入りきらない規則を待たせた後)を出す
-        Replayed ReplayReaction(const ReactionTableView& view, const RxCell& conducted, uint64_t tick,
-                                uint64_t changedMark, uint32_t index) {
-            const uint64_t seed = ProbeWorldSeed();
-            const uint64_t mark = ProbeChangeMark(tick);
+        // 刻みの核(RxStepCellWait)と同じ手順で、規則ごとの進行度(取り合いの後・入りきらない規則を待たせた後)を出す。
+        // mark = この刻みの印・changedMark = ブロックが最後に変わった刻みの印・cellId = MrCellId(MrStepCellWait と同じ)
+        SlopeReplay ReplayReaction(const ReactionTableView& view, const RxCell& conducted, uint64_t seed, uint64_t mark,
+                                   uint64_t changedMark, uint64_t cellId) {
             const RxThermal thermal = RxComputeThermal(view, conducted);
-            Replayed replayed;
+            SlopeReplay replayed;
+            replayed.conducted = conducted;
             replayed.cell = conducted;
+            replayed.temperatureMilliKelvin = thermal.temperature;
 
             const uint32_t kelvin = static_cast<uint32_t>(thermal.temperature) /
                                     static_cast<uint32_t>(MILLIKELVIN_PER_KELVIN);
             replayed.kelvin = std::min(kelvin, RX_RATE_TABLE_KELVINS - 1);
             const RxWaitCandidates collected = RxCollectCandidatesWait(
-                view, conducted, replayed.kelvin, RxWaitSeed(seed, changedMark, index), mark - changedMark,
-                RxSelectSeed(seed, mark, index));
+                view, conducted, replayed.kelvin, RxWaitSeed(seed, changedMark, cellId), mark - changedMark,
+                RxSelectSeed(seed, mark, cellId));
             if (collected.candidates.count == 0)
                 return replayed;
 
             RxCandidates resolved = RxResolveContention(view, conducted, thermal, collected.candidates,
-                                                        RxRandomSeed(seed, mark, index));
+                                                        RxRandomSeed(seed, mark, cellId));
             replayed.cell = RxApplyExtentsHeld(view, conducted, resolved).cell;
             if (RxApplyExtentsChecked(view, conducted, resolved).overflowed != 0)
                 resolved = RxHoldNewSpeciesRules(view, conducted, resolved);
@@ -205,28 +186,61 @@ namespace bicameral::sim {
         return uphillFound;
     }
 
-    void CountProbeSlopeTick(const BakedReactionTable& table, const SlopeGaugeTable& gauge,
-                             std::span<const RxCell> current, std::span<const HcThermalCache> caches,
-                             std::span<const RxCell> next, std::span<const uint64_t> changedMarks, uint64_t tick,
-                             SlopeGaugeTally& tally) {
-        const ReactionTableView view = table.View();
+    std::optional<SlopeReplay> ReplayWorldBoxCell(const BakedReactionTable& table, const MultiresNest& before,
+                                                  const RxCell& next, lab::LabBoxShape shape,
+                                                  std::array<uint32_t, 3> cell, uint64_t tick) {
+        const uint32_t index = lab::LabCellIndex(cell[0], cell[1], cell[2]);
+        const uint32_t slot = lab::LabCellSlot(shape, index);
+        const uint32_t local = lab::LabCellLocal(index);
+        const MrBlock block = before.blocks[slot];
+        if (!MrIsSteppedCell(block, local))
+            return std::nullopt;
+
+        // 伝導の後・反応の前 = 刻む前の成分 + 刻んだ後のエネルギー(反応はエネルギーを変えない)
+        RxCell conducted = LoadNestCell(before, slot, local);
+        conducted.energy = next.energy;
+
+        // ブロックの印(StepNest の ResolvePokes: つつかれたままのブロックは「この刻みの直前に変わった」)と MrStepCellWait の引き方
+        const uint64_t mark = MrChangeMark(tick);
+        const uint64_t busyTick = block.busyTick == MR_BUSY_POKED ? mark : block.busyTick;
+        const uint64_t changedMark = busyTick < mark ? busyTick : mark - 1;
+        const uint64_t cellId = MrCellId(block.level, block.originX + static_cast<int64_t>(MrCellX(local)),
+                                         block.originY + static_cast<int64_t>(MrCellY(local)),
+                                         block.originZ + static_cast<int64_t>(MrCellZ(local)));
+
+        return ReplayReaction(table.View(), conducted, LAB_WORLD_SEED, mark, changedMark, cellId);
+    }
+
+    void CountWorldSlopeTick(const BakedReactionTable& table, const SlopeGaugeTable& gauge, const MultiresNest& before,
+                             const MultiresNest& after, lab::LabBoxShape shape, uint64_t tick, SlopeGaugeTally& tally) {
+        const std::array<uint32_t, 3> boxCells = GpuWorldBoxCells(shape);
         tally.rules.resize(gauge.rules.size());
         bool uphillFound = false;
-        for (uint32_t index = 0; index < PROBE_CELL_COUNT; ++index) {
-            // 反応は成分を変える。成分が同じなら進んだ規則は無い(正味 0 になる組は数えない)
-            if (SameSpecies(current[index], next[index]))
-                continue;
+        for (uint32_t z = 0; z < boxCells[2]; ++z) {
+            for (uint32_t y = 0; y < boxCells[1]; ++y) {
+                for (uint32_t x = 0; x < boxCells[0]; ++x) {
+                    // 反応は成分を変える。成分が同じなら進んだ規則は無い(正味 0 になる組は数えない)
+                    const uint32_t index = lab::LabCellIndex(x, y, z);
+                    const RxCell next = LoadNestCell(after, lab::LabCellSlot(shape, index), lab::LabCellLocal(index));
+                    const RxCell current = LoadNestCell(before, lab::LabCellSlot(shape, index),
+                                                        lab::LabCellLocal(index));
+                    if (SameSpecies(current, next))
+                        continue;
 
-            const uint32_t block = ProbeBlockOfCell(
-                index % PROBE_GRID_SIZE, (index / PROBE_GRID_SIZE) % PROBE_GRID_SIZE, index / PROBE_SLICE_CELL_COUNT);
-            const RxCell conducted = ConductedCell(current, caches, index);
-            const Replayed replayed = ReplayReaction(view, conducted, tick, changedMarks[block], index);
-            tally.replayedCells += 1;
-            if (!RxSameCell(replayed.cell, next[index]))
-                tally.replayMismatches += 1;
+                    const std::optional<SlopeReplay> replayed = ReplayWorldBoxCell(table, before, next, shape,
+                                                                                   {x, y, z}, tick);
+                    if (!replayed)
+                        continue;
 
-            uphillFound = CountCellSlope(gauge, conducted, replayed.kelvin, replayed.extents, tick, tally) ||
-                          uphillFound;
+                    tally.replayedCells += 1;
+                    if (!RxSameCell(replayed->cell, next))
+                        tally.replayMismatches += 1;
+
+                    uphillFound = CountCellSlope(gauge, replayed->conducted, replayed->kelvin, replayed->extents, tick,
+                                                 tally) ||
+                                  uphillFound;
+                }
+            }
         }
 
         tally.ticks += 1;

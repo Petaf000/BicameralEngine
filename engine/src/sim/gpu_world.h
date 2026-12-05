@@ -136,6 +136,13 @@ namespace bicameral::sim {
     void StepGpuWorldReference(MultiresNest& nest, const BakedReactionTable& table, uint64_t tick,
                                std::span<const Command> commands, const GpuWorldOptions& options);
 
+    // StepGpuWorldReference の前半(単位 0 = 細かくする印・コマンドを当てる・当てた根をつつく)と後半(単位 1 = StepNest)。
+    // 続けて呼ぶと StepGpuWorldReference と同じ。間で木を写すと「コマンドの後・刻む前」の状態が取れる(坂の計器。T-1608)
+    void ApplyGpuWorldReferenceCommands(MultiresNest& nest, const BakedReactionTable& table,
+                                        std::span<const Command> commands, const GpuWorldOptions& options);
+    void StepGpuWorldReferenceNest(MultiresNest& nest, const BakedReactionTable& table, uint64_t tick,
+                                   const GpuWorldOptions& options);
+
     // 箱のセル(レベル 0)を世界の mm で足した問い合わせの答え(GpuWorld が ReadFrame で返す答えと同じ関数。T-1529)
     [[nodiscard]] std::vector<uint64_t> AnswerGpuWorldQueries(const MultiresNest& nest, const BakedReactionTable& table,
                                                               const GpuWorldOptions& options,

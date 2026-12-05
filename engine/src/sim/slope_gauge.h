@@ -6,7 +6,8 @@
 //
 // データの流れ:
 //   ベイクした表(物質の h0・比熱・標準エントロピー・凝縮相の印)→ MakeSlopeGaugeTable(規則ごとの ΔG°(T) の表。1 K ごと)
-//   → 刻みごとに、成分が変わったセルの反応を CPU リファレンスの刻みの核と同じ手順でなぞり(CountProbeSlopeTick。
+//   → 刻みごとに、新しい世界(sim::GpuWorld)の CPU の参照(StepGpuWorldReference)の木で成分が変わった箱のセルの反応を、
+//     刻みの核(multires.hlsli の MrStepCellWait → RxStepCellWait)と同じ手順でなぞり(CountWorldSlopeTick。T-1608・R-13a-10。
 //     なぞった結果が S(t + 1) とビット単位で同じことを数えて確かめる)、規則ごとの進行度 ξ と ΔG を CountCellSlope が数える
 //   → SlopeGaugeTally → SlopeGaugeReport(ログ。frame/slope_gauge_cli の --slope-gauge)。
 // 決めごと:
@@ -14,25 +15,32 @@
 //     (a = n R T / (V p°)。0 の量は 1 µmol と置く)。エンジンの物質は相を持たない(M2)ので、condensed は相が入るまでの仮の欄。
 //   - 温度は 1 K に切り捨て(ΔG° の表と同じ。反応の段の速さの表と同じ引き方)。ln は fixed.hlsli の FxLnU64(Q32)。
 //   - 体積一定のセルだが坂は定圧の ΔG で見る(試験 slope_check と同じ近似。符号の判定には十分という仮定。未確認)。
-// 整数だけで数える(engine/src/sim は浮動小数点を書けない。04 §4)ので、どの機械でも同じ数になる。CPU リファレンスは GPU と
-// ビット一致なので、ここで数えた値は GPU の世界の値と同じ(GPU の版は要らない。生きた GPU の世界で数える版は T-0540)。
+//   - 伝導の後・反応の前のセル = 刻む前のセルの成分 + 刻んだ後のセルのエネルギー(反応はセルのエネルギー〔熱 + 化学〕を変えない。
+//     reaction.hlsli の RxApplyExtentsHeld)。伝導の式をなぞらないので、伝導の作り(面の隣・世界の端・陰解法)に依らない。
+//   - 数えるのは箱のセル(レベル 0)だけ。細かくしたセル(refineBlocks > 0 の箱の細かいブロック)と、細かいブロックに覆われたセルは数えない。
+// 整数だけで数える(engine/src/sim は浮動小数点を書けない。04 §4)ので、同じ機械・同じ表で同じ数になる。CPU の参照と GPU の世界は
+// D-709 でビット一致を求めないので、数は CPU の参照の世界の数(GPU の世界の数とは許容誤差の内で近い)。
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
 
 #include "common/heat_conduction.hlsli"
+#include "common/lab_box.hlsli"
 #include "common/reaction.hlsli"
 #include "sim/reaction_slope.h"
 
 namespace bicameral::sim {
 
     struct BakedReactionTable;
+    struct MultiresNest;
 
-    // 仮の世界(ProbeSim)のセルの V p°(0.5 m 角 = 0.125 m³ × 1 bar = 12,500 J)
-    inline constexpr uint64_t PROBE_CELL_STANDARD_JOULES = 12500;
+    // 新しい世界の箱のセル(レベル 0。GpuWorld::CELL_SIZE_MM = 0.5 m 角 = 0.125 m³)の V p°(× 1 bar = 12,500 J)
+    inline constexpr uint64_t WORLD_CELL_STANDARD_JOULES = 12500;
 
     // 計器の物差し(表から 1 回作る。表が変われば作り直す)
     struct SlopeGaugeTable {
@@ -47,7 +55,7 @@ namespace bicameral::sim {
     };
 
     [[nodiscard]] SlopeGaugeTable MakeSlopeGaugeTable(const BakedReactionTable& baked,
-                                                      uint64_t cellStandardJoules = PROBE_CELL_STANDARD_JOULES);
+                                                      uint64_t cellStandardJoules = WORLD_CELL_STANDARD_JOULES);
 
     // 規則 ruleId の、セル cell の成分・温度 kelvin(1〜4095)での ΔG(mJ/mol。正 = 坂を上る)。
     // 調べられない規則・0 K は false を返す(gibbs は書かない)
@@ -85,13 +93,27 @@ namespace bicameral::sim {
     bool CountCellSlope(const SlopeGaugeTable& gauge, const reaction::RxCell& conducted, uint32_t kelvin,
                         const reaction::RxCandidates& extents, uint64_t tick, SlopeGaugeTally& tally);
 
-    // 仮の世界(ProbeSim)の刻み tick を数える。current = S(tick)・caches = その熱のキャッシュ・next = S(tick + 1)・
-    // changedMarks = Advance(tick) の前のブロックの印(ProbeReference::ChangedMarks の写し)。
-    // 成分が変わったセルだけ、刻みの核と同じ手順で反応をなぞる
-    void CountProbeSlopeTick(const BakedReactionTable& table, const SlopeGaugeTable& gauge,
-                             std::span<const reaction::RxCell> current,
-                             std::span<const reaction::HcThermalCache> caches, std::span<const reaction::RxCell> next,
-                             std::span<const uint64_t> changedMarks, uint64_t tick, SlopeGaugeTally& tally);
+    // 箱のセル 1 つの反応のなぞり(刻みの核と同じ手順の結果)
+    struct SlopeReplay {
+        reaction::RxCandidates extents{};    // 規則ごとの進行度(取り合いの後・入りきらない規則を待たせた後)
+        reaction::RxCell conducted{};        // 伝導の後・反応の前のセル
+        reaction::RxCell cell{};             // なぞった反応の後のセル(S(t + 1) のセルとビット単位で同じはず)
+        int32_t temperatureMilliKelvin = 0;  // conducted の温度(mK)
+        uint32_t kelvin = 0;                 // 1 K に切り捨て、速さの表の端で止めた温度
+    };
+
+    // 新しい世界の箱のセル cell(レベル 0)の刻み tick の反応をなぞる。before・next は CountWorldSlopeTick と同じ
+    // (next = 刻んだ後のそのセル)。刻まないセル(本物の子に覆われた・使っていないブロック)は無し
+    [[nodiscard]] std::optional<SlopeReplay> ReplayWorldBoxCell(const BakedReactionTable& table,
+                                                                const MultiresNest& before,
+                                                                const reaction::RxCell& next, lab::LabBoxShape shape,
+                                                                std::array<uint32_t, 3> cell, uint64_t tick);
+
+    // 新しい世界の CPU の参照の刻み tick を数える(T-1608)。before = 刻み tick のコマンドを当てた後・刻む前の木
+    // (ApplyGpuWorldReferenceCommands の後)・after = 刻んだ後の木 S(tick + 1)(StepGpuWorldReferenceNest の後)。
+    // shape は箱の形(GpuWorldOptions::shape)。成分が変わった箱のセルだけ、刻みの核と同じ手順で反応をなぞる
+    void CountWorldSlopeTick(const BakedReactionTable& table, const SlopeGaugeTable& gauge, const MultiresNest& before,
+                             const MultiresNest& after, lab::LabBoxShape shape, uint64_t tick, SlopeGaugeTally& tally);
 
     // ログの文: まとめ 1 行 + 坂を上った規則ごとに 1 行(+ 調べられない規則・なぞりの食い違いがあれば 1 行ずつ)
     [[nodiscard]] std::vector<std::string> SlopeGaugeReport(const BakedReactionTable& table,

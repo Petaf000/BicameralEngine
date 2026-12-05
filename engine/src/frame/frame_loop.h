@@ -27,6 +27,10 @@
 #include "save/replay_file.h"
 #include "script/reaction_table_loader.h"
 
+namespace bicameral::sim {
+    struct GpuWorldOptions;
+}  // namespace bicameral::sim
+
 namespace bicameral::frame {
 
     // 連鎖のトレースの容量(1 フレームに GPU が書ける記録。1 MiB)。範囲を実行中に変えるので、いつも確保しておく(T-0088)
@@ -170,5 +174,9 @@ namespace bicameral::frame {
     // 世界の反応表を --packages・--mix・--world から読む(フレームのループが起動時に読むのと同じ。--measure-metrics も使う。T-0432)
     [[nodiscard]] std::expected<std::shared_ptr<const script::LoadedReactionTable>, std::string> LoadLoopReactionTable(
         const FrameLoopOptions& options);
+
+    // 新しい世界(--new-world)の形(窓の世界・スナップショットの写し・遊びの指標・坂の計器 --slope-gauge が同じ形を使う。T-1529・T-1608)。
+    // 型は sim/gpu_world.h(呼ぶ側が読む)
+    [[nodiscard]] sim::GpuWorldOptions NewWorldOptions(const sim::BakedReactionTable& reactionTable);
 
 }  // namespace bicameral::frame

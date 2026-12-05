@@ -526,9 +526,9 @@ views:
       - { id: couplingtable, group: simlib, label: "BakeCouplings<br/>流れどうしの結合(drags・machines)を 1 つの型・1 つの検査で",
           code: "engine/src/sim/coupling_table.cpp::BakeCouplings", ticket: T-0536, doc: docs/decisions/ADR-0238-coupling-table.md,
           note: "引きずり(ADR-0220)と押す構造(ADR-0228)は同じ 2 × 2 の結合。|q| > 1 を警告して ±1(ClampCouplingQ16)。読み手 script/coupling_package・パネル editor/coupling_rows。刻みはまだ読まない" }
-      - { id: slopegauge, group: simlib, label: "CountProbeSlopeTick<br/>坂の計器(成分込みの ΔG で坂を上った反応を数える)",
-          code: "engine/src/sim/slope_gauge.cpp::CountProbeSlopeTick", ticket: T-0518, doc: docs/design/19-slope-principle-research.md,
-          note: "見るだけ。CPU リファレンスの刻みの核をなぞって規則ごとの進行度を出し、ΔG°(T) + RT Σν ln a を整数で。bicameral --slope-gauge(ADR-0230)" }
+      - { id: slopegauge, group: simlib, label: "CountWorldSlopeTick<br/>坂の計器(成分込みの ΔG で坂を上った反応を数える)",
+          code: "engine/src/sim/slope_gauge.cpp::CountWorldSlopeTick", ticket: T-1608, doc: docs/design/19-slope-principle-research.md,
+          note: "見るだけ。新しい世界の CPU の参照の刻みの核(MrStepCellWait)をなぞって規則ごとの進行度を出し、ΔG°(T) + RT Σν ln a を整数で。bicameral --slope-gauge(ADR-0230・T-0518。T-1608 で仮の世界から移した)" }
       - { id: reactiontest, group: tests, label: "reaction_test<br/>ベイクの検査・保存則・取り合い・並び・遅い反応",
           code: "tests/reaction_test.cpp::TestClosedCellBurn", ticket: T-0014 }
       - { id: gpureactiontest, group: tests, label: "gpu_reaction_test<br/>セル 4096 × 400 刻みを GPU と CPU で比べる",

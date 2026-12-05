@@ -120,6 +120,12 @@ namespace bicameral::sim {
 
     void StepGpuWorldReference(MultiresNest& nest, const BakedReactionTable& table, uint64_t tick,
                                std::span<const Command> commands, const GpuWorldOptions& options) {
+        ApplyGpuWorldReferenceCommands(nest, table, commands, options);
+        StepGpuWorldReferenceNest(nest, table, tick, options);
+    }
+
+    void ApplyGpuWorldReferenceCommands(MultiresNest& nest, const BakedReactionTable& table,
+                                        std::span<const Command> commands, const GpuWorldOptions& options) {
         // --- 単位 0: 細かくする印(GpuWorld::RecordRefines と同じ組。T-1557)→ 並びの順に 1 つずつ当てる
         // (gpu_world.hlsl の ApplyWorldCommands。次のコマンドは前のコマンドが書いたセルを読む)---
         if (options.shape.refineBlocks > 0)
@@ -140,7 +146,10 @@ namespace bicameral::sim {
         }
 
         PokeTouchedRoots(nest, options.shape, touched);
+    }
 
+    void StepGpuWorldReferenceNest(MultiresNest& nest, const BakedReactionTable& table, uint64_t tick,
+                                   const GpuWorldOptions& options) {
         // --- 単位 1: 刻む(GpuLabBox::RecordTickFromBuffer と同じ選択)---
         StepNest(nest, table, LAB_WORLD_SEED, tick, LabStepOptions(options.shape));
     }
