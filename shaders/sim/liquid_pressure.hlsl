@@ -8,6 +8,8 @@
 // (LQ_LIST。内側は境のコードが無い)を間接の Dispatch で回す(ADR-0613)。
 // 眠る段(T-1535 3 本目・ADR-0625): Split は器の液体のページの一覧からスリープしていないページを集め(全部の一覧も間接の Dispatch)、
 // Velocity・Apply・Settle が変わった量をページの見出しへ、ティックの終わりの Sleep が静かなティックを数えて眠らせる(LQ_FLAG_SLEEP の時だけ)。
+// 起きる段(T-1535 4 本目・ADR-0628): ティックの初め(Split の前)に WakeList がウェイクの要求のあるスリープしたページを起こし、
+// 直後の Wake が速さのスクラッチを面 E へ戻して眠っていた間の預かりをそのページのセルへ配る(LQ_FLAG_SLEEP の時だけ)。
 #include "sim/liquid_pressure.hlsli"
 
 // 細かいセルの − 側の境目の面(粗い隣 = k 0)が使えるか(T-1544。持ち主 = 細かい側 = このセル)
@@ -213,6 +215,179 @@ groupshared uint g_splitWaveCounts[LQ_REDUCE_GROUP / 4u];  // ウェーブごと
         listArgs.Store3(16u, uint3(borderBase, 1u, 1u));
         listArgs.Store3(32u, uint3(interiorBase + borderBase, 1u, 1u));
     }
+}
+
+// --- 起こす(T-1535 4 本目・ADR-0628。ティックの初め = Split の前・1 グループ)---
+// 器の一覧のスリープしたページのうちウェイクの要求があるもの(WakeRequested)の CP_FLAG_ASLEEP を外して CP_FLAG_JUST_WOKE を立て、
+// 静かの数え・変わった量・要求を 0 に(預かりの印だけ残す = LqWake が配って消す)。起きたページと、配り残しのある起きたページを
+// 起こす一覧(awakeList[3 × poolPages …])へ・間接の引数 [48]。順は原子的な足し算(実行の順で変わる)だが、LqWake はページごとに
+// 自分のページだけを書くので結果は変わらない。要求は前のティックの Velocity・Apply・Settle と、ティックの間の外のコマンドが立てたもの
+// = 起きたページはこのティックから解く(境の流れで起きる時の遅れ 1 ティック・コマンドは遅れなし)。
+// 預かりに入った水は、配るこのティックの結果から見える(ティックの終わりに配る形は、コマンドで起きるのが 1 ティック遅れ、
+// 何も眠らない世界との差が全体で 1 ティックずれた = 2026-12-05 の測り。ADR-0628)
+groupshared uint g_wakeCount;
+
+[numthreads(LQ_REDUCE_GROUP, 1, 1)] void LqWakeList(uint3 thread : SV_GroupThreadID) {
+    if (thread.x == 0u)
+        g_wakeCount = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint index = thread.x; SleepOn() && index < listCount; index += LQ_REDUCE_GROUP) {
+        const uint entry = awakeList[2u * poolPages + index];
+        const uint slot = SlotOfEntry(entry);
+        const uint pageFlags = pageSide[CpSideWord(slot, CP_H_FLAGS)];
+        const uint wake = pageSide[CpSideWord(slot, CP_H_WAKE)];
+        const bool asleep = (pageFlags & CP_FLAG_ASLEEP) != 0u;
+        const bool wakeNow = asleep && WakeRequested(slot, wake);
+        if (wakeNow) {
+            pageSide[CpSideWord(slot, CP_H_FLAGS)] = (pageFlags & ~CP_FLAG_ASLEEP) | CP_FLAG_JUST_WOKE;
+            pageSide[CpSideWord(slot, CP_H_QUIET)] = 0u;
+            pageSide[CpSideWord(slot, CP_H_CHANGE)] = 0u;
+            pageSide[CpSideWord(slot, CP_H_WAKE)] = wake & CP_WAKE_DEPOSIT;
+        }
+
+        if (wakeNow || (!asleep && (wake & CP_WAKE_DEPOSIT) != 0u)) {
+            uint at = 0;
+            InterlockedAdd(g_wakeCount, 1u, at);
+            awakeList[3u * poolPages + at] = entry;
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    if (thread.x == 0u)
+        listArgs.Store3(48u, uint3(g_wakeCount, 1u, 1u));
+}
+
+// --- 起きたページを整える・預かりを配る(T-1535 4 本目・ADR-0628。1 グループ = 起こす一覧の 1 ページ・LqWakeList の直後)---
+// 読みのページ(眠っていたページは読みと書きが同じ。書きは Settle・Velocity が全部書く)へ:
+// ① 起きたばかりのページは速さのスクラッチを面 E へ写す(眠る時の逆。中の面はスクラッチ = 凍った面 E なので同じ値に戻り、
+//    起きた隣と接する + 側の面だけ、眠っている間に起きた隣が計算した新しい速さになる = 境の面の運動量を失わない)。
+// ② 眠っていた間に起きた隣が面 face の預かり(CP_FACE_LIQUID。i32 の和)へ入れた量を、そのページのセルへ置かれ方で配る:
+// 入れる時(正)は面の層から内へ・層の中は下から(縦の面は下の層から)、まず満ち(LQ_FULL)まで、次に u16 の上限まで
+// (満ちを超えた分は次の Settle が柱の上へ運ぶ = 溢れと同じ)。取る時(負)は面の層から内へ・層の中は上から(縦の面は上の層から)。
+// 配れた量だけ預かりから引く(量の帳簿 = セル + 預かり は厳密)。入れ残しがあれば預かりの印を残して次のティックにまた配る
+// (取り残しは預かりに残して次に起きた時に配る)
+groupshared uint g_wakeWaveSums[LQ_WAKE_GROUP / 4u];
+groupshared uint g_wakeRemaining;
+groupshared uint g_wakeKeep;  // 入れ残しがある(預かりの印を残す)
+
+// 面 face の第 layer 層(0 = 面の層)の order 番目のセル(ページの中の位置)。fill = 入れる(層の中は下から)/ 取る(上から)
+uint3 WakeCellOf(uint face, uint layer, uint order, bool fill) {
+    const uint axis = face % 3u;
+    const bool plus = face < 3u;
+    const uint row = order >> 3u;
+    const uint column = order & 7u;
+    const uint height = fill ? row : 7u - row;
+    const uint depth = plus ? 7u - layer : layer;
+    if (axis == 0u)
+        return uint3(depth, height, column);
+    if (axis == 2u)
+        return uint3(column, height, depth);
+
+    return uint3(column, fill ? layer : 7u - layer, row);  // 縦の面: 層は下から(入れる)/ 上から(取る)
+}
+
+// 64 スレッドの前置和(含む)。全体の和は g_wakeWaveSums を足して返す
+uint WakePrefix(uint value, uint thread, out uint total) {
+    const uint laneCount = WaveGetLaneCount();
+    const uint wave = thread / laneCount;
+    const uint inclusive = WavePrefixSum(value) + value;
+    if (WaveGetLaneIndex() == laneCount - 1u || thread == LQ_WAKE_GROUP - 1u)
+        g_wakeWaveSums[wave] = inclusive;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint before = 0;
+    total = 0;
+    for (uint other = 0; other < (LQ_WAKE_GROUP + laneCount - 1u) / laneCount; ++other) {
+        const uint sum = g_wakeWaveSums[other];
+        before += other < wave ? sum : 0u;
+        total += sum;
+    }
+
+    GroupMemoryBarrierWithGroupSync();  // 次の呼びが g_wakeWaveSums を書き換える前に
+    return before + inclusive;
+}
+
+// 面の 1 層を 1 回: 各セルの入る余地(入れる)/ 持つ量(取る)を前置和で並べ、残りを順に配る。配った量を返す
+uint WakeLayer(uint slot, uint face, uint layer, uint cap, bool fill, uint remaining, uint thread) {
+    const uint cell = slot * LQ_PAGE_CELLS + LocalIndex(WakeCellOf(face, layer, thread, fill));
+    uint2 ids = pagesRead.Load2(PlaneAddress(cell, LQ_PLANE_A, 8u));
+    uint4 amounts = pagesRead.Load4(PlaneAddress(cell, LQ_PLANE_B, 16u));
+    const bool solid = wallId != 0 && IdAt(ids, 0) == wallId;
+    const uint liquid = LiquidIn(ids, amounts);
+    const uint room = solid ? 0u : (fill ? (liquid < cap ? cap - liquid : 0u) : liquid);
+    uint total = 0;
+    const uint inclusive = WakePrefix(room, thread, total);
+    const uint exclusive = inclusive - room;
+    const uint share = remaining > exclusive ? min(room, remaining - exclusive) : 0u;
+    if (share != 0u) {
+        SetLiquid(ids, amounts, fill ? liquid + share : liquid - share, false);
+        pagesRead.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);
+        pagesRead.Store4(PlaneAddress(cell, LQ_PLANE_B, 16u), amounts);
+    }
+
+    return min(total, remaining);
+}
+
+// ① 起きたばかりのページ: 速さのスクラッチ(f32)を面 E(f16・印はそのまま)へ
+void VelocityToFaces(uint slot, uint thread) {
+    for (uint local = thread; local < LQ_PAGE_CELLS; local += LQ_WAKE_GROUP) {
+        const uint cell = slot * LQ_PAGE_CELLS + local;
+        const uint address = PlaneAddress(cell, LQ_PLANE_E, 8u);
+        const uint2 e = pagesRead.Load2(address);
+        const uint bitsX = ToHalfNearest(LoadVelocity(cell, 0));
+        const uint bitsY = ToHalfNearest(LoadVelocity(cell, 1));
+        const uint bitsZ = ToHalfNearest(LoadVelocity(cell, 2));
+        pagesRead.Store2(address, uint2(bitsX | (bitsY << 16u), bitsZ | (e.y & 0xFFFF0000u)));
+    }
+}
+
+[numthreads(LQ_WAKE_GROUP, 1, 1)] void LqWake(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
+    const uint slot = SlotOfEntry(awakeList[3u * poolPages + group.x]);
+    const uint pageFlags = pageSide[CpSideWord(slot, CP_H_FLAGS)];
+    if ((pageFlags & CP_FLAG_JUST_WOKE) != 0u && (flags & LQ_FLAG_VELOCITY_F32) == 0u)
+        VelocityToFaces(slot, thread.x);  // f32 で持ち越す比べの時はスクラッチが状態なのでそのまま
+    GroupMemoryBarrierWithGroupSync();    // 全部のスレッドが印を読んでから消す
+    if (thread.x == 0u) {
+        g_wakeKeep = 0u;
+        pageSide[CpSideWord(slot, CP_H_FLAGS)] = pageFlags & ~CP_FLAG_JUST_WOKE;
+    }
+
+    for (uint face = 0; face < CP_FACES; ++face) {
+        const uint word = CpDepositWord(slot, face, CP_FACE_LIQUID);
+        const uint bits = pageSide[word];  // 全部のスレッドが同じ値(このパスでほかに書く者はいない)
+        if (bits == 0u)
+            continue;
+
+        const bool fill = (bits & 0x80000000u) == 0u;
+        if (thread.x == 0u)
+            g_wakeRemaining = fill ? bits : 0u - bits;
+        GroupMemoryBarrierWithGroupSync();
+
+        for (uint round = 0; round < (fill ? 2u : 1u); ++round) {
+            const uint cap = round == 0u ? LQ_FULL : LQ_HOLD_MAX;
+            for (uint layer = 0; layer < 8u; ++layer) {
+                const uint remaining = g_wakeRemaining;
+                if (remaining == 0u)
+                    break;
+
+                const uint given = WakeLayer(slot, face, layer, cap, fill, remaining, thread.x);
+                if (thread.x == 0u)
+                    g_wakeRemaining = remaining - given;
+                GroupMemoryBarrierWithGroupSync();
+            }
+        }
+
+        if (thread.x == 0u) {
+            const uint left = g_wakeRemaining;
+            pageSide[word] = fill ? left : 0u - left;
+            g_wakeKeep = g_wakeKeep | (fill && left != 0u ? 1u : 0u);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (thread.x == 0u && g_wakeKeep == 0u)
+        InterlockedAnd(pageSide[CpSideWord(slot, CP_H_WAKE)], ~CP_WAKE_DEPOSIT);
 }
 
     // --- ② 予測: 摩擦・圧の外の縦の面は重さで落ちる・閉じた面は 0 ---
