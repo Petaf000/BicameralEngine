@@ -883,11 +883,17 @@ bicameral_add_gpu_test_case(gpu_physics_stack_zero_gravity gpu_physics_test gpu 
 bicameral_add_gpu_test_case(gpu_physics_pile_moon gpu_physics_test gpu --scene pile --gravity 1620000)
 # 丸めた凸の当たり(T-1591・D-748・D-749): 当たりの式が float なので CPU とは許容誤差(接触の数の差 1 % 未満・位置の差 5 mm まで。D-709)、
 # 同じ機械の 2 回はビット一致。落とした丸めた立方体・箱の山の箱を丸めた直方体にした山(囲いの箱と当たる)・丸めた立方八面体 64 個
+# 当たりの有無(向きの違う丸めた凸 3 種 216 個を近づけて置き、無重力で 1 刻み後の組のある対の集まりを比べる。違う対 1 % 未満)
+bicameral_add_gpu_test_case(gpu_physics_convex_contacts gpu_physics_test gpu --scene convex_contacts --gravity 0)
 bicameral_add_gpu_test_case(gpu_physics_convex_drop gpu_physics_test gpu --scene convex_drop --segment 10)
 bicameral_add_gpu_test_case(gpu_physics_convex_heap gpu_physics_test gpu --scene convex_heap --segment 10)
+# 採らなかった方(広域の選別を Compute・色ごとの解を Work Graph)でも丸めた凸のパスが同じに入る
+bicameral_add_gpu_test_case(gpu_physics_convex_heap_alternative gpu_physics_test gpu --scene convex_heap --segment 10
+                            --broadphase compute --solver graph)
 # 転がりの抵抗(T-1555・D-740): 係数 0.1(Q16 6554)は丸めた凸の接触の点だけに付く(D-748。箱の山の pile では効かなくなったので丸めた凸の山に替えた)
+# 山は軌跡が分かれていく(float の丸めの差が育つ)ので軌跡の差は出すだけ(--tolerance-report-only)。2 回の一致と overflow を見る
 bicameral_add_gpu_test_case(gpu_physics_convex_pile_rolling gpu_physics_test gpu --scene convex_pile --rolling 6554 --ticks 900
-                            --segment 10)
+                            --segment 10 --tolerance-report-only)
 # ジョイント(T-1556・D-739): 振り子・鎖 10 本・板 2 枚の橋(箱を落とす)で GPU と CPU がビット一致
 # 切れる橋(T-1570): 100 kg の箱で板どうしのジョイントが切れ、切れた後に板どうしが当たりを取っても GPU と CPU がビット一致
 foreach(_scene IN ITEMS pendulum chain bridge bridge_break)

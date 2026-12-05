@@ -15,7 +15,10 @@
 //     GPU は GpuPhysics::SetGravity、CPU は PhysicsWorld::SetGravity を同じ刻みの境目で呼ぶ
 //   --scene convex_drop|convex_pile|convex_heap: 丸めた凸の場面(T-1591)。当たりの式が float(D-749)なので CPU とはビット一致でなく
 //     許容誤差で比べる(D-709): 区間の終わりの接触の数の差の和 / CPU の接触の数の和 < 1 %・物の位置の差の最大 < --position-tolerance mm
-//     (既定 5)。同じ機械の 2 回の実行はビット一致。convex_heap は丸めた立方八面体 --count 個(既定 64)を格子に積んで落とす(費用の測り)
+//     (既定 5)。同じ機械の 2 回の実行はビット一致。convex_heap は丸めた立方八面体 --count 個(既定 64)を格子に積んで落とす(費用の測り)。
+//     --tolerance-report-only: 軌跡の差を出すだけで落とさない(山のように軌跡が分かれていく場面。2 回の一致と overflow は見る)
+//   --scene convex_contacts: 当たりの有無の比べ(T-1591)。向きの違う丸めた凸(3 種)を格子に近づけて置き、無重力で 1 刻み進め、
+//     組ができた物の対の集まりを CPU と GPU で比べる(違う対の数 / 両方の和集合 < 1 %)
 #include "sim/gpu_physics.h"
 #include "core/aliases.h"
 #include "core/log.h"
@@ -31,9 +34,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <format>
+#include <iterator>
 #include <ranges>
+#include <set>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -68,7 +75,8 @@ namespace {
         std::vector<std::pair<uint64_t, uint32_t>> gravityChanges;  // (刻み, その刻みからの重力 µm/s²)。T-0444
         uint32_t convexCount = 64;                                  // convex_heap の物の数(T-1591)
         double positionToleranceMillimeters = 5.0;                  // 丸めた凸の場面の位置の差の上限(T-1591)
-        bool tolerant = false;  // 丸めた凸の場面: CPU とは許容誤差で比べる(場面から決める。T-1591)
+        bool tolerant = false;             // 丸めた凸の場面: CPU とは許容誤差で比べる(場面から決める。T-1591)
+        bool toleranceReportOnly = false;  // 軌跡の差を出すだけ(--tolerance-report-only)
     };
 
     // 刻み tick の始めに替える重力があれば当てる(GpuPhysics と PhysicsWorld のどちらにも)
@@ -88,6 +96,7 @@ namespace {
         int64_t maxSpeedLast = 0;        // 最後の区間の終わりの一番速い物(各軸の最大。2^-20 m/s)
         uint32_t overflow = 0;           // 全区間の OR
         uint32_t maxColorCount = 0;
+        uint32_t maxContactCount = 0;  // 区間の終わりの接触の点の数の最大(費用の測りの組の数の目安。T-1591)
     };
 
     // 丸めた凸の場面の CPU との差(許容誤差で比べる。T-1591・D-709)
@@ -95,6 +104,7 @@ namespace {
         uint64_t contactDifference = 0;     // 区間の終わりの接触の数の差の和
         uint64_t cpuContacts = 0;           // 区間の終わりの CPU の接触の数の和
         int64_t maxPositionDifference = 0;  // 物の位置の差(各軸の最大)の最大(2^-20 m)
+        int64_t cpuMaxPenetration = 0;      // 区間の終わりの CPU の食い込みの最大(2^-20 m。GPU は止まり方に出る)
     };
 
     struct GpuRun {
@@ -119,6 +129,7 @@ namespace {
         settling.maxPenetrationLast = stats.maxPenetration;
         settling.overflow |= stats.overflow;
         settling.maxColorCount = std::max(settling.maxColorCount, stats.colorCount);
+        settling.maxContactCount = std::max(settling.maxContactCount, stats.contactCount);
         settling.maxMoveLast = 0;
         settling.maxSpeedLast = 0;
         for (size_t index = 0; index < bodies.size(); ++index) {
@@ -141,10 +152,10 @@ namespace {
     void ReportSettling(const Settling& settling) {
         Log(Channel::Physics, Level::Info,
             "止まり方: 食い込み 最大 {:.3f} mm / 最後 {:.3f} mm・最後の区間の動き {:.3f} mm・最後の速さ {:.3f} mm/s・"
-            "色 最大 {}・overflow {:#x}",
+            "色 最大 {}・接触の点 最大 {}・overflow {:#x}",
             Millimeters(settling.maxPenetrationAll), Millimeters(settling.maxPenetrationLast),
             Millimeters(settling.maxMoveLast), Millimeters(settling.maxSpeedLast), settling.maxColorCount,
-            settling.overflow);
+            settling.maxContactCount, settling.overflow);
     }
 
     // 試験の値(--iterations)を当てた物理の値
@@ -255,7 +266,59 @@ namespace {
         return scene;
     }
 
+    // 当たりの有無の比べ(T-1591): 丸めた凸 3 種(立方八面体・丸めた立方体・細長い丸めた直方体)を、ばらばらの向きで 0.62 m 間隔(±8 cm)の
+    // 格子 6 × 6 × 6 に置く(隣どうしが触れる・余裕の前後で離れる対が混ざる)。向きと位置のずれは番号のハッシュから(試験だけ double)
+    sim::PhysicsScene MakeConvexContactsScene() {
+        constexpr int64_t SIDE = 6;
+        constexpr int64_t SPACING = METER * 62 / 100;
+        sim::PhysicsScene scene = sim::MakeStackScene();
+        scene.name = "convex_contacts";
+        scene.tickCount = 1;
+        scene.bodies.resize(1);
+        scene.convexShapes.push_back(MakeCuboctahedron(METER / 16));
+        sim::PhysicsSceneConvex cube{.latticeStep = METER / 5, .rounding = METER / 20};
+        sim::PhysicsSceneConvex bar{.latticeStep = METER / 10, .rounding = METER / 32};
+        for (int corner = 0; corner < 8; ++corner) {
+            cube.lattice.push_back({corner & 1 ? 1 : -1, corner & 2 ? 1 : -1, corner & 4 ? 1 : -1});
+            bar.lattice.push_back({corner & 1 ? 3 : -3, corner & 2 ? 1 : -1, corner & 4 ? 1 : -1});
+        }
+
+        scene.convexShapes.push_back(cube);
+        scene.convexShapes.push_back(bar);
+        const auto unit = [](uint64_t i, uint32_t salt) {
+            uint64_t x = i * 0x9E3779B97F4A7C15ull + salt * 0xBF58476D1CE4E5B9ull + 0x1591ull;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+            x ^= x >> 31;
+            return (double)(x >> 11) / (double)(1ull << 53) * 2.0 - 1.0;
+        };
+        for (int64_t i = 0; i < SIDE * SIDE * SIDE; ++i) {
+            const auto index = (uint64_t)i;
+            const std::array<double, 4> q = {unit(index, 0), unit(index, 1), unit(index, 2), unit(index, 3) + 1.5};
+            const double norm = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+            std::array<int32_t, 4> rotation{};
+            for (size_t k = 0; k < 4; ++k)
+                rotation[k] = (int32_t)std::lround(q[k] / norm * (double)(1 << 30));
+
+            const auto jitter = [&](uint32_t salt) {
+                return (int64_t)(unit(index, salt) * (double)(METER * 8 / 100));
+            };
+            scene.bodies.push_back(
+                {.halfExtent = {METER / 4, METER / 4, METER / 4},
+                 .massMilligrams = 20 * 1000000ull,
+                 .position = {(i % SIDE) * SPACING + jitter(4), METER + (i / (SIDE * SIDE)) * SPACING + jitter(5),
+                              ((i / SIDE) % SIDE) * SPACING + jitter(6)},
+                 .rotation = rotation,
+                 .convex = (int32_t)(i % 3)});
+        }
+
+        return scene;
+    }
+
     sim::PhysicsScene MakeScene(std::string_view name, const PhysicsTestOptions& options) {
+        if (name == "convex_contacts")
+            return MakeConvexContactsScene();
+
         if (name == "convex_drop")
             return MakeConvexDropScene();
 
@@ -434,6 +497,7 @@ namespace {
 
         const uint32_t cpuContacts = world.Stats().contactCount;
         tolerance.cpuContacts += cpuContacts;
+        tolerance.cpuMaxPenetration = std::max(tolerance.cpuMaxPenetration, world.Stats().maxPenetration);
         tolerance.contactDifference += cpuContacts > stats.contactCount ? cpuContacts - stats.contactCount
                                                                         : stats.contactCount - cpuContacts;
         for (size_t index = 0; index < bodies.size() && index < world.Bodies().size(); ++index) {
@@ -452,9 +516,13 @@ namespace {
                                         ? 0.0
                                         : (double)tolerance.contactDifference / (double)tolerance.cpuContacts;
         Log(Channel::Physics, Level::Info,
-            "丸めた凸の CPU との差: 接触の数の差 {} / {}({:.3f} %)・位置の差の最大 {:.3f} mm",
+            "丸めた凸の CPU との軌跡の差: 接触の数の差 {} / {}({:.3f} %)・位置の差の最大 {:.3f} mm・CPU "
+            "の食い込みの最大 {:.3f} mm",
             tolerance.contactDifference, tolerance.cpuContacts, contactRatio * 100.0,
-            Millimeters(tolerance.maxPositionDifference));
+            Millimeters(tolerance.maxPositionDifference), Millimeters(tolerance.cpuMaxPenetration));
+        if (options.toleranceReportOnly)
+            return {};
+
         if (contactRatio >= 0.01)
             return std::format("接触の数の差が 1 % 以上({:.3f} %)", contactRatio * 100.0);
 
@@ -571,9 +639,10 @@ namespace {
         PhysicsTestOptions options;
         for (size_t index = 1; index < arguments.size();) {
             const std::string_view name = arguments[index];
-            if (name == "--profile" || name == "--keep-empty-colors") {
+            if (name == "--profile" || name == "--keep-empty-colors" || name == "--tolerance-report-only") {
                 options.profile = options.profile || name == "--profile";
                 options.skipEmptyColors = options.skipEmptyColors && name != "--keep-empty-colors";
+                options.toleranceReportOnly = options.toleranceReportOnly || name == "--tolerance-report-only";
                 arguments.erase(arguments.begin() + (std::ptrdiff_t)index);
                 continue;
             }
@@ -617,9 +686,9 @@ namespace {
             arguments.erase(arguments.begin() + (std::ptrdiff_t)index, arguments.begin() + (std::ptrdiff_t)index + 2);
         }
 
-        const std::array<std::string_view, 11> scenes = {"stack",       "mass_ratio",  "pile",       "wall",
-                                                         "pendulum",    "chain",       "bridge",     "bridge_break",
-                                                         "convex_drop", "convex_pile", "convex_heap"};
+        const std::array<std::string_view, 12> scenes = {
+            "convex_contacts", "stack",  "mass_ratio",   "pile",        "wall",        "pendulum",
+            "chain",           "bridge", "bridge_break", "convex_drop", "convex_pile", "convex_heap"};
         if (std::ranges::find(scenes, options.sceneName) == scenes.end())
             return std::nullopt;
 
@@ -649,6 +718,78 @@ namespace {
             return std::unexpected("2 回目の GPU の実行が 1 回目と食い違う");
 
         return second;
+    }
+
+    // 物理の組の見出し(physics_bindings.hlsli の ManifoldHeader の HLSL の並び = 72 バイト。asm の Resource bind info で確かめた)
+    constexpr size_t GPU_MANIFOLD_HEADER_STRIDE = 72;
+
+    // GPU の今の小刻みの枠の見出しから、組がある物の対(bodyA・bodyB・count)
+    std::set<std::pair<uint32_t, uint32_t>> GpuManifoldPairs(std::span<const std::byte> bytes, size_t slots,
+                                                             size_t half) {
+        std::set<std::pair<uint32_t, uint32_t>> pairs;
+        for (size_t slot = 0; slot < slots; ++slot) {
+            std::array<uint32_t, 3> header{};
+            std::memcpy(header.data(), bytes.data() + (half * slots + slot) * GPU_MANIFOLD_HEADER_STRIDE,
+                        sizeof(header));
+            if (header[2] > 0)
+                pairs.insert({header[0], header[1]});
+        }
+
+        return pairs;
+    }
+
+    // 当たりの有無の比べ(T-1591): 1 刻み進めた後の、組がある物の対の集まりを CPU と GPU で比べる(違う対 / 和集合 < 1 %)
+    std::string RunContactPresence(const gpu::Device& device, const test::GpuTestOptions& options,
+                                   const sim::PhysicsScene& scene, const PhysicsTestOptions& physicsOptions) {
+        sim::PhysicsWorld world(scene, TestParameters(physicsOptions));
+        world.Step();
+        std::set<std::pair<uint32_t, uint32_t>> cpuPairs;
+        for (const auto& [key, manifold] : world.Manifolds()) {
+            if (manifold.count > 0)
+                cpuPairs.insert(key);
+        }
+
+        auto parts = CreateGpuParts(device.Get(), options.queueType, scene, physicsOptions);
+        if (!parts)
+            return parts.error();
+
+        ID3D12Resource* manifolds = parts->physics.StateBuffers()[1].Get();
+        const ComPtr<ID3D12Resource> readback = gpu::CreateBuffer(device.Get(), manifolds->GetDesc().Width,
+                                                                  gpu::BufferKind::Readback);
+        ID3D12GraphicsCommandList10* list = parts->queue.Begin();
+        if (!readback || list == nullptr)
+            return "読み戻しを用意できない";
+
+        parts->debugRing.RecordBegin(list);
+        parts->physics.RecordInitialize(list, parts->debugRing.GpuAddress());
+        parts->physics.RecordStep(list, parts->debugRing.GpuAddress());
+        gpu::RecordCopyToReadback(list, manifolds, readback.Get());
+        parts->physics.RecordReadback(list);
+        parts->debugRing.RecordReadbackAndReset(list);
+        if (!parts->queue.ExecuteAndWait() || parts->debugRing.Drain().assertCount > 0)
+            return "GPU の実行か FX_ASSERT";
+
+        std::vector<std::byte> bytes((size_t)manifolds->GetDesc().Width);
+        if (!gpu::ReadBuffer(readback.Get(), bytes) || parts->physics.ReadStats().overflow != 0)
+            return "読み戻せない・overflow";
+
+        const size_t slots = (size_t)parts->physics.BodyCount() * sim::GpuPhysicsOptions{}.slotsPerBody;
+        const std::set<std::pair<uint32_t, uint32_t>> gpuPairs = GpuManifoldPairs(bytes, slots,
+                                                                                  parts->physics.Cursor().currentHalf);
+        std::vector<std::pair<uint32_t, uint32_t>> differing;
+        std::ranges::set_symmetric_difference(cpuPairs, gpuPairs, std::back_inserter(differing));
+        std::set<std::pair<uint32_t, uint32_t>> both = cpuPairs;
+        both.insert(gpuPairs.begin(), gpuPairs.end());
+        const double ratio = both.empty() ? 1.0 : (double)differing.size() / (double)both.size();
+        Log(Channel::Physics, Level::Info, "当たりの有無(1 刻み後の組のある対): CPU {}・GPU {}・違う対 {}({:.3f} %)",
+            cpuPairs.size(), gpuPairs.size(), differing.size(), ratio * 100.0);
+        if (both.size() < 100)
+            return std::format("組のある対が少なすぎる({})", both.size());
+
+        if (ratio >= 0.01)
+            return std::format("当たりの有無の差が 1 % 以上({:.3f} %)", ratio * 100.0);
+
+        return {};
     }
 
     int Run(std::vector<char*> arguments) {
@@ -686,6 +827,21 @@ namespace {
         if (!device) {
             Log(Channel::Physics, Level::Error, "gpu_physics_test: FAILED(デバイスを作れない)");
             return 1;
+        }
+
+        if (physicsOptions->sceneName == "convex_contacts") {
+            const std::string presenceError = RunContactPresence(*device, *options, scene, *physicsOptions);
+            if (!presenceError.empty()) {
+                Log(Channel::Physics, Level::Error, "gpu_physics_test: FAILED({})", presenceError);
+                return 1;
+            }
+
+            if (!test::PassesValidation(*device, "gpu_physics_test"))
+                return 1;
+
+            Log(Channel::Physics, Level::Info,
+                "gpu_physics_test: OK(convex_contacts の当たりの有無が CPU と 1 % 未満の差)");
+            return 0;
         }
 
         // --- 1 回目: CPU と比べる ---
