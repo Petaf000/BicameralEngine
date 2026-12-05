@@ -1529,6 +1529,39 @@ set_tests_properties(window_play_table_newworld_record PROPERTIES LABELS gpu TIM
 set_tests_properties(window_play_table_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_play_table_newworld
   TIMEOUT 600 PASS_REGULAR_EXPRESSION "再生ファイルの表を使う.*再生: OK.*一致 [1-9]")
 
+# --- 窓の試験の組 2(置く・プレイ・保存点)の新しい世界の版(R-13a-6・T-1612) ---
+# 上の仮の世界の版(window_place_*・window_place_tick0_*・window_regions_play_*)と同じ手順を --new-world で流す。
+# 仮の世界の版は R-13a-9 で外す(D-750)。再生ファイルの版 3 が世界の作りを持つので、再生には --new-world を付けない。
+# 組 2 のうち window_play_*・window_lab・window_lab_blank・window_lab_compare は新しい世界の版が先にある
+# (window_newworld_editor(_play)・window_lab_newworld(_blank)・window_lab_compare_newworld。T-1513・T-1532・T-1543)
+set(WINDOW_PLACE_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_place_newworld.bcreplay)
+add_test(NAME window_place_newworld_record
+         COMMAND bicameral --new-world --world sample --editor --play --auto-place --save-points 8 --save-interval 2 --frames 120
+                 --record ${WINDOW_PLACE_NEWWORLD_FILE})
+add_test(NAME window_place_newworld_play COMMAND bicameral --replay ${WINDOW_PLACE_NEWWORLD_FILE} --target-fps 30)
+set_tests_properties(window_place_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_place_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "--auto-place: .*OK")
+set_tests_properties(window_place_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_place_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "再生: OK.*一致 [1-9]")
+set(WINDOW_PLACE_TICK0_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_place_tick0_newworld.bcreplay)
+add_test(NAME window_place_tick0_newworld_record
+         COMMAND bicameral --new-world --world sample --editor --play --auto-place --save-interval 1000000 --frames 120
+                 --record ${WINDOW_PLACE_TICK0_NEWWORLD_FILE})
+add_test(NAME window_place_tick0_newworld_play COMMAND bicameral --replay ${WINDOW_PLACE_TICK0_NEWWORLD_FILE} --target-fps 30)
+set_tests_properties(window_place_tick0_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_place_tick0_newworld
+  TIMEOUT 600 PASS_REGULAR_EXPRESSION "--auto-place: .*OK")
+set_tests_properties(window_place_tick0_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_place_tick0_newworld
+  TIMEOUT 600 PASS_REGULAR_EXPRESSION "再生: OK.*一致 [1-9]")
+set(WINDOW_REGIONS_PLAY_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_regions_play_newworld.bcreplay)
+add_test(NAME window_regions_play_newworld_record
+         COMMAND bicameral --new-world --packages ${WINDOW_REGIONS_SCENE} --editor --auto-play --frames 1200
+                 --record ${WINDOW_REGIONS_PLAY_NEWWORLD_FILE})
+add_test(NAME window_regions_play_newworld_play COMMAND bicameral --replay ${WINDOW_REGIONS_PLAY_NEWWORLD_FILE} --target-fps 30)
+set_tests_properties(window_regions_play_newworld_record PROPERTIES LABELS gpu FIXTURES_SETUP window_regions_play_newworld
+  TIMEOUT 600 PASS_REGULAR_EXPRESSION "--auto-play: .*OK")
+set_tests_properties(window_regions_play_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_regions_play_newworld
+  TIMEOUT 600 PASS_REGULAR_EXPRESSION "再生: OK.*一致 [1-9]")
+
 # 画像の比較(T-0025、16 §5): 決まった刻みの始めで世界を止め、S(その刻み) を描いた画面を基準の画像(tests/images/)と比べる。
 # 写す(ランタイム)→ 比べる(tools/image_compare)の 2 つのテスト。実際の画像と差の画像はビルドのフォルダの images/ に出る。
 # 基準の作り方・置き換え方は 16 §5。窓を開くのでラベル gpu(CI は外す)。--frames は刻みに届かなかった時の上限
@@ -1551,6 +1584,10 @@ endfunction()
 # debug では 1 つ約 2 分(ほとんどがパイプラインの作成。--no-physics は GPU-based validation が入って逆に約 3 分になる)
 bicameral_add_image_test(probe_volume 240 --view volume)
 bicameral_add_image_test(probe_slice 240 --view slice --camera 0,0,80)
+# 同じ 2 枚の新しい世界の版(R-13a-6・T-1612): 基準は新しい世界の絵(tests/images/probe_*_newworld.png)。新しい世界の見る体積は
+# 箱そのもの 32³ なので、断面のカメラの距離は仮の世界の半分(体積の既定のカメラは見る体積の大きさから決まる)
+bicameral_add_image_test(probe_volume_newworld 240 --new-world --view volume)
+bicameral_add_image_test(probe_slice_newworld 240 --new-world --view slice --camera 0,0,40)
 # 新しい世界(GpuWorld)を窓で(R-7・T-1500): 木箱の壁に火をつけた(--auto-ignite)4 秒後を写す(基準の画像はまだ無い = 写すだけ。R-7 で初めて取る絵 = ユーザーに見せる候補)。
 # 新しい世界の見る体積は箱そのもの 32³(世界のセル 16〜47。木箱はその中。T-1501)なので、カメラの距離は仮の世界の半分。--new-world は仮の名前
 add_test(NAME image_newworld_fire_capture
