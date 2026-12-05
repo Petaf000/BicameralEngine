@@ -68,6 +68,7 @@ namespace {
         return left.has_value() && right.has_value() && left->regionNames == right->regionNames &&
                left->regionHashes == right->regionHashes && left->stateHash == right->stateHash &&
                left->energy == right->energy && left->liquidAmount == right->liquidAmount &&
+               left->pushedAmount == right->pushedAmount && left->bodyEnergy == right->bodyEnergy &&
                left->realBlocks == right->realBlocks;
     }
 

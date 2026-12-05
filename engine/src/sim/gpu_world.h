@@ -31,7 +31,7 @@
 //   器を持つ世界は、刻む単位の初めに器の段(要求を当てる)と C-6 の制御(器が尽きたら粗くする D-725。既定は眠らせて計器だけ)を回す
 //   (T-1565・ADR-0607。gpu_world_cell_pages.cpp)。要求を書く法則の段と、輪のセルを粗くする段はまだ無い。
 // 表の差し替え(T-1533・T-1542・ADR-0603): 物質の一覧が変わる表なら、差し替えのティックのコマンドの前に世界の全部のセルを名前で付け替える
-//   (GpuLabBox::RecordSpeciesRemap = CPU の RemapLabBox と同じ RxRemapCell)。表から決まるもの(GPU の表・要約の液体の印・見る物質)は
+//   (GpuLabBox::RecordSpeciesRemap = CPU の RemapLabBox と同じ RxRemapCell)。表から決まるもの(GPU の表・要約の帳簿の印(液体・押す物質)・見る物質)は
 //   RecordTableChange が一緒に替える(差し替え・セーブポイントへ戻す・早送りの 3 か所が同じ道)。帳簿の列の数は作った時の表のまま。
 // 細かくする印(T-1557・ADR-0614): 箱の形が細かくする枠を持てば(LabBoxShape::refineBlocks)、実験室の細かくする印
 //   (LAB_COMMAND_TYPE_REFINE)をリングへ入れず CPU に控え、その刻みの当てる単位の頭(表の差し替えの後・コマンドの前)で木の要求の組
@@ -109,13 +109,17 @@ namespace bicameral::sim {
         uint64_t stateHash = 0;                // 区画ごとの値を一覧の順に混ぜたもの(WorldTickSummary::cellHash)
         uint64_t energy = 0;                   // mJ の和の mod 2^64
         uint64_t liquidAmount = 0;             // 表の相が液体の物質の µmol の和
+        uint64_t pushedAmount = 0;  // 表の押す物質(パッケージの pushed)の µmol の和(T-1596。液体と同じ数え方)
+        uint64_t bodyEnergy = 0;    // 体のエネルギーの合計(mJ の和の mod 2^64。T-1596 = 口だけ)
         uint32_t realBlocks = 0;
     };
 
     // CPU の参照(試験用): nest の要約を GPU の要約の段と同じ関数で。GPU から読み戻した木なら GPU の要約とビット単位で同じ
-    // (同じ機械・同じ状態。D-709 の CPU の参照ではなく、要約の段そのものの答え合わせ)。GPU が同じ並びで持たない区画があれば理由
+    // (同じ機械・同じ状態。D-709 の CPU の参照ではなく、要約の段そのものの答え合わせ)。GPU が同じ並びで持たない区画があれば理由。
+    // bodyEnergies = 体ごとのエネルギーの帳簿の合計(mJ。蓄えの分け方は体の段の約束)。体の状態はまだ無い = 口だけ
+    // (T-1596・ADR-0622。体の段が入ったら、その段が GPU の要約の欄 GW_SUMMARY_BODY_ENERGY_* へ同じ和を足す。D-709 で差 0 を守る)
     [[nodiscard]] std::expected<GpuWorldNestSummary, std::string> SummarizeGpuWorldNest(
-        const MultiresNest& nest, const BakedReactionTable& table);
+        const MultiresNest& nest, const BakedReactionTable& table, std::span<const uint64_t> bodyEnergies = {});
 
     // --- CPU の参照(D-709: GPU とは許容誤差で比べる。T-1538。当てる段と問い合わせは GpuWorld と同じ関数)---
 
@@ -215,7 +219,7 @@ namespace bicameral::sim {
             return CheckTableChange(m_table, table);
         }
 
-        // 表 from から表 to へ替えられるか(差し替えが続く時は 1 つ前の表から。断る時は理由)。物質の数が要約の液体の印と
+        // 表 from から表 to へ替えられるか(差し替えが続く時は 1 つ前の表から。断る時は理由)。物質の数が要約の帳簿の印(液体・押す物質)と
         // 見る物質の欄(16 bit)に入り、名前で付け替えられる(BuildSpeciesRemap)こと
         [[nodiscard]] static std::expected<void, std::string> CheckTableChange(const BakedReactionTable& from,
                                                                                const BakedReactionTable& to);
@@ -339,7 +343,7 @@ namespace bicameral::sim {
         void RecordSaveSpans(ID3D12GraphicsCommandList10* list, ID3D12PipelineState* pipeline, uint32_t rowWord);
         [[nodiscard]] bool RecordRestoreTable(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint32_t row);
 
-        // 表を table へ替える(GPU の表・要約の液体の印・見る物質を一緒に)。remapCells なら物質の一覧の違いを世界のセルへ名前で
+        // 表を table へ替える(GPU の表・要約の帳簿の印(液体・押す物質)・見る物質を一緒に)。remapCells なら物質の一覧の違いを世界のセルへ名前で
         // 付け替える(差し替えの印。セーブポイントへ戻す・早送りは状態が表と一緒に来るので付け替えない)。T-1542
         [[nodiscard]] bool RecordTableChange(ID3D12GraphicsCommandList10* list, FrameSlot& frame,
                                              const BakedReactionTable& table, bool remapCells);
@@ -372,10 +376,10 @@ namespace bicameral::sim {
         ComPtr<ID3D12QueryHeap> m_timestamps;   // 枠 × TIMESTAMPS_PER_SLOT(gpu_world.cpp)
         ComPtr<ID3D12Resource> m_commandRing;   // コマンドのリング(UAV の u4。common/gpu_world.hlsli)
 
-        // --- 要約(T-1435): 液体の印(作る時の表から。最初のフレームで写す)・状態の区画の GPU の置き場 ---
-        std::vector<uint32_t> m_liquidMaskWords;
-        ComPtr<ID3D12Resource> m_liquidMaskUpload;
-        ComPtr<ID3D12Resource> m_liquidMask;
+        // --- 要約(T-1435): 帳簿の物質の印(液体・押す物質。作る時の表から。最初のフレームで写す)・状態の区画の GPU の置き場 ---
+        std::vector<uint32_t> m_ledgerMaskWords;
+        ComPtr<ID3D12Resource> m_ledgerMaskUpload;
+        ComPtr<ID3D12Resource> m_ledgerMask;
 
         struct StateRegion {
             std::string name;

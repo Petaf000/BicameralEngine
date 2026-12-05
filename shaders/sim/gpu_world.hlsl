@@ -1,7 +1,8 @@
 // gpu_world.hlsl — 新しい世界の骨組み GpuWorld(sim/gpu_world。R-6・T-1434・T-1436・ADR-0557)の段。
 //   EnqueueWorldCommands: フレームの新しいコマンドを u4 のコマンドのリングの末尾へ(T-1436)
 //   ApplyWorldCommands:   刻みの始めに、リングの先頭からこの刻みのコマンドを 256 スレッドで当てる(T-1436。順は 1 つずつ = ADR-0125)
-//   SummarizeWorld:       刻みの要約の帳簿の量(エネルギー・液体の量の合計・本物のブロックの数)を u4 の要約の欄へ(T-1435)
+//   SummarizeWorld:       刻みの要約の帳簿の量(エネルギー・液体の量・押す物質の量の合計・本物のブロックの数)を u4 の要約の欄へ
+//                         (T-1435・T-1596。体のエネルギーの欄は体の段が足す = 口だけ)
 //   SummarizeWorldRegion: 状態の区画 1 つ(の置き場 1 つ)の要約を u4 の要約の欄へ(区画の一覧は GpuWorld が VisitNestState から作る。T-1435)
 //   ExtractWorldView: 見る体積(N³ の密なセル。温度 + 見る物質 3 つの量)を u4 の書き先へ書く(描画は読むだけ)
 //   ExtractWorldSolidMark: 見る体積の固い物の印の区画(1 セル 1 ビット)を u4 の書き先へ書く(エディタの時だけ。T-1441・D-733)
@@ -19,7 +20,7 @@
 
 // 要約の欄(SummarizeWorld・SummarizeWorldRegion)・見る体積の書き先(ExtractWorldView)・コマンドのリング(Enqueue・Apply)
 RWStructuredBuffer<uint32_t> g_worldOut : register(u4);
-// 液体の印(SummarizeWorld)・区画の語(SummarizeWorldRegion)・新しいコマンド(Enqueue)・出来事のリスト(Apply)
+// 帳簿の物質の印(液体・押す物質。SummarizeWorld)・区画の語(SummarizeWorldRegion)・新しいコマンド(Enqueue)・出来事のリスト(Apply)
 RWStructuredBuffer<uint32_t> g_worldIn : register(u5);
 
 // --- 刻みの要約 ---
@@ -50,24 +51,26 @@ void GwWaveAddWide(uint32_t lowWord, uint64_t value) {
         GwAddWide(lowWord, sumLow, sumHigh);
 }
 
-// 液体の印(u5。物質 s は語 s / 32 のビット s % 32。common/gpu_world.hlsli の GwLiquidAmount の約束)
-struct GwLiquidMask {
+// 帳簿の物質の印の 1 つ(u5 の base から。物質 s は語 base + s / 32 のビット s % 32。common/gpu_world.hlsli の GwMarkedAmount の約束)
+struct GwLedgerMask {
     uint32_t speciesLimit;
+    uint32_t base;  // 0 = 液体・GW_PUSHED_MASK_BASE = 押す物質
 
-    bool Liquid(uint32_t species) {
+    bool Marked(uint32_t species) {
         if (species >= speciesLimit)
             return false;
 
-        return ((g_worldIn[species >> 5] >> (species & 31u)) & 1u) != 0;
+        return ((g_worldIn[base + (species >> 5)] >> (species & 31u)) & 1u) != 0;
     }
 };
 
 // 属性つき([numthreads])の入口が続くと clang-format が並べ崩すので、入口の間は整形を止める
 // clang-format off
-// g_external0 = 要約する枠の数(GpuMultires::BlockCapacity)・g_external1 = 表の物質の数(液体の印の範囲)。
+// g_external0 = 要約する枠の数(GpuMultires::BlockCapacity)・g_external1 = 表の物質の数(帳簿の印の範囲)。
 // 1 グループ = 枠 1 つ(64 スレッドが 8 セルずつ)。本物のブロックだけ(影・写しは世界の真実ではない)。一様なブロックは一様の値を
 // 512 セルに広げて数える(LoadBlockCell)。グループの中は同じ枠なので、本物でなければグループごと戻る(波の和の前に揃って戻る)。
-// 細かいレベルのブロックはスレッドの和をレベル 0 の単位の整数部と余りに分けて足す(GwSplitLevelAmount。T-1582・ADR-0619)
+// 細かいレベルのブロックはスレッドの和をレベル 0 の単位の整数部と余りに分けて足す(GwSplitLevelAmount。T-1582・ADR-0619)。
+// 押す物質の量は液体と同じ数え方(T-1596・ADR-0622)
 [numthreads(64, 1, 1)] void SummarizeWorld(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
     const uint32_t slot = groupId.x;
     if (slot >= g_external0)
@@ -77,22 +80,32 @@ struct GwLiquidMask {
     if (block.kind != MR_BLOCK_REAL)
         return;
 
-    GwLiquidMask mask;
-    mask.speciesLimit = g_external1;
+    GwLedgerMask liquidMask;
+    liquidMask.speciesLimit = g_external1;
+    liquidMask.base = 0;
+    GwLedgerMask pushedMask;
+    pushedMask.speciesLimit = g_external1;
+    pushedMask.base = GW_PUSHED_MASK_BASE;
     uint64_t energy = 0;
     uint64_t liquid = 0;
+    uint64_t pushed = 0;
     for (uint32_t index = groupThreadId.x; index < MR_BLOCK_CELLS; index += GW_GROUP_THREADS) {
         const RxCell cell = LoadBlockCell(block, slot, index);
         energy += (uint64_t)cell.energy;
-        liquid += GwLiquidAmount(mask, cell);
+        liquid += GwMarkedAmount(liquidMask, cell);
+        pushed += GwMarkedAmount(pushedMask, cell);
     }
 
-    const GwLevelAmount energyParts = GwSplitLevelEnergy((int64_t)energy, (uint32_t)block.level);
-    const GwLevelAmount liquidParts = GwSplitLevelAmount(liquid, (uint32_t)block.level);
+    const uint32_t level = (uint32_t)block.level;
+    const GwLevelAmount energyParts = GwSplitLevelEnergy((int64_t)energy, level);
+    const GwLevelAmount liquidParts = GwSplitLevelAmount(liquid, level);
+    const GwLevelAmount pushedParts = GwSplitLevelAmount(pushed, level);
     GwWaveAddWide(GW_SUMMARY_ENERGY_LOW, energyParts.whole);
     GwWaveAddWide(GW_SUMMARY_LIQUID_LOW, liquidParts.whole);
+    GwWaveAddWide(GW_SUMMARY_PUSHED_LOW, pushedParts.whole);
     GwWaveAddWide(GW_SUMMARY_ENERGY_REMAINDER_LOW, energyParts.remainder);
     GwWaveAddWide(GW_SUMMARY_LIQUID_REMAINDER_LOW, liquidParts.remainder);
+    GwWaveAddWide(GW_SUMMARY_PUSHED_REMAINDER_LOW, pushedParts.remainder);
     if (groupThreadId.x == 0)
         InterlockedAdd(g_worldOut[GW_SUMMARY_BLOCKS], 1u);
 }

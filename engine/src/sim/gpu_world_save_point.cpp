@@ -319,7 +319,7 @@ namespace bicameral::sim {
     }
 
     // 保存点の境界の表へ(差し替えをまたいで戻る。呼ぶ側が戻した刻み以降の差し替えをまた頼む = 世界の口の約束・T-0548)
-    // 状態は保存点の表の ID で戻るので、セルは付け替えない(表から決まる液体の印・見る物質は RecordTableChange が一緒に。T-1542)
+    // 状態は保存点の表の ID で戻るので、セルは付け替えない(表から決まる帳簿の印(液体・押す物質)・見る物質は RecordTableChange が一緒に。T-1542)
     bool GpuWorld::RecordRestoreTable(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint32_t row) {
         const std::shared_ptr<const BakedReactionTable>& table = m_saveRows[row].table;
         if (!table || table == m_tableSnapshot)

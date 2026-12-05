@@ -35,7 +35,7 @@ namespace bicameral::sim {
         constexpr uint32_t TIMESTAMPS_PER_SLOT = CELL_PAGE_STAMP_BASE + GpuWorld::MAX_TICKS_PER_FRAME;
         constexpr uint64_t EVENT_LIST_BYTES = uint64_t{gpuworld::GW_EVENT_LIST_WORDS} * 4;
         constexpr uint64_t EVENT_HEADER_BYTES = uint64_t{gpuworld::GW_EVENT_HEADER_WORDS} * 4;
-        constexpr uint64_t LIQUID_MASK_BYTES = uint64_t{gpuworld::GW_LIQUID_MASK_WORDS} * 4;
+        constexpr uint64_t LEDGER_MASK_BYTES = uint64_t{gpuworld::GW_LEDGER_MASK_WORDS} * 4;
         // 細かくする要求の写しの元(T-1557): 枠ごとに 256 KiB。1 組 = [数(先頭の 256 バイト)][要求の一覧] を 256 バイトに揃えて前から詰める
         // (箱 32³ の全部を 2 段細かくしても 1 刻みの組は 64 + 512 個の要求 + 見出し 16 個 ≒ 27 KiB)
         constexpr uint64_t REFINE_UPLOAD_BYTES = uint64_t{256} * 1024;
@@ -147,13 +147,21 @@ namespace bicameral::sim {
             return hash;
         }
 
-        // 液体の印(物質 s は語 s / 32 のビット s % 32。表の相が液体の物質)
-        std::vector<uint32_t> MakeLiquidMask(const BakedReactionTable& table) {
-            std::vector<uint32_t> words((table.species.size() + 31) / 32);
-            const size_t count = std::min(table.species.size(), table.speciesPhase.size());
-            for (size_t species = 0; species < count; ++species) {
+        // 帳簿の物質の印(GW_LEDGER_MASK_WORDS 語。物質 s は印の語 s / 32 のビット s % 32): 液体 = 表の相が液体の物質・
+        // 押す物質 = 表の押す物質の印(パッケージの pushed。D-701。T-1596)。物質の数は呼ぶ側が GW_LIQUID_MASK_WORDS × 32 以下に揃える
+        std::vector<uint32_t> MakeLedgerMask(const BakedReactionTable& table) {
+            std::vector<uint32_t> words(gpuworld::GW_LEDGER_MASK_WORDS);
+            const size_t limit = std::min(table.species.size(), size_t{gpuworld::GW_LIQUID_MASK_WORDS} * 32);
+            const size_t liquidCount = std::min(limit, table.speciesPhase.size());
+            for (size_t species = 0; species < liquidCount; ++species) {
                 if (table.speciesPhase[species] == SpeciesPhase::Liquid)
                     words[species / 32] |= 1u << (species % 32);
+            }
+
+            const size_t pushedCount = std::min(limit, table.speciesPushed.size());
+            for (size_t species = 0; species < pushedCount; ++species) {
+                if (table.speciesPushed[species] != 0)
+                    words[gpuworld::GW_PUSHED_MASK_BASE + (species / 32)] |= 1u << (species % 32);
             }
 
             return words;
@@ -167,11 +175,11 @@ namespace bicameral::sim {
             return to.SpeciesId(from.speciesNames[species]);
         }
 
-        // GwLiquidAmount の印の約束(CPU)
-        struct LiquidMaskView {
+        // GwMarkedAmount の印の約束(CPU)。words = 帳簿の印の 1 つ(GW_LIQUID_MASK_WORDS 語)
+        struct LedgerMaskView {
             std::span<const uint32_t> words;
 
-            [[nodiscard]] bool Liquid(uint32_t species) const {
+            [[nodiscard]] bool Marked(uint32_t species) const {
                 return species / 32 < words.size() && ((words[species / 32] >> (species % 32)) & 1u) != 0;
             }
         };
@@ -199,7 +207,8 @@ namespace bicameral::sim {
     }  // namespace
 
     std::expected<GpuWorldNestSummary, std::string> SummarizeGpuWorldNest(const MultiresNest& nest,
-                                                                          const BakedReactionTable& table) {
+                                                                          const BakedReactionTable& table,
+                                                                          std::span<const uint64_t> bodyEnergies) {
         GpuWorldNestSummary summary;
         std::string missing;
         VisitNestState(nest, [&](const NestStateRegion& region, const auto& values) {
@@ -225,11 +234,15 @@ namespace bicameral::sim {
 
         // --- 帳簿の量(本物のブロックのセル。一様なブロックは 512 セルに広げて数える = GPU の LoadBlockCell と同じ)。
         //     GPU の段と同じくスレッド GW_GROUP_THREADS 個ぶんの塊ごとにレベル 0 の単位の整数部と余りに分けて足す
-        //     (GwSplitLevelAmount。細かいレベルを 8^レベル 倍に数えない。T-1582・ADR-0619)---
-        const std::vector<uint32_t> mask = MakeLiquidMask(table);
-        const LiquidMaskView view{.words = mask};
+        //     (GwSplitLevelAmount。細かいレベルを 8^レベル 倍に数えない。T-1582・ADR-0619)。押す物質は液体と同じ(T-1596)---
+        const std::vector<uint32_t> mask = MakeLedgerMask(table);
+        const std::span<const uint32_t> maskWords(mask);
+        const LedgerMaskView liquidView{.words = maskWords.first(gpuworld::GW_LIQUID_MASK_WORDS)};
+        const LedgerMaskView pushedView{
+            .words = maskWords.subspan(gpuworld::GW_PUSHED_MASK_BASE, gpuworld::GW_LIQUID_MASK_WORDS)};
         gpuworld::GwLevelAmount energy{.whole = 0, .remainder = 0};
         gpuworld::GwLevelAmount liquid{.whole = 0, .remainder = 0};
+        gpuworld::GwLevelAmount pushed{.whole = 0, .remainder = 0};
         for (uint32_t slot = 0; slot < nest.blocks.size(); ++slot) {
             if (nest.blocks[slot].kind != multires::MR_BLOCK_REAL)
                 continue;
@@ -239,24 +252,34 @@ namespace bicameral::sim {
             for (uint32_t thread = 0; thread < gpuworld::GW_GROUP_THREADS; ++thread) {
                 uint64_t threadEnergy = 0;
                 uint64_t threadLiquid = 0;
+                uint64_t threadPushed = 0;
                 for (uint32_t index = thread; index < multires::MR_BLOCK_CELLS; index += gpuworld::GW_GROUP_THREADS) {
                     const reaction::RxCell cell = LoadNestCell(nest, slot, index);
                     threadEnergy += static_cast<uint64_t>(cell.energy);
-                    threadLiquid += gpuworld::GwLiquidAmount(view, cell);
+                    threadLiquid += gpuworld::GwMarkedAmount(liquidView, cell);
+                    threadPushed += gpuworld::GwMarkedAmount(pushedView, cell);
                 }
 
                 const gpuworld::GwLevelAmount energyParts = gpuworld::GwSplitLevelEnergy(
                     static_cast<int64_t>(threadEnergy), level);
                 const gpuworld::GwLevelAmount liquidParts = gpuworld::GwSplitLevelAmount(threadLiquid, level);
+                const gpuworld::GwLevelAmount pushedParts = gpuworld::GwSplitLevelAmount(threadPushed, level);
                 energy.whole += energyParts.whole;
                 energy.remainder += energyParts.remainder;
                 liquid.whole += liquidParts.whole;
                 liquid.remainder += liquidParts.remainder;
+                pushed.whole += pushedParts.whole;
+                pushed.remainder += pushedParts.remainder;
             }
         }
 
         summary.energy = gpuworld::GwJoinLevelAmount(energy.whole, energy.remainder);
         summary.liquidAmount = gpuworld::GwJoinLevelAmount(liquid.whole, liquid.remainder);
+        summary.pushedAmount = gpuworld::GwJoinLevelAmount(pushed.whole, pushed.remainder);
+
+        // --- 体のエネルギー(口だけ。T-1596・ADR-0622): 体ごとの帳簿の合計の和(mJ の和の mod 2^64。丸めなし)---
+        for (const uint64_t body : bodyEnergies)
+            summary.bodyEnergy += body;
 
         return summary;
     }
@@ -351,7 +374,8 @@ namespace bicameral::sim {
             return std::unexpected(ring.error());
 
         if (table.species.size() > size_t{gpuworld::GW_LIQUID_MASK_WORDS} * 32)
-            return std::unexpected("GpuWorld の要約の液体の印に表の物質が入らない(GW_LIQUID_MASK_WORDS)");
+            return std::unexpected(
+                "GpuWorld の要約の帳簿の印(液体・押す物質)に表の物質が入らない(GW_LIQUID_MASK_WORDS)");
 
         std::unique_ptr<GpuWorld> world(
             new GpuWorld(table, std::move(*box), std::move(*ring), MakeGpuWorldNest(table, options), options));
@@ -439,13 +463,13 @@ namespace bicameral::sim {
         const std::vector<std::byte> zeros(FRAME_SUMMARY_BYTES);
         m_summaryZeros = gpu::CreateFilledUpload(device, zeros);
 
-        // --- 液体の印(最初のフレームで既定のヒープへ写す。毎刻み読むのでアップロードのヒープから直接読まない)---
-        m_liquidMaskWords = MakeLiquidMask(m_table);
-        std::vector<std::byte> mask(LIQUID_MASK_BYTES);
-        std::memcpy(mask.data(), m_liquidMaskWords.data(), m_liquidMaskWords.size() * 4);
-        m_liquidMaskUpload = gpu::CreateFilledUpload(device, mask);
-        m_liquidMask = gpu::CreateBuffer(device, LIQUID_MASK_BYTES, gpu::BufferKind::UnorderedAccess);
-        if (!m_liquidMaskUpload || !m_liquidMask)
+        // --- 帳簿の物質の印(液体・押す物質。最初のフレームで既定のヒープへ写す。毎刻み読むのでアップロードのヒープから直接読まない)---
+        m_ledgerMaskWords = MakeLedgerMask(m_table);
+        std::vector<std::byte> mask(LEDGER_MASK_BYTES);
+        std::memcpy(mask.data(), m_ledgerMaskWords.data(), m_ledgerMaskWords.size() * 4);
+        m_ledgerMaskUpload = gpu::CreateFilledUpload(device, mask);
+        m_ledgerMask = gpu::CreateBuffer(device, LEDGER_MASK_BYTES, gpu::BufferKind::UnorderedAccess);
+        if (!m_ledgerMaskUpload || !m_ledgerMask)
             return false;
 
         if (!CreateCellPageStore(device))
@@ -465,7 +489,7 @@ namespace bicameral::sim {
                                                                 const BakedReactionTable& to) {
         if (to.species.size() > size_t{gpuworld::GW_LIQUID_MASK_WORDS} * 32 || to.species.size() > 0xFFFFu)
             return std::unexpected(
-                std::format("GpuWorld の要約の液体の印・見る物質の欄に表の物質 {} 個が入らない", to.species.size()));
+                std::format("GpuWorld の要約の帳簿の印・見る物質の欄に表の物質 {} 個が入らない", to.species.size()));
 
         // 物質の一覧が変わる表は、差し替えのティックに世界のセルを名前で付け替える(T-1542)
         if (to.speciesNames != from.speciesNames) {
@@ -787,8 +811,8 @@ namespace bicameral::sim {
                 return nullptr;
 
             RecordRingClear(list);
-            list->CopyBufferRegion(m_liquidMask.Get(), 0, m_liquidMaskUpload.Get(), 0, LIQUID_MASK_BYTES);
-            CopiedToUav(list, m_liquidMask.Get());
+            list->CopyBufferRegion(m_ledgerMask.Get(), 0, m_ledgerMaskUpload.Get(), 0, LEDGER_MASK_BYTES);
+            CopiedToUav(list, m_ledgerMask.Get());
             if (m_cellPageSide) {
                 list->CopyBufferRegion(m_cellPageSide.Get(), 0, m_cellPageSideUpload.Get(), 0, m_cellPageSideBytes);
                 list->CopyBufferRegion(m_cellPageBundle.Get(), 0, m_cellPageBundleUpload.Get(), 0,
@@ -1023,7 +1047,7 @@ namespace bicameral::sim {
     }
 
     // 表を替える(T-1542・ADR-0603): GPU の表 → (物質の一覧が変われば)世界の全部のセルを名前で付け替える → 見る物質を名前で追う
-    // → 要約の液体の印を写し直す。帳簿の列の数は作った時の表のまま(新しい物質の ID が列の外なら、改造の帳簿は帳簿の外の数に入る。
+    // → 要約の帳簿の印(液体・押す物質)を写し直す。帳簿の列の数は作った時の表のまま(新しい物質の ID が列の外なら、改造の帳簿は帳簿の外の数に入る。
     // CPU の AddWorldLedgerBits も同じ)
     bool GpuWorld::RecordTableChange(ID3D12GraphicsCommandList10* list, FrameSlot& frame,
                                      const BakedReactionTable& table, bool remapCells) {
@@ -1063,26 +1087,26 @@ namespace bicameral::sim {
         for (uint32_t& species : m_viewSpecies)
             species = FollowSpecies(m_table, table, species);
 
-        // --- 要約の液体の印(相が変わった時だけ写し直す。前の段の読みは状態の遷移が待つ)---
-        std::vector<uint32_t> mask = MakeLiquidMask(table);
-        if (mask != m_liquidMaskWords) {
+        // --- 要約の帳簿の印(相・押す物質の印が変わった時だけ写し直す。前の段の読みは状態の遷移が待つ)---
+        std::vector<uint32_t> mask = MakeLedgerMask(table);
+        if (mask != m_ledgerMaskWords) {
             ComPtr<ID3D12Device> device;
             if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
                 return false;
 
-            std::vector<std::byte> bytes(LIQUID_MASK_BYTES);
+            std::vector<std::byte> bytes(LEDGER_MASK_BYTES);
             std::memcpy(bytes.data(), mask.data(), mask.size() * 4);
             ComPtr<ID3D12Resource> upload = gpu::CreateFilledUpload(device.Get(), bytes);
             if (!upload)
                 return false;
 
             const D3D12_RESOURCE_BARRIER toCopy = gpu::Transition(
-                m_liquidMask.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                m_ledgerMask.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
             list->ResourceBarrier(1, &toCopy);
-            list->CopyBufferRegion(m_liquidMask.Get(), 0, upload.Get(), 0, LIQUID_MASK_BYTES);
-            CopiedToUav(list, m_liquidMask.Get());
+            list->CopyBufferRegion(m_ledgerMask.Get(), 0, upload.Get(), 0, LEDGER_MASK_BYTES);
+            CopiedToUav(list, m_ledgerMask.Get());
             frame.keepAlive.push_back(std::move(upload));
-            m_liquidMaskWords = std::move(mask);
+            m_ledgerMaskWords = std::move(mask);
         }
 
         m_table = table;
@@ -1100,7 +1124,7 @@ namespace bicameral::sim {
         const D3D12_GPU_VIRTUAL_ADDRESS summary = m_slots[slot].summaries->GetGPUVirtualAddress() +
                                                   (uint64_t{summaryIndex} * SUMMARY_BYTES);
         const uint32_t blocks = nest.BlockCapacity();
-        nest.SetExternalViews(summary, m_liquidMask->GetGPUVirtualAddress());
+        nest.SetExternalViews(summary, m_ledgerMask->GetGPUVirtualAddress());
         nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_summarizePipeline.Get(), blocks,
                                     {blocks, static_cast<uint32_t>(m_table.species.size()), 0, 0});
 
@@ -1271,6 +1295,10 @@ namespace bicameral::sim {
                                                                      gpuworld::GW_SUMMARY_ENERGY_REMAINDER_LOW),
                                             .liquidAmount = JoinLevelWords(summary, gpuworld::GW_SUMMARY_LIQUID_LOW,
                                                                            gpuworld::GW_SUMMARY_LIQUID_REMAINDER_LOW),
+                                            .pushedAmount = JoinLevelWords(summary, gpuworld::GW_SUMMARY_PUSHED_LOW,
+                                                                           gpuworld::GW_SUMMARY_PUSHED_REMAINDER_LOW),
+                                            .bodyEnergy = JoinWords(summary[gpuworld::GW_SUMMARY_BODY_ENERGY_LOW],
+                                                                    summary[gpuworld::GW_SUMMARY_BODY_ENERGY_HIGH]),
                                             .scheduledBlocks = summary[gpuworld::GW_SUMMARY_BLOCKS],
                                             .coarsenSteps = summary[gpuworld::GW_SUMMARY_COARSEN_STEPS],
                                             .pageShortage = summary[gpuworld::GW_SUMMARY_PAGE_SHORTAGE],
