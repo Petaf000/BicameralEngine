@@ -155,3 +155,5 @@
   CheckWakeDam: 8 ページが全部眠った後に堰をコマンドで外す 4 秒 = 量が毎ティック厳密・遅れ 0 ティック・水面の差 1 秒の後 3.1 cm・4 秒 0.5 cm(開けた瞬間 0.33 m = 判断待ち)。
   CheckWakeChannel: 水路 60 秒 = 量が厳密・差の最大 2.9 mm・28 秒から眠り始める(眠り続けない = 判断待ち)。
   器(cell_page_store.hlsli)・gpu_world は触っていない(CP_FLAG_JUST_WOKE はもうあった)。C-3 の bench は WakeList・Wake を回す(全部起きているので 0 グループ)。
+  rebase main の後に通した試験: release ビルド警告 0・dxil_alloca_check・float_check 5 本・gpu_liquid_pages・gpu_world・gpu_cell_same_pass_bench(exit 0・別々 2.956 / まとめた 2.812 ms = 3 本目と差なし。docs/perf.md)・
+  gpu_cell_sleep_bench(exit 0)・archmap --check。
