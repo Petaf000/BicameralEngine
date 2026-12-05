@@ -242,10 +242,16 @@ namespace bicameral::frame {
         }
 
         // 描画のフレームごとに持つもの(バックバッファの番号 = スワップチェインの CurrentIndex)
+        // 描画のリスト 1 本(描画の質の段の解像度ごと。T-1599)
+        struct RenderList {
+            uint32_t resolutionPercent = 100;
+            ComPtr<ID3D12GraphicsCommandList10> list;  // 大きさが変わったときだけ記録し直す
+        };
+
         struct FrameSlot {
             ComPtr<ID3D12CommandAllocator> allocator;
-            ComPtr<ID3D12GraphicsCommandList10> list;  // 大きさが変わったときだけ記録し直す
-            ComPtr<ID3D12Resource> constants;          // アップロード(render::DebugViewConstants)
+            std::vector<RenderList> lists;     // 段の一覧に出てくる解像度ごと(frame::ResolutionPercents の順)
+            ComPtr<ID3D12Resource> constants;  // アップロード(render::DebugViewConstants)
             render::DebugViewConstants* mappedConstants = nullptr;
             uint64_t renderFence = 0;   // このリストを最後に投げた direct のフェンスの値(0 = まだ)
             uint32_t qualityLevel = 0;  // そのリストを描いた描画の質の段(届いた時間をその段の分として数える。T-1576)
@@ -554,6 +560,9 @@ namespace bicameral::frame {
         private:
             // --- 描画 ---
             bool RecordRenderLists();
+            bool RecordRenderList(uint32_t index, RenderList& renderList);
+            [[nodiscard]] static ID3D12GraphicsCommandList10* RenderListFor(const FrameSlot& slot,
+                                                                            uint32_t resolutionPercent);
             bool HandleResize();
             void SubmitRender();
             [[nodiscard]] bool WantsScreenshot() const;
@@ -715,7 +724,7 @@ namespace bicameral::frame {
             // --- シミュの投入と抽出 ---
             SimScheduler m_scheduler;
             RenderQualityGovernor m_quality{DebugViewQualityLevels()};  // 描画の質の段(T-1576・D-745)
-            FramePacer m_pacer;                                          // 画質優先のモードの歩調(T-1576)
+            FramePacer m_pacer;                                         // 画質優先のモードの歩調(T-1576)
             std::array<SimSubmission, MAX_SIM_SLOT_COUNT> m_simSubmissions;
             uint32_t m_simSlotCount = 1;  // 使う枠の数(世界の FrameSlotCount())
             uint64_t m_simSubmissionCount = 0;
@@ -1156,12 +1165,20 @@ namespace bicameral::frame {
 
         bool FrameLoop::CreateFrameSlots() {
             ID3D12Device5* device = m_device.Get();
+            const std::vector<uint32_t> percents = ResolutionPercents(DebugViewQualityLevels());
             for (FrameSlot& slot : m_frames) {
                 if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                          IID_PPV_ARGS(&slot.allocator))) ||
-                    FAILED(device->CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_FLAG_NONE,
-                                                      IID_PPV_ARGS(&slot.list)))) {
+                                                          IID_PPV_ARGS(&slot.allocator)))) {
                     return false;
+                }
+
+                for (const uint32_t percent : percents) {
+                    RenderList& renderList = slot.lists.emplace_back(RenderList{.resolutionPercent = percent});
+                    if (FAILED(device->CreateCommandList1(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                          D3D12_COMMAND_LIST_FLAG_NONE,
+                                                          IID_PPV_ARGS(&renderList.list)))) {
+                        return false;
+                    }
                 }
 
                 slot.constants = gpu::CreateBuffer(device, CONSTANTS_BYTES, gpu::BufferKind::Upload);
@@ -1187,33 +1204,49 @@ namespace bicameral::frame {
             return m_renderTimestampReadback != nullptr && RecordRenderLists();
         }
 
-        // バックバッファごとに描画のリストを記録する(作るときと、大きさが変わったときだけ)
+        // バックバッファと解像度の段ごとに描画のリストを記録する(作るときと、大きさが変わったときだけ)。
+        // 解像度を下げる段のリストは、小さい的へ描いて引き伸ばす(render/debug_view・T-1599)。時間の測りは引き伸ばしまで含む
         bool FrameLoop::RecordRenderLists() {
+            if (!m_view.Resize(m_device.Get(), m_swapChain.Width(), m_swapChain.Height()))
+                return false;
+
             for (uint32_t index = 0; index < FRAME_SLOT_COUNT; ++index) {
                 FrameSlot& slot = m_frames[index];
-                if (FAILED(slot.allocator->Reset()) || FAILED(slot.list->Reset(slot.allocator.Get(), nullptr)))
+                if (FAILED(slot.allocator->Reset()))
                     return false;
 
-                ID3D12GraphicsCommandList10* list = slot.list.Get();
-                const uint32_t firstQuery = index * TIMESTAMPS_PER_FRAME;
-                list->EndQuery(m_renderTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery);
-
-                m_view.Record(list,
-                              {.backBuffer = m_swapChain.BackBuffer(index),
-                               .renderTargetView = m_swapChain.RenderTargetView(index),
-                               .width = m_swapChain.Width(),
-                               .height = m_swapChain.Height()},
-                              {.extractions = ViewTargetAddresses(*m_world),
-                               .constants = slot.constants->GetGPUVirtualAddress()});
-
-                list->EndQuery(m_renderTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + 1);
-                list->ResolveQueryData(m_renderTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery,
-                                       TIMESTAMPS_PER_FRAME, m_renderTimestampReadback.Get(), uint64_t{firstQuery} * 8);
-                if (FAILED(list->Close()))
-                    return false;
+                for (RenderList& renderList : slot.lists) {
+                    if (!RecordRenderList(index, renderList))
+                        return false;
+                }
             }
 
             return true;
+        }
+
+        bool FrameLoop::RecordRenderList(uint32_t index, RenderList& renderList) {
+            FrameSlot& slot = m_frames[index];
+            ID3D12GraphicsCommandList10* list = renderList.list.Get();
+            if (FAILED(list->Reset(slot.allocator.Get(), nullptr)))
+                return false;
+
+            const uint32_t firstQuery = index * TIMESTAMPS_PER_FRAME;
+            list->EndQuery(m_renderTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery);
+
+            m_view.Record(
+                list,
+                {.backBuffer = m_swapChain.BackBuffer(index),
+                 .renderTargetView = m_swapChain.RenderTargetView(index),
+                 .width = m_swapChain.Width(),
+                 .height = m_swapChain.Height()},
+                {.extractions = ViewTargetAddresses(*m_world), .constants = slot.constants->GetGPUVirtualAddress()},
+                renderList.resolutionPercent);
+
+            list->EndQuery(m_renderTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery + 1);
+            list->ResolveQueryData(m_renderTimestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, firstQuery,
+                                   TIMESTAMPS_PER_FRAME, m_renderTimestampReadback.Get(), uint64_t{firstQuery} * 8);
+
+            return SUCCEEDED(list->Close());
         }
 
         bool FrameLoop::HandleResize() {
@@ -1902,7 +1935,7 @@ namespace bicameral::frame {
             ApplyRenderQuality(constants, slot);
             *slot.mappedConstants = constants;
             m_direct.GpuWait(m_compute, m_completedExtraction.fence);
-            slot.renderFence = m_direct.Submit(slot.list.Get());
+            slot.renderFence = m_direct.Submit(RenderListFor(slot, m_quality.Current().resolutionPercent));
             m_lastRenderReading[blend.current] = slot.renderFence;
             m_lastRenderReading[blend.previous] = slot.renderFence;
         }
@@ -1936,12 +1969,23 @@ namespace bicameral::frame {
         void FrameLoop::ApplyRenderQuality(render::DebugViewConstants& constants, FrameSlot& slot) {
             const RenderQualityLevel& level = m_quality.Current();
             constants.marchStride = level.marchStride;
+            // 解像度を下げる段は、小さい的の大きさで光線を作る(RecordRenderList の的と同じ ScaledPixels。T-1599)
+            constants.width = render::ScaledPixels(constants.width, level.resolutionPercent);
+            constants.height = render::ScaledPixels(constants.height, level.resolutionPercent);
             const bool loaded = m_options.renderLoadFrames == 0 || m_frameNumber < m_options.renderLoadFrames;
             constants.renderLoadIterations = loaded ? m_options.renderLoad : 0;
             slot.qualityLevel = m_quality.Level();
             m_interval.qualityMaxLevel = std::max(m_interval.qualityMaxLevel, m_quality.Level());
             if (m_quality.Level() > 0)
                 ++m_interval.qualityReducedFrames;
+        }
+
+        // 段の解像度で記録したリスト(無ければ先頭 = いちばん小さい解像度。段の一覧から作ったので必ずある)
+        ID3D12GraphicsCommandList10* FrameLoop::RenderListFor(const FrameSlot& slot, uint32_t resolutionPercent) {
+            const auto found = std::ranges::find(slot.lists, std::clamp(resolutionPercent, 1u, 100u),
+                                                 &RenderList::resolutionPercent);
+
+            return (found != slot.lists.end() ? *found : slot.lists.front()).list.Get();
         }
 
         // シミュが絵の 1 フレームに要る GPU の時間(1 ティックの平均 × 1 フレームのティックの数 = 60 ÷ 目標 fps。描画の質の段の判断。T-1576)
