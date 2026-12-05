@@ -532,6 +532,10 @@ namespace bicameral::lab {
     }  // namespace
 
     // --- 凸包を作る ---
+    std::vector<LatticePoint> SelectLatticeSupportPoints(std::span<const LatticePoint> points, int maxVertices) {
+        return SelectSupportPoints(points, maxVertices);
+    }
+
     ConvexHull BuildLatticeHull(std::span<const LatticePoint> points, int maxVertices,
                                 const std::function<Vec3(const LatticePoint&)>& toLocal) {
         const std::vector<LatticePoint> selected = SelectSupportPoints(points, maxVertices);

@@ -49,6 +49,10 @@ namespace bicameral::lab {
                                 const std::function<Vec3(const LatticePoint&)>& toLocal);
     ConvexHull BoxHull(Vec3 halfExtent);
 
+    // BuildLatticeHull が頂点を減らす時に残す格子の点(多くの向きで支えになる点。maxVertices まで)。
+    // エンジンの場面へ書き出す時に、凸包を作る前の点として使う(T-1592。エンジンの池は格子の点から凸包を作り直す)
+    std::vector<LatticePoint> SelectLatticeSupportPoints(std::span<const LatticePoint> points, int maxVertices);
+
     // 離れている距離が margin 以下なら接触を作って true(法線は A → B)
     bool CollideConvex(const ConvexHull& a, const Vec3& positionA, const Mat3& rotationA, const ConvexHull& b,
                        const Vec3& positionB, const Mat3& rotationB, double margin, ContactGeometry& contact);

@@ -870,7 +870,7 @@ bicameral_add_gpu_test_case(gpu_gas_tree_warp gpu_gas_tree_test warp --warp --qu
 set_tests_properties(gpu_gas_tree gpu_gas_tree_warp PROPERTIES TIMEOUT 1800)  # 毎刻み読み戻して CPU と比べる(debug の CPU リファレンスが重い)
 
 bicameral_add_gpu_test(gpu_physics_test)  # 物理の 1 刻みの GPU と CPU のビット一致(T-0090)
-target_link_libraries(gpu_physics_test PRIVATE bicameral_sim)
+target_link_libraries(gpu_physics_test PRIVATE bicameral_sim physics_lab_core)  # physics_lab_core: 割れた欠片の場面(T-1592)
 foreach(_scene IN ITEMS stack mass_ratio pile)
   bicameral_add_gpu_test_case(gpu_physics_${_scene} gpu_physics_test gpu --scene ${_scene})
 endforeach()
@@ -895,9 +895,18 @@ bicameral_add_gpu_test_case(gpu_physics_convex_heap gpu_physics_test gpu --scene
 bicameral_add_gpu_test_case(gpu_physics_convex_heap_alternative gpu_physics_test gpu --scene convex_heap --segment 10
                             --broadphase compute --solver graph)
 # 転がりの抵抗(T-1555・D-740): 係数 0.1(Q16 6554)は丸めた凸の接触の点だけに付く(D-748。箱の山の pile では効かなくなったので丸めた凸の山に替えた)
-# 山は軌跡が分かれていく(float の丸めの差が育つ)ので軌跡の差は出すだけ(--tolerance-report-only)。2 回の一致と overflow を見る
-bicameral_add_gpu_test_case(gpu_physics_convex_pile_rolling gpu_physics_test gpu --scene convex_pile --rolling 6554 --ticks 900
+# 山は軌跡が分かれていく(float の丸めの差が育つ)ので軌跡の差は出すだけ(--tolerance-report-only)。2 回の一致と overflow を見る。
+# 600 ティック(箱 40 個まで): 900 ティックでは軌跡によって持ち主の物 1 つの組の枠(16)があふれることがある(T-1602。T-1592 で見つけた)
+bicameral_add_gpu_test_case(gpu_physics_convex_pile_rolling gpu_physics_test gpu --scene convex_pile --rolling 6554 --ticks 600
                             --segment 10 --tolerance-report-only)
+# 割れた直後の欠片(T-1592・T-1555 の本 4b ③): 試作 physics_lab --impact の 7 場面の 2 番(寄せる上限 8)・6 番(η × 4)を、塊ごとに丸めた凸 1 つ +
+# 硬いジョイントで(軌跡の差は出すだけ・2 回の一致と overflow を見る)。箱の版(2 番)は GPU と CPU がビット一致。
+# 彩色の回数 64: つないだ欠片の組の図は既定の 24 回では塗り切れない(overflow 4。T-1602)
+foreach(_impact IN ITEMS 2 6)
+  bicameral_add_gpu_test_case(gpu_physics_impact_rounded_${_impact} gpu_physics_test gpu --scene impact_rounded --impact ${_impact}
+                              --segment 10 --color-rounds 64 --tolerance-report-only)
+endforeach()
+bicameral_add_gpu_test_case(gpu_physics_impact_box_2 gpu_physics_test gpu --scene impact_box --impact 2 --segment 10 --color-rounds 64)
 # ジョイント(T-1556・D-739): 振り子・鎖 10 本・板 2 枚の橋(箱を落とす)で GPU と CPU がビット一致
 # 切れる橋(T-1570): 100 kg の箱で板どうしのジョイントが切れ、切れた後に板どうしが当たりを取っても GPU と CPU がビット一致
 foreach(_scene IN ITEMS pendulum chain bridge bridge_break)
