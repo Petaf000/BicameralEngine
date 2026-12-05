@@ -37,3 +37,6 @@
 ## 作業ログ
 - 2026-12-05(wt6・t-1610-r13a-8 = main d2741c6e〔t-1611 = R-13a-5 のマージの後〕から): 窓の試験の新しい世界の版 6 本を足し、reaction_species_remap の世界の部分を
   新しい世界の CPU の参照へ移した。release のビルド(警告 0)・上の試験が通った・archmap --check。
+- 同日: main(34beb5d2 = t-1609 のマージの後)へ rebase。release のビルド(警告 0)・試験(release): reaction_hot_reload・slope_check・reaction_species_remap・
+  dxil_alloca_check と window_hot_reload(_game)(_newworld)_{copy,record,play} の 12 本。仮の世界の window_hot_reload_play が 1 度 240 秒で時間切れ
+  (同じ組の中。単独で流し直すと 12 秒で通過・一致 99 / 99。この枝の変更はこの試験に触れていない = 一時の遅れと見ている)。
