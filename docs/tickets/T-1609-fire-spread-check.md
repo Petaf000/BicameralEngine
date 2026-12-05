@@ -66,3 +66,4 @@ T-1608 で見つけた 2 つ: (1) slope_check の燃える木箱が、2026-10-15
 - 2026-12-05(wt6・t-1609-fire-spread-check = t-1608-r13a-10-slope-gauge から): git log(slope_check_test の履歴・T-1066 のコミット)と
   T-0518・T-1066・T-1113・T-1156・T-1163・T-1366 の記録で (1) の変わり目を D-637(T-1066)と決めた。(2) は途中経過に今の一番熱いセルを足して
   `--burn 6000` を測った(release・CPU 276 秒)。どちらも意図した法則の変化 / まだ無い仕組みで、直すものは無い。案はおすすめ A(何もしない・仮)と案 1(試験の中の坂の場面)。
+- 同日: main(192ac581)へ rebase。release のビルド(警告 0)・試験(release)slope_check・play_metric・dxil_alloca_check・gpu_play_metric が通った。
