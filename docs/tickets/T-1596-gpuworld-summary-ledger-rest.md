@@ -1,6 +1,6 @@
 # T-1596 GpuWorld の要約の帳簿の残り: 押す物質の量と体のエネルギーを要約に入れる
 
-- Status: Doing(2026-12-05 wt2。ADR-0622 Proposed)
+- Status: Done(2026-12-05 wt2。ADR-0622 Proposed)
 - 種類: 工学
 - PC: 必須
 - 見積もり: チャット 1 回分
@@ -28,10 +28,10 @@ D-709 の帳簿の残り 2 つ(押す物質の量・体のエネルギー)を新
 - [x] 要約に押す物質の量(整数部 [36..37] + 余り [38..39])と体のエネルギー([40..41])が載り、GpuWorld::ReadFrame が
       WorldTickSummary::pushedAmount・bodyEnergy に入れる
 - [x] CPU の参照(SummarizeGpuWorldNest)が同じ関数(GwMarkedAmount・GwSplitLevelAmount・GwJoinLevelAmount)で数える
-- [ ] GPU と CPU の参照が合う(gpu_world_reference: 押す物質は液体と同じ許容 = 1000 µmol か 1/1000・体のエネルギーは差 0)・
+- [x] GPU と CPU の参照が合う(gpu_world_reference: 押す物質は液体と同じ許容 = 1000 µmol か 1/1000・体のエネルギーは差 0)・
       読み戻した木の要約と最後の要約がビット単位で同じ・細かくする前と後で押す物質が同じ(GPU・CPU)・別に数えた厳密な値と同じ(CPU)
-- [ ] 何もしない世界で帳簿が動かない(GPU: コマンド前の S(1)〜S(3)・CPU の参照: コマンドなしで 16 刻み)。何も無い世界は 0(blank_world)
-- [ ] release 警告 0・dxil_alloca_check ほか(作業ログ)
+- [x] 何もしない世界で帳簿が動かない(GPU: コマンド前の S(1)〜S(3)・CPU の参照: コマンドなしで 16 刻み)。何も無い世界は 0(blank_world)
+- [x] release 警告 0・dxil_alloca_check ほか(作業ログ)
 
 ## 判断(仮で進めたもの・ADR-0622。【エンジン】作り手から見た違い)
 1. 押す物質の帳簿 = 「表で pushed の印の付いた物質の、セルの量の和」(液体の帳簿 = 相が液体の物質の和と同じ形)。
@@ -53,3 +53,12 @@ D-709 の帳簿の残り 2 つ(押す物質の量・体のエネルギー)を新
   wt5(液体のスリープ)は液体の帳簿の数え方を変えていなければ衝突しない見込み(SummarizeWorld の液体の行は名前だけ変えた: GwLiquidAmount → GwMarkedAmount)。
 
 ## 作業ログ(チャットごとに 3〜5 行、新しいものを下に)
+- 2026-12-05 wt2(t-1596-summary-ledger-rest。main baf20ffd から): 調べた結果、押す物質はセルの物質(表の pushed の印)なので液体と同じ
+  関数で中身まで入れ、体のエネルギーは状態が無いので口だけ(要約の 2 語・CPU の参照の bodyEnergies)。要約は 42 語・帳簿の印は 128 語
+  (ADR-0622 仮)。gpu_world_reference(RTX 3070 Ti): 主の場面「CPU の参照との差 0・押す物質 28391908904 µmol・体のエネルギー 0 mJ・
+  S(1)〜S(3) で帳簿が初めの世界のまま」・CPU「ブロック 2 → 11 で液体 1020000000000 µmol・押す物質 4096000000 µmol・エネルギー
+  -291413794240000 mJ が細かくする前と後で同じで別に数えた厳密な値とも同じ」・「何もしない 16 刻みで押す物質 28524664384 µmol・
+  体のエネルギー 125604272660 mJ(試験の体 3 つの和)のまま」・細かくする場面「ブロック 9 個・帳簿は前と同じ・差 0」。
+  release 警告 0・archmap --check OK。通した: dxil_alloca_check・float_check 系 5 本・world_port・blank_world・reaction_package_scene・
+  reaction_replay_table・world_layout・play_metric・gpu_world・gpu_world_reference・gpu_lab_world・gpu_world_copy・gpu_play_metric・
+  gpu_probe_blank・window_blank_{record,play,rewind}・window_lab* 6 本・window_newworld_* 12 本。main は動いていない(rebase 不要)。
