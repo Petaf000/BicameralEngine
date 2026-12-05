@@ -803,19 +803,6 @@ namespace bicameral::frame {
             return sim::ProbeSim::Create(device, D3D12_COMMAND_LIST_TYPE_COMPUTE, reactionTable, simOptions);
         }
 
-        // 新しい世界の形(窓の世界とスナップショットの写しが同じ形を使う。T-1529)
-        sim::GpuWorldOptions NewWorldOptions(const sim::BakedReactionTable& reactionTable) {
-            return {
-                .shape = {.rootsX = NEW_WORLD_ROOTS_PER_AXIS,
-                          .rootsY = NEW_WORLD_ROOTS_PER_AXIS,
-                          .rootsZ = NEW_WORLD_ROOTS_PER_AXIS,
-                          .refineBlocks = 0},
-                .viewSpecies = sim::ProbeViewSpecies(reactionTable),
-                .start = sim::GpuWorldStart::Layout,
-                .boxOriginCells = {NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_BOX_ORIGIN_CELLS},
-                .viewCellsPerSide = NEW_WORLD_VIEW_CELLS};
-        }
-
         struct CreatedWorld {
             std::unique_ptr<sim::World> world;
             sim::ProbeWorld* probe = nullptr;  // 仮の世界なら world と同じもの
@@ -3724,6 +3711,17 @@ namespace bicameral::frame {
     std::expected<std::shared_ptr<const script::LoadedReactionTable>, std::string> LoadLoopReactionTable(
         const FrameLoopOptions& options) {
         return LoadWorldReactionTable(options);
+    }
+
+    sim::GpuWorldOptions NewWorldOptions(const sim::BakedReactionTable& reactionTable) {
+        return {.shape = {.rootsX = NEW_WORLD_ROOTS_PER_AXIS,
+                          .rootsY = NEW_WORLD_ROOTS_PER_AXIS,
+                          .rootsZ = NEW_WORLD_ROOTS_PER_AXIS,
+                          .refineBlocks = 0},
+                .viewSpecies = sim::ProbeViewSpecies(reactionTable),
+                .start = sim::GpuWorldStart::Layout,
+                .boxOriginCells = {NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_BOX_ORIGIN_CELLS, NEW_WORLD_BOX_ORIGIN_CELLS},
+                .viewCellsPerSide = NEW_WORLD_VIEW_CELLS};
     }
 
 }  // namespace bicameral::frame

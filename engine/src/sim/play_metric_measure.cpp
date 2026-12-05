@@ -94,8 +94,7 @@ namespace bicameral::sim {
     // --- CPU リファレンス ---
 
     PlayMetricValue MeasurePlayMetricReference(const BakedReactionTable& table, const PlayMetric& metric,
-                                               std::vector<uint64_t>* cellHashes,
-                                               const PlayMetricReferenceWatch& watch) {
+                                               std::vector<uint64_t>* cellHashes) {
         // 仮の世界の古い型へ(窓の世界と同じ直し方。sim/probe_world の ToProbeCommand)
         std::vector<ProbeCommand> commands;
         static_cast<void>(ToProbeCommands(MakePokeCommands(metric), commands));
@@ -116,14 +115,7 @@ namespace bicameral::sim {
             while (nextCommand < commands.size() && commands[nextCommand].targetTick == tick)
                 ++nextCommand;
 
-            std::vector<uint64_t> marksBefore;
-            if (watch)
-                marksBefore.assign(reference.ChangedMarks().begin(), reference.ChangedMarks().end());
-
             reference.Advance(tick, std::span(commands).subspan(first, nextCommand - first));
-            if (watch)
-                watch(tick, marksBefore, reference);
-
             if (cellHashes != nullptr)
                 cellHashes->push_back(reference.StateHash(tick + 1));
         }
@@ -132,7 +124,8 @@ namespace bicameral::sim {
     // --- 新しい世界の CPU リファレンス(T-1538)---
 
     PlayMetricValue MeasurePlayMetricNewWorldReference(const BakedReactionTable& table, const PlayMetric& metric,
-                                                       GpuWorldOptions options, std::vector<uint64_t>* stateHashes) {
+                                                       GpuWorldOptions options, std::vector<uint64_t>* stateHashes,
+                                                       const NewWorldReferenceWatch& watch) {
         options.start = GpuWorldStart::Layout;  // CreateNewWorld と同じ(場面は表の世界の組み立て)
         MultiresNest nest = MakeGpuWorldNest(table, options);
         const std::vector<Command> commands = MakePokeCommands(metric);  // 世界の長さのまま(刻みの参照が箱のセルへ直す)
@@ -153,7 +146,17 @@ namespace bicameral::sim {
             while (nextCommand < commands.size() && commands[nextCommand].targetTick == tick)
                 ++nextCommand;
 
-            StepGpuWorldReference(nest, table, tick, std::span(commands).subspan(first, nextCommand - first), options);
+            const std::span<const Command> now = std::span(commands).subspan(first, nextCommand - first);
+            if (watch) {
+                // 見張り: コマンドの後・刻む前の木を写してから刻む(StepGpuWorldReference と同じ 2 つの半分)
+                ApplyGpuWorldReferenceCommands(nest, table, now, options);
+                const MultiresNest before = nest;
+                StepGpuWorldReferenceNest(nest, table, tick, options);
+                watch(tick, before, nest);
+            } else {
+                StepGpuWorldReference(nest, table, tick, now, options);
+            }
+
             if (stateHashes == nullptr)
                 continue;
 

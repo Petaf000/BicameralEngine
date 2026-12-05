@@ -1,19 +1,23 @@
 // slope_check_test.cpp — 坂の検査の物差し(D-487・T-0491。docs/design/19-slope-principle-research.md §2・§5 の段 0)。CPU だけ。
 //
-// 坂の原理の P2「散逸の流れは坂を下る向きにだけ進む(エントロピーの生成 ≥ 0)」を、仮の世界の CPU リファレンス(sim::ProbeReference)の
-// 燃える木箱で数える。試験のコードはシミュのコードではないので倍精度で数える(シミュの結果には触らない)。
+// 坂の原理の P2「散逸の流れは坂を下る向きにだけ進む(エントロピーの生成 ≥ 0)」を、新しい世界の CPU の参照
+// (sim::StepGpuWorldReference。窓の --new-world と同じ箱 = tests/new_world_reference.h。T-1608・R-13a-10 で仮の世界の
+// ProbeReference から移した)の燃える木箱で数える。試験のコードはシミュのコードではないので倍精度で数える(シミュの結果には触らない)。
 //
 // データの流れ:
 //   試験の表(data/packages/combustion_test。物質に任意の欄 standard_entropy_mj_per_mol_k)→ 物質ごとの H(T)・S(T)
 //   → (1) 規則ごとに、標準の坂 ΔG°(T) が正(坂を上る)で速さが 0 でない温度の範囲(ベイクの警告の元。T-0492 が使う)
-//   → (2) 木箱を進め、毎刻み
-//         - 面の熱の流れ(HcFaceFlow。S(t) の熱のキャッシュから。伝導の段が使う値そのもの)の向きと σ = Q (1/T冷 − 1/T熱)
-//         - 反応が起きたセルで、刻みの核(RxStepCellWait)と同じ手順をなぞって規則ごとの進行度 ξ を取り出し(なぞった結果が
-//           S(t + 1) とビット単位で同じことを確かめる)、σ = ξ · A / T(A = −ΔG。気体は分圧で活量を入れる)
+//   → (2) 木箱を進め、毎刻み(コマンドを当てた後・刻む前の木 S'(t) と刻んだ後の木 S(t + 1) を比べる)
+//         - 箱のセル(レベル 0)の同じレベルの面の熱の流れ(TxConduction の面の式 = HcFaceFlow(MrFlowSide(温度, MrFaceLimit))。
+//           S'(t) のセルから)の向きと σ = Q (1/T冷 − 1/T熱)。箱の端に触れない内側のセルで「S'(t) − 流れの和 = S(t + 1) の
+//           エネルギー」を確かめる(なぞった面の流れが伝導の段の値そのものであること)
+//         - 反応が起きたセルで、刻みの核(MrStepCellWait → RxStepCellWait)と同じ手順をなぞって規則ごとの進行度 ξ を取り出し
+//           (sim/slope_gauge の ReplayWorldBoxCell。なぞった結果が S(t + 1) とビット単位で同じことを確かめる)、
+//           σ = ξ · A / T(A = −ΔG。気体は分圧で活量を入れる)
 //   → (3) 燃え方の計器(最高温度・セルロースが尽きる刻み・残った炭と CO・CO2)。「木箱が同じく動く」の幅の基準値(D-487 ③)
 // 決めごと(試験の中だけ):
 //   - H_i(T) = h0_i + Cp_i T(エンジンの化学 + 熱のエネルギーと同じ)、S_i(T) = S°_i + Cp_i ln(T / 298.15 K)(比熱一定)。
-//   - 固体(セルロース・炭)は活量 1、ほかは理想気体で a = n R T / (V p°)(V = セル 0.125 m³、p° = 1 bar、0 の量は 1 µmol と置く)。
+//   - 固体(セルロース・炭)は活量 1、ほかは理想気体で a = n R T / (V p°)(V = 箱のセル 0.125 m³、p° = 1 bar、0 の量は 1 µmol と置く)。
 //     エンジンの物質は相を持たないので、固体の名前は試験が知っている(M2 で相を持ったら表から読む)。
 //   - セルの中の反応は熱がそのセルに残る(体積一定)が、坂は定圧の ΔG で見る(近似。符号の判定には十分)。
 // 使い方: 引数なし = ctest(短い刻み。伝導で坂を上る流れが 0・なぞりが一致・規則の一覧が出る)。
@@ -29,18 +33,21 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "common/multires_conduction.hlsli"
 #include "core/aliases.h"
+#include "new_world_reference.h"
 #include "reaction_test_table.h"
-#include "sim/probe_sim.h"
+#include "sim/multires_nest.h"
 #include "sim/slope_gauge.h"
 
 using namespace bicameral;
-using namespace bicameral::sim;  // probe_sim.hlsli の定数(PROBE_*)
+using namespace bicameral::sim;
 
 namespace {
 
@@ -294,7 +301,8 @@ namespace {
         std::vector<RuleTally> rules;
         uint64_t replayedCells = 0;     // なぞったセル(延べ)
         uint64_t replayMismatches = 0;  // なぞった結果が S(t + 1) と違うセル(0 のはず)
-        uint64_t energyMismatches = 0;  // エネルギーの合計が保存されない刻み(0 のはず)
+        uint64_t conductionCells = 0;   // 伝導をなぞった内側のセル(延べ)
+        uint64_t energyMismatches = 0;  // 内側のセルで S'(t) − 面の流れの和が S(t + 1) のエネルギーと違うセル(0 のはず)
         BurnGauge burn;
         SlopeGaugeTally gauge;  // 開発ビルドの坂の計器(整数。T-0518)
     };
@@ -329,41 +337,68 @@ namespace {
         tally.minProduction = std::min(tally.minProduction, sigma);
     }
 
-    void CountConduction(std::span<const reaction::HcThermalCache> caches, ConductionTally& tally) {
-        constexpr uint32_t LAST = PROBE_GRID_SIZE - 1;
-        for (uint32_t z = 0; z < PROBE_GRID_SIZE; ++z) {
-            for (uint32_t y = 0; y < PROBE_GRID_SIZE; ++y) {
-                for (uint32_t x = 0; x < PROBE_GRID_SIZE; ++x) {
-                    const reaction::HcThermalCache& self = caches[ProbeCellIndex(x, y, z)];
-                    if (x < LAST)
-                        CountFace(self, caches[ProbeCellIndex(x + 1, y, z)], tally);
-                    if (y < LAST)
-                        CountFace(self, caches[ProbeCellIndex(x, y + 1, z)], tally);
-                    if (z < LAST)
-                        CountFace(self, caches[ProbeCellIndex(x, y, z + 1)], tally);
+    // --- 箱のセル(レベル 0)の写し ---
+
+    // 箱の全部のセル(添字 = x + 辺 × (y + 辺 × z))と、その面の熱の側(伝導の段の面の式の片側)
+    struct BoxState {
+        uint32_t edge = 0;  // 箱の辺のセル数(立方体)
+        std::vector<reaction::RxCell> cells;
+        std::vector<reaction::HcThermalCache> sides;  // MrFlowSide(温度, MrFaceLimit(熱, レベル 0))
+
+        [[nodiscard]] uint32_t Index(uint32_t x, uint32_t y, uint32_t z) const { return x + (edge * (y + (edge * z))); }
+    };
+
+    BoxState ReadBox(const MultiresNest& nest, const BakedReactionTable& table, lab::LabBoxShape shape) {
+        const ReactionTableView view = table.View();
+        const std::array<uint32_t, 3> boxCells = GpuWorldBoxCells(shape);
+        BoxState box;
+        box.edge = boxCells[0];
+        box.cells.resize(static_cast<size_t>(box.edge) * box.edge * box.edge);
+        box.sides.resize(box.cells.size());
+        for (uint32_t z = 0; z < box.edge; ++z) {
+            for (uint32_t y = 0; y < box.edge; ++y) {
+                for (uint32_t x = 0; x < box.edge; ++x) {
+                    const uint32_t index = box.Index(x, y, z);
+                    box.cells[index] = LabBoxCell(nest, lab::LabCellIndex(x, y, z), shape);
+                    const multires::MrThermal thermal = multires::MrCellThermal(view, box.cells[index]);
+                    box.sides[index] = multires::MrFlowSide(thermal.temperature, multires::MrFaceLimit(thermal, 0));
                 }
             }
         }
+
+        return box;
     }
 
-    // セルの伝導の後の状態(ProbeStepCell の前半と同じ。格子の外の面は自分 = 断熱)
-    reaction::RxCell ConductedCell(std::span<const reaction::RxCell> cells,
-                                   std::span<const reaction::HcThermalCache> caches, uint32_t index) {
-        const uint32_t x = index % PROBE_GRID_SIZE;
-        const uint32_t y = (index / PROBE_GRID_SIZE) % PROBE_GRID_SIZE;
-        const uint32_t z = index / PROBE_SLICE_CELL_COUNT;
-        const reaction::HcThermalCache& self = caches[index];
-        const auto flow = [&](bool inside, uint32_t nx, uint32_t ny, uint32_t nz) {
-            return inside ? reaction::HcFaceFlow(self, caches[ProbeCellIndex(nx, ny, nz)]) : int64_t{0};
-        };
+    // 箱の内側の面を数え、箱の端に触れない内側のセルで「S'(t) − 流れの和 = S(t + 1) のエネルギー」を確かめる
+    void CountConduction(const BoxState& before, const BoxState& after, Tally& tally) {
+        const uint32_t last = before.edge - 1;
+        for (uint32_t z = 0; z < before.edge; ++z) {
+            for (uint32_t y = 0; y < before.edge; ++y) {
+                for (uint32_t x = 0; x < before.edge; ++x) {
+                    const uint32_t index = before.Index(x, y, z);
+                    const reaction::HcThermalCache& self = before.sides[index];
+                    if (x < last)
+                        CountFace(self, before.sides[before.Index(x + 1, y, z)], tally.conduction);
+                    if (y < last)
+                        CountFace(self, before.sides[before.Index(x, y + 1, z)], tally.conduction);
+                    if (z < last)
+                        CountFace(self, before.sides[before.Index(x, y, z + 1)], tally.conduction);
 
-        constexpr uint32_t LAST = PROBE_GRID_SIZE - 1;
-        const int64_t outflow = flow(x > 0, x - 1, y, z) + flow(x < LAST, x + 1, y, z) + flow(y > 0, x, y - 1, z) +
-                                flow(y < LAST, x, y + 1, z) + flow(z > 0, x, y, z - 1) + flow(z < LAST, x, y, z + 1);
-        reaction::RxCell conducted = cells[index];
-        conducted.energy -= outflow;
+                    const bool inside = x > 0 && y > 0 && z > 0 && x < last && y < last && z < last;
+                    if (!inside)
+                        continue;
 
-        return conducted;
+                    const auto flow = [&](uint32_t nx, uint32_t ny, uint32_t nz) {
+                        return reaction::HcFaceFlow(self, before.sides[before.Index(nx, ny, nz)]);
+                    };
+                    const int64_t outflow = flow(x - 1, y, z) + flow(x + 1, y, z) + flow(x, y - 1, z) +
+                                            flow(x, y + 1, z) + flow(x, y, z - 1) + flow(x, y, z + 1);
+                    tally.conductionCells += 1;
+                    if (before.cells[index].energy - outflow != after.cells[index].energy)
+                        tally.energyMismatches += 1;
+                }
+            }
+        }
     }
 
     bool SameSpecies(const reaction::RxCell& a, const reaction::RxCell& b) {
@@ -376,41 +411,6 @@ namespace {
         }
 
         return true;
-    }
-
-    // 刻みの核(RxStepCellWait)と同じ手順で、規則ごとの進行度(取り合いの後・入りきらない規則を待たせた後)を出す
-    struct Replayed {
-        reaction::RxCandidates extents{};
-        reaction::RxThermal thermal{};
-        reaction::RxCell cell{};
-    };
-
-    Replayed ReplayReaction(const ReactionTableView& view, const reaction::RxCell& conducted, uint64_t tick,
-                            uint64_t changedMark, uint32_t index) {
-        const uint64_t seed = ProbeWorldSeed();
-        const uint64_t mark = ProbeChangeMark(tick);
-        Replayed replayed;
-        replayed.thermal = reaction::RxComputeThermal(view, conducted);
-        replayed.cell = conducted;
-
-        const uint32_t kelvin = static_cast<uint32_t>(replayed.thermal.temperature) /
-                                static_cast<uint32_t>(fx::MILLIKELVIN_PER_KELVIN);
-        const uint32_t tableKelvin = std::min(kelvin, reaction::RX_RATE_TABLE_KELVINS - 1);
-        const reaction::RxWaitCandidates collected = reaction::RxCollectCandidatesWait(
-            view, conducted, tableKelvin, reaction::RxWaitSeed(seed, changedMark, index), mark - changedMark,
-            reaction::RxSelectSeed(seed, mark, index));
-        if (collected.candidates.count == 0)
-            return replayed;
-
-        reaction::RxCandidates resolved = reaction::RxResolveContention(
-            view, conducted, replayed.thermal, collected.candidates, reaction::RxRandomSeed(seed, mark, index));
-        replayed.cell = reaction::RxApplyExtentsHeld(view, conducted, resolved).cell;
-        if (reaction::RxApplyExtentsChecked(view, conducted, resolved).overflowed != 0)
-            resolved = reaction::RxHoldNewSpeciesRules(view, conducted, resolved);
-
-        replayed.extents = resolved;
-
-        return replayed;
     }
 
     // 気体の活量(分圧 / 1 bar)。固体は 1。0 の量は 1 µmol と置く
@@ -457,30 +457,37 @@ namespace {
         tally.maxKelvin = std::max(tally.maxKelvin, kelvin);
     }
 
+    // 反応が起きたセル(成分が変わった箱のセル)を、坂の計器と同じなぞり(ReplayWorldBoxCell)で倍精度でも数える
     void CountReactions(const BakedReactionTable& table, std::span<const SpeciesThermo> thermo,
-                        std::span<const reaction::RxCell> current, std::span<const reaction::HcThermalCache> caches,
-                        std::span<const reaction::RxCell> next, std::span<const uint64_t> marks, uint64_t tick,
-                        Tally& tally) {
+                        const MultiresNest& beforeNest, const BoxState& before, const BoxState& after,
+                        lab::LabBoxShape shape, uint64_t tick, Tally& tally) {
         const ReactionTableView view = table.View();
-        for (uint32_t index = 0; index < PROBE_CELL_COUNT; ++index) {
-            if (SameSpecies(current[index], next[index]))
-                continue;  // 反応は成分を変える。成分が同じなら進んだ規則は無い(正味 0 になる組は試験の表に無い)
+        for (uint32_t z = 0; z < before.edge; ++z) {
+            for (uint32_t y = 0; y < before.edge; ++y) {
+                for (uint32_t x = 0; x < before.edge; ++x) {
+                    const uint32_t index = before.Index(x, y, z);
+                    if (SameSpecies(before.cells[index], after.cells[index]))
+                        continue;  // 反応は成分を変える。成分が同じなら進んだ規則は無い(正味 0 になる組は試験の表に無い)
 
-            const uint32_t block = ProbeBlockOfCell(
-                index % PROBE_GRID_SIZE, (index / PROBE_GRID_SIZE) % PROBE_GRID_SIZE, index / PROBE_SLICE_CELL_COUNT);
-            const reaction::RxCell conducted = ConductedCell(current, caches, index);
-            const Replayed replayed = ReplayReaction(view, conducted, tick, marks[block], index);
-            tally.replayedCells += 1;
-            if (!reaction::RxSameCell(replayed.cell, next[index]))
-                tally.replayMismatches += 1;
+                    const std::optional<SlopeReplay> replayed = ReplayWorldBoxCell(
+                        table, beforeNest, after.cells[index], shape, {x, y, z}, tick);
+                    if (!replayed)
+                        continue;
 
-            const double kelvin = static_cast<double>(replayed.thermal.temperature) * MILLI;
-            for (uint32_t c = 0; c < replayed.extents.count; ++c) {
-                if (replayed.extents.extents[c] == 0)
-                    continue;
+                    tally.replayedCells += 1;
+                    if (!reaction::RxSameCell(replayed->cell, after.cells[index]))
+                        tally.replayMismatches += 1;
 
-                const uint32_t ruleId = replayed.extents.rules[c];
-                CountRule(view, thermo, conducted, kelvin, ruleId, replayed.extents.extents[c], tally.rules[ruleId]);
+                    const double kelvin = static_cast<double>(replayed->temperatureMilliKelvin) * MILLI;
+                    for (uint32_t c = 0; c < replayed->extents.count; ++c) {
+                        if (replayed->extents.extents[c] == 0)
+                            continue;
+
+                        const uint32_t ruleId = replayed->extents.rules[c];
+                        CountRule(view, thermo, replayed->conducted, kelvin, ruleId, replayed->extents.extents[c],
+                                  tally.rules[ruleId]);
+                    }
+                }
             }
         }
     }
@@ -489,18 +496,19 @@ namespace {
 
     uint64_t TotalAmount(std::span<const reaction::RxCell> cells, uint32_t speciesId) {
         uint64_t total = 0;
-        for (const reaction::RxCell& cell : cells)
-            total += ProbeViewAmount(cell, speciesId);
+        for (const reaction::RxCell& cell : cells) {
+            for (uint32_t i = 0; i < cell.speciesCount; ++i)
+                total += cell.species[i] == speciesId ? cell.amounts[i] : 0;
+        }
 
         return total;
     }
 
     constexpr uint32_t HOT_MILLIKELVIN = 1000000;  // 炎の目安(遊びの指標 sealed_fire_out と同じ)
 
-    void GaugeBurn(const BakedReactionTable& table, std::span<const reaction::RxCell> cells,
-                   std::span<const reaction::HcThermalCache> caches, uint64_t tick, BurnGauge& gauge) {
+    void GaugeBurn(const BakedReactionTable& table, const BoxState& box, uint64_t tick, BurnGauge& gauge) {
         uint64_t hotCells = 0;
-        for (const reaction::HcThermalCache& cache : caches) {
+        for (const reaction::HcThermalCache& cache : box.sides) {
             hotCells += cache.temperature >= HOT_MILLIKELVIN ? 1 : 0;
             if (cache.temperature > gauge.maxTemperature) {
                 gauge.maxTemperature = cache.temperature;
@@ -515,7 +523,7 @@ namespace {
 
         gauge.lastHotTick = hotCells > 0 ? tick : gauge.lastHotTick;
         if (gauge.celluloseGoneTick == 0 &&
-            TotalAmount(cells, table.SpeciesId("cellulose")) * 100 <= gauge.initialCellulose)
+            TotalAmount(box.cells, table.SpeciesId("cellulose")) * 100 <= gauge.initialCellulose)
             gauge.celluloseGoneTick = tick;
     }
 
@@ -605,35 +613,38 @@ namespace {
 
     // --- 木箱を進める ---
 
-    // 遊びの指標 sealed_fire_out と同じ: 木箱の壁 (28, 32, 32) を刻み 0 につつく
-    std::vector<ProbeCommand> MakeCommands() {
-        return {MakePokeCommand(0, 0, 28, 32, PROBE_VIEW_Z)};
+    // 遊びの指標 sealed_fire_out と同じ: 木箱の壁(世界のセル (28, 32, 32))を刻み 0 につつく
+    std::vector<Command> MakeCommands() {
+        return {MakeWorldPokeCommand(0, 0, WorldCellCenter(28, 32, 32))};
     }
 
     Tally RunCrate(const BakedReactionTable& table, std::span<const SpeciesThermo> thermo, uint64_t ticks) {
-        const std::vector<ProbeCommand> commands = MakeCommands();
+        const std::vector<Command> commands = MakeCommands();
         const SlopeGaugeTable gaugeTable = MakeSlopeGaugeTable(table);
-        ProbeReference reference(table);
-        // 坂の計器は伝導と反応の流れだけを数える(刻みの前後のセルの差から)。熱の放射の段(T-1113)の流れはまだ数えないので切る(T-1113 の残り)
-        reference.SetCascadeRadiation({.enabled = false});
+        const GpuWorldOptions options = NewWorldReferenceOptions();
+        MultiresNest nest = MakeGpuWorldNest(table, options);
         Tally tally;
         tally.rules.resize(table.rules.size());
-        tally.burn.initialCellulose = TotalAmount(reference.State(0), table.SpeciesId("cellulose"));
+        tally.burn.initialCellulose = TotalAmount(ReadBox(nest, table, options.shape).cells,
+                                                  table.SpeciesId("cellulose"));
         for (uint64_t tick = 0; tick < ticks; ++tick) {
-            const std::vector<uint64_t> marks(reference.ChangedMarks().begin(), reference.ChangedMarks().end());
-            const std::span<const reaction::RxCell> current = reference.State(tick);
-            const std::span<const reaction::HcThermalCache> caches = reference.Caches(tick);
-            const uint64_t energyBefore = ProbeEnergySum(current);
-            CountConduction(caches, tally.conduction);
+            // --- 刻み tick: コマンドを当てる(単位 0)→ 写す → 刻む(単位 1)= StepGpuWorldReference と同じ ---
+            std::vector<Command> now;
+            for (const Command& command : commands) {
+                if (command.targetTick == tick)
+                    now.push_back(command);
+            }
 
-            reference.Advance(tick, commands);
-            const std::span<const reaction::RxCell> next = reference.State(tick + 1);
-            CountReactions(table, thermo, current, caches, next, marks, tick, tally);
-            CountProbeSlopeTick(table, gaugeTable, current, caches, next, marks, tick, tally.gauge);
-            if (ProbeEnergySum(next) != energyBefore + reference.SourceEnergy())
-                tally.energyMismatches += 1;
+            ApplyGpuWorldReferenceCommands(nest, table, now, options);
+            const MultiresNest beforeNest = nest;
+            StepGpuWorldReferenceNest(nest, table, tick, options);
 
-            GaugeBurn(table, next, reference.Caches(tick + 1), tick + 1, tally.burn);
+            const BoxState before = ReadBox(beforeNest, table, options.shape);
+            const BoxState after = ReadBox(nest, table, options.shape);
+            CountConduction(before, after, tally);
+            CountReactions(table, thermo, beforeNest, before, after, options.shape, tick, tally);
+            CountWorldSlopeTick(table, gaugeTable, beforeNest, nest, options.shape, tick, tally.gauge);
+            GaugeBurn(table, after, tick + 1, tally.burn);
             if ((tick + 1) % PROGRESS_TICKS == 0) {
                 std::printf("  刻み %llu: 最高温度 %.1f K・最後に 1000 K 以上があった刻み %llu\n",
                             static_cast<unsigned long long>(tick + 1), Kelvin(tally.burn.maxTemperature),
@@ -642,8 +653,9 @@ namespace {
             }
         }
 
+        const BoxState last = ReadBox(nest, table, options.shape);
         for (size_t i = 0; i < FINAL_SPECIES.size(); ++i)
-            tally.burn.finalAmounts[i] = TotalAmount(reference.State(ticks), table.SpeciesId(FINAL_SPECIES[i]));
+            tally.burn.finalAmounts[i] = TotalAmount(last.cells, table.SpeciesId(FINAL_SPECIES[i]));
 
         return tally;
     }
@@ -657,10 +669,12 @@ namespace {
             static_cast<unsigned long long>(conduction.faces), static_cast<unsigned long long>(conduction.uphill),
             static_cast<unsigned long long>(conduction.asymmetric),
             static_cast<unsigned long long>(conduction.zeroKelvin), conduction.production, conduction.minProduction);
-        std::printf("  反応: なぞったセル %llu・食い違い %llu・エネルギーが合わない刻み %llu\n",
-                    static_cast<unsigned long long>(tally.replayedCells),
-                    static_cast<unsigned long long>(tally.replayMismatches),
-                    static_cast<unsigned long long>(tally.energyMismatches));
+        std::printf(
+            "  反応: なぞったセル %llu・食い違い %llu。伝導をなぞった内側のセル %llu・エネルギーが合わないセル %llu\n",
+            static_cast<unsigned long long>(tally.replayedCells),
+            static_cast<unsigned long long>(tally.replayMismatches),
+            static_cast<unsigned long long>(tally.conductionCells),
+            static_cast<unsigned long long>(tally.energyMismatches));
         for (uint32_t id = 0; id < tally.rules.size(); ++id) {
             const RuleTally& rule = tally.rules[id];
             std::printf("  %-42s 回 %8llu・ξ %.4e mol・Σσ %.4e J/K・標準で上る %llu・活量込みで上る %llu(ξ %.4e mol",
@@ -732,6 +746,7 @@ int main(int argc, char** argv) {
     EXPECT(tally.conduction.faces > 0);
     EXPECT(tally.replayMismatches == 0);
     EXPECT(tally.replayedCells > 0);
+    EXPECT(tally.conductionCells > 0);
     EXPECT(tally.energyMismatches == 0);
     EXPECT(tally.burn.maxTemperature > HOT_MILLIKELVIN);
 

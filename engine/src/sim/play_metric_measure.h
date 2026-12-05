@@ -63,25 +63,24 @@ namespace bicameral::sim {
     [[nodiscard]] WorldCopyQuery MakePlayMetricQuery(const PlayMetric& metric,
                                                      std::shared_ptr<PlayMetricObserver> observer);
 
-    // CPU リファレンスの刻みごとの見張り(見るだけ。世界に何も返さない)。Advance(tick) の後に呼ぶ。
-    // marksBefore = Advance の前のブロックの印(ChangedMarks の写し)。reference.State(tick)・Caches(tick)・State(tick + 1) が読める
-    using PlayMetricReferenceWatch = std::function<void(uint64_t tick, std::span<const uint64_t> marksBefore,
-                                                        const ProbeReference& reference)>;
-
     // CPU リファレンスで 1 つの指標を測る(全部のセルを毎刻み。遅い: debug で 1 刻み約 1 秒)。
-    // cellHashes があれば S(1)〜S(止めた刻み) のセルのハッシュを足す(GPU の ProbeTickHash::hash と比べる)。
-    // watch があれば刻みごとに呼ぶ(坂の計器 sim/slope_gauge。T-0518)
+    // cellHashes があれば S(1)〜S(止めた刻み) のセルのハッシュを足す(GPU の ProbeTickHash::hash と比べる)
     [[nodiscard]] PlayMetricValue MeasurePlayMetricReference(const BakedReactionTable& table, const PlayMetric& metric,
-                                                             std::vector<uint64_t>* cellHashes = nullptr,
-                                                             const PlayMetricReferenceWatch& watch = {});
+                                                             std::vector<uint64_t>* cellHashes = nullptr);
+
+    // 新しい世界の CPU リファレンスの刻みごとの見張り(見るだけ。世界に何も返さない。坂の計器 sim/slope_gauge。T-1608)。
+    // before = 刻み tick のコマンドを当てた後・刻む前の木(ApplyGpuWorldReferenceCommands の後)・after = 刻んだ後の木 S(tick + 1)
+    using NewWorldReferenceWatch = std::function<void(uint64_t tick, const MultiresNest& before,
+                                                      const MultiresNest& after)>;
 
     // 新しい世界の CPU リファレンス(T-1538): GpuWorld と同じ初めの木(MakeGpuWorldNest。start は Layout にする)を
     // StepGpuWorldReference で刻み、量は GpuWorld と同じ問い合わせ(AnswerGpuWorldQueries)。options は GPU で測った時と同じ形。
     // stateHashes があれば S(1)〜S(止めた刻み) の状態のハッシュ(SummarizeGpuWorldNest。GPU の WorldTickSummary::cellHash と同じ
-    // 作り。ビット一致は求めない = 比べるなら合った数を見るだけ)
+    // 作り。ビット一致は求めない = 比べるなら合った数を見るだけ)。watch があれば刻みごとに呼ぶ(毎刻み木を 1 つ写すので遅くなる)
     [[nodiscard]] PlayMetricValue MeasurePlayMetricNewWorldReference(const BakedReactionTable& table,
                                                                      const PlayMetric& metric, GpuWorldOptions options,
-                                                                     std::vector<uint64_t>* stateHashes = nullptr);
+                                                                     std::vector<uint64_t>* stateHashes = nullptr,
+                                                                     const NewWorldReferenceWatch& watch = {});
 
     // CPU リファレンスと GPU の値の許容(D-709。値はこの段の一旦の決定 = ADR-0599)。
     // 量の差 ≤ max(量の種類ごとの絶対の値, 大きい方の値 / relativeDivisor)・止めた刻みの差 ≤ 読み戻しの間隔 × tickSamples
