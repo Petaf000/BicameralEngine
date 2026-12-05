@@ -1529,6 +1529,42 @@ set_tests_properties(window_play_table_newworld_record PROPERTIES LABELS gpu TIM
 set_tests_properties(window_play_table_newworld_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_play_table_newworld
   TIMEOUT 600 PASS_REGULAR_EXPRESSION "再生ファイルの表を使う.*再生: OK.*一致 [1-9]")
 
+# --- ホットリロードの窓の試験の新しい世界の版(R-13a-8・T-1610) ---
+# 上の仮の世界の版(window_hot_reload_*・window_hot_reload_game_*)と同じ手順を --new-world で流す。物質を足す・消す表(--species-remap)は
+# GpuWorld が箱の全部のセルを名前で付け替える(T-1542・ADR-0603)。仮の世界の版は R-13a-9 で外す。再生には --new-world を付けない(版 3)
+set(WINDOW_HOT_RELOAD_NEWWORLD_PACKAGES ${CMAKE_CURRENT_BINARY_DIR}/hot_reload_newworld_packages)
+set(WINDOW_HOT_RELOAD_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_hot_reload_newworld.bcreplay)
+add_test(NAME window_hot_reload_newworld_copy
+         COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/data/packages ${WINDOW_HOT_RELOAD_NEWWORLD_PACKAGES})
+add_test(NAME window_hot_reload_newworld_record
+         COMMAND bicameral --new-world --world sample --editor --play --auto-reload --species-remap --auto-ignite
+                 --packages ${WINDOW_HOT_RELOAD_NEWWORLD_PACKAGES} --frames 3000 --record ${WINDOW_HOT_RELOAD_NEWWORLD_FILE})
+add_test(NAME window_hot_reload_newworld_play
+         COMMAND bicameral --replay ${WINDOW_HOT_RELOAD_NEWWORLD_FILE} --packages ${CMAKE_CURRENT_BINARY_DIR}/no_such_packages)
+set_tests_properties(window_hot_reload_newworld_copy PROPERTIES FIXTURES_SETUP window_hot_reload_newworld_packages)
+set_tests_properties(window_hot_reload_newworld_record PROPERTIES LABELS gpu TIMEOUT 600
+  FIXTURES_REQUIRED window_hot_reload_newworld_packages FIXTURES_SETUP window_hot_reload_newworld)
+set_tests_properties(window_hot_reload_newworld_play PROPERTIES LABELS gpu TIMEOUT 600
+  FIXTURES_REQUIRED window_hot_reload_newworld
+  PASS_REGULAR_EXPRESSION "再生ファイルの表を使う.*${WINDOW_HOT_RELOAD_SWAP}.*${WINDOW_HOT_RELOAD_SWAP}.*${WINDOW_HOT_RELOAD_SWAP}.*再生: OK.*一致 [1-9]")
+# 通常のゲームの起動(--editor なし)の新しい世界: 写しの表を壊す → 直す → 差し替わる(改造された世界)→ 物質を足す・消す → 刻み 0 の保存点へ戻す
+set(WINDOW_GAME_RELOAD_NEWWORLD_PACKAGES ${CMAKE_CURRENT_BINARY_DIR}/game_reload_newworld_packages)
+set(WINDOW_GAME_RELOAD_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_hot_reload_game_newworld.bcreplay)
+add_test(NAME window_hot_reload_game_newworld_copy
+         COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/data/packages ${WINDOW_GAME_RELOAD_NEWWORLD_PACKAGES})
+add_test(NAME window_hot_reload_game_newworld_record
+         COMMAND bicameral --new-world --world sample --auto-reload --species-remap --auto-ignite
+                 --packages ${WINDOW_GAME_RELOAD_NEWWORLD_PACKAGES} --frames 3000 --save-points 4 --save-interval 4 --auto-rewind
+                 --record ${WINDOW_GAME_RELOAD_NEWWORLD_FILE})
+add_test(NAME window_hot_reload_game_newworld_play
+         COMMAND bicameral --replay ${WINDOW_GAME_RELOAD_NEWWORLD_FILE} --packages ${CMAKE_CURRENT_BINARY_DIR}/no_such_packages)
+set_tests_properties(window_hot_reload_game_newworld_copy PROPERTIES FIXTURES_SETUP window_hot_reload_game_newworld_packages)
+set_tests_properties(window_hot_reload_game_newworld_record PROPERTIES LABELS gpu TIMEOUT 600
+  FIXTURES_REQUIRED window_hot_reload_game_newworld_packages FIXTURES_SETUP window_hot_reload_game_newworld)
+set_tests_properties(window_hot_reload_game_newworld_play PROPERTIES LABELS gpu TIMEOUT 600
+  FIXTURES_REQUIRED window_hot_reload_game_newworld
+  PASS_REGULAR_EXPRESSION "再生ファイルの表を使う.*反応表を刻み [0-9]+ の始めに版 [0-9a-f]+ へ差し替える\\(改造された世界\\).*再生: OK.*一致 [1-9]")
+
 # 画像の比較(T-0025、16 §5): 決まった刻みの始めで世界を止め、S(その刻み) を描いた画面を基準の画像(tests/images/)と比べる。
 # 写す(ランタイム)→ 比べる(tools/image_compare)の 2 つのテスト。実際の画像と差の画像はビルドのフォルダの images/ に出る。
 # 基準の作り方・置き換え方は 16 §5。窓を開くのでラベル gpu(CI は外す)。--frames は刻みに届かなかった時の上限

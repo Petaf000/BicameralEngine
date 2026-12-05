@@ -92,6 +92,24 @@ namespace bicameral::sim {
             return Answer(query)[0];
         }
 
+        // 箱の全部のセル(レベル 0。x が最も速く回る順 = lab::LabCellIndex の並び)
+        [[nodiscard]] std::vector<reaction::RxCell> Cells() const {
+            const std::array<uint32_t, 3> box = GpuWorldBoxCells(m_options.shape);
+            std::vector<reaction::RxCell> cells;
+            cells.reserve(static_cast<size_t>(box[0]) * box[1] * box[2]);
+            for (uint32_t z = 0; z < box[2]; ++z) {
+                for (uint32_t y = 0; y < box[1]; ++y) {
+                    for (uint32_t x = 0; x < box[0]; ++x)
+                        cells.push_back(LabBoxCell(m_nest, lab::LabCellIndex(x, y, z), m_options.shape));
+                }
+            }
+
+            return cells;
+        }
+
+        // 最後に物質の一覧が変わる表へ替えた時の付け替えの報告(替えていなければ空)
+        [[nodiscard]] const SpeciesRemapReport& LastRemapReport() const { return m_lastRemapReport; }
+
         [[nodiscard]] const BakedReactionTable& Table() const { return *m_table; }
         [[nodiscard]] const MultiresNest& Nest() const { return m_nest; }
         [[nodiscard]] const GpuWorldOptions& Options() const { return m_options; }
@@ -104,7 +122,7 @@ namespace bicameral::sim {
                     return false;
 
                 if (!remap->identity)
-                    static_cast<void>(RemapLabBox(m_nest, *remap, next));
+                    m_lastRemapReport = RemapLabBox(m_nest, *remap, next);
             }
 
             m_table = &next;
@@ -115,6 +133,7 @@ namespace bicameral::sim {
         const BakedReactionTable* m_table;
         GpuWorldOptions m_options;
         MultiresNest m_nest;
+        SpeciesRemapReport m_lastRemapReport;
     };
 
 }  // namespace bicameral::sim
