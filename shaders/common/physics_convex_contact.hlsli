@@ -10,9 +10,9 @@
 // (CPU と GPU は sqrt の丸めが違うので許容誤差つき。D-709)。
 // 計算は A の中心からの相対の位置(m)で行う(float の桁を小さい値に使う)。
 //
-// 今は CPU の手本(engine/src/sim/physics_world.cpp)だけが読む。GPU(本 4b ②)は凸の組 1 つ = 1 ウェーブの形
-// (試作 convex_contact_gpu.hlsl)に並べ直し、ここの小さい式(置く・面の問い・辺の問い・切り抜き・減らす・整数へ戻す)を使う。
-// 池の読み方は PX_CV_* のマクロ(GPU は器を g_convex* の名前で置いてから include する)。
+// CPU の手本(engine/src/sim/physics_world.cpp)は 1 スレッドの版(PxCollideConvex)を、GPU(sim/physics_convex.hlsl。T-1591)は
+// 末尾の「凸の組 1 つ = 1 グループ」の版(PxCollideConvexInGroup。試作 convex_contact_gpu.hlsl の形)を使う。2 つは同じ順の計算で、
+// 違うのは仕事の分け方だけ(sqrt などの丸めの違いは許容誤差。D-709)。池の読み方は PX_CV_* のマクロ。
 #ifndef BICAMERAL_PHYSICS_CONVEX_CONTACT_HLSLI
 #define BICAMERAL_PHYSICS_CONVEX_CONTACT_HLSLI
 
@@ -87,11 +87,15 @@ struct PxConvexPool {
 struct PxConvexPool {
     uint32_t unused;
 };
+// GPU: 池の読み方は include する側が先に PX_CV_HULL などを定義してよい(sim/physics_convex.hlsl は 1 つの ByteAddressBuffer から
+// 読む = ルート署名の語を 1 つの SRV に収める。T-1591)。定義が無ければ g_convex* の器
+#ifndef PX_CV_HULL
 #define PX_CV_HULL(pool, i) g_convexHulls[i]
 #define PX_CV_VERTEX(pool, i) g_convexVertices[i]
 #define PX_CV_FACE(pool, i) g_convexFaces[i]
 #define PX_CV_EDGE(pool, i) g_convexEdges[i]
 #define PX_CV_LOOP(pool, i) g_convexLoops[i]
+#endif
 #endif
 
 // --- float の 3 次元のベクトル(両方の言語で同じ書き方にするため関数で)------------------------------------
@@ -142,9 +146,15 @@ PX_CV_FN float PxCvLength(PxCvVec v) {
     return PX_CV_SQRT(PxCvDot(v, v));
 }
 
+// 条件で 2 つの向きの片方(HLSL の ?: は構造体に使えないので成分ごとに)
+PX_CV_FN PxCvVec PxCvSelect(bool condition, PxCvVec whenTrue, PxCvVec whenFalse) {
+    return PxCvMake(condition ? whenTrue.x : whenFalse.x, condition ? whenTrue.y : whenFalse.y,
+                    condition ? whenTrue.z : whenFalse.z);
+}
+
 PX_CV_FN PxCvVec PxCvNormalize(PxCvVec v) {
-    const float length = PxCvLength(v);
-    return length > 0.0f ? PxCvScale(v, 1.0f / length) : v;
+    const float magnitude = PxCvLength(v);
+    return PxCvSelect(magnitude > 0.0f, PxCvScale(v, 1.0f / magnitude), v);
 }
 
 PX_CV_FN float PxCvClamp01(float v) {
@@ -301,11 +311,11 @@ PX_CV_FN PxCvEdgeQuery PxCvQueryEdges(FX_IN(PxConvexPool) pool, PxCvPlaced a, Px
             const PxCvVec startB = PxCvVertex(pool, b, edgeB.from);
             const PxCvVec directionB = PxCvSub(PxCvVertex(pool, b, edgeB.to), startB);
             PxCvVec axis = PxCvCross(directionA, directionB);
-            const float length = PxCvLength(axis);
-            if (length < PX_CV_PARALLEL_EPSILON * PxCvLength(directionA) * PxCvLength(directionB))
+            const float magnitude = PxCvLength(axis);
+            if (magnitude < PX_CV_PARALLEL_EPSILON * PxCvLength(directionA) * PxCvLength(directionB))
                 continue;
 
-            axis = PxCvScale(axis, 1.0f / length);
+            axis = PxCvScale(axis, 1.0f / magnitude);
             if (PxCvDot(axis, PxCvSub(startA, middleA)) < 0.0f)
                 axis = PxCvScale(axis, -1.0f);
 
@@ -435,7 +445,7 @@ PX_CV_FN PxCvCandidates PxCvFaceContact(FX_IN(PxConvexPool) pool, PxCvPlaced ref
     const uint32_t featureBase = (referenceIsA ? 1u << 31 : 0u) | ((referenceFace & 0x3fu) << 23) |
                                  ((incidentFace & 0x3fu) << 17);
     PxCvCandidates candidates;
-    candidates.normal = referenceIsA ? normal : PxCvScale(normal, -1.0f);
+    candidates.normal = PxCvSelect(referenceIsA, normal, PxCvScale(normal, -1.0f));
     candidates.count = 0;
     for (uint32_t i = 0; i < polygon.count; ++i) {
         const float separation = PxCvDot(normal, polygon.position[i]) - offset;
@@ -444,8 +454,8 @@ PX_CV_FN PxCvCandidates PxCvFaceContact(FX_IN(PxConvexPool) pool, PxCvPlaced ref
 
         const PxCvVec onReference = PxCvSub(polygon.position[i], PxCvScale(normal, separation));
         PxCvCandidate candidate;
-        candidate.pointA = referenceIsA ? onReference : polygon.position[i];
-        candidate.pointB = referenceIsA ? polygon.position[i] : onReference;
+        candidate.pointA = PxCvSelect(referenceIsA, onReference, polygon.position[i]);
+        candidate.pointB = PxCvSelect(referenceIsA, polygon.position[i], onReference);
         candidate.separation = separation;
         candidate.feature = featureBase | (polygon.tag[i] & 0x1ffffu);
         candidates.items[candidates.count] = candidate;
@@ -474,8 +484,8 @@ PX_CV_FN PxCvCandidates PxCvFaceContact(FX_IN(PxConvexPool) pool, PxCvPlaced ref
 
     const PxCvVec onReference = PxCvSub(corner, PxCvScale(normal, separation));
     PxCvCandidate candidate;
-    candidate.pointA = referenceIsA ? onReference : corner;
-    candidate.pointB = referenceIsA ? corner : onReference;
+    candidate.pointA = PxCvSelect(referenceIsA, onReference, corner);
+    candidate.pointB = PxCvSelect(referenceIsA, corner, onReference);
     candidate.separation = separation;
     candidate.feature = featureBase | 0xffffu;
     candidates.items[0] = candidate;
@@ -629,6 +639,442 @@ PX_CV_FN PxContactGeometry PxCollideConvex(FX_IN(PxConvexPool) pool, uint32_t hu
     contact.count = candidates.count;
     return contact;
 }
+
+// =================================================================================================================
+// --- GPU: 凸の組 1 つ = 1 グループ(T-1591。試作 tools/physics_lab/convex_contact_gpu.hlsl の形)-------------------------
+// 置く・面の問い・辺の問いはスレッドで分け、選ぶ所は groupshared に並べたスレッドごとの一番を全部のスレッドが同じ順に見る
+// (ウェーブの大きさに依らない・同じ値なら番号の小さい方 = 上の 1 スレッドの版と同じ選び)。切り抜き・4 点に減らす・整数へ戻すは
+// スレッド 0 だけが groupshared の上で(局所の配列を作らない = DXIL の alloca を増やさない)。計算の順は上の 1 スレッドの版と同じ。
+// バリアはグループで一様な所だけ(飛ばす問いは仕事の数を 0 にして、バリアは全部のスレッドが通る)。
+// 池のマクロの pool の引数は GPU では使わない(0u を渡す)。
+#ifndef __cplusplus
+static const uint32_t PX_CV_GROUP_THREADS = 32;
+
+groupshared PxCvVec g_cvVertices[2][PX_CONVEX_MAX_VERTICES];  // [0] A・[1] B(A の中心からの相対。m)
+groupshared PxCvVec g_cvNormals[2][PX_CONVEX_MAX_FACES];
+groupshared float g_cvOffsets[2][PX_CONVEX_MAX_FACES];
+groupshared PxConvexEdge g_cvEdges[2][PX_CONVEX_MAX_EDGES];
+groupshared float g_cvBestSeparation[PX_CV_GROUP_THREADS];  // スレッドごとの一番(面の問い・辺の問い)
+groupshared uint32_t g_cvBestKey[PX_CV_GROUP_THREADS];
+groupshared PxCvVec g_cvBestAxis[PX_CV_GROUP_THREADS];
+groupshared PxCvVec g_cvPolygon[2][PX_CONVEX_MAX_CLIP];  // 切り抜きの 2 枚(交互に)
+groupshared uint32_t g_cvPolygonTag[2][PX_CONVEX_MAX_CLIP];
+groupshared PxCvCandidate g_cvCandidates[PX_CONVEX_MAX_CLIP];
+groupshared PxContactGeometry g_cvContact;  // 出口(スレッド 0 が書く)
+
+// --- 置く(頂点・辺 → バリア → 面)-------------------------------------------------------------------------------
+void PxCvPlaceVerticesInGroup(uint32_t side, PxCvPlaced placed, PxConvexHull hull, uint32_t lane) {
+    PxConvexPool pool;
+    pool.unused = 0;
+    for (uint32_t v = lane; v < hull.vertexCount; v += PX_CV_GROUP_THREADS)
+        g_cvVertices[side][v] = PxCvVertex(pool, placed, v);
+
+    for (uint32_t e = lane; e < hull.edgeCount; e += PX_CV_GROUP_THREADS)
+        g_cvEdges[side][e] = PX_CV_EDGE(0u, hull.firstEdge + e);
+}
+
+void PxCvPlaceFacesInGroup(uint32_t side, PxCvPlaced placed, PxConvexHull hull, uint32_t lane) {
+    PxConvexPool pool;
+    pool.unused = 0;
+    for (uint32_t f = lane; f < hull.faceCount; f += PX_CV_GROUP_THREADS) {
+        const PxCvVec normal = PxCvFaceNormal(pool, placed, f);
+        g_cvNormals[side][f] = normal;
+        g_cvOffsets[side][f] = PxCvDot(normal, g_cvVertices[side][PxCvLoopVertex(pool, placed, f, 0)]);
+    }
+}
+
+// --- スレッドごとの一番から 1 つ選ぶ(一番大きい離れ・同じなら小さい番号。全部のスレッドが同じ答え)-------------------
+struct PxCvPick {
+    float separation;
+    uint32_t key;
+    uint32_t lane;
+};
+
+PxCvPick PxCvPickInGroup() {
+    PxCvPick pick;
+    pick.separation = -PX_CV_FAR;
+    pick.key = PX_CONVEX_NONE;
+    pick.lane = 0;
+    for (uint32_t l = 0; l < PX_CV_GROUP_THREADS; ++l) {
+        const float separation = g_cvBestSeparation[l];
+        const uint32_t key = g_cvBestKey[l];
+        if (separation > pick.separation || (separation == pick.separation && key < pick.key)) {
+            pick.separation = separation;
+            pick.key = key;
+            pick.lane = l;
+        }
+    }
+
+    return pick;
+}
+
+// --- 面の問い(PxCvQueryFaces と同じ。self の面ごとに相手の一番深い頂点)。faceCount = 0 なら問わない --------------------
+PxCvFaceQuery PxCvQueryFacesInGroup(uint32_t self, uint32_t faceCount, uint32_t vertexCount, uint32_t lane) {
+    const uint32_t other = 1 - self;
+    float best = -PX_CV_FAR;
+    uint32_t bestFace = PX_CONVEX_NONE;
+    for (uint32_t f = lane; f < faceCount; f += PX_CV_GROUP_THREADS) {
+        const PxCvVec normal = g_cvNormals[self][f];
+        const float offset = g_cvOffsets[self][f];
+        float deepest = PX_CV_FAR;
+        for (uint32_t v = 0; v < vertexCount; ++v) {
+            const float along = PxCvDot(normal, g_cvVertices[other][v]) - offset;
+            deepest = along < deepest ? along : deepest;
+        }
+
+        if (deepest > best) {
+            best = deepest;
+            bestFace = f;
+        }
+    }
+
+    g_cvBestSeparation[lane] = best;
+    g_cvBestKey[lane] = bestFace;
+    GroupMemoryBarrierWithGroupSync();
+
+    const PxCvPick pick = PxCvPickInGroup();
+    GroupMemoryBarrierWithGroupSync();  // 次の問いが一番の並びを書く前に、全部のスレッドが読み終える
+
+    PxCvFaceQuery query;
+    query.face = pick.key;
+    query.separation = pick.separation;
+    return query;
+}
+
+// --- 辺の問い(PxCvQueryEdges と同じ。A の辺 × B の辺を番号 i × countB + j で分ける)。edgeCountA = 0 なら問わない ------
+PxCvEdgeQuery PxCvQueryEdgesInGroup(PxCvVec middleA, uint32_t edgeCountA, uint32_t edgeCountB, uint32_t lane) {
+    float best = -PX_CV_FAR;
+    uint32_t bestKey = PX_CONVEX_NONE;
+    PxCvVec bestAxis = PxCvMake(0.0f, 0.0f, 0.0f);
+    const uint32_t pairCount = edgeCountA * edgeCountB;
+    for (uint32_t key = lane; key < pairCount; key += PX_CV_GROUP_THREADS) {
+        const uint32_t i = key / edgeCountB;
+        const PxConvexEdge edgeA = g_cvEdges[0][i];
+        const PxConvexEdge edgeB = g_cvEdges[1][key - i * edgeCountB];
+        const PxCvVec normalA0 = g_cvNormals[0][edgeA.faceA];
+        const PxCvVec normalA1 = g_cvNormals[0][edgeA.faceB];
+        const PxCvVec normalB0 = PxCvScale(g_cvNormals[1][edgeB.faceA], -1.0f);
+        const PxCvVec normalB1 = PxCvScale(g_cvNormals[1][edgeB.faceB], -1.0f);
+        if (!PxCvIsMinkowskiFace(normalA0, normalA1, normalB0, normalB1))
+            continue;
+
+        const PxCvVec startA = g_cvVertices[0][edgeA.from];
+        const PxCvVec directionA = PxCvSub(g_cvVertices[0][edgeA.to], startA);
+        const PxCvVec startB = g_cvVertices[1][edgeB.from];
+        const PxCvVec directionB = PxCvSub(g_cvVertices[1][edgeB.to], startB);
+        PxCvVec axis = PxCvCross(directionA, directionB);
+        const float magnitude = PxCvLength(axis);
+        if (magnitude < PX_CV_PARALLEL_EPSILON * PxCvLength(directionA) * PxCvLength(directionB))
+            continue;
+
+        axis = PxCvScale(axis, 1.0f / magnitude);
+        if (PxCvDot(axis, PxCvSub(startA, middleA)) < 0.0f)
+            axis = PxCvScale(axis, -1.0f);
+
+        const float separation = PxCvDot(axis, PxCvSub(startB, startA));
+        if (separation > best) {
+            best = separation;
+            bestKey = key;
+            bestAxis = axis;
+        }
+    }
+
+    g_cvBestSeparation[lane] = best;
+    g_cvBestKey[lane] = bestKey;
+    g_cvBestAxis[lane] = bestAxis;
+    GroupMemoryBarrierWithGroupSync();
+
+    const PxCvPick pick = PxCvPickInGroup();
+    PxCvEdgeQuery query;
+    query.edgeA = PX_CONVEX_NONE;
+    query.edgeB = PX_CONVEX_NONE;
+    query.axis = g_cvBestAxis[pick.lane];
+    query.separation = pick.separation;
+    if (pick.key != PX_CONVEX_NONE) {
+        query.edgeA = pick.key / edgeCountB;
+        query.edgeB = pick.key - query.edgeA * edgeCountB;
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+    return query;
+}
+
+// --- スレッド 0: 面の切り抜きの 1 回(PxCvClipPolygon と同じ。g_cvPolygon の from → 1 − from)。残った点の数 ------------------
+uint32_t PxCvClipInGroup(uint32_t from, uint32_t count, PxCvVec planeNormal, float planeOffset, uint32_t clipIndex) {
+    const uint32_t to = 1 - from;
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t next = i + 1 == count ? 0 : i + 1;
+        const PxCvVec start = g_cvPolygon[from][i];
+        const PxCvVec end = g_cvPolygon[from][next];
+        const float distanceStart = PxCvDot(planeNormal, start) - planeOffset;
+        const float distanceEnd = PxCvDot(planeNormal, end) - planeOffset;
+        if (distanceStart <= 0.0f && written < PX_CONVEX_MAX_CLIP) {
+            g_cvPolygon[to][written] = start;
+            g_cvPolygonTag[to][written] = g_cvPolygonTag[from][i];
+            written += 1;
+        }
+
+        if ((distanceStart < 0.0f) != (distanceEnd < 0.0f) && written < PX_CONVEX_MAX_CLIP) {
+            const float t = distanceStart / (distanceStart - distanceEnd);
+            g_cvPolygon[to][written] = PxCvAdd(start, PxCvScale(PxCvSub(end, start), t));
+            g_cvPolygonTag[to][written] = 0x100u | (clipIndex << 9) | (g_cvPolygonTag[from][i] & 0xffu);
+            written += 1;
+        }
+    }
+
+    return written;
+}
+
+// --- スレッド 0: 面の接触(PxCvFaceContact と同じ)。候補を g_cvCandidates に書き、数を返す。normalOut は A → B ---------------
+uint32_t PxCvFaceContactInGroup(uint32_t referenceSide, uint32_t referenceFace, PxConvexHull referenceHull,
+                                PxConvexHull incidentHull, float margin, out PxCvVec normalOut) {
+    const bool referenceIsA = referenceSide == 0;
+    const uint32_t incidentSide = 1 - referenceSide;
+    const PxCvVec normal = g_cvNormals[referenceSide][referenceFace];
+    const float offset = g_cvOffsets[referenceSide][referenceFace];
+    normalOut = PxCvSelect(referenceIsA, normal, PxCvScale(normal, -1.0f));
+
+    uint32_t incidentFace = 0;
+    float mostOpposed = PX_CV_FAR;
+    for (uint32_t f = 0; f < incidentHull.faceCount; ++f) {
+        const float along = PxCvDot(g_cvNormals[incidentSide][f], normal);
+        if (along < mostOpposed) {
+            mostOpposed = along;
+            incidentFace = f;
+        }
+    }
+
+    const PxConvexFace incident = PX_CV_FACE(0u, incidentHull.firstFace + incidentFace);
+    uint32_t count = incident.loopCount;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t vertex = PX_CV_LOOP(0u, incident.firstLoop + i);
+        g_cvPolygon[0][i] = g_cvVertices[incidentSide][vertex];
+        g_cvPolygonTag[0][i] = vertex;
+    }
+
+    const PxConvexFace reference = PX_CV_FACE(0u, referenceHull.firstFace + referenceFace);
+    uint32_t current = 0;
+    for (uint32_t i = 0; i < reference.loopCount && count > 0; ++i) {
+        const uint32_t next = i + 1 == reference.loopCount ? 0 : i + 1;
+        const PxCvVec start = g_cvVertices[referenceSide][PX_CV_LOOP(0u, reference.firstLoop + i)];
+        const PxCvVec end = g_cvVertices[referenceSide][PX_CV_LOOP(0u, reference.firstLoop + next)];
+        const PxCvVec side = PxCvNormalize(PxCvCross(PxCvSub(end, start), normal));
+        count = PxCvClipInGroup(current, count, side, PxCvDot(side, start), i);
+        current = 1 - current;
+    }
+
+    // 特徴の番号は PxCvFaceContact と同じ並び
+    const uint32_t featureBase = (referenceIsA ? 1u << 31 : 0u) | ((referenceFace & 0x3fu) << 23) |
+                                 ((incidentFace & 0x3fu) << 17);
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const PxCvVec at = g_cvPolygon[current][i];
+        const float separation = PxCvDot(normal, at) - offset;
+        if (separation > margin)
+            continue;
+
+        const PxCvVec onReference = PxCvSub(at, PxCvScale(normal, separation));
+        PxCvCandidate candidate;
+        candidate.pointA = PxCvSelect(referenceIsA, onReference, at);
+        candidate.pointB = PxCvSelect(referenceIsA, at, onReference);
+        candidate.separation = separation;
+        candidate.feature = featureBase | (g_cvPolygonTag[current][i] & 0x1ffffu);
+        g_cvCandidates[kept] = candidate;
+        kept += 1;
+    }
+
+    if (kept > 0)
+        return kept;
+
+    // 切り抜きで点が残らなかった時(数値の端): 参照面へ一番深く入った相手の頂点 1 つ
+    uint32_t deepest = 0;
+    float deepestAlong = PX_CV_FAR;
+    for (uint32_t v = 0; v < incidentHull.vertexCount; ++v) {
+        const float along = PxCvDot(normal, g_cvVertices[incidentSide][v]);
+        if (along < deepestAlong) {
+            deepestAlong = along;
+            deepest = v;
+        }
+    }
+
+    const PxCvVec corner = g_cvVertices[incidentSide][deepest];
+    const float separation = deepestAlong - offset;
+    if (separation > margin)
+        return 0;
+
+    const PxCvVec onReference = PxCvSub(corner, PxCvScale(normal, separation));
+    PxCvCandidate candidate;
+    candidate.pointA = PxCvSelect(referenceIsA, onReference, corner);
+    candidate.pointB = PxCvSelect(referenceIsA, corner, onReference);
+    candidate.separation = separation;
+    candidate.feature = featureBase | 0xffffu;
+    g_cvCandidates[0] = candidate;
+    return 1;
+}
+
+// --- スレッド 0: 4 点に減らす(PxCvReduce と同じ選び・同じ並び)。選んだ候補の番号を chosen0〜3 に、数を返す -----------------
+struct PxCvChosen {
+    uint32_t count;
+    uint32_t index0;
+    uint32_t index1;
+    uint32_t index2;
+    uint32_t index3;
+};
+
+PxCvChosen PxCvReduceInGroup(uint32_t count, PxCvVec normal) {
+    PxCvChosen chosen;
+    chosen.count = count;
+    chosen.index0 = 0;
+    chosen.index1 = 1;
+    chosen.index2 = 2;
+    chosen.index3 = 3;
+    if (count <= PX_MAX_CONTACT_POINTS)
+        return chosen;
+
+    uint32_t first = 0;
+    for (uint32_t i = 1; i < count; ++i) {
+        if (g_cvCandidates[i].separation < g_cvCandidates[first].separation)
+            first = i;
+    }
+
+    const PxCvVec origin = g_cvCandidates[first].pointA;
+    uint32_t second = first;
+    float farthest = -1.0f;
+    for (uint32_t i = 0; i < count; ++i) {
+        const PxCvVec offset = PxCvSub(g_cvCandidates[i].pointA, origin);
+        if (PxCvDot(offset, offset) > farthest) {
+            farthest = PxCvDot(offset, offset);
+            second = i;
+        }
+    }
+
+    const PxCvVec secondPoint = g_cvCandidates[second].pointA;
+    uint32_t third = first;
+    float widest = 0.0f;
+    for (uint32_t i = 0; i < count; ++i) {
+        float area = PxCvSignedArea(normal, origin, secondPoint, g_cvCandidates[i].pointA);
+        area = area < 0.0f ? -area : area;
+        if (area > widest) {
+            widest = area;
+            third = i;
+        }
+    }
+
+    chosen.index0 = first;
+    chosen.index1 = second;
+    chosen.count = 2;
+    if (third == first)
+        return chosen;
+
+    chosen.index2 = third;
+    chosen.count = 3;
+    const PxCvVec thirdPoint = g_cvCandidates[third].pointA;
+    const float orientation = PxCvSignedArea(normal, origin, secondPoint, thirdPoint) > 0.0f ? 1.0f : -1.0f;
+    uint32_t fourth = first;
+    float outside = 0.0f;
+    for (uint32_t i = 0; i < count; ++i) {
+        const PxCvVec at = g_cvCandidates[i].pointA;
+        const float sideA = PxCvSignedArea(normal, origin, secondPoint, at) * orientation;
+        const float sideB = PxCvSignedArea(normal, secondPoint, thirdPoint, at) * orientation;
+        const float sideC = PxCvSignedArea(normal, thirdPoint, origin, at) * orientation;
+        float least = sideA < sideB ? sideA : sideB;
+        least = sideC < least ? sideC : least;
+        if (least < outside) {
+            outside = least;
+            fourth = i;
+        }
+    }
+
+    if (fourth != first) {
+        chosen.index3 = fourth;
+        chosen.count = 4;
+    }
+
+    return chosen;
+}
+
+// --- スレッド 0: 選んだ候補を整数の接触へ(PxCollideConvex の出口と同じ)-------------------------------------------------
+void PxCvWriteContactInGroup(PxCvChosen chosen, PxCvVec normal, float roundingA, float roundingB, PxVec3 origin,
+                             uint32_t roundedBit) {
+    g_cvContact.normal = PxCvToRotation(normal);
+    for (uint32_t k = 0; k < chosen.count; ++k) {
+        const uint32_t index = k == 0 ? chosen.index0
+                                      : (k == 1 ? chosen.index1 : (k == 2 ? chosen.index2 : chosen.index3));
+        const PxCvCandidate candidate = g_cvCandidates[index];
+        const PxCvVec pointA = PxCvAdd(candidate.pointA, PxCvScale(normal, roundingA));
+        const PxCvVec pointB = PxCvSub(candidate.pointB, PxCvScale(normal, roundingB));
+        g_cvContact.points[k].pointA = PxAdd(PxCvToUnits(pointA), origin);
+        g_cvContact.points[k].pointB = PxAdd(PxCvToUnits(pointB), origin);
+        g_cvContact.points[k].separation = PxCvToInteger(candidate.separation - roundingA - roundingB,
+                                                         PX_CV_UNITS_PER_METER);
+        g_cvContact.points[k].feature = (candidate.feature & ~PX_FEATURE_ROUNDED) | roundedBit;
+    }
+
+    g_cvContact.count = chosen.count;
+}
+
+// --- 入口(GPU): 丸めた凸どうしの当たり(PxCollideConvex と同じ形の接触)を g_cvContact へ。グループの全部のスレッドが呼ぶ。
+// 書くのはスレッド 0 で、呼んだ側はスレッド 0 が g_cvContact を読む(同じスレッドなのでバリアは要らない)---------------------
+void PxCollideConvexInGroup(uint32_t hullA, PxBox poseA, uint32_t hullB, PxBox poseB, int64_t margin, uint32_t lane) {
+    const PxVec3 origin = poseA.center;
+    const PxCvPlaced a = PxCvPlace(hullA, poseA, origin);
+    const PxCvPlaced b = PxCvPlace(hullB, poseB, origin);
+    const PxConvexHull shapeA = PX_CV_HULL(0u, hullA);
+    const PxConvexHull shapeB = PX_CV_HULL(0u, hullB);
+    PxCvPlaceVerticesInGroup(0, a, shapeA, lane);
+    PxCvPlaceVerticesInGroup(1, b, shapeB, lane);
+    GroupMemoryBarrierWithGroupSync();
+    PxCvPlaceFacesInGroup(0, a, shapeA, lane);
+    PxCvPlaceFacesInGroup(1, b, shapeB, lane);
+    GroupMemoryBarrierWithGroupSync();
+
+    // --- 問い(PxCvCollideCores と同じ順。離れていれば後ろの問いは仕事 0 で通す)---
+    const float roundingA = (float)shapeA.rounding * PX_CV_METERS_PER_UNIT;
+    const float roundingB = (float)shapeB.rounding * PX_CV_METERS_PER_UNIT;
+    const float coreMargin = (float)margin * PX_CV_METERS_PER_UNIT + roundingA + roundingB;
+    const PxCvFaceQuery faceA = PxCvQueryFacesInGroup(0, shapeA.faceCount, shapeB.vertexCount, lane);
+    const bool nearA = faceA.separation <= coreMargin;
+    const PxCvFaceQuery faceB = PxCvQueryFacesInGroup(1, nearA ? shapeB.faceCount : 0, shapeA.vertexCount, lane);
+    const bool nearB = nearA && faceB.separation <= coreMargin;
+    PxConvexPool pool;
+    pool.unused = 0;
+    const PxCvEdgeQuery edge = PxCvQueryEdgesInGroup(PxCvMiddle(pool, a), nearB ? shapeA.edgeCount : 0,
+                                                     shapeB.edgeCount, lane);
+    if (lane != 0)
+        return;
+
+    g_cvContact = PX_ZERO(PxContactGeometry);
+    if (!nearB || edge.separation > coreMargin)
+        return;
+
+    // --- スレッド 0: 辺どうしなら一番近い 2 点、面なら切り抜き → 4 点に減らす → 整数へ ---
+    const float faceSeparation = faceA.separation > faceB.separation ? faceA.separation : faceB.separation;
+    uint32_t count = 0;
+    PxCvVec normal = PxCvMake(0.0f, 0.0f, 0.0f);
+    if (edge.edgeA != PX_CONVEX_NONE && edge.separation > faceSeparation + PX_CV_EDGE_PREFERENCE) {
+        const PxConvexEdge edgeA = g_cvEdges[0][edge.edgeA];
+        const PxConvexEdge edgeB = g_cvEdges[1][edge.edgeB];
+        PxCvCandidate candidate = PxCvClosestOnSegments(g_cvVertices[0][edgeA.from], g_cvVertices[0][edgeA.to],
+                                                        g_cvVertices[1][edgeB.from], g_cvVertices[1][edgeB.to]);
+        candidate.separation = PxCvDot(edge.axis, PxCvSub(candidate.pointB, candidate.pointA));
+        candidate.feature = 0x40000000u | ((edge.edgeA & 0x7fu) << 12) | (edge.edgeB & 0x7fu);
+        g_cvCandidates[0] = candidate;
+        count = 1;
+        normal = edge.axis;
+    } else if (faceA.separation + PX_CV_FACE_PREFERENCE >= faceB.separation) {
+        count = PxCvFaceContactInGroup(0, faceA.face, shapeA, shapeB, coreMargin, normal);
+    } else {
+        count = PxCvFaceContactInGroup(1, faceB.face, shapeB, shapeA, coreMargin, normal);
+    }
+
+    if (count == 0)
+        return;
+
+    const uint32_t roundedBit = shapeA.rounding + shapeB.rounding > 0 ? PX_FEATURE_ROUNDED : 0u;
+    PxCvWriteContactInGroup(PxCvReduceInGroup(count, normal), normal, roundingA, roundingB, origin, roundedBit);
+}
+#endif  // !__cplusplus
 
 PX_NAMESPACE_END
 

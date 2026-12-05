@@ -73,26 +73,35 @@ namespace bicameral::sim {
         return ledger;
     }
 
+    std::vector<uint32_t> AttachConvexHulls(const PhysicsScene& scene, std::span<PhysicsBody> bodies,
+                                            PhysicsConvexPool& pool) {
+        std::vector<uint32_t> bodyHull;
+        if (!rng::any_of(scene.bodies, [](const PhysicsSceneBody& body) { return body.convex >= 0; }))
+            return bodyHull;
+
+        for (size_t i = 0; i < bodies.size(); ++i) {
+            const int32_t convex = scene.bodies[i].convex;
+            if (convex < 0) {
+                bodyHull.push_back(pool.AddBoxHull(bodies[i].halfExtent));
+                continue;
+            }
+
+            const uint32_t hull = pool.AddLatticeHull(scene.convexShapes.at((size_t)convex));
+            bodyHull.push_back(hull);
+            bodies[i].convexHull = hull + 1;
+            bodies[i].boundingRadius = pool.Hull(hull).boundingRadius;
+        }
+
+        return bodyHull;
+    }
+
     PhysicsWorld::PhysicsWorld(const PhysicsScene& scene, const PxParameters& parameters)
         : m_scene(scene), m_parameters(parameters), m_rate(PxStepRate(parameters)) {
         for (const PhysicsSceneBody& source : scene.bodies)
             m_bodies.push_back(MakePhysicsBody(source, m_rate));
 
         // 丸めた凸の当たり(T-1586): 凸の物の当たりの外接球は凸包から。箱だけの場面は池を作らない(前の版とビット一致)
-        if (rng::any_of(scene.bodies, [](const PhysicsSceneBody& body) { return body.convex >= 0; })) {
-            for (uint32_t i = 0; i < m_bodies.size(); ++i) {
-                const int32_t convex = scene.bodies[i].convex;
-                if (convex < 0) {
-                    m_bodyHull.push_back(m_convexPool.AddBoxHull(m_bodies[i].halfExtent));
-                    continue;
-                }
-
-                const uint32_t hull = m_convexPool.AddLatticeHull(scene.convexShapes.at((size_t)convex));
-                m_bodyHull.push_back(hull);
-                m_bodies[i].convexHull = hull + 1;
-                m_bodies[i].boundingRadius = m_convexPool.Hull(hull).boundingRadius;
-            }
-        }
+        m_bodyHull = AttachConvexHulls(scene, m_bodies, m_convexPool);
 
         m_bodyManifolds.resize(m_bodies.size());
         m_bodyJoints.resize(m_bodies.size());

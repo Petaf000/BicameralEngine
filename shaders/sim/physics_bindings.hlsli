@@ -30,14 +30,15 @@ struct ManifoldHeader {
 // u3 枠の相手の番号(今の小刻み)[bodyCount × slotsPerBody] / u4 物の組の一覧(枠の番号 | 物が A なら INCIDENT_IS_A)[bodyCount × incidentPerBody] /
 // u5 一覧の数 [bodyCount] / u6 β の「触れている質量」(mg)[bodyCount] / u7 彩色の回ごとの色(交互に読み書き)[2][bodyCount] /
 // u8 統計(GpuPhysicsStats)/ u9 組の点 [2][bodyCount × slotsPerBody][PX_MANIFOLD_POINTS] /
-// u10 枠の接触の幾何(Work Graph の NarrowphaseNode → Compute の BuildManifolds。T-0092)[bodyCount × slotsPerBody] /
+// u10 枠の接触の幾何(Work Graph の NarrowphaseNode → Compute の BuildManifolds。T-0092。丸めた凸の組は physics_convex.hlsl が書く。T-1591)[bodyCount × slotsPerBody] /
 // u11 色ごとの Work Graph の GPU の入力(D3D12_NODE_GPU_INPUT × PX_GPU_MAX_COLORS)/ u12 色ごとの物の一覧 [PX_GPU_MAX_COLORS][bodyCount] /
 // u13 色ごとの「その色の物がいる」(uint64 × PX_GPU_MAX_COLORS。色ごとの解の述語。T-0094)/
 // u14 熱の入口 [substeps][bodyCount × slotsPerBody][PX_MANIFOLD_POINTS](PxHeatEntry。T-0542)/
 // u15 熱の帳簿(PxHeatLedger 32 バイト + 刻みの中の和 HEAT_SUM_*)/
 // u16 ジョイント [max(1, jointCount)](PxJoint。T-1556)/
 // u17 物ごとのジョイントの一覧 [bodyCount][1 + PX_GPU_MAX_JOINTS_PER_BODY](先頭が数、続けてジョイントの番号 | 物が A なら INCIDENT_IS_A。動く物だけ)/
-// t0 パラメータ 1 個 / t1 場面から作った初めの物 / t2 場面から作った初めのジョイント
+// t0 パラメータ 1 個 / t1 場面から作った初めの物 / t2 場面から作った初めのジョイント /
+// t3 丸めた凸の池(ByteAddressBuffer。見出し + 物ごとの凸包の番号・凸包・頂点・面・辺・輪。読むのは sim/physics_convex.hlsl だけ。T-1591)
 RWStructuredBuffer<PxBody> g_bodies : register(u0);
 RWStructuredBuffer<ManifoldHeader> g_manifolds : register(u1);
 RWStructuredBuffer<uint32_t> g_slotCounts : register(u2);
@@ -60,6 +61,7 @@ RWStructuredBuffer<uint32_t> g_jointLists : register(u17);
 StructuredBuffer<PxParameters> g_parameters : register(t0);
 StructuredBuffer<PxBody> g_initialBodies : register(t1);
 StructuredBuffer<PxJoint> g_initialJoints : register(t2);
+ByteAddressBuffer g_convexPool : register(t3);
 
 cbuffer RootConstants : register(b0) {
     uint32_t g_bodyCount;
@@ -311,11 +313,20 @@ uint32_t CollectCandidates(uint32_t i) {
     return count;
 }
 
-// 枠(相手がいる)の接触の幾何。点が無ければ count = 0
+// 組のどちらかが丸めた凸なら凸の式で当てる(CPU の PhysicsWorld::UsesConvex と同じ。箱どうしは前の箱の式のまま)
+bool UsesConvexPair(PxBody bodyA, PxBody bodyB) {
+    return bodyA.convexHull != 0 || bodyB.convexHull != 0;
+}
+
+// 枠(相手がいる)の接触の幾何。点が無ければ count = 0。丸めた凸の組は、先に ConvexNarrowphase(sim/physics_convex.hlsl)が
+// g_geometry に書いた当たり(float の式はそのパスだけ。D-749・T-1591)
 PxContactGeometry CollideGeometry(uint32_t slot, uint32_t other) {
     const uint32_t owner = slot / g_slotsPerBody;
     const PxBody bodyA = g_bodies[min(owner, other)];
     const PxBody bodyB = g_bodies[max(owner, other)];
+    if (UsesConvexPair(bodyA, bodyB))
+        return g_geometry[slot];
+
     const PxParameters p = g_parameters[0];
     const int64_t margin = PxPairMargin(bodyA, bodyB, p, PxStepRate(p));
 
@@ -633,9 +644,15 @@ void RecollideSlot(uint32_t slot) {
     if (PxStepMotion(bodyA) + PxStepMotion(bodyB) <= p.recollideMinMotion)
         return;
 
+    // 丸めた凸の組は、先に ConvexRecollide(sim/physics_convex.hlsl)が同じ推定の姿勢で g_geometry に書いた当たり(T-1591)
     const PxBox shapeA = PxEstimatedShape(bodyA);
     const PxBox shapeB = PxEstimatedShape(bodyB);
-    const PxContactGeometry geometry = PxCollideBoxes(shapeA, shapeB, p.collisionMargin);
+    PxContactGeometry geometry;
+    if (UsesConvexPair(bodyA, bodyB))
+        geometry = g_geometry[slot];
+    else
+        geometry = PxCollideBoxes(shapeA, shapeB, p.collisionMargin);
+
     uint32_t count = header.count;
     for (uint32_t k = 0; k < geometry.count && count < PX_MANIFOLD_POINTS; ++k) {
         bool known = false;
