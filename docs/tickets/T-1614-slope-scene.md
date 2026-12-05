@@ -48,3 +48,5 @@ slope_check は、坂を上った回が整数(計器 sim/slope_gauge)でも倍�
 ## 作業ログ
 - 2026-12-05(wt6・t-1614-slope-scene = t-1610-r13a-8 から。t-1610 はまだ main に入っていなかった): 上の場面を足した。release のビルド(警告 0)・
   ctest slope_check(25.3 秒)が通った。
+- 同日: main(dc3f5abe = t-1577 のマージ)へ `rebase --onto main t-1610-r13a-8`(t-1610 のコミットは含めない = t-1610 と独立にマージできる)。release のビルド(警告 0)・
+  試験(release)slope_check(25.2 秒・坂を上った 4,010 回が整数・倍精度で一致)・play_metric・dxil_alloca_check が通った。
