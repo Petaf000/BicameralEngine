@@ -36,3 +36,6 @@ CPU の手本(T-1586 ①)の丸めた凸の当たりを GPU の物の物理(shad
 ## 作業ログ
 - 2026-12-04(wt4): 起票。
 - 2026-12-05(wt4・t-1591-rounded-convex-gpu): GPU のパス 2 つ・池・試験 5 本。ADR-0624。gpu_physics_convex_*・箱の場面の ctest が通った。
+- 2026-12-05(wt4): rebase main(18ae18a4)の後に release 警告 0 で、dxil_alloca_check・float_check_*・physics_*(physics_lab_impact* を含む 26 本)・
+  gpu_physics_convex_*(5 本)・gpu_physics_(mass_ratio|stack|pile|stack_warp|stack_alternative|bridge_break)・gpu_probe_physics が通った。
+  WARP でも convex_contacts が 363 / 363・違う対 0(`run -Exe gpu_physics_test -- --warp --scene convex_contacts --gravity 0`)。
