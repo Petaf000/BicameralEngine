@@ -160,9 +160,9 @@ namespace bicameral::sim {
                                                         UNITS_PER_TICK;  // 1 フレームの要約の数の上限
         // リング(まだ当てていないコマンド)の上限
         static constexpr uint32_t COMMAND_CAPACITY = gpuworld::GW_RING_CAPACITY;
-        // 見る体積の書き先の数(仮の世界の抽出の組と同じ。描画と書く側が別の書き先を使う。描画がティックの間を補間する 2 組 +
-        // 先に進めた分 + 書いている分 = 5 組。T-1575・ADR-0621)
-        static constexpr uint32_t VIEW_TARGET_COUNT = 5;
+        // 見る体積の書き先の数(仮の世界の抽出の組と同じ。描画と書く側が別の書き先を使う。書いている分 4 組〔1 フレーム 2 組 ×
+        // GPU にある 2 フレーム〕+ 描画が補間に選べる 3 組 = 7 組。T-1575・T-1593・ADR-0621・ADR-0623)
+        static constexpr uint32_t VIEW_TARGET_COUNT = 7;
         static constexpr uint32_t CELL_SIZE_MM = gpuworld::GW_CELL_SIZE_MM;  // 箱のレベル 0 のセル(0.5 m)
 
         // 初めの世界(MakeGpuWorldNest)を最初のフレームで GPU へ写す
@@ -180,6 +180,7 @@ namespace bicameral::sim {
             return unit == 0 ? tick : tick + 1;
         }
         [[nodiscard]] uint32_t FreeCommandSlots() const override { return COMMAND_CAPACITY - m_queuedCommandCount; }
+        [[nodiscard]] bool ExtractsPreviousTick() const override { return true; }
 
         [[nodiscard]] ID3D12CommandList* RecordFrame(uint32_t slot, const WorldFrameInput& input) override;
         [[nodiscard]] WorldFrameReadback ReadFrame(uint32_t slot) override;
@@ -311,6 +312,7 @@ namespace bicameral::sim {
         // ティック tick の初め: 押す物質の流れが止まったページを返す → 器の段 → C-6 の制御(要約 summaryIndex へ計器)→ 要求を 0 に
         void RecordCellPageTick(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex, uint64_t tick);
         [[nodiscard]] bool ValidateInput(uint32_t slot, const WorldFrameInput& input) const;
+        [[nodiscard]] bool PreviousExtractionFits(const WorldFrameInput& input) const;
         // 新しいコマンドを枠へ移す(刻みを過ぎたコマンドは捨てて出来事に)。並びがリングの末尾より前なら false(何も変えない)
         [[nodiscard]] bool TakeFrameCommands(FrameSlot& frame, const WorldFrameInput& input);
         void RecordRingClear(ID3D12GraphicsCommandList10* list);
@@ -326,6 +328,7 @@ namespace bicameral::sim {
         [[nodiscard]] bool RecordUnits(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input);
         void RecordSummarize(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex);
         void RecordExtract(ID3D12GraphicsCommandList10* list, uint32_t slot, const WorldFrameInput& input);
+        void RecordViewVolume(ID3D12GraphicsCommandList10* list, uint32_t target, bool writeSolidMark);
         void RecordReadbacks(ID3D12GraphicsCommandList10* list, uint32_t slot);
         // 問い合わせの答え(T-1529。読み戻した木から CPU で。sim/world_query)
         [[nodiscard]] std::vector<uint64_t> AnswerQueries(std::span<const WorldQuery> queries);

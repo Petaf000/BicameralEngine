@@ -69,8 +69,8 @@ namespace bicameral::render {
         float previousWeight = 0.0f;
     };
 
-    // 抽出の組の数(debug_view.hlsl の extraction0〜4。世界の見る体積の書き先の数と同じ。frame/frame_loop が確かめる)
-    inline constexpr uint32_t DEBUG_VIEW_EXTRACTION_COUNT = 5;
+    // 抽出の組の数(debug_view.hlsl の extraction0〜6。世界の見る体積の書き先の数と同じ。frame/frame_loop が確かめる。T-1593 で 5 → 7)
+    inline constexpr uint32_t DEBUG_VIEW_EXTRACTION_COUNT = 7;
 
     static_assert(sizeof(DebugViewConstants) == 148, "debug_view.hlsl の読み方と合わせる");
 

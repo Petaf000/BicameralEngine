@@ -151,6 +151,12 @@ namespace bicameral::sim {
     }
 
     ID3D12CommandList* ProbeWorld::RecordFrame(uint32_t slot, const WorldFrameInput& input) {
+        // 前のティックの境界の抽出(T-1593)は作れない(ExtractsPreviousTick が偽 = 呼ぶ側は最後のティックだけを抽出する)
+        if (input.extractPrevious) {
+            Log(Channel::Sim, Level::Error, "仮の世界は前のティックの境界を抽出できない(ExtractsPreviousTick が偽)");
+            return nullptr;
+        }
+
         if (!input.queries.empty() && m_querySlot != WORLD_NO_SAVE_POINT && m_querySlot != slot) {
             Log(Channel::Sim, Level::Error, "仮の世界の問い合わせ: 前の問い合わせ(枠 {})をまだ読んでいない",
                 m_querySlot);

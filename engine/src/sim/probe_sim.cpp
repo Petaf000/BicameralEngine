@@ -908,6 +908,13 @@ namespace bicameral::sim {
     }
 
     // 1 つの単位(probe_sim.hlsli の単位の表)。最後に UAV バリアで、次の単位が結果を読めるようにする
+    // 重さの Dispatch を投げるティックか(--sim-load-period・--sim-load-burst。T-1593)
+    bool ProbeSim::BusyTick(uint64_t tick) const {
+        const uint32_t period = m_options.busyPeriodTicks;
+
+        return period == 0 || tick % period < m_options.busyBurstTicks;
+    }
+
     void ProbeSim::RecordUnit(ID3D12GraphicsCommandList10* list, ID3D12Resource* input, uint64_t tick, uint32_t unit,
                               bool tableSwapped) {
         const D3D12_RESOURCE_BARRIER allUavs = gpu::UavBarrier(nullptr);
@@ -972,7 +979,7 @@ namespace bicameral::sim {
             // 刻みのイベントを並べてリングへ(ハッシュとは別のバッファなので間のバリアは要らない)
             list->SetPipelineState(m_flushEventsPipeline.Get());
             list->Dispatch(1, 1, 1);
-        } else {
+        } else if (BusyTick(tick)) {
             list->SetPipelineState(m_busyPipeline.Get());
             list->Dispatch(BUSY_GROUPS, BUSY_GROUPS, 1);
         }

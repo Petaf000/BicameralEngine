@@ -1481,6 +1481,11 @@ set_tests_properties(window_newworld_fast PROPERTIES LABELS gpu FIXTURES_REQUIRE
 add_test(NAME window_newworld_no_lead COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --sim-lead 0)
 set_tests_properties(window_newworld_no_lead PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "記録と同じ機械.*再生: OK.*一致 [1-9]")
+# 前のティックの境界の抽出(T-1593・ADR-0623): 早送り 4 倍で 1 フレームに 2 ティック以上進むフレームが出る → 全体の要約の
+# 「前のティックの抽出」が 1 以上・ハッシュは記録と全部一致(抽出は世界の結果に入らない)
+add_test(NAME window_newworld_two_tick_extract COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --world-speed 4)
+set_tests_properties(window_newworld_two_tick_extract PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: シミュの先行.*前のティックの抽出 [1-9].*再生: OK.*一致 [1-9]")
 # 別の機械の記録(D-709・T-1516): 指紋を変えて真ん中のハッシュを 1 つ変えた記録を流すと、止まらずに最後まで進み「ティック t からずれた」を出す。
 # --replay-strict なら今まで通り失敗(終了コードを見ない形で、FAILED と不一致の数を見る)
 set(WINDOW_NEWWORLD_OTHER_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_other.bcreplay)

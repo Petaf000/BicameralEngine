@@ -272,6 +272,10 @@ namespace bicameral::sim {
         // 1 刻みに足す繰り返しの合計(0 なら重さの単位は無し。上限 PROBE_BUSY_ITERATIONS_LIMIT)
         uint32_t busyIterations = 0;
         uint32_t busyPieces = 1;  // それを何個の単位に分けるか(1〜PROBE_MAX_BUSY_PIECES)
+        // 重さを足すティックを間引く(T-1593。割れた瞬間のような山を作る): 0 なら毎ティック。P なら tick % P < busyBurstTicks の
+        // ティックだけ重さの Dispatch を投げる(単位はいつもある = 刻みの単位の並びは変わらない。結果にも入らない)
+        uint32_t busyPeriodTicks = 0;
+        uint32_t busyBurstTicks = 1;
 
         // 伝導の連鎖のトレースの最初の範囲(既定は無効。場所の箱はブロックの座標。セルからは ProbeTraceFilterForCells。T-0087)
         gpu::GraphTraceFilter trace;
@@ -479,6 +483,7 @@ namespace bicameral::sim {
               m_graphTrace(std::move(graphTrace)) {}
 
         [[nodiscard]] uint32_t BusyUnitCount() const { return m_options.busyIterations > 0 ? m_options.busyPieces : 0; }
+        [[nodiscard]] bool BusyTick(uint64_t tick) const;
         [[nodiscard]] uint32_t PhysicsUnitCount() const { return m_physics ? 1 : 0; }
 
         // --- 作る ---
