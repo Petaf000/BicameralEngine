@@ -51,6 +51,26 @@ namespace bicameral::sim {
     // ジョイントの行の硬さの「硬い」(physics::PX_JOINT_HARD と同じ値。physics_world.h の static_assert)
     constexpr int64_t SCENE_JOINT_HARD = -1;
 
+    // ジョイントの強さの 2 つ目の書き方(T-1621・D-761・ADR-0636): 材料の強さ(Pa)と断面を書き、エンジンが載せる時に
+    // 引き = σ × A・ずれ = τ × A(τ を書かなければ σ ÷ 2)・曲げ = σ × S を計算する(整数。端は 0 の方へ切る)。
+    // strengthPa と sectionArea を書いたら使う形。全部 0 = 使わない。書き間違い(負・欠け・直接の値と両方)は MakePhysicsJoint が止める
+    struct PhysicsSceneJointMaterial {
+        int64_t strengthPa = 0;       // 引き・押しの強さ σ(Pa)
+        int64_t shearStrengthPa = 0;  // ずれの強さ τ(Pa。0 = σ ÷ 2)
+        int64_t sectionArea = 0;      // 断面積 A(2^-40 m²)
+        int64_t
+            sectionModulus = 0;  // 曲げの断面係数 S = I ÷ c(2^-48 m³。曲げは y・z の回りで 1 つの値なので弱い軸の値)
+    };
+
+    // 断面積と断面係数(PhysicsSceneJointMaterial の sectionArea・sectionModulus と同じ単位)
+    struct PhysicsJointSection {
+        int64_t area = 0;     // 2^-40 m²
+        int64_t modulus = 0;  // 2^-48 m³
+    };
+
+    // 幅 × 高さ(2^-20 m)の長方形の断面。A = b × h、S は弱い軸の値 = b × h × min(b, h) ÷ 6(端は 0 の方へ切る)
+    [[nodiscard]] PhysicsJointSection MakeRectangleJointSection(int64_t width, int64_t height);
+
     // ジョイント 1 つ(T-1556・ADR-0605・ADR-0609)。2 つの物の留める点をつなぐ。休む時の向きの差は場面の初めの向きから
     struct PhysicsSceneJoint {
         uint32_t bodyA = 0;
@@ -62,9 +82,11 @@ namespace bicameral::sim {
         std::array<int64_t, 6> stiffness{};
 
         // --- 強さと傷み(T-1570。0 の強さはその向きでは切れない。全部 0 = 切れない)---
+        // 強さは 2 つの書き方のどちらか一方(D-761・ADR-0636): 断面を掛けた値を直接書く(break*)か、材料と断面を書く(material)
         int64_t breakForce = 0;                  // 引き・押しの強さ(A の x の向きの力。2^-16 N)
         int64_t breakShear = 0;                  // ずれの強さ(A の y・z の向きの力の大きさ。2^-16 N)
         int64_t breakTorque = 0;                 // 曲げの強さ(A の y・z の回りの回る力の大きさ。2^-16 N·m)
+        PhysicsSceneJointMaterial material;      // 材料の強さと断面(T-1621)
         uint32_t damageThresholdQ16 = 1u << 15;  // 傷み始めの力の比 θ(既定 0.5)
         uint32_t damageRateQ16 = 1u << 16;       // 傷みの速さ(1/s。既定 1: 力の比が θ を 1 超えると 1 秒で切れる)
     };
@@ -114,5 +136,9 @@ namespace bicameral::sim {
     // 切れる橋(T-1570): 橋と同じ形で、柱と板は縦の面で回る蝶番・板どうしのジョイントに曲げの強さ 400 N·m。
     // 1 s で 200 kg の箱を落とすと切れ、切れた後は板どうしが当たりを取る(D-739)。10 s
     [[nodiscard]] PhysicsScene MakeBridgeBreakScene();
+
+    // 材料で書いた切れる橋(T-1621): 切れる橋と同じ形で、板どうしのジョイントの強さを材料の強さ 3.2 MPa と板の断面
+    // (幅 30 cm × 厚さ 5 cm の長方形。曲げ ≈ 400 N·m・引き ≈ 48 kN・ずれ ≈ 24 kN)で書く。10 s
+    [[nodiscard]] PhysicsScene MakeBridgeBreakMaterialScene();
 
 }  // namespace bicameral::sim

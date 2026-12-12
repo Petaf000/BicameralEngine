@@ -5,6 +5,8 @@
 //   joints: ジョイント(T-1556)。振り子・鎖 10 本・板 2 枚の橋で、留める点が離れない・振れる・橋が箱を支えて止まる・2 回の実行で一致
 //   joint_break: ジョイントの傷みと切れ(T-1570)。力の比が θ を超えると傷みが進んで後から切れる・強さ以上ですぐ切れる・
 //         切れる橋(100 kg の箱)で板どうしのジョイントが箱で切れ、切れる前は板どうしの接触が無く、切れた後にできる
+//   joint_strength: ジョイントの強さを材料の強さと断面から(T-1621・D-761)。手の計算 σA・σA/2・σS と一致・直接の値はそのまま・
+//         書き間違い(負・欠け・両方の書き方・桁あふれ)は理由の文で止まる・直接の値で書き直した場面とハッシュが同じ・材料で書いた橋が箱で切れる
 //   rolling: 転がりの抵抗(T-1555・D-748)。丸めた凸の柱は係数 0.5 で立ったまま・0 で倒れる・箱の柱には効かない
 //   convex: 丸めた凸の当たり(T-1586)。凸包の数・角のある凸の立方体が箱と同じ所に止まる・丸めた立方体が丸めの分外に止まる・
 //         丸めの印・丸めた凸の山が地面を抜けない・2 回の実行で一致
@@ -19,6 +21,7 @@
 #include <cstdint>
 #include <format>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -949,8 +952,8 @@ namespace {
         return world.Manifolds().contains({a, b}) || world.Manifolds().contains({b, a});
     }
 
-    void TestBridgeBreak() {
-        const sim::PhysicsScene scene = sim::MakeBridgeBreakScene();
+    // 切れる橋(T-1570)。scene は MakeBridgeBreakScene か、同じ形を材料で書いた MakeBridgeBreakMaterialScene(T-1621)
+    uint64_t TestBridgeBreak(const sim::PhysicsScene& scene) {
         auto run = [&scene]() {
             sim::PhysicsWorld world(scene, sim::PhysicsParametersFor(sim::StandardWorldPhysics()));
             uint64_t breakTick = scene.tickCount;
@@ -979,9 +982,10 @@ namespace {
             }
 
             Log(Channel::Physics, Level::Info,
-                "切れる橋: 箱の前の力の比の最大 {:.3f}・{} 刻み目に切れた・切れる前の板どうしの接触 {}・切れた後 {}・"
+                "切れる橋({}): 箱の前の力の比の最大 {:.3f}・{} 刻み目に切れた・切れる前の板どうしの接触 {}・切れた後 "
+                "{}・"
                 "速さ 最大 {:.3f} m/s・ハッシュ {:016x}",
-                ratioBeforeBox / 65536.0, breakTick, contactWhileJoined, contactAfterBreak, maxSpeed,
+                scene.name, ratioBeforeBox / 65536.0, breakTick, contactWhileJoined, contactAfterBreak, maxSpeed,
                 world.StateHash());
             Expect(ratioBeforeBox < 1u << 15, "切れる橋: 箱が載る前に力の比が θ(0.5)を超えた");
             Expect(breakTick >= TICKS_PER_SECOND && breakTick < 3 * TICKS_PER_SECOND,
@@ -992,7 +996,140 @@ namespace {
             return world.StateHash();
         };
 
-        Expect(run() == run(), "切れる橋: 2 回目の実行が食い違った");
+        const uint64_t hash = run();
+        Expect(run() == hash, "切れる橋: 2 回目の実行が食い違った");
+        return hash;
+    }
+
+    // --- ジョイントの強さを材料と断面から(T-1621・D-761・ADR-0636)---
+
+    bool Rejects(const sim::PhysicsSceneJoint& joint, std::string_view what) {
+        const auto strength = sim::ResolveJointStrength(joint);
+        if (strength) {
+            Log(Channel::Physics, Level::Error, "強さの書き間違い({})が通ってしまった", what);
+            return false;
+        }
+
+        Log(Channel::Physics, Level::Info, "強さの書き間違い({}): {}", what, strength.error());
+        return true;
+    }
+
+    // 手の計算と合うか・直接の値がそのまま通るか・0 に切れた向きは 1 か
+    void TestJointStrengthValues() {
+        // 12.5 cm 角(2^17 × 2^-20 m): A = 1/64 m² = 2^34(2^-40 m²)・S = 0.125³ ÷ 6 m³ = 2^51 ÷ 6 ÷ 2^12(2^-48 m³)
+        constexpr int64_t SIDE = (int64_t)1 << 17;
+        constexpr int64_t AREA = (int64_t)1 << 34;
+        constexpr int64_t MODULUS = ((int64_t)1 << 39) / 6;
+        const sim::PhysicsJointSection square = sim::MakeRectangleJointSection(SIDE, SIDE);
+        Expect(square.area == AREA, "長方形の断面: 12.5 cm 角の断面積が 1/64 m² でない");
+        Expect(square.modulus == MODULUS, "長方形の断面: 12.5 cm 角の断面係数が b h² / 6 でない");
+
+        const sim::PhysicsJointSection flat = sim::MakeRectangleJointSection(4 * SIDE, SIDE);
+        Expect(flat.modulus == ((int64_t)1 << 41) / 6,
+               "長方形の断面: 平たい断面の断面係数が弱い軸(b h² / 6)の値でない");
+        Expect(sim::MakeRectangleJointSection(0, SIDE).area == 0, "長方形の断面: 幅 0 で断面ができた");
+
+        // σ 40 MPa: 引き σA = 625 kN・ずれ σA/2 = 312.5 kN・曲げ σS ≈ 13020.8 N·m
+        constexpr int64_t SIGMA = 40000000;
+        sim::PhysicsSceneJoint joint{.material = {.strengthPa = SIGMA, .sectionArea = AREA, .sectionModulus = MODULUS}};
+        const auto strength = sim::ResolveJointStrength(joint);
+        Expect(strength.has_value(), "材料の強さと断面で書いたジョイントが通らない");
+        if (!strength)
+            return;
+
+        const int64_t torque = (SIGMA * MODULUS) >> 32;
+        Log(Channel::Physics, Level::Info,
+            "材料の強さ 40 MPa・12.5 cm 角: 引き {:.1f} N・ずれ {:.1f} N・曲げ {:.3f} N·m", strength->force / 65536.0,
+            strength->shear / 65536.0, strength->torque / 65536.0);
+        Expect(strength->force == 625000 * NEWTON, "引きの強さが手の計算 σA = 625 kN と合わない");
+        Expect(strength->shear == 312500 * NEWTON, "ずれの強さが手の計算 σA/2 = 312.5 kN と合わない");
+        Expect(strength->torque == torque, "曲げの強さが手の計算 σS と合わない");
+        Expect(std::abs(strength->torque / 65536.0 - 40e6 * 0.125 * 0.125 * 0.125 / 6) < 0.01,
+               "曲げの強さが σ b h² / 6 ≈ 13020.8 N·m から離れた");
+
+        // ずれの強さ τ を書いた時は τA(10 MPa → 156.25 kN)
+        joint.material.shearStrengthPa = 10000000;
+        Expect(sim::ResolveJointStrength(joint).value_or(sim::PhysicsJointStrength{}).shear == 156250 * NEWTON,
+               "ずれの強さ τ を書いた時の τA が合わない");
+
+        // 0 に切れる小さい値は 1(0 は「切れない」なので、いちばん弱い値にする)
+        const sim::PhysicsSceneJoint tiny{.material = {.strengthPa = 1, .sectionArea = 1, .sectionModulus = 1}};
+        const sim::PhysicsJointStrength weakest = sim::ResolveJointStrength(tiny).value_or(sim::PhysicsJointStrength{});
+        Expect(weakest.force == 1 && weakest.shear == 1 && weakest.torque == 1, "0 に切れた強さが 1 にならない");
+
+        // 直接の値はそのまま(切れる橋の書き方)
+        const sim::PhysicsSceneJoint direct{.breakForce = 7, .breakTorque = 400 * NEWTON};
+        const sim::PhysicsJointStrength passed = sim::ResolveJointStrength(direct).value_or(
+            sim::PhysicsJointStrength{});
+        Expect(passed.force == 7 && passed.shear == 0 && passed.torque == 400 * NEWTON, "直接の値が変わった");
+    }
+
+    // 書き間違いは理由の文で止まり、世界を作る所(CPU の PhysicsWorld・GPU の Create が通る MakePhysicsJoint)で例外になる
+    void TestJointStrengthMistakes() {
+        const sim::PhysicsSceneJointMaterial good{
+            .strengthPa = 1000000, .sectionArea = 1 << 30, .sectionModulus = 1 << 30};
+        sim::PhysicsSceneJoint joint{.material = good};
+
+        joint.breakForce = -1;
+        Expect(Rejects(joint, "直接の値が負"), "直接の値が負でも通った");
+        joint.breakForce = 0;
+
+        joint.material.strengthPa = -1;
+        Expect(Rejects(joint, "材料の強さが負"), "材料の強さが負でも通った");
+        joint.material = good;
+
+        joint.material.sectionModulus = 0;
+        Expect(Rejects(joint, "断面係数が欠け"), "断面係数が無くても通った");
+        joint.material = good;
+
+        joint.material.strengthPa = 0;
+        Expect(Rejects(joint, "材料の強さが欠け"), "断面だけで通った");
+        joint.material = good;
+
+        joint.breakTorque = 400 * NEWTON;
+        Expect(Rejects(joint, "両方の書き方"), "直接の値と材料の両方で通った");
+        joint.breakTorque = 0;
+
+        joint.material.strengthPa = std::numeric_limits<int64_t>::max();
+        joint.material.sectionArea = std::numeric_limits<int64_t>::max();
+        Expect(Rejects(joint, "桁あふれ"), "収まらない強さが通った");
+
+        // 世界を作る所で止まる
+        sim::PhysicsScene scene = sim::MakeBridgeBreakMaterialScene();
+        scene.joints[1].breakTorque = 400 * NEWTON;
+        bool threw = false;
+        try {
+            [[maybe_unused]] const sim::PhysicsWorld world(scene,
+                                                           sim::PhysicsParametersFor(sim::StandardWorldPhysics()));
+        } catch (const std::invalid_argument& error) {
+            threw = true;
+            Log(Channel::Physics, Level::Info, "書き間違いの場面で世界を作ると: {}", error.what());
+        }
+
+        Expect(threw, "書き間違いの場面で世界ができてしまった");
+    }
+
+    // 材料で書いた橋 = 同じ値を直接書いた橋(ハッシュが同じ)・材料で書いた橋も箱で切れる
+    void TestJointStrengthScene() {
+        const sim::PhysicsScene material = sim::MakeBridgeBreakMaterialScene();
+        sim::PhysicsScene direct = material;
+        for (sim::PhysicsSceneJoint& joint : direct.joints) {
+            const sim::PhysicsJointStrength strength = sim::ResolveJointStrength(joint).value_or(
+                sim::PhysicsJointStrength{});
+            joint.material = {};
+            joint.breakForce = strength.force;
+            joint.breakShear = strength.shear;
+            joint.breakTorque = strength.torque;
+        }
+
+        const sim::PhysicsJointStrength middle = sim::ResolveJointStrength(material.joints[1])
+                                                     .value_or(sim::PhysicsJointStrength{});
+        Log(Channel::Physics, Level::Info, "材料で書いた橋の真ん中: 引き {:.1f} N・ずれ {:.1f} N・曲げ {:.3f} N·m",
+            middle.force / 65536.0, middle.shear / 65536.0, middle.torque / 65536.0);
+        Expect(std::abs(middle.torque / 65536.0 - 400) < 1, "材料で書いた橋の曲げの強さが約 400 N·m でない");
+
+        Expect(TestBridgeBreak(material) == TestBridgeBreak(direct),
+               "材料で書いた橋と、同じ値を直接書いた橋のハッシュが違う");
     }
 
     // --- 物の連立(T-1555 本 4・ADR-0591 の (B2))---
@@ -1170,10 +1307,15 @@ int main(int argc, char** argv) {
         TestObjects();
     else if (mode == "joint_break") {
         TestJointDamageStep();
-        TestBridgeBreak();
+        TestBridgeBreak(sim::MakeBridgeBreakScene());
+    } else if (mode == "joint_strength") {
+        TestJointStrengthValues();
+        TestJointStrengthMistakes();
+        TestJointStrengthScene();
     } else {
         Log(Channel::Physics, Level::Error,
-            "使い方: physics_test math | gravity | energy | rolling | convex | joints | joint_break | objects | scene "
+            "使い方: physics_test math | gravity | energy | rolling | convex | joints | joint_break | joint_strength | "
+            "objects | scene "
             "stack|mass_ratio|pile [--full]");
         failureCount = 1;
     }

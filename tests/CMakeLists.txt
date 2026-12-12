@@ -608,6 +608,7 @@ add_test(NAME physics_convex COMMAND physics_test convex)  # 丸めた凸の当�
 add_test(NAME physics_joints COMMAND physics_test joints)  # ジョイント(T-1556): 振り子・鎖・橋が離れない・2 回の実行で一致
 add_test(NAME physics_objects COMMAND physics_test objects)  # 物の連立(T-1555 本 4・(B2)): LDLᵀ の解・物の無い場面のハッシュ・鎖と橋
 add_test(NAME physics_joint_break COMMAND physics_test joint_break)  # ジョイントの傷みと切れ(T-1570): 傷みの進み・橋が箱で切れて板どうしが当たる
+add_test(NAME physics_joint_strength COMMAND physics_test joint_strength)  # ジョイントの強さを材料の強さと断面から(T-1621): 手の計算・書き間違い・直接の値と同じハッシュ
 foreach(_scene IN ITEMS stack mass_ratio pile wall)
   add_test(NAME physics_${_scene} COMMAND physics_test scene ${_scene})
   set_tests_properties(physics_${_scene} PROPERTIES TIMEOUT 600)
@@ -909,7 +910,8 @@ endforeach()
 bicameral_add_gpu_test_case(gpu_physics_impact_box_2 gpu_physics_test gpu --scene impact_box --impact 2 --segment 10 --color-rounds 64)
 # ジョイント(T-1556・D-739): 振り子・鎖 10 本・板 2 枚の橋(箱を落とす)で GPU と CPU がビット一致
 # 切れる橋(T-1570): 100 kg の箱で板どうしのジョイントが切れ、切れた後に板どうしが当たりを取っても GPU と CPU がビット一致
-foreach(_scene IN ITEMS pendulum chain bridge bridge_break)
+# 材料で書いた切れる橋(T-1621): 強さを材料の強さと断面で書いても GPU と CPU がビット一致
+foreach(_scene IN ITEMS pendulum chain bridge bridge_break bridge_break_material)
   bicameral_add_gpu_test_case(gpu_physics_${_scene} gpu_physics_test gpu --scene ${_scene})
 endforeach()
 # 環境の値のホットリロード(T-0444): 落ちている途中で無重力 → 月 → 上限 100 m/s² に替えても GPU と CPU がビット一致

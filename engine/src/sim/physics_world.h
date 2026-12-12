@@ -8,8 +8,10 @@
 
 #include <array>
 #include <cstdint>
+#include <expected>
 #include <map>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -43,7 +45,21 @@ namespace bicameral::sim {
     // 場面の 1 つの物から、刻みを始める前の物を作る
     [[nodiscard]] PhysicsBody MakePhysicsBody(const PhysicsSceneBody& source, int64_t rate);
 
-    // 場面の 1 つのジョイントから、刻みを始める前のジョイントを作る(bodies は MakePhysicsBody で作った物。休む時の向きの差を入れる)
+    // ジョイントの 3 つの強さ(PxJoint の breakForce・breakShear・breakTorque と同じ単位: 2^-16 N・2^-16 N・2^-16 N·m)
+    struct PhysicsJointStrength {
+        int64_t force = 0;
+        int64_t shear = 0;
+        int64_t torque = 0;
+    };
+
+    // 場面のジョイントの強さを決める(T-1621・D-761・ADR-0636)。直接の値(break*)をそのまま使うか、材料の強さ × 断面を計算する。
+    // 材料から出した値が 0 に切れた向きは 1(いちばん弱い)にする(0 は「切れない」の意味なので)。
+    // 書き間違い(負・欠け・両方の書き方・int64 に収まらない)は、どの欄が悪いかの文を返す
+    [[nodiscard]] std::expected<PhysicsJointStrength, std::string> ResolveJointStrength(
+        const PhysicsSceneJoint& source);
+
+    // 場面の 1 つのジョイントから、刻みを始める前のジョイントを作る(bodies は MakePhysicsBody で作った物。休む時の向きの差を入れる)。
+    // 強さの書き間違いは std::invalid_argument(ResolveJointStrength の文)で止める(CPU の世界も GPU の Create も同じ所を通る)
     [[nodiscard]] PhysicsJoint MakePhysicsJoint(const PhysicsSceneJoint& source, std::span<const PhysicsBody> bodies);
 
     // 丸めた凸の当たり(T-1586・T-1591): 凸の物があれば、全部の物の凸包を pool に足し(箱は丸めの無い凸包)、物 → 凸包の番号を返す。

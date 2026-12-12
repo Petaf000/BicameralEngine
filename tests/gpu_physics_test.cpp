@@ -6,7 +6,7 @@
 //   --broadphase compute|graph: 広域の選別 → 接触の幾何を Compute の 2 パスか Work Graph か(既定 graph。T-0092)
 //   --solver compute|graph: 色ごとの解き方を Compute の Dispatch か Work Graph か(既定 compute。T-0092)
 //   --scene wall: れんが 300 個の壁(1 つの大きな島)
-//   --scene pendulum|chain|bridge|bridge_break: ジョイントの場面(振り子・鎖 10 本・板 2 枚の橋・切れる橋。T-1556・T-1570)
+//   --scene pendulum|chain|bridge|bridge_break|bridge_break_material: ジョイントの場面(振り子・鎖 10 本・板 2 枚の橋・切れる橋・材料で書いた切れる橋。T-1556・T-1570・T-1621)
 //   --keep-empty-colors: 使わない色の解も投げる(述語で飛ばさない。T-0094 の比べる用)
 //   --profile: CPU とは比べず、2 回目の実行でパスの種類ごとの GPU 時間(タイムスタンプ)を出す(T-0092)
 //   --iterations n / --color-rounds n: 反復の回数と彩色の回数を替える(測りの口。既定は変えない。T-1410)。
@@ -81,7 +81,7 @@ namespace {
         double positionToleranceMillimeters = 5.0;                  // 丸めた凸の場面の位置の差の上限(T-1591)
         bool tolerant = false;             // 丸めた凸の場面: CPU とは許容誤差で比べる(場面から決める。T-1591)
         bool toleranceReportOnly = false;  // 軌跡の差を出すだけ(--tolerance-report-only)
-        int impactIndex = 0;  // impact_rounded / impact_box の 7 場面の番号(--impact。T-1592)
+        int impactIndex = 0;               // impact_rounded / impact_box の 7 場面の番号(--impact。T-1592)
         // convex_pile の丸め = 一番短い半分の辺 / これ(0 = 丸め 0。T-1592 の切り分け)
         uint32_t pileRoundingDivisor = 4;
         // 0 より大きければ、食い込みがこれを超えた刻みを出す(T-1592 の切り分け)
@@ -395,6 +395,9 @@ namespace {
 
         if (name == "bridge_break")
             return sim::MakeBridgeBreakScene();
+
+        if (name == "bridge_break_material")
+            return sim::MakeBridgeBreakMaterialScene();
 
         return sim::MakeStackScene();
     }
@@ -798,10 +801,10 @@ namespace {
             arguments.erase(arguments.begin() + (std::ptrdiff_t)index, arguments.begin() + (std::ptrdiff_t)index + 2);
         }
 
-        const std::array<std::string_view, 14> scenes = {
-            "impact_rounded", "impact_box",  "convex_contacts", "stack",      "mass_ratio",
-            "pile",           "wall",        "pendulum",        "chain",      "bridge",
-            "bridge_break",   "convex_drop", "convex_pile",     "convex_heap"};
+        const std::array<std::string_view, 15> scenes = {
+            "impact_rounded", "impact_box",  "convex_contacts", "stack",       "mass_ratio",
+            "pile",           "wall",        "pendulum",        "chain",       "bridge",
+            "bridge_break",   "convex_drop", "convex_pile",     "convex_heap", "bridge_break_material"};
         if (std::ranges::find(scenes, options.sceneName) == scenes.end())
             return std::nullopt;
 
