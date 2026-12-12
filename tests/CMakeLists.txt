@@ -597,6 +597,11 @@ add_executable(f16_pack_test f16_pack_test.cpp)
 target_link_libraries(f16_pack_test PRIVATE bicameral_fixed)
 add_test(NAME f16_pack COMMAND f16_pack_test)
 
+# 気体の柔らかい圧の式の芯(shaders/common/soft_air.hlsli・T-1645・ADR-0642): 係数・静かな部屋・量の保存・浮動小数点の模型と許容誤差で
+add_executable(soft_air_test soft_air_test.cpp)
+target_link_libraries(soft_air_test PRIVATE bicameral_fixed)
+add_test(NAME soft_air COMMAND soft_air_test)
+
 # 整数の AVBD(T-0016)。場面のテストは数十秒かかる(debug はもっと)
 add_executable(physics_test physics_test.cpp)
 target_link_libraries(physics_test PRIVATE bicameral_physics bicameral_core)
@@ -658,6 +663,11 @@ bicameral_add_gpu_test_case(gpu_fixed_warp gpu_fixed_test warp --warp --queue co
 bicameral_add_gpu_test(gpu_f16_pack_test)
 bicameral_add_gpu_test_case(gpu_f16_pack gpu_f16_pack_test gpu --queue compute)
 bicameral_add_gpu_test_case(gpu_f16_pack_warp gpu_f16_pack_test warp --warp --queue compute)
+
+# 気体の柔らかい圧の式の芯を GPU で(T-1645・ADR-0642。整数なので RTX・WARP・CPU がビット単位で同じ = D-755 の物差し)
+bicameral_add_gpu_test(gpu_soft_air_test)
+bicameral_add_gpu_test_case(gpu_soft_air gpu_soft_air_test gpu --queue compute)
+bicameral_add_gpu_test_case(gpu_soft_air_warp gpu_soft_air_test warp --warp --queue compute)
 
 bicameral_add_gpu_test(gpu_reaction_test)
 target_link_libraries(gpu_reaction_test PRIVATE bicameral_reaction)
