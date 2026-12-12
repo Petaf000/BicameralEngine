@@ -36,7 +36,7 @@ struct ManifoldHeader {
 // u14 熱の入口 [substeps][bodyCount × slotsPerBody][PX_MANIFOLD_POINTS](PxHeatEntry。T-0542)/
 // u15 熱の帳簿(PxHeatLedger 32 バイト + 刻みの中の和 HEAT_SUM_*)/
 // u16 ジョイント [max(1, jointCount)](PxJoint。T-1556)/
-// u17 物ごとのジョイントの一覧 [bodyCount][1 + PX_GPU_MAX_JOINTS_PER_BODY](先頭が数、続けてジョイントの番号 | 物が A なら INCIDENT_IS_A。動く物だけ)/
+// u17 物ごとのジョイントの一覧(詰めた一覧: 始まり n + 1・書いた数 n・中身。ジョイントの番号 | 物が A なら INCIDENT_IS_A。動く物だけ。T-1602)/
 // t0 パラメータ 1 個 / t1 場面から作った初めの物 / t2 場面から作った初めのジョイント /
 // t3 丸めた凸の池(ByteAddressBuffer。見出し + 物ごとの凸包の番号・凸包・頂点・面・辺・輪。読むのは sim/physics_convex.hlsl だけ。T-1591)
 RWStructuredBuffer<PxBody> g_bodies : register(u0);
@@ -98,13 +98,16 @@ static const uint32_t STATS_CONTACT_COUNT = 8;
 static const uint32_t STATS_COLOR_COUNT = 12;
 static const uint32_t STATS_SOLVE_FAILURES = 16;
 static const uint32_t STATS_OVERFLOW = 20;
+static const uint32_t STATS_SLOTS_NEEDED = 24;     // あふれた持ち主が要った枠の数の最大(あふれなければ 0。T-1602)
+static const uint32_t STATS_INCIDENT_NEEDED = 28;  // あふれた物が要った組の一覧の数の最大(あふれなければ 0。T-1602)
 
 // --- overflow の印 ---
 static const uint32_t OVERFLOW_SLOTS = 1;      // 持ち主の枠が足りない
 static const uint32_t OVERFLOW_INCIDENT = 2;   // 物の組の一覧が足りない
 static const uint32_t OVERFLOW_UNCOLORED = 4;  // 彩色の回数が足りない(塗れなかった物がある)
 static const uint32_t OVERFLOW_COLORS = 8;     // 色の数が PX_GPU_MAX_COLORS を超えた
-static const uint32_t OVERFLOW_JOINTS = 16;    // 物のジョイントの一覧が足りない(PX_GPU_MAX_JOINTS_PER_BODY。T-1556)
+static const uint32_t
+    OVERFLOW_JOINTS = 16;  // 物のジョイントの一覧が CPU の数えと合わない(T-1602 から詰めた一覧なので起きない)
 
 static const uint32_t INCIDENT_IS_A = 0x80000000u;
 
@@ -197,6 +200,7 @@ void AddIncident(uint32_t body, uint32_t entry) {
     InterlockedAdd(g_incidentCounts[body], 1, position);
     if (position >= g_incidentPerBody) {
         Flag(OVERFLOW_INCIDENT);
+        g_stats.InterlockedMax(STATS_INCIDENT_NEEDED, position + 1);  // あふれた時だけ(普段は原子的な操作を足さない)
         return;
     }
 
@@ -213,28 +217,34 @@ uint32_t PartnerOf(uint32_t entry) {
     return (entry & INCIDENT_IS_A) != 0 ? g_manifolds[index].bodyB : g_manifolds[index].bodyA;
 }
 
-// --- ジョイントの一覧(T-1556)---
-// 物ごとの一覧は初め(BuildJointLists)に 1 回だけ作る。切れたジョイントも残し、読む側が飛ばす(IsJointLive・IsJoinedPair)
-static const uint32_t JOINT_LIST_STRIDE = 1 + PX_GPU_MAX_JOINTS_PER_BODY;
+// --- ジョイントの一覧(T-1556。T-1602 で物ごとの固定の数〔8〕をやめ、詰めた一覧〔CSR〕にした)---
+// u17 の並び: [0, n] 物ごとの一覧の始まり(n + 1 個。CPU が作った時に数えて 1 度だけ写す = 変わらない)/
+// [n + 1, 2n] 物ごとの書いた数(Initialize が 0 に)/ [2n + 1, ...) 一覧の中身(ジョイントの番号 | 物が A なら INCIDENT_IS_A)。
+// 中身は初め(BuildJointLists)に 1 回だけ作る。切れたジョイントも残し、読む側が飛ばす(IsJointLive・IsJoinedPair)。
+// 始まりは場面のジョイントから数えるので一覧はあふれない(物 1 つに何本つないでもよい)
 static const uint32_t NO_NEIGHBOR = 0xFFFFFFFFu;
 
+uint32_t JointListStart(uint32_t body) {
+    return g_jointLists[body];
+}
+
 uint32_t JointListCount(uint32_t body) {
-    return min(g_jointLists[body * JOINT_LIST_STRIDE], PX_GPU_MAX_JOINTS_PER_BODY);
+    return g_jointLists[body + 1] - g_jointLists[body];
 }
 
 uint32_t JointListEntry(uint32_t body, uint32_t e) {
-    return g_jointLists[body * JOINT_LIST_STRIDE + 1 + e];
+    return g_jointLists[2 * g_bodyCount + 1 + JointListStart(body) + e];
 }
 
 void AddJointListEntry(uint32_t body, uint32_t entry) {
     uint32_t position = 0;
-    InterlockedAdd(g_jointLists[body * JOINT_LIST_STRIDE], 1, position);
-    if (position >= PX_GPU_MAX_JOINTS_PER_BODY) {
+    InterlockedAdd(g_jointLists[g_bodyCount + 1 + body], 1, position);
+    if (position >= JointListCount(body)) {  // CPU の数えと合わない(起きない。起きたら印)
         Flag(OVERFLOW_JOINTS);
         return;
     }
 
-    g_jointLists[body * JOINT_LIST_STRIDE + 1 + position] = entry;
+    g_jointLists[2 * g_bodyCount + 1 + JointListStart(body) + position] = entry;
 }
 
 uint32_t JointPartnerOf(uint32_t entry) {
@@ -413,12 +423,11 @@ bool GridBoxesOverlap(int3 lowA, int3 highA, uint32_t j) {
     return all(lowA <= highB) && all(lowB <= highA);
 }
 
-// 候補 j を持ち主 i の枠へ番号の昇順に入れる。枠が埋まっていれば印を付け、大きい番号の方を落とす
+// 候補 j を持ち主 i の枠へ番号の昇順に入れる。枠が埋まっていれば大きい番号の方を落とす(印は呼ぶ側の NoteSlotsNeeded)
 // (総当たりが番号の昇順に入れて、埋まった後を落とすのと同じ中身)
 uint32_t InsertCandidate(uint32_t i, uint32_t count, uint32_t j) {
     const uint32_t base = i * g_slotsPerBody;
     if (count == g_slotsPerBody) {
-        Flag(OVERFLOW_SLOTS);
         if (count == 0 || j > g_candidates[base + count - 1])
             return count;
 
@@ -433,6 +442,15 @@ uint32_t InsertCandidate(uint32_t i, uint32_t count, uint32_t j) {
 
     g_candidates[base + k] = j;
     return count + 1;
+}
+
+// 持ち主の候補が枠より多かったら、印と要った枠の数(計器。T-1602。あふれた時だけ原子的な操作)
+void NoteSlotsNeeded(uint32_t needed, uint32_t count) {
+    if (needed <= count)
+        return;
+
+    Flag(OVERFLOW_SLOTS);
+    g_stats.InterlockedMax(STATS_SLOTS_NEEDED, needed);
 }
 
 // 持ち主 i(動く・世界にいる)と相手 j を組にするか(総当たりと格子で共通の判定)
@@ -456,19 +474,16 @@ bool IsCandidatePair(uint32_t i, PxBody self, uint32_t j, PxParameters p, int64_
 // 総当たり(格子が無いとき・持ち主が大きい物のとき)
 uint32_t CollectCandidatesAll(uint32_t i, PxBody self, PxParameters p, int64_t rate) {
     uint32_t count = 0;
+    uint32_t needed = 0;  // 枠が足りなくても数え続ける(計器: 要った枠の数。T-1602)
     for (uint32_t j = 0; j < g_bodyCount; ++j) {
         if (!IsCandidatePair(i, self, j, p, rate))
             continue;
 
-        if (count == g_slotsPerBody) {
-            Flag(OVERFLOW_SLOTS);
-            continue;
-        }
-
-        g_candidates[i * g_slotsPerBody + count] = j;
-        count += 1;
+        needed += 1;
+        count = InsertCandidate(i, count, j);
     }
 
+    NoteSlotsNeeded(needed, count);
     return count;
 }
 
@@ -480,6 +495,7 @@ uint32_t CollectCandidatesInGrid(uint32_t i, PxBody self, PxParameters p, int64_
     const int3 boxHigh = GridLoad3(i, GRID_BODY_BOX_HIGH);
     const uint32_t info = GridInfo(i);
     uint32_t count = 0;
+    uint32_t needed = 0;  // 計器: 要った枠の数(T-1602)
     for (uint32_t cell = 0; cell < GRID_CELLS_PER_BODY; ++cell) {
         int3 offset;
         if (!GridCellOffset(info, cell, offset))
@@ -501,18 +517,25 @@ uint32_t CollectCandidatesInGrid(uint32_t i, PxBody self, PxParameters p, int64_
             if (any(otherLow + otherOffset != here) || any(corner != here))  // ハッシュの衝突・別の格子で数える組
                 continue;
 
-            if (IsCandidatePair(i, self, j, p, rate))
-                count = InsertCandidate(i, count, j);
+            if (!IsCandidatePair(i, self, j, p, rate))
+                continue;
+
+            needed += 1;
+            count = InsertCandidate(i, count, j);
         }
     }
 
     const uint32_t bigCount = g_candidates[GridHeaderIndex(GRID_HEADER_BIG_COUNT)];
     for (uint32_t k = 0; k < bigCount; ++k) {
         const uint32_t j = g_candidates[GridBigIndex(k)];
-        if (GridBoxesOverlap(boxLow, boxHigh, j) && IsCandidatePair(i, self, j, p, rate))
-            count = InsertCandidate(i, count, j);
+        if (!GridBoxesOverlap(boxLow, boxHigh, j) || !IsCandidatePair(i, self, j, p, rate))
+            continue;
+
+        needed += 1;
+        count = InsertCandidate(i, count, j);
     }
 
+    NoteSlotsNeeded(needed, count);
     return count;
 }
 

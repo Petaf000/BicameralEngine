@@ -67,6 +67,8 @@ namespace bicameral::sim {
 
         // physics_graph.hlsl の BroadphaseNode の NumThreads と NodeMaxDispatchGrid
         constexpr uint32_t BROADPHASE_THREADS = 16;
+        constexpr uint32_t
+            GRAPH_MAX_SLOTS_PER_BODY = 16;  // physics_graph.hlsl の PHYSICS_GRAPH_MAX_SLOTS_PER_BODY(T-1602)
         constexpr uint32_t BROADPHASE_MAX_GROUPS = 1024;
 
         // physics_bindings.hlsli の BROADPHASE_GROUP_THREADS(Compute の Broadphase の 1 グループ。T-1627)
@@ -142,6 +144,25 @@ namespace bicameral::sim {
                    bodyCount * GRID_CELLS_PER_BODY + bodyCount;
         }
 
+        // u17 の物ごとのジョイントの一覧の始まり(n + 1 個。physics_bindings.hlsli の JointListStart。T-1602)。
+        // 動く物の端だけ数える(BuildJointLists が一覧に入れるのと同じ)ので、一覧は場面のジョイントの数ちょうどになりあふれない
+        std::vector<uint32_t> JointListStarts(std::span<const PhysicsJoint> joints,
+                                              std::span<const PhysicsBody> bodies) {
+            std::vector<uint32_t> starts(bodies.size() + 1, 0);
+            for (const PhysicsJoint& joint : joints) {
+                if (PxIsDynamic(bodies[joint.bodyA]))
+                    starts[joint.bodyA + 1] += 1;
+
+                if (PxIsDynamic(bodies[joint.bodyB]))
+                    starts[joint.bodyB + 1] += 1;
+            }
+
+            for (size_t i = 1; i < starts.size(); ++i)
+                starts[i] += starts[i - 1];
+
+            return starts;
+        }
+
         uint32_t GroupsFor(uint32_t threadCount) {
             return (threadCount + THREADS_PER_GROUP - 1) / THREADS_PER_GROUP;
         }
@@ -161,6 +182,11 @@ namespace bicameral::sim {
 
         if (options.slotsPerBody > PX_GPU_MAX_SLOTS_PER_BODY)
             return std::unexpected(std::format("slotsPerBody は {} まで", PX_GPU_MAX_SLOTS_PER_BODY));
+
+        // Work Graph の広域の選別は 1 グループの出力の上限(256 件 = 16 スレッド × 16 枠)から枠 16 まで。
+        // それより多い枠は Compute の広域の選別で(同じ候補・同じ結果。T-1602)
+        if (options.slotsPerBody > GRAPH_MAX_SLOTS_PER_BODY)
+            result.m_options.broadphaseGraph = false;
 
         if (auto created = result.CreatePipelines(device); !created)
             return std::unexpected(created.error());
@@ -236,13 +262,14 @@ namespace bicameral::sim {
             2 * slots * PX_MANIFOLD_POINTS * sizeof(PhysicsContactPoint),  // u9 組の点
             slots * sizeof(PxContactGeometry),  // u10 接触の幾何(GPU だけが読み書き。HLSL の間隔は C++ の大きさ以下)
             COLOR_DISPATCH_ARGS_OFFSET +
-                COLOR_COUNT * COLOR_DISPATCH_ARGS_BYTES,               // u11 色ごとの GPU の入力 + 間接の引数
-            COLOR_COUNT * n * sizeof(uint32_t),                        // u12 色ごとの物の一覧
-            COLOR_COUNT * sizeof(uint64_t),                            // u13 その色の物がいる(述語)
-            heatEntries * sizeof(PxHeatEntry),                         // u14 熱の入口(T-0542)
-            HEAT_BUFFER_BYTES,                                         // u15 熱の帳簿
-            jointSlots * sizeof(PhysicsJoint),                         // u16 ジョイント(T-1556)
-            n * (1 + PX_GPU_MAX_JOINTS_PER_BODY) * sizeof(uint32_t)};  // u17 物ごとのジョイントの一覧
+                COLOR_COUNT * COLOR_DISPATCH_ARGS_BYTES,  // u11 色ごとの GPU の入力 + 間接の引数
+            COLOR_COUNT * n * sizeof(uint32_t),           // u12 色ごとの物の一覧
+            COLOR_COUNT * sizeof(uint64_t),               // u13 その色の物がいる(述語)
+            heatEntries * sizeof(PxHeatEntry),            // u14 熱の入口(T-0542)
+            HEAT_BUFFER_BYTES,                            // u15 熱の帳簿
+            jointSlots * sizeof(PhysicsJoint),            // u16 ジョイント(T-1556)
+            (2 * n + 1 + 2 * (uint64_t)m_jointCount) *
+                sizeof(uint32_t)};  // u17 物ごとのジョイントの一覧(詰めた一覧。T-1602)
         for (size_t i = 0; i < uavBytes.size(); ++i) {
             m_uavs[i] = gpu::CreateBuffer(device, uavBytes[i], gpu::BufferKind::UnorderedAccess);
             if (!m_uavs[i])
@@ -267,6 +294,13 @@ namespace bicameral::sim {
         std::vector<PhysicsJoint> initialJoints(jointSlots);
         for (size_t index = 0; index < scene.joints.size(); ++index)
             initialJoints[index] = MakePhysicsJoint(scene.joints[index], initialBodies);
+
+        const std::vector<uint32_t> jointListStarts = JointListStarts(
+            std::span<const PhysicsJoint>(initialJoints).first(m_jointCount), initialBodies);
+        m_jointListStartsUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(jointListStarts)));
+        m_jointListStartsUploaded = false;
+        if (!m_jointListStartsUpload)
+            return std::unexpected("ジョイントの一覧の始まりのバッファを作れない");
 
         const std::array<PxParameters, 1> parameterArray = {m_parameters};
         m_srvs = {CreateUploadBuffer(device, std::span<const PxParameters>(parameterArray)),
@@ -509,6 +543,15 @@ namespace bicameral::sim {
         if (!m_convexPoolUploaded) {       // 丸めた凸の池を既定のヒープへ(変わらない表。1 度だけ。T-1591)
             gpu::RecordResidentUploads(list, std::span(&m_convexPool, 1));
             m_convexPoolUploaded = true;
+        }
+
+        if (!m_jointListStartsUploaded) {  // ジョイントの一覧の始まり(変わらない。作った直後の COMMON から写す。T-1602)
+            const uint64_t bytes = ((uint64_t)m_bodyCount + 1) * sizeof(uint32_t);
+            list->CopyBufferRegion(m_uavs[17].Get(), 0, m_jointListStartsUpload.Get(), 0, bytes);
+            const D3D12_RESOURCE_BARRIER barrier = gpu::Transition(m_uavs[17].Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &barrier);
+            m_jointListStartsUploaded = true;
         }
 
         RecordPass(list, debugRing, Pass::Initialize, BaseConstants(), std::max(m_bodyCount, m_jointCount));

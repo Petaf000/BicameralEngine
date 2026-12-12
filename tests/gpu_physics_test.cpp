@@ -21,6 +21,9 @@
 //     --tolerance-report-only: 軌跡の差を出すだけで落とさない(山のように軌跡が分かれていく場面。2 回の一致と overflow は見る)
 //   --scene impact_rounded|impact_box --impact n: 試作 physics_lab --impact の 7 場面の n 番目(0〜6)の割れた直後の欠片(T-1592)。
 //     丸めた凸(塊ごとに凸包 1 つ)か箱。置いた時・積もった後の食い込みと止まった刻みを試作と同じ測りで出す(--segment 1 で刻みごと)
+//   --slots-per-body n / --incident-per-body n: GPU の持ち主の枠と物の組の一覧の数(既定は GpuPhysicsOptions。T-1602)。
+//     overflow の時は要った数(GpuPhysicsStats::slotsNeeded・incidentNeeded)を出す
+//   --joints-per-body n: impact_* の場面で全域木の後に足すジョイントの物 1 つあたりの上限(既定 8・0 = 上限なし。T-1602)
 //   --penetration-trace mm: 食い込みがこれを超えた刻み(CPU は一番深い組の点も)を出す / --pile-rounding-divisor n: convex_pile の丸め(T-1592)
 //   --scene convex_contacts: 当たりの有無の比べ(T-1591)。向きの違う丸めた凸(3 種)を格子に近づけて置き、無重力で 1 刻み進め、
 //     組ができた物の対の集まりを CPU と GPU で比べる(違う対の数 / 両方の和集合 < 1 %)
@@ -79,6 +82,9 @@ namespace {
         uint32_t iterations = 0;                                    // 0 = 既定(PxDefaultParameters)。T-1410
         uint32_t dispatchedColors = 0;                              // 0 = 全部(T-1523 の測り)
         uint32_t colorRounds = 0;                                   // 0 = 既定(GpuPhysicsOptions)。T-1410
+        uint32_t slotsPerBody = 0;                                  // 0 = 既定(GpuPhysicsOptions)。T-1602
+        uint32_t incidentPerBody = 0;                               // 0 = 既定(GpuPhysicsOptions)。T-1602
+        int jointsPerBody = 8;                                      // impact_* の場面のジョイントの選び(T-1602)
         uint32_t rollingResistanceQ16 = 0;                          // 全部の物の転がりの抵抗(--rolling。T-1555)
         sim::WorldPhysics world = sim::StandardWorldPhysics();      // 世界の重力(--gravity µm/s²。T-0423)
         std::vector<std::pair<uint64_t, uint32_t>> gravityChanges;  // (刻み, その刻みからの重力 µm/s²)。T-0444
@@ -366,7 +372,8 @@ namespace {
 
     sim::PhysicsScene MakeScene(std::string_view name, const PhysicsTestOptions& options) {
         if (name == "impact_rounded" || name == "impact_box") {
-            auto scene = lab::MakeImpactEngineScene(options.impactIndex, name == "impact_rounded");
+            auto scene = lab::MakeImpactEngineScene(options.impactIndex, name == "impact_rounded",
+                                                    options.jointsPerBody);
             return scene ? *scene : sim::PhysicsScene{};
         }
 
@@ -427,10 +434,16 @@ namespace {
         }
     }
 
+    // あふれの計器(T-1602): 印と、要った枠・一覧の数
+    std::string OverflowMessage(const sim::GpuPhysicsStats& stats) {
+        return std::format("GPU の固定の数が足りない(overflow {:#x}・要った枠 {}・要った組の一覧 {})", stats.overflow,
+                           stats.slotsNeeded, stats.incidentNeeded);
+    }
+
     // CPU の統計と GPU の統計を比べる(区間の最後の刻み)
     std::string CompareStats(const sim::PhysicsStepStats& cpu, const sim::GpuPhysicsStats& gpu) {
         if (gpu.overflow != 0)
-            return std::format("GPU の固定の数が足りない(overflow {:#x})", gpu.overflow);
+            return OverflowMessage(gpu);
 
         if (cpu.maxPenetration != gpu.maxPenetration || cpu.contactCount != gpu.contactCount ||
             cpu.colorCount != gpu.colorCount || cpu.solveFailures != gpu.solveFailures) {
@@ -533,6 +546,12 @@ namespace {
         if (testOptions.colorRounds != 0)
             physicsOptions.colorRounds = testOptions.colorRounds;
 
+        if (testOptions.slotsPerBody != 0)
+            physicsOptions.slotsPerBody = testOptions.slotsPerBody;
+
+        if (testOptions.incidentPerBody != 0)
+            physicsOptions.incidentPerBody = testOptions.incidentPerBody;
+
         if (testOptions.dispatchedColors != 0)
             physicsOptions.dispatchedColors = testOptions.dispatchedColors;
 
@@ -551,7 +570,7 @@ namespace {
     std::string Accumulate(Tolerance& tolerance, const sim::PhysicsWorld& world,
                            const std::vector<sim::PhysicsBody>& bodies, const sim::GpuPhysicsStats& stats) {
         if (stats.overflow != 0)
-            return std::format("GPU の固定の数が足りない(overflow {:#x})", stats.overflow);
+            return OverflowMessage(stats);
 
         const uint32_t cpuContacts = world.Stats().contactCount;
         tolerance.cpuContacts += cpuContacts;
@@ -790,6 +809,12 @@ namespace {
                 options.rollingResistanceQ16 = (uint32_t)std::stoul(std::string(value));
             else if (name == "--color-rounds")
                 options.colorRounds = (uint32_t)std::stoul(std::string(value));
+            else if (name == "--slots-per-body")
+                options.slotsPerBody = (uint32_t)std::stoul(std::string(value));
+            else if (name == "--incident-per-body")
+                options.incidentPerBody = (uint32_t)std::stoul(std::string(value));
+            else if (name == "--joints-per-body")
+                options.jointsPerBody = std::stoi(std::string(value));
             else if (name == "--dispatch-colors")
                 options.dispatchedColors = (uint32_t)std::stoul(std::string(value));
             else if (name == "--segment")
@@ -1053,7 +1078,8 @@ namespace {
                 "[--ticks n] [--segment n] [--gravity µm/s²] [--gravity-change 刻み:µm/s²,...] [--broadphase "
                 "compute|graph] "
                 "[--solver compute|graph|list] [--broadphase-pairs grid|all] "
-                "[--keep-empty-colors] [--profile] [--iterations n] [--color-rounds n]");
+                "[--keep-empty-colors] [--profile] [--iterations n] [--color-rounds n] [--slots-per-body n] "
+                "[--incident-per-body n] [--joints-per-body n]");
             return 2;
         }
 

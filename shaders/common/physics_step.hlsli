@@ -21,8 +21,10 @@ FX_CONST int64_t PX_ALPHA_ONE_Q16 = 65536;
 FX_CONST int64_t PX_NORMAL_SIMILARITY = 1020054733;  // 0.95(Q1.30)
 FX_CONST int32_t PX_NO_COLOR = -1;
 FX_CONST int32_t PX_GPU_MAX_COLORS = 16;  // GPU は色ごとに 1 回ずつ解くパスを固定の数だけ投げる(T-0090)
-// GPU の持ち主の枠の数の上限(Work Graph の広域の選別が出すレコードの数はコンパイル時に決める。T-0092)
-FX_CONST uint32_t PX_GPU_MAX_SLOTS_PER_BODY = 16;
+// GPU の持ち主の枠の数の上限(Work Graph の広域の選別が出すレコードの数はコンパイル時に決める。T-0092)。
+// 32: 割れた直後の欠片で 16 があふれた(T-1602)。使う数は GpuPhysicsOptions::slotsPerBody(既定 16)。
+// Work Graph の広域の選別は 1 グループ 256 件の出力の上限から 16 まで(physics_graph.hlsl。17 以上は Compute の広域の選別)
+FX_CONST uint32_t PX_GPU_MAX_SLOTS_PER_BODY = 32;
 
 // --- 物 ---------------------------------------------------------------------------------------
 struct PxBody {
@@ -720,7 +722,6 @@ FX_CONST int64_t PX_JOINT_HARD = -1;
 FX_CONST uint32_t PX_JOINT_BROKEN = 1;               // flags: 切れた(T-1570。刻みの終わりの PxJointDamageStep が立てる)
 FX_CONST uint32_t PX_JOINT_DAMAGE_FULL = 1u << 16;   // 傷み 1(切れる)。傷みと力の比は Q16
 FX_CONST uint32_t PX_TURN_TO_CONSTRAINT_SHIFT = 18;  // 回りの角(Q30)× lever(2^-20 m)/ 2^18 = C(2^-32 m)
-FX_CONST uint32_t PX_GPU_MAX_JOINTS_PER_BODY = 8;    // GPU の物 1 つあたりのジョイントの一覧の数
 
 struct PxJoint {
     // --- つなぐ物 ---
