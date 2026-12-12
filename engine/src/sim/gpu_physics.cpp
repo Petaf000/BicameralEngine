@@ -67,6 +67,8 @@ namespace bicameral::sim {
 
         // physics_graph.hlsl の BroadphaseNode の NumThreads と NodeMaxDispatchGrid
         constexpr uint32_t BROADPHASE_THREADS = 16;
+        constexpr uint32_t
+            GRAPH_MAX_SLOTS_PER_BODY = 16;  // physics_graph.hlsl の PHYSICS_GRAPH_MAX_SLOTS_PER_BODY(T-1602)
         constexpr uint32_t BROADPHASE_MAX_GROUPS = 1024;
 
         // physics_bindings.hlsli の BROADPHASE_GROUP_THREADS(Compute の Broadphase の 1 グループ。T-1627)
@@ -180,6 +182,11 @@ namespace bicameral::sim {
 
         if (options.slotsPerBody > PX_GPU_MAX_SLOTS_PER_BODY)
             return std::unexpected(std::format("slotsPerBody は {} まで", PX_GPU_MAX_SLOTS_PER_BODY));
+
+        // Work Graph の広域の選別は 1 グループの出力の上限(256 件 = 16 スレッド × 16 枠)から枠 16 まで。
+        // それより多い枠は Compute の広域の選別で(同じ候補・同じ結果。T-1602)
+        if (options.slotsPerBody > GRAPH_MAX_SLOTS_PER_BODY)
+            result.m_options.broadphaseGraph = false;
 
         if (auto created = result.CreatePipelines(device); !created)
             return std::unexpected(created.error());

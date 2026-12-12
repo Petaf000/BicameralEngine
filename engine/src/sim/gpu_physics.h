@@ -42,6 +42,7 @@ namespace bicameral::sim {
         uint32_t colorRounds = 24;      // 彩色(Jones-Plassmann)の回数(剥がしの PX_COLOR_PEEL_ROUNDS + 1 パスは別)
 
         // 広域の選別 → 接触の幾何を Work Graph(physics_graph.hlsl)で走らせる。false なら Compute の 2 パス(T-0092。ADR-0002「計測」)
+        // slotsPerBody が 16 を超える時は Compute で(Work Graph の 1 グループの出力の上限。結果は同じ。T-1602)
         bool broadphaseGraph = true;
         GpuPhysicsSolver solver = GpuPhysicsSolver::ComputeList;
 

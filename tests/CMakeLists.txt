@@ -925,14 +925,21 @@ bicameral_add_gpu_test_case(gpu_physics_convex_heap_alternative gpu_physics_test
 # 600 ティック(箱 40 個まで): 900 ティックでは軌跡によって持ち主の物 1 つの組の枠(16)があふれることがある(T-1602。T-1592 で見つけた)
 bicameral_add_gpu_test_case(gpu_physics_convex_pile_rolling gpu_physics_test gpu --scene convex_pile --rolling 6554 --ticks 600
                             --segment 10 --tolerance-report-only)
+# 900 ティック(箱 50 個)を枠 32 で(T-1602: 枠の上限 32。17 以上は Compute の広域の選別)
+bicameral_add_gpu_test_case(gpu_physics_convex_pile_rolling_900 gpu_physics_test gpu --scene convex_pile --rolling 6554 --ticks 900
+                            --segment 10 --slots-per-body 32 --tolerance-report-only)
 # 割れた直後の欠片(T-1592・T-1555 の本 4b ③): 試作 physics_lab --impact の 7 場面の 2 番(寄せる上限 8)・6 番(η × 4)を、塊ごとに丸めた凸 1 つ +
 # 硬いジョイントで(軌跡の差は出すだけ・2 回の一致と overflow を見る)。箱の版(2 番)は GPU と CPU がビット一致。
 # 彩色の回数 64: つないだ欠片の組の図は既定の 24 回では塗り切れない(overflow 4。T-1602)
-foreach(_impact IN ITEMS 2 6)
+# 枠 32(T-1602): 寄せない 0・1 番は持ち主の物 1 つの組の枠 16 があふれた
+foreach(_impact IN ITEMS 0 1 2 3 4 5 6)
   bicameral_add_gpu_test_case(gpu_physics_impact_rounded_${_impact} gpu_physics_test gpu --scene impact_rounded --impact ${_impact}
-                              --segment 10 --color-rounds 64 --tolerance-report-only)
+                              --segment 10 --color-rounds 64 --slots-per-body 32 --tolerance-report-only)
 endforeach()
 bicameral_add_gpu_test_case(gpu_physics_impact_box_2 gpu_physics_test gpu --scene impact_box --impact 2 --segment 10 --color-rounds 64)
+# ジョイントの一覧の上限なし(T-1602: 物ごとの固定の数 8 をやめた詰めた一覧)。試作のつなぎ目を物 1 つあたりの上限なしで渡し、箱の版で CPU とビット一致
+bicameral_add_gpu_test_case(gpu_physics_impact_box_2_all_joints gpu_physics_test gpu --scene impact_box --impact 2 --segment 10
+                            --color-rounds 64 --joints-per-body 0)
 # ジョイント(T-1556・D-739): 振り子・鎖 10 本・板 2 枚の橋(箱を落とす)で GPU と CPU がビット一致
 # 切れる橋(T-1570): 100 kg の箱で板どうしのジョイントが切れ、切れた後に板どうしが当たりを取っても GPU と CPU がビット一致
 # 材料で書いた切れる橋(T-1621): 強さを材料の強さと断面で書いても GPU と CPU がビット一致

@@ -15,8 +15,10 @@
 #include "sim/physics_bindings.hlsli"
 
 // 広域の選別の 1 グループのスレッド数。ブロードキャストのノードの出力は 1 グループ 256 件まで(仕様)なので、
-// 16 スレッド × 枠 16 = 256(gpu_physics.cpp の BROADPHASE_THREADS と同じ)
+// 16 スレッド × 枠 16 = 256(gpu_physics.cpp の BROADPHASE_THREADS と同じ)。枠が 16 より多い時は Compute の広域の選別を使う
+// (gpu_physics.cpp の GRAPH_MAX_SLOTS_PER_BODY。T-1602。32 枠を 8 スレッドで出すとグループが半分の波になる)
 static const uint32_t PHYSICS_BROADPHASE_THREADS = 16;
+static const uint32_t PHYSICS_GRAPH_MAX_SLOTS_PER_BODY = 16;
 
 struct PhysicsGridRecord {
     uint32_t groupCount : SV_DispatchGrid;  // ceil(物の数 / PHYSICS_BROADPHASE_THREADS)
@@ -33,7 +35,7 @@ struct PhysicsPairRecord {
 
 // clang-format は HLSL のノードの属性を並べ崩すので、属性つきの宣言だけ整形を止める
 // clang-format off
-// 持ち主の物 1 つ → 相手のいる枠ごとに 1 件(最大 PX_GPU_MAX_SLOTS_PER_BODY 件)。使わない枠は空にする
+// 持ち主の物 1 つ → 相手のいる枠ごとに 1 件(最大 PHYSICS_GRAPH_MAX_SLOTS_PER_BODY 件)。使わない枠は空にする
 [Shader("node")]
 [NodeLaunch("broadcasting")]
 [NodeMaxDispatchGrid(1024, 1, 1)]
@@ -41,7 +43,7 @@ struct PhysicsPairRecord {
 [NodeIsProgramEntry]
 
 void BroadphaseNode(DispatchNodeInputRecord<PhysicsGridRecord> input, uint3 id : SV_DispatchThreadID,
-                    [MaxRecords(PHYSICS_BROADPHASE_THREADS * PX_GPU_MAX_SLOTS_PER_BODY)] [NodeId("NarrowphaseNode")] NodeOutput<PhysicsPairRecord> pairs) {
+                    [MaxRecords(PHYSICS_BROADPHASE_THREADS * PHYSICS_GRAPH_MAX_SLOTS_PER_BODY)] [NodeId("NarrowphaseNode")] NodeOutput<PhysicsPairRecord> pairs) {
     const uint32_t i = id.x;
     const bool valid = i < g_bodyCount;
     const uint32_t count = valid ? g_slotCounts[g_currentHalf * g_bodyCount + i] : 0;  // Broadphase が書いた枠の数
@@ -52,7 +54,7 @@ void BroadphaseNode(DispatchNodeInputRecord<PhysicsGridRecord> input, uint3 id :
 
     // 出力の呼び出しはスレッドグループで一様でなければならないので、全部のスレッドが同じ回数呼ぶ(出さない回は 0 件)。
     // 局所の配列に集めて 1 回で出す形は WARP で数が合わなかった(T-0005)ので、1 件ずつの形にしている。
-    // 回数は枠の数(ルート定数 = グループで一様)。上限 PX_GPU_MAX_SLOTS_PER_BODY まで回すと、使わない回の呼び出しの費用が残る(T-1602)
+    // 回数は枠の数(ルート定数 = グループで一様。PHYSICS_GRAPH_MAX_SLOTS_PER_BODY 以下を C++ が守る。T-1602)
     [loop] for (uint32_t k = 0; k < g_slotsPerBody; ++k) {
         const bool take = k < count;
         ThreadNodeOutputRecords<PhysicsPairRecord> record = pairs.GetThreadNodeOutputRecords(take ? 1 : 0);
