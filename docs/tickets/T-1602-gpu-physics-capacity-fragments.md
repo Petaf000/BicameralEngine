@@ -44,3 +44,4 @@ GPU の物の物理(GpuPhysics)の固定の数が、割れた直後の欠片(T-1
 - 2026-12-12(wt4・t-1602-physics-capacity): ジョイントの一覧を詰めた一覧に・枠の上限 32(17 以上は Compute の広域の選別)・あふれの計器。
   7 場面と山 900 ティックが overflow 0。初めに枠 32 を Work Graph のまま出そうとして状態オブジェクトが作れなかった(出力 512 件 > 256)ので Compute に回す形にした。
   組の池と彩色の回数は wt3 のマージの後(T-1637・T-1638)。ADR-0639。
+  main(T-1627 の格子・ComputeList の後)へ rebase: 候補の挿し入れ(InsertCandidate)から印を外し、総当たりと格子の両方で要った数を数えて NoteSlotsNeeded で印と計器。
