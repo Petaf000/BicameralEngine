@@ -4,8 +4,9 @@
 // 同じ結果(CPU とビット一致。tests/gpu_physics_test.cpp)。
 //
 // データの流れ(小刻みに DispatchGraph を 1 回 + Compute 1 パス。engine/src/sim/gpu_physics.cpp の RecordSubstep):
-//   CPU の入力 1 件(グループの数)→ BroadphaseNode(1 スレッド = 持ち主の物 1 つ): 近い相手を番号の昇順に枠へ入れ、
-//   使わない枠を空にし、枠ごとに 1 件を NarrowphaseNode へ → NarrowphaseNode(1 スレッド = 枠 1 つ): 接触の幾何を g_geometry へ
+//   (グラフの前)Compute の Broadphase が近い相手を番号の昇順に枠へ入れる(T-1627: 格子のハッシュで探す関数をノードに入れると、
+//   グラフのプログラムの作成が 0.1〜0.2 秒 → 23 秒に延びたので、候補はノードの外で集める)
+//   → CPU の入力 1 件(グループの数)→ BroadphaseNode(1 スレッド = 持ち主の物 1 つ): 使わない枠を空にし、枠ごとに 1 件を NarrowphaseNode へ → NarrowphaseNode(1 スレッド = 枠 1 つ): 接触の幾何を g_geometry へ
 //   → (グラフの後)Compute の BuildManifolds が枠ごとに組を作って前の小刻みから引き継ぐ。
 // 組を作る所をノードに入れない理由: 組(3 KB)を局所に持つ関数をノードの中で走らせると GPU が固まった(RTX 3070 Ti / 32.0.15.9597。
 // ノードの局所の配列が約 5〜6 KB を超えると固まる。同じコードは Compute なら動く。T-0092・08 §2)。
@@ -43,9 +44,8 @@ void BroadphaseNode(DispatchNodeInputRecord<PhysicsGridRecord> input, uint3 id :
                     [MaxRecords(PHYSICS_BROADPHASE_THREADS * PX_GPU_MAX_SLOTS_PER_BODY)] [NodeId("NarrowphaseNode")] NodeOutput<PhysicsPairRecord> pairs) {
     const uint32_t i = id.x;
     const bool valid = i < g_bodyCount;
-    const uint32_t count = valid ? CollectCandidates(i) : 0;
+    const uint32_t count = valid ? g_slotCounts[g_currentHalf * g_bodyCount + i] : 0;  // Broadphase が書いた枠の数
     if (valid) {
-        g_slotCounts[g_currentHalf * g_bodyCount + i] = count;
         for (uint32_t k = count; k < g_slotsPerBody; ++k)
             g_manifolds[ManifoldIndex(g_currentHalf, i * g_slotsPerBody + k)].count = 0;
     }

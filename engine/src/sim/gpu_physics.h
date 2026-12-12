@@ -28,10 +28,11 @@
 
 namespace bicameral::sim {
 
-    // 色ごとの解き方(T-0092 で測って Compute にした。ADR-0002「計測」)
+    // 色ごとの解き方(T-0092 で測って Compute にした。ADR-0002「計測」。T-1627 で測って ComputeList を既定に。ADR-0635)
     enum class GpuPhysicsSolver : uint8_t {
-        Compute,  // 色ごとに Dispatch、1 グループ = 1 物、1 スレッド = 1 接触点(physics_step.hlsl の SolveColor)
-        Graph,    // 同じ解き方を、色ごとの物の一覧を入力にした Work Graph で(physics_graph.hlsl の SolveBodyNode)
+        Compute,      // 色ごとに Dispatch、1 グループ = 1 物、1 スレッド = 1 接触点(physics_step.hlsl の SolveColor)
+        Graph,        // 同じ解き方を、色ごとの物の一覧を入力にした Work Graph で(physics_graph.hlsl の SolveBodyNode)
+        ComputeList,  // 色ごとの物の一覧を、その色の物の数の間接の Dispatch で(physics_step.hlsl の SolveColorList。T-1627)
     };
 
     // 数は固定(M1 の原理の確認。足りなければ GpuPhysicsStats::overflow に印が付く)
@@ -42,9 +43,14 @@ namespace bicameral::sim {
 
         // 広域の選別 → 接触の幾何を Work Graph(physics_graph.hlsl)で走らせる。false なら Compute の 2 パス(T-0092。ADR-0002「計測」)
         bool broadphaseGraph = true;
-        GpuPhysicsSolver solver = GpuPhysicsSolver::Compute;
+        GpuPhysicsSolver solver = GpuPhysicsSolver::ComputeList;
 
-        // どの物も使わない色の解の Dispatch を述語(SetPredication)で飛ばす(T-0094。solver = Compute のとき)
+        // 広域の選別の候補を一様な格子のハッシュから探す(T-1627・ADR-0635)。false なら総当たり(持ち主ごとに全部の物)。
+        // どちらも同じ候補・同じ結果(CPU とビット一致)。測り比べのための口
+        bool broadphaseGrid = true;
+
+        // どの物も使わない色の解の Dispatch を述語(SetPredication)で飛ばす(T-0094。solver = Compute のとき。
+        // ComputeList は空の色が 0 グループの間接の Dispatch になるので述語は要らない)
         bool skipEmptyColors = true;
 
         // 測りの口(T-1523): 色の解を投げる色の数の上限。使う色より少ないと結果が変わる(CPU とのビット一致で落ちる)。
@@ -158,6 +164,13 @@ namespace bicameral::sim {
             UpdateJointDamage,  // ジョイントの傷みと切れ(刻みの終わり。T-1570)
             ConvexNarrowphase,  // 丸めた凸の組の当たり(接触の生成の前。physics_convex.hlsl。T-1591)
             ConvexRecollide,    // 丸めた凸の組の探し直し(Recollide の前)
+            GridPrepare,        // 広域の選別の格子: 動く物の半径の最大(初めに 1 回。T-1627)
+            GridClear,          // 格子: 箱を空に(小刻みごと)
+            GridMeasure,        // 格子: 物の箱と、動く物の箱の幅の最大
+            GridCount,          // 格子: 物の範囲と箱ごとの数
+            GridScan,           // 格子: 箱の始まり(1 グループ)
+            GridFill,           // 格子: 物を箱へ
+            SolveColorList,     // 色ごとの物の一覧を間接の Dispatch で解く(GpuPhysicsSolver::ComputeList。T-1627)
             BroadphaseGraph,    // Work Graph(Pipeline は無い。m_graph)
             SolveColorGraph,    // Work Graph(GpuPhysicsSolver::Graph)
             Count,
@@ -200,12 +213,19 @@ namespace bicameral::sim {
         }
         void RecordPass(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
                         const Constants& constants, uint32_t threadCount);
+        void RecordPassGroups(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
+                              const Constants& constants, uint32_t groupCount);
         void RecordConvexPass(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
                               const Constants& constants);
         void RecordSolveColorGraph(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                    const Constants& constants, int32_t color);
         void RecordColorListStates(ID3D12GraphicsCommandList10* list, bool toGraphInput) const;
+        void RecordColorArgumentStates(ID3D12GraphicsCommandList10* list, bool toArguments) const;
+        void RecordSolveColorList(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
+                                  const Constants& constants, int32_t color);
         void SetGraphProgram(ID3D12GraphicsCommandList10* list);
+        void RecordBroadphaseGrid(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
+                                  const Constants& constants);
         void RecordBroadphaseGraph(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                    const Constants& constants);
         void BindRoot(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
@@ -224,6 +244,7 @@ namespace bicameral::sim {
         int64_t m_gravity = 0;  // 今の重力(ルート定数で渡す。作った時は m_parameters.gravity。T-0444)
 
         ComPtr<ID3D12RootSignature> m_rootSignature;
+        ComPtr<ID3D12CommandSignature> m_dispatchSignature;  // 色ごとの間接の Dispatch(ComputeList)
         std::array<ComPtr<ID3D12PipelineState>, (size_t)Pass::Count> m_pipelines;  // BroadphaseGraph は空
         std::unique_ptr<gpu::WorkGraph> m_graph;  // broadphaseGraph か solver == Graph のときだけ(physics_graph.hlsl)
         uint32_t m_broadphaseEntry = 0;

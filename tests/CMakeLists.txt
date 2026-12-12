@@ -899,6 +899,10 @@ set_tests_properties(gpu_physics_wall PROPERTIES TIMEOUT 600)
 bicameral_add_gpu_test_case(gpu_physics_stack_warp gpu_physics_test warp --warp --scene stack --ticks 120)
 # 採らなかった方(広域の選別を Compute・色ごとの解を Work Graph。T-0092 で測って比べた)も壊れていないこと
 bicameral_add_gpu_test_case(gpu_physics_stack_alternative gpu_physics_test gpu --scene stack --broadphase compute --solver graph)
+# T-1627 の前の形(広域の選別の候補を総当たり・色ごとの解を全部の物の Dispatch + 述語)も壊れていないこと。既定は格子と間接の Dispatch
+bicameral_add_gpu_test_case(gpu_physics_pile_before_t1627 gpu_physics_test gpu --scene pile --broadphase-pairs all --solver compute)
+bicameral_add_gpu_test_case(gpu_physics_convex_heap_before_t1627 gpu_physics_test gpu --scene convex_heap --segment 10
+                            --broadphase-pairs all --solver compute)
 # 重力を変えた世界(T-0423・D-480): 無重力(積んだまま動かない)・月・上限 100 m/s² で GPU と CPU がビット一致
 bicameral_add_gpu_test_case(gpu_physics_stack_zero_gravity gpu_physics_test gpu --scene stack --gravity 0 --ticks 300)
 bicameral_add_gpu_test_case(gpu_physics_pile_moon gpu_physics_test gpu --scene pile --gravity 1620000)

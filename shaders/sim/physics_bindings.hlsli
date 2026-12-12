@@ -88,6 +88,9 @@ cbuffer RootConstants : register(b0) {
 // --- 色ごとの GPU の入力(D3D12_NODE_GPU_INPUT: 入口・レコードの数・レコードのアドレスと間隔、24 バイト)---
 static const uint32_t COLOR_INPUT_BYTES = 24;
 static const uint32_t COLOR_RECORD_STRIDE_BYTES = 4;  // レコード = 物の番号 1 つ
+// 色ごとの間接の Dispatch の引数(x = その色の物の数・y = z = 1。GpuPhysicsSolver::ComputeList。T-1627)。GPU の入力の後ろに置く
+static const uint32_t COLOR_DISPATCH_ARGS_OFFSET = PX_GPU_MAX_COLORS * COLOR_INPUT_BYTES;
+static const uint32_t COLOR_DISPATCH_ARGS_BYTES = 12;
 
 // --- 統計の並び(GpuPhysicsStats)---
 static const uint32_t STATS_MAX_PENETRATION = 0;  // uint64
@@ -278,27 +281,183 @@ bool OwnsDynamicPair(uint32_t i, uint32_t j) {
     return ((i ^ j) & 1) == 0 ? i < j : i > j;
 }
 
-// 持ち主 i の、近い相手を番号の昇順に g_candidates へ。枠の数を返す
-uint32_t CollectCandidates(uint32_t i) {
-    const PxParameters p = g_parameters[0];
-    const int64_t rate = PxStepRate(p);
-    const PxBody self = g_bodies[i];
+// --- 広域の選別の格子(T-1627・ADR-0635)---------------------------------------------------------------
+// 総当たり(持ち主ごとに全部の物を回す = n²)の代わりに、物を一様な格子のハッシュに入れて、近くの格子の物だけを調べる。
+// 物の箱(速さで広げた外接球を覆う箱。GridReach)が重ならない組は PxPairMargin が必ず -1 を返すので、箱の重なる組だけを
+// 総当たりと同じ判定(IsCandidatePair)にかけ、番号の昇順に枠へ入れる = 枠の中身・数・あふれの印は総当たりと同じ(CPU とビット一致)。
+// 置き場は g_candidates(u3)の枠の後ろ(ルート署名が 64 語に近いのでバッファを足さない):
+//   見出し 4 語・ハッシュの箱の数(GridBucketCount)・箱の始まり(+1)・物ごとの 10 語・入口(物 × 8)・大きい物の一覧(物)。
+// 格子と箱は 32bit の粗い単位(2^-12 m = 位置 >> GRID_COARSE_SHIFT。±500 km まで)で持つ(64bit の引き算と比べを並べないため。CLAUDE.md §4)。
+// 格子の 1 辺 = 動く物の箱の半分の幅の最大 × 2(GridMeasure。動く物は各軸 2 格子に収まる)。ただし半径から決めた範囲に収める:
+// 速すぎる物・大きい動かない物(1 軸で 3 格子以上にかかる)は「大きい物」の一覧へ入れ、持ち主なら総当たり、相手なら一覧を全部見る。
+static const uint32_t GRID_HEADER_WORDS = 4;
+static const uint32_t GRID_HEADER_READY = 0;       // 1 = この小刻みの格子ができている(GridClear が書く)
+static const uint32_t GRID_HEADER_MAX_RADIUS = 1;  // 動く物の外接球の半径の最大(粗い単位。GridPrepare)
+static const uint32_t GRID_HEADER_BIG_COUNT = 2;   // 大きい物の数
+static const uint32_t GRID_HEADER_MAX_REACH = 3;   // この小刻みの動く物の箱の半分の幅の最大(粗い単位。GridMeasure)
+static const uint32_t GRID_BODY_WORDS = 10;        // 物ごと: 格子の下の隅 3・印 1・箱の下 3・箱の上 3
+static const uint32_t GRID_BODY_CELL = 0;
+static const uint32_t GRID_BODY_INFO = 3;
+static const uint32_t GRID_BODY_BOX_LOW = 4;
+static const uint32_t GRID_BODY_BOX_HIGH = 7;
+static const uint32_t GRID_CELLS_PER_BODY = 8;  // 各軸 2 格子まで
+static const uint32_t GRID_INFO_SPAN_MASK = 7;  // 軸ごとに 2 格子目にかかるか(x・y・z の順のビット)
+static const uint32_t GRID_INFO_IN_GRID = 8;
+static const uint32_t GRID_INFO_BIG = 16;
+static const uint32_t GRID_SCAN_THREADS = 1024;  // GridScan の 1 グループ(physics_step.hlsl)
+static const uint32_t GRID_COARSE_SHIFT = 8;     // 粗い単位 = 2^-20 m × 2^8
+static const uint32_t GRID_COARSE_MAX = 0x3FFFFFFFu;
+static const int64_t GRID_REACH_SLACK = 64;      // 整数の平方根と割り算の切り捨てを覆う余り(2^-20 m)
+static const uint32_t GRID_CELL_MIN_EXTRA = 16;  // 格子の 1 辺の下限 = 半径の最大 × 2 + これ(粗い単位)
+static const uint32_t GRID_CELL_MAX_FACTOR = 4;  // 格子の 1 辺の上限 = 下限 × これ(これより速い物は大きい物)
+
+// ハッシュの箱の数: 物の 4 倍以上の 2 の冪(gpu_physics.cpp の GridBucketCount と同じ)
+uint32_t GridBucketCount() {
+    const uint32_t wanted = max(4 * g_bodyCount, 64u);
+    return 1u << (firstbithigh(wanted - 1) + 1);
+}
+
+uint32_t GridHeaderIndex(uint32_t word) {
+    return g_bodyCount * g_slotsPerBody + word;
+}
+
+uint32_t GridCountIndex(uint32_t bucket) {  // 数(GridScan の後は GridFill の書き込み位置)
+    return GridHeaderIndex(GRID_HEADER_WORDS) + bucket;
+}
+
+uint32_t GridStartIndex(uint32_t bucket) {  // 箱の始まり(GridBucketCount + 1 個)
+    return GridCountIndex(GridBucketCount()) + bucket;
+}
+
+uint32_t GridBodyIndex(uint32_t i, uint32_t word) {
+    return GridStartIndex(GridBucketCount() + 1) + i * GRID_BODY_WORDS + word;
+}
+
+uint32_t GridEntryIndex(uint32_t entry) {  // 入口 = 物の番号 × 8 + 格子の番号(0〜7)
+    return GridBodyIndex(g_bodyCount, 0) + entry;
+}
+
+uint32_t GridBigIndex(uint32_t k) {
+    return GridEntryIndex(g_bodyCount * GRID_CELLS_PER_BODY) + k;
+}
+
+bool GridReady() {
+    return g_candidates[GridHeaderIndex(GRID_HEADER_READY)] != 0;
+}
+
+// 2^-20 m の正の長さを粗い単位へ(切り上げ + 1。GRID_COARSE_MAX で止める)
+uint32_t GridCoarseLength(int64_t length) {
+    const uint64_t coarse = (uint64_t)length >> GRID_COARSE_SHIFT;
+    return (coarse >> 30) != 0 ? GRID_COARSE_MAX : (uint32_t)coarse + 2;
+}
+
+int3 GridCoarsePosition(PxVec3 position) {
+    return int3((int32_t)(position.x >> GRID_COARSE_SHIFT), (int32_t)(position.y >> GRID_COARSE_SHIFT),
+                (int32_t)(position.z >> GRID_COARSE_SHIFT));
+}
+
+// 物の箱の半分の幅(2^-20 m): 2 つの物の GridReach の和は、PxPairMargin が組にする距離(半径の和 + 余裕)以上。
+// 相対の速さ |va - vb| ≤ |va| + |vb|・余裕は半分ずつ・切り捨ては +2 と GRID_REACH_SLACK で覆う
+int64_t GridReach(PxBody body, PxParameters p, int64_t rate) {
+    const int64_t spin = FxMulShiftS64((int64_t)PxLength(body.angularVelocity), body.boundingRadius, 20);
+    const int64_t speed = (int64_t)PxLength(body.velocity) + spin + 2;
+    return body.boundingRadius + p.collisionMargin / 2 + speed / rate + 2 + GRID_REACH_SLACK;
+}
+
+// 格子の 1 辺(粗い単位): 動く物の箱の半分の幅の最大 × 2 を、半径の最大から決めた [下限, 下限 × 4] に収める
+int32_t GridCellSize() {
+    const uint32_t radius = min(g_candidates[GridHeaderIndex(GRID_HEADER_MAX_RADIUS)], GRID_COARSE_MAX / 16);
+    const uint32_t lowest = 2 * radius + GRID_CELL_MIN_EXTRA;
+    const uint32_t reach = min(g_candidates[GridHeaderIndex(GRID_HEADER_MAX_REACH)], GRID_COARSE_MAX / 2);
+    return (int32_t)clamp(2 * reach, lowest, lowest * GRID_CELL_MAX_FACTOR);
+}
+
+// 切り下げの割り算(32bit。size > 0)
+int32_t GridFloorDivide(int32_t value, int32_t size) {
+    const int32_t quotient = value / size;
+    return (value % size != 0 && value < 0) ? quotient - 1 : quotient;
+}
+
+int3 GridLoad3(uint32_t i, uint32_t word) {
+    return int3((int32_t)g_candidates[GridBodyIndex(i, word)], (int32_t)g_candidates[GridBodyIndex(i, word + 1)],
+                (int32_t)g_candidates[GridBodyIndex(i, word + 2)]);
+}
+
+void GridStore3(uint32_t i, uint32_t word, int3 value) {
+    g_candidates[GridBodyIndex(i, word)] = (uint32_t)value.x;
+    g_candidates[GridBodyIndex(i, word + 1)] = (uint32_t)value.y;
+    g_candidates[GridBodyIndex(i, word + 2)] = (uint32_t)value.z;
+}
+
+uint32_t GridInfo(uint32_t i) {
+    return g_candidates[GridBodyIndex(i, GRID_BODY_INFO)];
+}
+
+// 格子の番号 cell(0〜7)の、下の隅からのずれ。span の外なら false
+bool GridCellOffset(uint32_t info, uint32_t cell, out int3 offset) {
+    offset = int3((int32_t)(cell & 1), (int32_t)((cell >> 1) & 1), (int32_t)(cell >> 2));
+    const uint32_t needed = cell & GRID_INFO_SPAN_MASK;
+    return (needed & ~(info & GRID_INFO_SPAN_MASK)) == 0;
+}
+
+uint32_t GridHash(int3 cell) {
+    const uint32_t mixed = ((uint32_t)cell.x * 73856093u) ^ ((uint32_t)cell.y * 19349663u) ^
+                           ((uint32_t)cell.z * 83492791u);
+    return mixed & (GridBucketCount() - 1);
+}
+
+// 2 つの物の箱(粗い単位)が重なるか
+bool GridBoxesOverlap(int3 lowA, int3 highA, uint32_t j) {
+    const int3 lowB = GridLoad3(j, GRID_BODY_BOX_LOW);
+    const int3 highB = GridLoad3(j, GRID_BODY_BOX_HIGH);
+    return all(lowA <= highB) && all(lowB <= highA);
+}
+
+// 候補 j を持ち主 i の枠へ番号の昇順に入れる。枠が埋まっていれば印を付け、大きい番号の方を落とす
+// (総当たりが番号の昇順に入れて、埋まった後を落とすのと同じ中身)
+uint32_t InsertCandidate(uint32_t i, uint32_t count, uint32_t j) {
+    const uint32_t base = i * g_slotsPerBody;
+    if (count == g_slotsPerBody) {
+        Flag(OVERFLOW_SLOTS);
+        if (count == 0 || j > g_candidates[base + count - 1])
+            return count;
+
+        count -= 1;
+    }
+
+    uint32_t k = count;
+    while (k > 0 && g_candidates[base + k - 1] > j) {
+        g_candidates[base + k] = g_candidates[base + k - 1];
+        k -= 1;
+    }
+
+    g_candidates[base + k] = j;
+    return count + 1;
+}
+
+// 持ち主 i(動く・世界にいる)と相手 j を組にするか(総当たりと格子で共通の判定)
+bool IsCandidatePair(uint32_t i, PxBody self, uint32_t j, PxParameters p, int64_t rate) {
+    if (j == i)
+        return false;
+
+    const PxBody other = g_bodies[j];
+    if (PxIsDynamic(other) && !OwnsDynamicPair(i, j))  // この組の持ち主は j
+        return false;
+
+    int64_t margin = 0;
+    if (i < j)
+        margin = PxPairMargin(self, other, p, rate);
+    else
+        margin = PxPairMargin(other, self, p, rate);
+
+    return margin >= 0 && !IsJoinedPair(i, j);  // D-739: 直接ジョイントでつながった組は当たりを取らない
+}
+
+// 総当たり(格子が無いとき・持ち主が大きい物のとき)
+uint32_t CollectCandidatesAll(uint32_t i, PxBody self, PxParameters p, int64_t rate) {
     uint32_t count = 0;
-    for (uint32_t j = 0; j < g_bodyCount && PxIsDynamic(self) && self.active != 0; ++j) {
-        if (j == i)
-            continue;
-
-        const PxBody other = g_bodies[j];
-        if (PxIsDynamic(other) && !OwnsDynamicPair(i, j))  // この組の持ち主は j
-            continue;
-
-        int64_t margin = 0;
-        if (i < j)
-            margin = PxPairMargin(self, other, p, rate);
-        else
-            margin = PxPairMargin(other, self, p, rate);
-
-        if (margin < 0 || IsJoinedPair(i, j))  // D-739: 直接ジョイントでつながった組は当たりを取らない
+    for (uint32_t j = 0; j < g_bodyCount; ++j) {
+        if (!IsCandidatePair(i, self, j, p, rate))
             continue;
 
         if (count == g_slotsPerBody) {
@@ -311,6 +470,67 @@ uint32_t CollectCandidates(uint32_t i) {
     }
 
     return count;
+}
+
+// 格子: 自分のかかる格子の箱を回し、同じ相手を 1 度だけ見る(2 つの物の格子の範囲の重なりの下の隅の格子でだけ数える)。
+// 箱が重ならない相手は判定にかけない。大きい物は一覧から
+uint32_t CollectCandidatesInGrid(uint32_t i, PxBody self, PxParameters p, int64_t rate) {
+    const int3 low = GridLoad3(i, GRID_BODY_CELL);
+    const int3 boxLow = GridLoad3(i, GRID_BODY_BOX_LOW);
+    const int3 boxHigh = GridLoad3(i, GRID_BODY_BOX_HIGH);
+    const uint32_t info = GridInfo(i);
+    uint32_t count = 0;
+    for (uint32_t cell = 0; cell < GRID_CELLS_PER_BODY; ++cell) {
+        int3 offset;
+        if (!GridCellOffset(info, cell, offset))
+            continue;
+
+        const int3 here = low + offset;
+        const uint32_t bucket = GridHash(here);
+        const uint32_t end = g_candidates[GridStartIndex(bucket + 1)];
+        for (uint32_t k = g_candidates[GridStartIndex(bucket)]; k < end; ++k) {
+            const uint32_t entry = g_candidates[GridEntryIndex(k)];
+            const uint32_t j = entry / GRID_CELLS_PER_BODY;
+            if (j == i || !GridBoxesOverlap(boxLow, boxHigh, j))
+                continue;
+
+            int3 otherOffset;
+            GridCellOffset(GridInfo(j), entry % GRID_CELLS_PER_BODY, otherOffset);
+            const int3 otherLow = GridLoad3(j, GRID_BODY_CELL);
+            const int3 corner = max(low, otherLow);
+            if (any(otherLow + otherOffset != here) || any(corner != here))  // ハッシュの衝突・別の格子で数える組
+                continue;
+
+            if (IsCandidatePair(i, self, j, p, rate))
+                count = InsertCandidate(i, count, j);
+        }
+    }
+
+    const uint32_t bigCount = g_candidates[GridHeaderIndex(GRID_HEADER_BIG_COUNT)];
+    for (uint32_t k = 0; k < bigCount; ++k) {
+        const uint32_t j = g_candidates[GridBigIndex(k)];
+        if (GridBoxesOverlap(boxLow, boxHigh, j) && IsCandidatePair(i, self, j, p, rate))
+            count = InsertCandidate(i, count, j);
+    }
+
+    return count;
+}
+
+// Broadphase(physics_step.hlsl)の 1 グループのスレッド数(gpu_physics.cpp の BROADPHASE_GROUP_THREADS と同じ)
+static const uint32_t BROADPHASE_GROUP_THREADS = 16;
+
+// 持ち主 i の、近い相手を番号の昇順に g_candidates へ。枠の数を返す
+uint32_t CollectCandidates(uint32_t i) {
+    const PxParameters p = g_parameters[0];
+    const int64_t rate = PxStepRate(p);
+    const PxBody self = g_bodies[i];
+    if (!PxIsDynamic(self) || self.active == 0)
+        return 0;
+
+    if (GridReady() && (GridInfo(i) & GRID_INFO_IN_GRID) != 0)
+        return CollectCandidatesInGrid(i, self, p, rate);
+
+    return CollectCandidatesAll(i, self, p, rate);
 }
 
 // 組のどちらかが丸めた凸なら凸の式で当てる(CPU の PhysicsWorld::UsesConvex と同じ。箱どうしは前の箱の式のまま)
