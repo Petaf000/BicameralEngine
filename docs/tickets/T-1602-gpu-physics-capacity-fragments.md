@@ -21,8 +21,26 @@ GPU の物の物理(GpuPhysics)の固定の数が、割れた直後の欠片(T-1
 - おすすめ: (a) を割れの本で。それまで試験は彩色の回数を上げて通す。彩色の既定(24)を上げるかはここで測って決める。
 
 ## 完了条件
-- [ ] 7 場面(impact_rounded 0〜6)と convex_pile 900 ティックが overflow 0 で通る
-- [ ] 1000 個の山の 1 ティックの費用を前と比べて docs/perf.md へ
+- [x] 7 場面(impact_rounded 0〜6)と convex_pile 900 ティックが overflow 0 で通る(枠 32・彩色の回数 64。ctest gpu_physics_impact_rounded_0〜6・gpu_physics_convex_pile_rolling_900)
+- [x] 1000 個の山の 1 ティックの費用を前と比べて docs/perf.md へ(既定 11.18 ms = 前と同じ・枠 32 で 11.26 ms・同じハッシュ)
+
+## 結果(2026-12-12 wt4。ADR-0639 = GPU の物の物理の固定の数)
+- **ジョイントの一覧(overflow 16)**: 物ごとの固定の数 8 をやめ、詰めた一覧(CSR)にした。物ごとの始まりは CPU が場面のジョイントから数えて初めの 1 回だけ u17 の頭に写す
+  (ジョイントは途中で増えない)ので**あふれない**。新しい結び付けは無い(ルート署名 63 / 64 語のまま)。試作のつなぎ目を上限なしで渡した場面 2 番の箱の版
+  (gpu_physics_impact_box_2_all_joints。`--joints-per-body 0`)で CPU とビット一致。試作の書き出しの 8 は場面の選び(既定 8 = T-1592 の場面を変えない)として残した。
+- **組の枠(overflow 1)**: 上限 PX_GPU_MAX_SLOTS_PER_BODY を 16 → 32。既定の slotsPerBody は 16 のまま。Work Graph の広域の選別は 1 グループの出力 256 件
+  (16 スレッド × 16 枠)が上限なので、17 以上は Compute の広域の選別に自動で替える(同じ候補・同じ結果。1000 個の山で同じハッシュ)。
+  Work Graph のレコードを出す回数は使う枠の数(ルート定数)に従う([unroll] 上限 → [loop] g_slotsPerBody)。
+- **計器**: GpuPhysicsStats に slotsNeeded・incidentNeeded(あふれた時に要った枠・組の一覧の数の最大。あふれなければ 0)。gpu_physics_test は overflow の時に出す。
+- **彩色(overflow 4)**: 触っていない(wt3 の T-1627 が SolveColor を色ごとの間接 Dispatch に変えている)。試験は --color-rounds 64 のまま → T-1638。
+- **組の池**(持ち主 1 つの上限を無くす): wt3 の格子(数える → 前の和 → 埋める)の上に作る → T-1637。今は枠 32 を超える場面は計器で分かる。
+
+## 分けたもの
+- T-1637 組の枠を池に(wt3 の T-1627 のマージの後。格子の GridCount・GridScan・GridFill と同じ形で持ち主ごとの数 → 前の和 → 埋める)
+- T-1638 彩色の回数を「塗り終わるまで」に(wt3 の T-1627 のマージの後。SolveColor の色ごとの間接 Dispatch と合わせる。既定 24 を上げるかもここで)
 
 ## 作業ログ
 - 2026-12-05(wt4・t-1592-convex-scenes): 起票。
+- 2026-12-12(wt4・t-1602-physics-capacity): ジョイントの一覧を詰めた一覧に・枠の上限 32(17 以上は Compute の広域の選別)・あふれの計器。
+  7 場面と山 900 ティックが overflow 0。初めに枠 32 を Work Graph のまま出そうとして状態オブジェクトが作れなかった(出力 512 件 > 256)ので Compute に回す形にした。
+  組の池と彩色の回数は wt3 のマージの後(T-1637・T-1638)。ADR-0639。
