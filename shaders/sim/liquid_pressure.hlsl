@@ -994,7 +994,7 @@ void CarryMomentum(LqThread self) {
 
         [unroll] for (uint axis = 0; axis < 3u; ++axis) {
             const float difference = f16tof32(HalfBitsAt(after, axis)) - f16tof32(HalfBitsAt(before, axis));
-            change = max(change, ChangeOf(difference, LQ_WAKE_SPEED));
+            change = max(change, SpeedChange(difference));
         }
 
         NoteChange(self.slot, change);
@@ -1104,12 +1104,101 @@ void StoreFraction(uint cell, uint fractionPage, uint2 ids, uint fraction) {
         InterlockedAdd(stats[0], carry);
 }
 
-// --- 眠る(T-1535 3 本目・ADR-0625・design-cells §5.1。C-5 の ⑤ SlSleep と同じ形)。1 グループ = 起きた全部の一覧の 1 ページ ---
+// 静かな窓が満ちたか(CP_H_QUIET: 数が N_s 以上・和が上限未満。LqQuiet が書く。T-1535 5 本目)
+bool QuietReady(uint slot) {
+    const uint word = pageSide[CpSideWord(slot, CP_H_QUIET)];
+    return (word & 0xFFFFu) >= LQ_SLEEP_QUIET_TICKS && (word >> 16u) < LQ_SLEEP_DRIFT_LIMIT;
+}
+
+// 同じレベルの隣のページのうち、開いた面(どちらも壁でないセルの組)でつながったものがどれも、眠っているか静かな窓が満ちているか
+// (LqSleep。T-1535 5 本目・ADR-0637)。openFaces = 方向ごとの開いた面の bit(OpenFaceBits。壁で分かれた隣は見ない)。
+// レベルをまたぐ隣を持つページは LqQuiet が数えない(眠らない)ので同じレベルだけ見る
+bool NeighborsCalm(uint entry, uint openFaces) {
+    const uint level = entry >> LQ_LEVEL_SHIFT;
+    const int3 page = (int3)PageCoordOf(entry & LQ_COORD_MASK, level);
+    const int3 pages = (int3)LevelPages(level);
+    bool calm = true;
+
+    [unroll] for (uint direction = 0; direction < 6u; ++direction) {
+        const uint axis = direction >> 1u;
+        const int3 step = int3(axis == 0u ? 1 : 0, axis == 1u ? 1 : 0, axis == 2u ? 1 : 0);
+        const int3 neighbor = page + ((direction & 1u) == 0u ? step : -step);
+        if (((openFaces >> direction) & 1u) == 0u || any(neighbor < 0) || any(neighbor >= pages))
+            continue;
+
+        const uint slot = SlotAt((uint3)neighbor, level);
+        calm = calm && (slot == LQ_NONE || PageAsleep(slot) || QuietReady(slot));
+    }
+
+    return calm;
+}
+
+// ページの 6 方向の面(8 × 8 セル)のうち、レーン lane(面の中の位置 u = lane & 7・v = lane >> 3)のセルが隣のページと開いた面で
+// つながる方向の bit(direction = 軸 × 2 + 向き〔0 = +・1 = −〕= NeighborsCalm と同じ並び)
+uint OpenFaceBits(uint entry, uint slot, uint lane) {
+    const uint level = entry >> LQ_LEVEL_SHIFT;
+    const uint3 page = PageCoordOf(entry & LQ_COORD_MASK, level);
+    const uint u = lane & 7u;
+    const uint v = lane >> 3u;
+    uint bits = 0;
+
+    [unroll] for (uint direction = 0; direction < 6u; ++direction) {
+        const uint axis = direction >> 1u;
+        const bool plus = (direction & 1u) == 0u;
+        const uint edge = plus ? 7u : 0u;
+        const uint3 local = axis == 0u ? uint3(edge, u, v) : (axis == 1u ? uint3(u, edge, v) : uint3(u, v, edge));
+        const uint cell = slot * LQ_PAGE_CELLS + LocalIndex(local);
+        const int3 p = (int3)(page * 8u + local);
+        LqPair pair;
+        if (plus)
+            pair = PairPlus(cell, p, level, axis);
+        else
+            pair = PairMinus(cell, p, level, axis);
+
+        bits |= pair.open ? 1u << direction : 0u;
+    }
+
+    return bits;
+}
+
+// --- 静かなティックを数える(T-1535 3 本目・ADR-0625・design-cells §5.1。C-5 の ⑤ SlSleep の前半)---
+// 1 グループ = 起きた全部の一覧の 1 ページ。
 // Velocity・Apply・Settle がページの見出しへ置いた変わった量の最大(CP_H_CHANGE)を読んで 0 に戻し、静かなティックを数える
-// (CP_H_QUIET: 下 16 bit = 数・上 16 bit = その間の変わった量の和)。N_s 続いて和が小さければ CP_FLAG_ASLEEP を立て、
+// (CP_H_QUIET: 下 16 bit = 数・上 16 bit = その間の変わった量の和)。N_s 続いて和が上限に届いたら窓を新しくして測り直す。
+// 眠るかの判断は次の LqSleep(隣のページの数えを読む = このパスが全部のページを書き終えてから。T-1535 5 本目・ADR-0637)
+//
+// --- 眠る(T-1535 3 本目・ADR-0625。5 本目で隣の数えを見る形に・ADR-0637)。1 グループ = 起きた全部の一覧の 1 ページ ---
+// 静かな窓が満ち(QuietReady)、開いた面でつながる同じレベルの隣もどれも満ちているか眠っている(か無い)ページに CP_FLAG_ASLEEP を立て、
 // 書きのページを読みのページへ写して 2 枚を揃え(スリープしたページは読みも書きもされない)、速さのスクラッチに凍った面 E を置く
-// (起きた隣の運動量の移流が読む)。次のティックの Split が一覧から外す。起こすのは 4 本目(ウェイクの要求は見出しに溜まる)
+// (起きた隣の運動量の移流が読む)。次のティックの Split が一覧から外す。
+// 隣を見る訳: 動いている水の隣で眠ると、起きた隣が凍った水位に向かって流し込み続け、預かりが溜まって起き・また眠るを繰り返した
+// (水路 60 秒で眠った 528 回・後半に眠っていた割合 4 %)。物の物理の島ごとのスリープと同じく、まだ動いている隣を持つページは起きたまま待つ。
+// 隣の数えは前の LqQuiet が書き終えた値(このパスは書かない)・隣の CP_FLAG_ASLEEP はこのパスで立つことがあるが、立つ隣は数えが
+// 満ちている = どちらを読んでも同じ答え = 実行の順に依らない
+[numthreads(LQ_QUIET_GROUP, 1, 1)] void LqQuiet(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
+    if (!SleepOn())
+        return;
+
+    const uint entry = ListEntryOf(group.x);
+    const uint slot = SlotOfEntry(entry);
+    const uint change = pageSide[CpSideWord(slot, CP_H_CHANGE)];
+    const uint wake = pageSide[CpSideWord(slot, CP_H_WAKE)];
+    const uint word = pageSide[CpSideWord(slot, CP_H_QUIET)];
+    // 強制(CP_WAKE_FORCED)などの要求が立っている所・レベルをまたぐ面を持つページ(B-8 まで。仮)は眠らない
+    const bool still = change < LQ_CHANGE_STILL && (wake & ~CP_WAKE_PERIODIC) == 0u && !PageCrossesLevels(entry);
+    uint quiet = still ? min((word & 0xFFFFu) + 1u, 0xFFFFu) : 0u;
+    uint drift = still ? min((word >> 16u) + change, 65535u) : 0u;
+    if (quiet >= LQ_SLEEP_QUIET_TICKS && drift >= LQ_SLEEP_DRIFT_LIMIT) {  // 窓を新しくして測り直す
+        quiet = 0u;
+        drift = 0u;
+    }
+
+    pageSide[CpSideWord(slot, CP_H_QUIET)] = quiet | (drift << 16u);
+    pageSide[CpSideWord(slot, CP_H_CHANGE)] = 0u;
+}
+
 groupshared uint g_sleepNow;
+groupshared uint g_openFaces;
 
 [numthreads(LQ_SLEEP_GROUP, 1, 1)] void LqSleep(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     if (!SleepOn())
@@ -1117,22 +1206,18 @@ groupshared uint g_sleepNow;
 
     const uint entry = ListEntryOf(group.x);
     const uint slot = SlotOfEntry(entry);
-    if (thread.x == 0u) {
-        const uint change = pageSide[CpSideWord(slot, CP_H_CHANGE)];
-        const uint wake = pageSide[CpSideWord(slot, CP_H_WAKE)];
-        const uint word = pageSide[CpSideWord(slot, CP_H_QUIET)];
-        // 強制(CP_WAKE_FORCED)などの要求が立っている所・レベルをまたぐ面を持つページ(B-8 = 4 本目まで。仮)は眠らない
-        const bool still = change < LQ_CHANGE_STILL && (wake & ~CP_WAKE_PERIODIC) == 0u && !PageCrossesLevels(entry);
-        uint quiet = still ? (word & 0xFFFFu) + 1u : 0u;
-        uint drift = still ? min((word >> 16u) + change, 65535u) : 0u;
-        const bool sleepNow = quiet >= LQ_SLEEP_QUIET_TICKS && drift < LQ_SLEEP_DRIFT_LIMIT;
-        if (quiet >= LQ_SLEEP_QUIET_TICKS && !sleepNow) {  // 窓を新しくして測り直す
-            quiet = 0u;
-            drift = 0u;
-        }
+    if (!QuietReady(slot))  // ページで同じ値 = グループで揃って返る
+        return;
 
-        pageSide[CpSideWord(slot, CP_H_QUIET)] = quiet | (drift << 16u);
-        pageSide[CpSideWord(slot, CP_H_CHANGE)] = 0u;
+    // 隣のページと開いた面でつながる方向(面の 8 × 8 セルを 64 スレッドで。窓が満ちたページだけ)
+    if (thread.x == 0u)
+        g_openFaces = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    InterlockedOr(g_openFaces, OpenFaceBits(entry, slot, thread.x));
+    GroupMemoryBarrierWithGroupSync();
+
+    if (thread.x == 0u) {
+        const bool sleepNow = NeighborsCalm(entry, g_openFaces);
         if (sleepNow) {
             InterlockedOr(pageSide[CpSideWord(slot, CP_H_FLAGS)], CP_FLAG_ASLEEP);
             partials[slot] = 0;  // 解きの部分和はプールの番号の位置で全部を足す = 眠ったページの古い値を残さない
