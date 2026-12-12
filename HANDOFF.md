@@ -7,6 +7,9 @@
 - **入れた**: t-1614-slope-scene(T-1614 = slope_check に坂を上る場面・試験だけ)→ t-1615-r13a-7(R-13a-7 = window_weight_warn を新しい世界へ・仮の世界の版は window_weight_warn_probe・エンジンは不変)。衝突なし(perf.md も自動で合わさった)。
 - 試験(release 警告 0 = 20261212-064438-build): dxil_alloca_check・float_check 5 本・slope_check・play_metric(20261212-064508-test)・window_weight_warn・window_weight_warn_probe・window_newworld_record / play(20261212-064659-test)。archmap --check OK(237)。全部合格 → push。
 - 記録: ROADMAP の ★★ の列に T-1614・R-13a-7 Done・T-1563 の R-13a-7 を済。古い印 t-1227-1228-stage2・t-1356・t-1392 は入れていない(runner/ready に残る)。番号: 本体の次は D-767・Q240。
+- **入れた(2 巡目)**: t-1621-joint-strength-material(wt4・f6749350。T-1621 = ジョイントの強さを材料の強さ〔Pa〕と断面からも書ける・D-761。PhysicsSceneJoint に material〔σ・τ・断面積・断面係数〕・MakePhysicsJoint の中の ResolveJointStrength が載せる時に CPU の整数で引き・ずれ・曲げの 3 つへ・両方書いた / 欠け / 負 / あふれは std::invalid_argument・GPU とジョイントの池は不変・ADR-0636 Proposed)。衝突なし(main df526d22 の上)。
+  試験(release 警告 0 = 20261212-073314-build): CPU 27 本(physics_* 全部〔physics_joint_strength を含む〕・physics_lab_impact・physics_lab_impact_convex・float_check 5 本・dxil_alloca_check = 20261212-073721-test)・gpu_physics_stack・pendulum・chain・bridge・bridge_break・bridge_break_material(20261212-074533-test)。archmap --check OK(237)。全部合格 → push。
+  記録: ROADMAP の ★★ の列に T-1621 Done・QUESTIONS に **Q240【エンジン】**(ADR-0636 の仮 2 つ = 直接の値と材料の両方を書いたら止める〔おすすめ〕か向きごとに直接の値が勝つか / 曲げの断面係数は弱い軸の 1 つだけ)。番号: 本体の次は D-767・Q241。
 
 ## 2026-12-05 朝 本体 40 回目(本体の作業役・t-1596 のマージ)
 - **入れた**: t-1596-summary-ledger-rest(T-1596 = 新しい世界〔GpuWorld〕の要約の帳簿の残り。押す物質の量を液体と同じ数え方〔整数部と 8^-7 の余り〕で数え・体のエネルギーの口を足した〔今の GPU は体の段が無いので 0〕・要約 36 → 42 語・帳簿の印 64 → 128 語〔液体 [0, 64)・押す物質 [64, 128)〕・ハッシュと区画の位置は不変・ADR-0622 Proposed)。衝突なし(main baf20ffd の上)。
