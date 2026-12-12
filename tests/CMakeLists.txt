@@ -1247,9 +1247,17 @@ set_tests_properties(window_copy_record PROPERTIES LABELS gpu FIXTURES_SETUP win
 set_tests_properties(window_copy_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_copy TIMEOUT 240
   PASS_REGULAR_EXPRESSION "再生: OK.*一致 [1-9]")
 # 仮の世界では止めていた(D-521・ADR-0342: 1 刻み約 85 ms が予算全体を超え、写しが 1 刻みも進まない)。新しい世界(箱 32³)で戻した(T-1529)
-# 重さの見張り(安全網の警告。T-0413・ADR-0204・D-468): 結果に入らない重さ(約 22 ms/刻み)を足すと、本物の刻みが等速の予算を超えた警告が出る
-add_test(NAME window_weight_warn COMMAND bicameral --frames 240 --sim-load 5200000 --sim-split 16)
+# 重さの見張り(安全網の警告。T-0413・ADR-0204・D-468)を新しい世界で(R-13a-7・T-1615): 新しい世界(箱 32³)は等速なら 1 刻み約 0.2 ms で
+# 予算に十分入るので、重い場面を「早送り ×16(D-754: 1 刻みの予算 = 予算 ÷ 速さ)+ 試験用の描画の負荷 1500(段 0 に固定 = 描画約 8.7 ms。
+# シミュの予算は描画の残り = ADR-0011)」で作る。1 刻みの予算は約 0.44 ms に縮み、刻みが入らず世界が遅れる = 警告が出る(2026-12-05 の測り:
+# 211 刻みのうち 184 刻みが超えた・60 fps は保つ)。世界の結果は変えない(空回しの段を GpuWorld に足さない)
+add_test(NAME window_weight_warn
+         COMMAND bicameral --new-world --world sample --frames 240 --world-speed 16 --render-load 1500 --render-quality 0)
 set_tests_properties(window_weight_warn PROPERTIES LABELS gpu TIMEOUT 300
+  PASS_REGULAR_EXPRESSION "刻みが世界の速さ ×16 の予算 [0-9.]+ ms を超えた")
+# 仮の世界の版(結果に入らない重さ〔約 22 ms/刻み〕を足すと、本物の刻みが等速の予算を超えた警告が出る)。R-13a-9 で ctest から外す
+add_test(NAME window_weight_warn_probe COMMAND bicameral --frames 240 --sim-load 5200000 --sim-split 16)
+set_tests_properties(window_weight_warn_probe PROPERTIES LABELS gpu TIMEOUT 300
   PASS_REGULAR_EXPRESSION "刻みが世界の速さ ×1 の予算 [0-9.]+ ms を超えた")
 
 # 遊びの指標(T-0432・ADR-0206・T-1537): エディタが起動の初めにサンプルの世界(新しい世界)の指標を本物の刻みの合間に測り終える
