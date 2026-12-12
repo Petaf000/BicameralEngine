@@ -51,8 +51,9 @@ void BroadphaseNode(DispatchNodeInputRecord<PhysicsGridRecord> input, uint3 id :
     }
 
     // 出力の呼び出しはスレッドグループで一様でなければならないので、全部のスレッドが同じ回数呼ぶ(出さない回は 0 件)。
-    // 局所の配列に集めて 1 回で出す形は WARP で数が合わなかった(T-0005)ので、1 件ずつの形にしている
-    [unroll] for (uint32_t k = 0; k < PX_GPU_MAX_SLOTS_PER_BODY; ++k) {
+    // 局所の配列に集めて 1 回で出す形は WARP で数が合わなかった(T-0005)ので、1 件ずつの形にしている。
+    // 回数は枠の数(ルート定数 = グループで一様)。上限 PX_GPU_MAX_SLOTS_PER_BODY まで回すと、使わない回の呼び出しの費用が残る(T-1602)
+    [loop] for (uint32_t k = 0; k < g_slotsPerBody; ++k) {
         const bool take = k < count;
         ThreadNodeOutputRecords<PhysicsPairRecord> record = pairs.GetThreadNodeOutputRecords(take ? 1 : 0);
         if (take) {

@@ -37,7 +37,7 @@ namespace bicameral::sim {
 
     // 数は固定(M1 の原理の確認。足りなければ GpuPhysicsStats::overflow に印が付く)
     struct GpuPhysicsOptions {
-        uint32_t slotsPerBody = 16;     // 持ち主の物 1 つあたりの組の枠(PX_GPU_MAX_SLOTS_PER_BODY まで)
+        uint32_t slotsPerBody = 16;     // 持ち主の物 1 つあたりの組の枠(PX_GPU_MAX_SLOTS_PER_BODY = 32 まで。T-1602)
         uint32_t incidentPerBody = 24;  // 動く物 1 つあたりの、入っている組の数
         uint32_t colorRounds = 24;      // 彩色(Jones-Plassmann)の回数(剥がしの PX_COLOR_PEEL_ROUNDS + 1 パスは別)
 
@@ -66,8 +66,12 @@ namespace bicameral::sim {
         uint32_t solveFailures = 0;
         uint32_t overflow =
             0;  // 1 枠 / 2 一覧 / 4 塗れなかった物 / 8 色が多すぎる / 16 ジョイントの一覧。0 でなければ結果は信用できない
+
+        // 計器(T-1602): あふれた時に要った数の最大(あふれなければ 0)。slotsPerBody・incidentPerBody をこれ以上にすれば収まる
+        uint32_t slotsNeeded = 0;
+        uint32_t incidentNeeded = 0;
     };
-    static_assert(sizeof(GpuPhysicsStats) == 24);
+    static_assert(sizeof(GpuPhysicsStats) == 32);
 
     // パスの種類ごとの GPU 時間の合計(計測。T-0092)。時間はタイムスタンプの刻み(キューの GetTimestampFrequency で割る。
     // シミュのコードに浮動小数点を置かないため、ミリ秒にするのは呼ぶ側)
@@ -257,6 +261,8 @@ namespace bicameral::sim {
         gpu::ResidentBuffer m_convexPool;   // t3 の既定のヒープの写し(T-1591)
         bool m_convexPoolUploaded = false;  // 写しを記録したか(RecordInitialize の初めの 1 回)
         bool m_hasConvex = false;           // 丸めた凸の物がある(凸のパスを投げる)
+        ComPtr<ID3D12Resource> m_jointListStartsUpload;  // u17 の頭のジョイントの一覧の始まり(CPU が数える。T-1602)
+        bool m_jointListStartsUploaded = false;          // 写しを記録したか(RecordInitialize の初めの 1 回)
         ComPtr<ID3D12Resource> m_bodiesReadback;
         ComPtr<ID3D12Resource> m_heatEntriesReadback;
         ComPtr<ID3D12Resource> m_heatReadback;

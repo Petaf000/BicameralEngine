@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -964,11 +965,12 @@ namespace bicameral::lab {
         }
 
         // エンジンに渡すつなぎ目: 同じ塊の対は 1 つ(面の大きい方)・欠片ごとに面の大きい順の全域木を先に・残りは両方の物のジョイントが
-        // GPU の上限(物 1 つに 8。PX_GPU_MAX_JOINTS_PER_BODY)に収まる時だけ。硬いジョイントの木で欠片は 1 つの硬い物になる
+        // maxJointsPerBody(0 = 上限なし)に収まる時だけ。硬いジョイントの木で欠片は 1 つの硬い物になる。
+        // GPU の物 1 つあたりの上限(8)は T-1602 で無くなった。既定の 8 は T-1592 の場面を変えないための場面の選び
         // (試作は全部のつなぎ目を物ごとの直接の解きで解く。エンジンの GPU にはまだ直接の解きが無い = 本 5)
         std::vector<const imp::Joint*> ChooseEngineJoints(const std::vector<imp::Joint>& joints,
-                                                          const std::vector<int>& bodyOfChunk) {
-            constexpr int MAX_JOINTS_PER_BODY = 8;
+                                                          const std::vector<int>& bodyOfChunk, int maxJointsPerBody) {
+            const int limit = maxJointsPerBody > 0 ? maxJointsPerBody : std::numeric_limits<int>::max();
             std::map<std::pair<int, int>, const imp::Joint*> byPair;
             for (const imp::Joint& joint : joints) {
                 int a = bodyOfChunk[joint.chunkA];
@@ -1011,7 +1013,7 @@ namespace bicameral::lab {
 
             for (size_t k = 0; k < order.size(); ++k) {
                 const auto [a, b] = order[k].first;
-                if (used[k] || degree[(size_t)a] >= MAX_JOINTS_PER_BODY || degree[(size_t)b] >= MAX_JOINTS_PER_BODY)
+                if (used[k] || degree[(size_t)a] >= limit || degree[(size_t)b] >= limit)
                     continue;
 
                 ++degree[(size_t)a];
@@ -1024,7 +1026,7 @@ namespace bicameral::lab {
 
         // 切れていないつなぎ目を硬いジョイントに(試作の AddJoints と同じ留め点 = つなぎ目の重心)
         void AddEngineJoints(sim::PhysicsScene& scene, const PreparedCase& prepared, bool rounded,
-                             const std::vector<imp::Vec3>& centerOfBody) {
+                             const std::vector<imp::Vec3>& centerOfBody, int maxJointsPerBody) {
             const imp::VoxelObject& object = prepared.object;
             const FragmentScene& fragments = prepared.fragments;
             const imp::Vec3 objectCenter = object.Extent() * 0.5;
@@ -1041,7 +1043,7 @@ namespace bicameral::lab {
                 return ToUnits(Transpose(RotationMatrix(fragments.rotation[(size_t)b])) *
                                (world - fragments.position[(size_t)b]));
             };
-            for (const imp::Joint* chosen : ChooseEngineJoints(prepared.joints, bodyOfChunk)) {
+            for (const imp::Joint* chosen : ChooseEngineJoints(prepared.joints, bodyOfChunk, maxJointsPerBody)) {
                 const imp::Joint& source = *chosen;
                 const int a = bodyOfChunk[source.chunkA];
                 const int b = bodyOfChunk[source.chunkB];
@@ -1056,7 +1058,7 @@ namespace bicameral::lab {
 
     }  // namespace
 
-    std::optional<sim::PhysicsScene> MakeImpactEngineScene(int sceneIndex, bool rounded) {
+    std::optional<sim::PhysicsScene> MakeImpactEngineScene(int sceneIndex, bool rounded, int maxJointsPerBody) {
         std::string name;
         ImpactOptions options = SceneOptions(ImpactOptions{}, sceneIndex, name);
         options.fitBoxes = true;
@@ -1080,7 +1082,7 @@ namespace bicameral::lab {
             }
         }
 
-        AddEngineJoints(scene, prepared, rounded, centerOfBody);
+        AddEngineJoints(scene, prepared, rounded, centerOfBody, maxJointsPerBody);
         Log(Channel::Physics, Level::Info, "割れた欠片の場面 {}({}): 物 {}・ジョイント {}・凸 {}", scene.name, name,
             scene.bodies.size(), scene.joints.size(), scene.convexShapes.size());
         return scene;

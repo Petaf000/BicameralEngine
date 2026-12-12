@@ -32,7 +32,7 @@
     g_bodies[i] = g_initialBodies[i];
     g_slotCounts[i] = 0;
     g_slotCounts[g_bodyCount + i] = 0;
-    g_jointLists[i * JOINT_LIST_STRIDE] = 0;
+    g_jointLists[g_bodyCount + 1 + i] = 0;  // ジョイントの一覧の書いた数(始まりは CPU が写した値のまま。T-1602)
 }
 
     // 初めの後: ジョイントごとに、両端の動く物の一覧に入れる(T-1556。並びは原子的な加算の順で決まらないが、読む側は順番に依存しない)
