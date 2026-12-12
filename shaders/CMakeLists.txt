@@ -391,6 +391,9 @@ endforeach()
 # f16 に詰める決まり(common/f16_pack.hlsli・ADR-0604)を GPU で確かめる(T-1560。前の形と f32tof16 のままも並べるので bench。tests/gpu_f16_pack_test.cpp)
 bicameral_add_shader(bench/f16_pack_check.hlsl PROFILE cs_6_8 ENTRY Main)
 
+# 気体の柔らかい圧の式の芯(common/soft_air.hlsli・T-1645・ADR-0642)を GPU で CPU と比べる確かめ(tests/gpu_soft_air_test.cpp)
+bicameral_add_shader(bench/soft_air_check.hlsl PROFILE cs_6_8 ENTRY Main)
+
 # 温度・気体・液体を同じパスに の捨てる試作(T-1519 = C-3。design-cells §2.2・§2.3。呼ぶ順は tests/gpu_cell_same_pass_bench.cpp)。
 # 液体の式は sim/liquid_pressure.hlsl を include して呼ぶだけ(bench は浮動小数点の検査の外なので float_check の例外は広げない)
 foreach(_entry IN ITEMS GasFace:gas_face GasLimit:gas_limit GasApply:gas_apply Limit:limit Settle:settle)
