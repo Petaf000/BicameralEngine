@@ -16,6 +16,10 @@
 - **入れた(5 巡目)**: t-1639-r13a-gate(wt2・930d89bc・文書だけ)。T-1639 = R-13a の関門は D-750(既定の世界の切り替えは気体・液体・物が新しい世界に入ってから)の 3 条件が未達で**通らない → R-13a-9 はしていない**(Blocked)。T-1640(気体と液体の流れを GpuWorld の刻みに・段 a〜d)・T-1641(物の物理を GpuWorld に・段 a〜c)を起票(親の票)。archmap --check OK(237)→ push。ROADMAP・NEXT に「関門は未達・次は T-1640 / T-1641」。
   記録: ROADMAP の ★★ の列に T-1621 Done・QUESTIONS に **Q240【エンジン】**(ADR-0636 の仮 2 つ = 直接の値と材料の両方を書いたら止める〔おすすめ〕か向きごとに直接の値が勝つか / 曲げの断面係数は弱い軸の 1 つだけ)。番号: 本体の次は D-767・Q241。
 
+- **入れた(6 巡目)**: t-1645-gpuworld-gas-flow(wt2・8b36d6db。T-1645 = T-1640 段 a-1 = 柔らかい圧〔D-714 = 空気の圧は 15〜30 m/s 級の波で局所に伝わる〕の 1 面・1 セルの式の芯を整数で shaders/common/soft_air.hlsli〔HLSL と C++ 共通・SaMakeParams〕に・試験 soft_air・gpu_soft_air(_warp)。**GpuWorld の刻みにはまだ差していない**・ADR-0642 Proposed〔単位 Q20 / Q10 は仮〕)。衝突なし(main fc67b6ad の上)。
+  試験(release 警告 0 = 20261212-083516-build): soft_air・gpu_soft_air・gpu_soft_air_warp・gpu_world・gpu_world_reference・dxil_alloca_check・float_check 5 本・f16_pack(20261212-083757-test)。archmap --check OK(237)。全部合格 → push。
+  **司令塔の一旦の決定 D-767**(GpuWorld の真実の置き場は木の RxCell のまま気体を運ばず、設計どおり 1 セル 48 B のページ〔8³・面 A〜E の SoA・ADR-0548・D-713〕へ移す。移す設計 T-1648 を先に・面 D・C の並び〔整数の芯の値を f16 で面 D に詰めて 48 B を保つか〕は T-1519 の面 C の余りの食い違いと一緒に T-1648 で。作り手から見た違いは無いので【エンジン】の問いにしない)を DECISIONS に。T-1646(段 a-2 気体の段を GpuWorld へ)は Blocked = T-1648 待ち・T-1647(段 b 液体のページの表)は T-1648 の置き場の上に・T-1640 の段 c = T-1649・段 d = T-1650。ROADMAP に T-1645 Done・T-1646〜T-1650 の行。番号: 本体の次は D-768・Q241・司令塔の次は T-1651・ADR-0644。
+
 ## 2026-12-05 朝 本体 40 回目(本体の作業役・t-1596 のマージ)
 - **入れた**: t-1596-summary-ledger-rest(T-1596 = 新しい世界〔GpuWorld〕の要約の帳簿の残り。押す物質の量を液体と同じ数え方〔整数部と 8^-7 の余り〕で数え・体のエネルギーの口を足した〔今の GPU は体の段が無いので 0〕・要約 36 → 42 語・帳簿の印 64 → 128 語〔液体 [0, 64)・押す物質 [64, 128)〕・ハッシュと区画の位置は不変・ADR-0622 Proposed)。衝突なし(main baf20ffd の上)。
   名前の付け替え: GwLiquidAmount → GwMarkedAmount・gpu_world.cpp の MakeLiquidMask / m_liquidMask* → MakeLedgerMask / m_ledgerMask*(wt5・wt6 は rebase の時に合わせる)。
