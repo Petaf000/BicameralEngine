@@ -54,3 +54,6 @@
 - 2026-12-04(wt4・t-1570-joint-break): 起票と実装。PxJoint の強さ・傷み・最後の力、PxJointRowLastForce・PxJointLoadRatio(Of)・PxJointDamageStep・PxJointDamagedStiffness、
   CPU の UpdateJointDamage・GPU のパス UpdateJointDamage、場面 bridge_break、試験 physics_joint_break・gpu_physics_bridge_break。
   1 回目の切れる橋(柱を固めた形)は真ん中が力をほとんど受けず(力の比 0.002)切れなかった → 柱と板を蝶番にした。
+
+## 2026-12-12 本体 41 回目: 判断待ちの答え
+- D-761(ユーザー 2026-12-05): ジョイントの強さは両方の書き方を持つ = 今の「引き・ずれ・曲げを断面を掛けた値で直接書く」に加え、「材料の強さ(Pa)を書いてエンジンが断面から計算する」形も持つ → T-1621。
