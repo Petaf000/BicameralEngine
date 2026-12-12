@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <ranges>
+#include <stdexcept>
 
 #include "core/aliases.h"
 
@@ -17,6 +19,25 @@ namespace bicameral::sim {
 
         uint32_t BitsOf(int64_t value) {
             return value == 0 ? 0 : FxMsbU64(FxAbsU64(value)) + 1;
+        }
+
+        // --- ジョイントの強さ(T-1621)---
+        // 断面の単位から力の単位(2^-16)へ: 断面積 2^-40 m² → 2^24 で割る・断面係数 2^-48 m³ → 2^32 で割る。
+        // ずれの既定 σ ÷ 2 は σ × A を 1 つ多く割る(σ を先に半分にすると奇数の σ で手の計算 σA/2 とずれる)
+        constexpr uint32_t AREA_TO_FORCE_SHIFT = 40 - 16;
+        constexpr uint32_t MODULUS_TO_TORQUE_SHIFT = 48 - 16;
+
+        // pascals × section ÷ 2^shift(0 の方へ切る。shift は 1〜63)。int64 に収まらなければ空
+        std::optional<int64_t> ScaleByStrength(int64_t pascals, int64_t section, uint32_t shift) {
+            const FxU128 product = FxMulU64Full((uint64_t)pascals, (uint64_t)section);
+            if ((product.hi >> shift) != 0)
+                return std::nullopt;
+
+            const uint64_t value = (product.lo >> shift) | (product.hi << (64 - shift));
+            if (value > (uint64_t)std::numeric_limits<int64_t>::max())
+                return std::nullopt;
+
+            return std::max((int64_t)value, (int64_t)1);
         }
 
     }  // namespace
@@ -47,7 +68,53 @@ namespace bicameral::sim {
         return body;
     }
 
+    std::expected<PhysicsJointStrength, std::string> ResolveJointStrength(const PhysicsSceneJoint& source) {
+        if (source.breakForce < 0 || source.breakShear < 0 || source.breakTorque < 0)
+            return std::unexpected("ジョイントの強さ: 直接の値(breakForce・breakShear・breakTorque)が負");
+
+        const PhysicsSceneJointMaterial& material = source.material;
+        const bool usesMaterial = material.strengthPa != 0 || material.shearStrengthPa != 0 ||
+                                  material.sectionArea != 0 || material.sectionModulus != 0;
+        if (!usesMaterial)
+            return PhysicsJointStrength{source.breakForce, source.breakShear, source.breakTorque};
+
+        // --- 材料と断面で書いた形の書き間違い ---
+        if (material.strengthPa < 0 || material.shearStrengthPa < 0 || material.sectionArea < 0 ||
+            material.sectionModulus < 0)
+            return std::unexpected("ジョイントの強さ: 材料の強さか断面(material)が負");
+
+        if (source.breakForce != 0 || source.breakShear != 0 || source.breakTorque != 0)
+            return std::unexpected(
+                "ジョイントの強さ: 直接の値(break*)と材料の強さ(material)の両方が書いてある。どちらか一方にする");
+
+        if (material.strengthPa == 0)
+            return std::unexpected("ジョイントの強さ: 断面はあるが材料の強さ(material.strengthPa)が無い");
+
+        if (material.sectionArea == 0 || material.sectionModulus == 0)
+            return std::unexpected(
+                "ジョイントの強さ: 材料の強さはあるが断面(material.sectionArea・material.sectionModulus)が欠けている");
+
+        // --- 引き = σA・ずれ = τA(既定 σA/2)・曲げ = σS ---
+        const std::optional<int64_t> force = ScaleByStrength(material.strengthPa, material.sectionArea,
+                                                             AREA_TO_FORCE_SHIFT);
+        const std::optional<int64_t> shear = material.shearStrengthPa != 0
+                                                 ? ScaleByStrength(material.shearStrengthPa, material.sectionArea,
+                                                                   AREA_TO_FORCE_SHIFT)
+                                                 : ScaleByStrength(material.strengthPa, material.sectionArea,
+                                                                   AREA_TO_FORCE_SHIFT + 1);
+        const std::optional<int64_t> torque = ScaleByStrength(material.strengthPa, material.sectionModulus,
+                                                              MODULUS_TO_TORQUE_SHIFT);
+        if (!force || !shear || !torque)
+            return std::unexpected("ジョイントの強さ: 材料の強さ × 断面が大きすぎて収まらない(2^47 N まで)");
+
+        return PhysicsJointStrength{*force, *shear, *torque};
+    }
+
     PhysicsJoint MakePhysicsJoint(const PhysicsSceneJoint& source, std::span<const PhysicsBody> bodies) {
+        const std::expected<PhysicsJointStrength, std::string> strength = ResolveJointStrength(source);
+        if (!strength)
+            throw std::invalid_argument(strength.error());
+
         PhysicsJoint joint{};
         joint.bodyA = source.bodyA;
         joint.bodyB = source.bodyB;
@@ -57,9 +124,9 @@ namespace bicameral::sim {
         for (uint32_t r = 0; r < PX_JOINT_ROWS; ++r)
             joint.stiffness[r] = source.stiffness[r];
 
-        joint.breakForce = source.breakForce;
-        joint.breakShear = source.breakShear;
-        joint.breakTorque = source.breakTorque;
+        joint.breakForce = strength->force;
+        joint.breakShear = strength->shear;
+        joint.breakTorque = strength->torque;
         joint.damageThresholdQ16 = source.damageThresholdQ16;
         joint.damageRateQ16 = source.damageRateQ16;
 

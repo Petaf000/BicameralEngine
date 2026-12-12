@@ -1,6 +1,8 @@
 // physics_scene.cpp — 物理の原理の確認の場面(physics_scene.h)。乱数は FxHash64(R6)なので、同じ種からは同じ場面になる。
 #include "sim/physics_scene.h"
 
+#include <algorithm>
+
 #include "common/fixed.hlsli"
 #include "common/units.hlsli"
 
@@ -313,6 +315,33 @@ namespace bicameral::sim {
         constexpr std::array<int64_t, 6> HINGE_Z = {SCENE_JOINT_HARD, SCENE_JOINT_HARD, SCENE_JOINT_HARD,
                                                     SCENE_JOINT_HARD, SCENE_JOINT_HARD, 0};
         return MakeBridge("bridge_break", 200 * MILLIGRAMS_PER_KG, {.breakTorque = (int64_t)400 << 16}, HINGE_Z);
+    }
+
+    PhysicsScene MakeBridgeBreakMaterialScene() {
+        constexpr std::array<int64_t, 6> HINGE_Z = {SCENE_JOINT_HARD, SCENE_JOINT_HARD, SCENE_JOINT_HARD,
+                                                    SCENE_JOINT_HARD, SCENE_JOINT_HARD, 0};
+        constexpr int64_t STRENGTH_PA = 3200000;
+
+        // 板の断面(MakeBridge の板と同じ: 奥行き 2 × 15 cm・厚さ 2 × 2.5 cm)
+        const PhysicsJointSection section = MakeRectangleJointSection(2 * 15 * (METER / 100), 2 * (25 * METER / 1000));
+        const PhysicsSceneJoint middle{
+            .material = {.strengthPa = STRENGTH_PA, .sectionArea = section.area, .sectionModulus = section.modulus}};
+        return MakeBridge("bridge_break_material", 200 * MILLIGRAMS_PER_KG, middle, HINGE_Z);
+    }
+
+    PhysicsJointSection MakeRectangleJointSection(int64_t width, int64_t height) {
+        if (width <= 0 || height <= 0)
+            return {};
+
+        // 長さは 2^-20 m なので b × h は 2^-40 m²、b × h × min ÷ 6 は 2^-60 m³ → 2^-48 m³ へ 2^12 で割る
+        const auto area = (uint64_t)width * (uint64_t)height;
+        const FxU128 cubic = FxMulU64Full(area, (uint64_t)std::min(width, height));
+        constexpr uint64_t MODULUS_DIVISOR = (uint64_t)6 << 12;
+        if (cubic.hi >= MODULUS_DIVISOR || area > (uint64_t)INT64_MAX)
+            return {};
+
+        const uint64_t modulus = FxDivU128By64(cubic, MODULUS_DIVISOR).quotient;
+        return {.area = (int64_t)area, .modulus = modulus > (uint64_t)INT64_MAX ? 0 : (int64_t)modulus};
     }
 
     PhysicsScene MakeWallScene() {
