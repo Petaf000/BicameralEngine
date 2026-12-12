@@ -37,6 +37,7 @@
 ## 試験
 - release ビルド 警告 0(20261212-071839-build・072812 ごろの差分ビルド)
 - image_probe_volume / slice(古い世界)・image_probe_*_newworld 4 本・image_newworld_* 4 本・dxil_alloca_check・float_check 5 本 合格(20261212-072923-test)
+- main(534b0311)に rebase した後: release 警告 0(20261212-073714-build)・上の 14 本 + gpu_probe_place / physics / physics_compute / blank・window_place_* 8 本(古い世界・新しい世界)合格(20261212-074239-test)・archmap --check OK
 
 ## 二分探索の記録(main の --first-parent)
 - 良い: bc287586(Merge t-1588-r13a-4)・a6c494af(Merge t-1608)/ 悪い: 53981459(Merge t-1593-sim-lead-extract)・2869c343(今の main)
