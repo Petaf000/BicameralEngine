@@ -61,6 +61,19 @@
 static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
 // 比べだけ: 眠る値の ε(量・面の速さ・預かりの閾値)の倍率 − 1(flags の bit 8〜10 = 倍率 1〜8。T-1535 5 本目の測り・ADR-0637)
 #define LQ_FLAG_SLEEP_EPS_SHIFT 8u
+// 時間幅を場所で変える(T-1622・ADR-0632・D-765。無ければ全部のページが毎ティック進む = 前の形とビット単位で同じ)。
+// 眠る段の道具(凍った隣・預かり・一覧の作り直し・起こす段の面 E の戻し)を使う = WakeList・Wake・Sleep のパスを回す
+#define LQ_FLAG_MULTIRATE 2048u
+// 比べだけ: 時間幅の目標(k)に足す数(flags の bit 12〜13。1 レベルの場面で時間幅 2・4・8 の窓を試す)
+#define LQ_FLAG_STEP_EXTRA_SHIFT 12u
+
+// --- 時間幅の値(T-1622・D-765 = ADR-0632 の仮 3 つを確定)---
+// 目標の時間幅 = 2^レベル(セルの大きさに比例 = v·dt/dx を全部の輪で揃える)・上限 8 ティック(k = 3)。
+// 状態は細かくする向きにだけ効く: 下の要求(起こすのと同じ口)が立つページは窓の途中でも今のティックに進み、時間幅 1 に戻る
+#define LQ_STEP_LOG2_MAX 3u
+#define LQ_STEP_REFINE_WAKES (CP_WAKE_COMMAND | CP_WAKE_FORCED)
+// 位相の組 = 横 2^shift × 2^shift ページの塊(組を続いた塊にして、位相の違う境目の総延長を小さくする。ADR-0632 の 5。仮)
+#define LQ_PHASE_CHUNK_SHIFT 2u
 
 // --- 眠る段の値(T-1535 3 本目・design-cells §5.1・C-5 の一旦の値。仮 = 測って直す)---
 // 変わった量は「ε を 16 とする整数」(C-5 の SL_H_CHANGE と同じ単位)。ページの最大が 16 未満のティックが N_s 続き、その間の和が
@@ -124,6 +137,7 @@ cbuffer LqConstants : register(b0) {
     uint liquidId;
     uint wallId;
     uint flags;
+    uint tick;  // ティックの番号(時間幅の窓の位置。T-1622)
 };
 
 RWByteAddressBuffer pagesRead : register(u0);
@@ -467,7 +481,13 @@ float WarmOf(uint cell) {
 // --- スリープ(T-1535。T-1454 §6・design-cells §5.2)---
 // スリープしたページは一覧に無く、読みも書きもしない(中身は凍ったまま。読みと書きの 2 枚は同じ)。起きた隣との面は起きた側が計算する:
 // スリープした側の P は固定値(g η_run + 面 C の暖めた始まり = Assemble の暖めた始まりと同じ式)を右辺へ・量は預かり・速さが変わったらウェイクの要求
+// 時間幅の窓の途中で待つページ(CP_FLAG_WAITING。T-1622・ADR-0632 の 3)も、各パスからはスリープしたページと同じ = 凍った隣
 bool PageAsleep(uint slot) {
+    return (pageSide[CpSideWord(slot, CP_H_FLAGS)] & (CP_FLAG_ASLEEP | CP_FLAG_WAITING)) != 0u;
+}
+
+// 眠っている(待つページを含まない。眠る段の隣の判定・起こす段)
+bool PageSleeping(uint slot) {
     return (pageSide[CpSideWord(slot, CP_H_FLAGS)] & CP_FLAG_ASLEEP) != 0u;
 }
 
@@ -602,6 +622,42 @@ bool WakeRequested(uint slot, uint wake) {
 // ウェーブのレーンは同じページ(1 グループ = 1 ページ。LqSettle は柱を 8 × 8 で並べる)= 原子的な最大はウェーブに 1 回
 bool SleepOn() {
     return (flags & LQ_FLAG_SLEEP) != 0u;
+}
+
+// --- 時間幅を場所で変える(T-1622・ADR-0632・D-765)---
+bool MultirateOn() {
+    return (flags & LQ_FLAG_MULTIRATE) != 0u;
+}
+
+// 位相の種 = ページの位置の塊(横 2^LQ_PHASE_CHUNK_SHIFT ページ)の斜めの番号(同じ時間幅の組が続いた塊になる)
+uint PhaseSeedOf(uint entry) {
+    const uint3 page = PageCoordOf(entry & LQ_COORD_MASK, entry >> LQ_LEVEL_SHIFT);
+    return ((page.x >> LQ_PHASE_CHUNK_SHIFT) + (page.z >> LQ_PHASE_CHUNK_SHIFT)) & CP_STEP_PHASE_MASK;
+}
+
+// 目標の時間幅(k)= レベル(セルの大きさに比例)・上限 LQ_STEP_LOG2_MAX。
+// レベルをまたぐ面を持つページは時間幅 1(またぐ面の向こうが凍った時の扱い = B-8 まで。眠らないのと同じ仮)
+uint StepTargetOf(uint entry) {
+    if (PageCrossesLevels(entry))
+        return 0u;
+
+    const uint extra = (flags >> LQ_FLAG_STEP_EXTRA_SHIFT) & 3u;
+    return min((entry >> LQ_LEVEL_SHIFT) + extra, LQ_STEP_LOG2_MAX);
+}
+
+// 起きたページ(眠っていない)のこのティックの窓の決め(LqWakeList。ティックの初め)。新しい見出しの印の語を返す:
+// 窓の終わり(か細かくする要求)なら このティックに進む幅 = 窓の位置 + 1(窓の途中で細かくする時は待った分だけ進む)・
+// 次の時間幅 = 目標以下で窓の揃う k(CpNextStepLog2)・待つ印を外す / それ以外は待つ印・進む幅 0
+uint StepFlagsOf(uint entry, uint pageFlags, uint wake) {
+    const uint exponent = CpStepLog2(pageFlags);
+    const uint phase = PhaseSeedOf(entry);
+    const uint position = CpStepWindowPosition(tick, exponent, phase);
+    const bool refine = (wake & LQ_STEP_REFINE_WAKES) != 0u;
+    if (position != (1u << exponent) - 1u && !refine)
+        return CpWithStep(pageFlags | CP_FLAG_WAITING, exponent, 0u, phase);
+
+    const uint target = refine ? 0u : StepTargetOf(entry);
+    return CpWithStep(pageFlags & ~CP_FLAG_WAITING, CpNextStepLog2(tick, target, phase), position + 1u, phase);
 }
 
 uint ChangeOf(float difference, float epsilon) {

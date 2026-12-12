@@ -10,6 +10,10 @@
 // Velocity・Apply・Settle が変わった量をページの見出しへ、ティックの終わりの Sleep が静かなティックを数えて眠らせる(LQ_FLAG_SLEEP の時だけ)。
 // 起きる段(T-1535 4 本目・ADR-0628): ティックの初め(Split の前)に WakeList がウェイクの要求のあるスリープしたページを起こし、
 // 直後の Wake が速さのスクラッチを面 E へ戻して眠っていた間の預かりをそのページのセルへ配る(LQ_FLAG_SLEEP の時だけ)。
+// 時間幅を場所で変える(T-1622・ADR-0632・D-765。LQ_FLAG_MULTIRATE の時だけ): WakeList がページの時間幅の窓を決め、窓の途中のページに
+// 待つ印(CP_FLAG_WAITING)を立てる = Split が一覧から外し、各パスからはスリープした隣と同じ。待っていたページが進むティックは
+// 起きるのと同じ(Wake が面 E を戻し預かりを配る)、時間幅が 1 より長いページは進んだティックの終わりに Sleep が 2 枚を揃えて凍らせる。
+// 各パスが進む幅(× dt)を読むのと境目の受け渡しの重みは T-1623(今は進むティックに dt だけ進む)。
 #include "sim/liquid_pressure.hlsli"
 
 // 細かいセルの − 側の境目の面(粗い隣 = k 0)が使えるか(T-1544。持ち主 = 細かい側 = このセル)
@@ -167,7 +171,8 @@ float SurfaceBelow(LqThread self, uint localY) {
 // --- 一覧を作り直して分ける(T-1535 2 本目・3 本目・ADR-0613・ADR-0625): 器の液体のページ(awakeList[2 × poolPages …])から
 // スリープしていないページを全部の一覧(awakeList の頭)へ・それを内側(awakeList[poolPages …] を前から)と境(awakeList[2 × poolPages − 1 …] を
 // 後ろから)へ・間接の Dispatch の引数。1 グループで、一覧の順を保つ(ウェーブの数えの前置和 = 置く位置が実行の順に依らない)。
-// 全部の一覧の順は器の一覧の順(何も眠らなければ前の形と同じ一覧 = 結果はビット単位で同じ)---
+// 全部の一覧の順は器の一覧の順(何も眠らなければ前の形と同じ一覧 = 結果はビット単位で同じ)。
+// 時間幅の窓の途中で待つページ(CP_FLAG_WAITING。前の WakeList が立てる。T-1622)も PageAsleep なので外れる = このティックに進むページだけ ---
 groupshared uint g_splitWaveCounts[LQ_REDUCE_GROUP / 4u];  // ウェーブごとの 内側の数(下 16 bit)・境の数(上 16 bit)
 
 [numthreads(LQ_REDUCE_GROUP, 1, 1)] void LqSplit(uint3 thread : SV_GroupThreadID) {
@@ -232,21 +237,35 @@ groupshared uint g_wakeCount;
         g_wakeCount = 0;
     GroupMemoryBarrierWithGroupSync();
 
-    for (uint index = thread.x; SleepOn() && index < listCount; index += LQ_REDUCE_GROUP) {
+    for (uint index = thread.x; (SleepOn() || MultirateOn()) && index < listCount; index += LQ_REDUCE_GROUP) {
         const uint entry = awakeList[2u * poolPages + index];
         const uint slot = SlotOfEntry(entry);
         const uint pageFlags = pageSide[CpSideWord(slot, CP_H_FLAGS)];
         const uint wake = pageSide[CpSideWord(slot, CP_H_WAKE)];
         const bool asleep = (pageFlags & CP_FLAG_ASLEEP) != 0u;
         const bool wakeNow = asleep && WakeRequested(slot, wake);
+        // 時間幅の窓(T-1622): 眠っていないページがこのティックに進むか。待っていたページが進む(resume)のは起きるのと同じ
+        // (面 E を戻し・預かりを配る)。待つページの預かりは進むティックまで配らない(ADR-0632 の 3 = 自分のステップの初めに受け取る)
+        const uint stepFlags = MultirateOn() && !asleep ? StepFlagsOf(entry, pageFlags, wake) : pageFlags;
+        const bool waiting = (stepFlags & CP_FLAG_WAITING) != 0u;
+        const bool resume = (pageFlags & CP_FLAG_WAITING) != 0u && !waiting;
         if (wakeNow) {
-            pageSide[CpSideWord(slot, CP_H_FLAGS)] = (pageFlags & ~CP_FLAG_ASLEEP) | CP_FLAG_JUST_WOKE;
+            // 眠りから起きたページは時間幅 1 から(眠っていた間は状態が変わらない = 追いつく分は無い)
+            const uint woke = (pageFlags & ~CP_FLAG_ASLEEP) | CP_FLAG_JUST_WOKE;
+            pageSide[CpSideWord(slot, CP_H_FLAGS)] = MultirateOn() ? CpWithStep(woke & ~CP_FLAG_WAITING, 0u, 1u,
+                                                                                PhaseSeedOf(entry))
+                                                                   : woke;
             pageSide[CpSideWord(slot, CP_H_QUIET)] = 0u;
             pageSide[CpSideWord(slot, CP_H_CHANGE)] = 0u;
             pageSide[CpSideWord(slot, CP_H_WAKE)] = wake & CP_WAKE_DEPOSIT;
+        } else if (resume) {
+            pageSide[CpSideWord(slot, CP_H_FLAGS)] = stepFlags | CP_FLAG_JUST_WOKE;
+            pageSide[CpSideWord(slot, CP_H_WAKE)] = wake & CP_WAKE_DEPOSIT;
+        } else if (stepFlags != pageFlags) {
+            pageSide[CpSideWord(slot, CP_H_FLAGS)] = stepFlags;
         }
 
-        if (wakeNow || (!asleep && (wake & CP_WAKE_DEPOSIT) != 0u)) {
+        if (wakeNow || resume || (!asleep && !waiting && (wake & CP_WAKE_DEPOSIT) != 0u)) {
             uint at = 0;
             InterlockedAdd(g_wakeCount, 1u, at);
             awakeList[3u * poolPages + at] = entry;
@@ -1127,7 +1146,7 @@ bool NeighborsCalm(uint entry, uint openFaces) {
             continue;
 
         const uint slot = SlotAt((uint3)neighbor, level);
-        calm = calm && (slot == LQ_NONE || PageAsleep(slot) || QuietReady(slot));
+        calm = calm && (slot == LQ_NONE || PageSleeping(slot) || QuietReady(slot));
     }
 
     return calm;
@@ -1201,29 +1220,33 @@ groupshared uint g_sleepNow;
 groupshared uint g_openFaces;
 
 [numthreads(LQ_SLEEP_GROUP, 1, 1)] void LqSleep(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
-    if (!SleepOn())
+    if (!SleepOn() && !MultirateOn())
         return;
 
     const uint entry = ListEntryOf(group.x);
     const uint slot = SlotOfEntry(entry);
-    if (!QuietReady(slot))  // ページで同じ値 = グループで揃って返る
+    // 時間幅が 1 より長いページ(このティックに進んだ)は次のティックから窓の途中で待つ = 眠るのと同じく凍らせる(T-1622・ADR-0632 の 3)
+    const bool waitNext = MultirateOn() && CpStepLog2(pageSide[CpSideWord(slot, CP_H_FLAGS)]) != 0u;
+    const bool ready = SleepOn() && QuietReady(slot);
+    if (!ready && !waitNext)  // ページで同じ値 = グループで揃って返る
         return;
 
     // 隣のページと開いた面でつながる方向(面の 8 × 8 セルを 64 スレッドで。窓が満ちたページだけ)
     if (thread.x == 0u)
         g_openFaces = 0u;
     GroupMemoryBarrierWithGroupSync();
-    InterlockedOr(g_openFaces, OpenFaceBits(entry, slot, thread.x));
+    if (ready)
+        InterlockedOr(g_openFaces, OpenFaceBits(entry, slot, thread.x));
     GroupMemoryBarrierWithGroupSync();
 
     if (thread.x == 0u) {
-        const bool sleepNow = NeighborsCalm(entry, g_openFaces);
-        if (sleepNow) {
+        const bool sleepNow = ready && NeighborsCalm(entry, g_openFaces);
+        if (sleepNow)
             InterlockedOr(pageSide[CpSideWord(slot, CP_H_FLAGS)], CP_FLAG_ASLEEP);
-            partials[slot] = 0;  // 解きの部分和はプールの番号の位置で全部を足す = 眠ったページの古い値を残さない
-        }
+        if (sleepNow || waitNext)
+            partials[slot] = 0;  // 解きの部分和はプールの番号の位置で全部を足す = 眠った・待つページの古い値を残さない
 
-        g_sleepNow = sleepNow ? 1u : 0u;
+        g_sleepNow = sleepNow || waitNext ? 1u : 0u;
     }
 
     GroupMemoryBarrierWithGroupSync();

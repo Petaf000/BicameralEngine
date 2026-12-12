@@ -58,7 +58,8 @@ namespace {
     constexpr uint32_t SIDE_WORDS_PER_PAGE = cell_page::CP_SIDE_WORDS;  // ページの見出し + 密な並び(T-1535)
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t NO_LEVEL = 0xFFFFFFFFu;
-    constexpr uint32_t ROOT_CONSTANTS = 12;
+    constexpr uint32_t
+        ROOT_CONSTANTS = 13;  // 最後 = ティックの番号(液体の時間幅の窓。T-1622。この bench は時間幅の段を回さない = 0)
     constexpr uint32_t REDUCE_MODE_CONSTANT = 7;
     constexpr uint32_t RUN_COLUMNS = 64;
     constexpr uint32_t ITERATIONS = 8;
@@ -543,7 +544,8 @@ namespace {
                                                     scene.PageCount(),
                                                     LIQUID_ID,
                                                     WALL_ID,
-                                                    recorder.context->sleep ? FLAG_SLEEP : 0};
+                                                    recorder.context->sleep ? FLAG_SLEEP : 0,
+                                                    0};
         list->SetComputeRoot32BitConstants(recorder.context->layout.RootConstantIndex(), ROOT_CONSTANTS, constants, 0);
     }
 
