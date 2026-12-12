@@ -14,12 +14,14 @@
 #ifndef BICAMERAL_SOFT_AIR_HLSLI
 #define BICAMERAL_SOFT_AIR_HLSLI
 
+#include "f16_pack.hlsli"
 #include "fixed.hlsli"
 
 #ifdef __cplusplus
-#define SA_NAMESPACE_BEGIN          \
-    namespace bicameral::soft_air { \
-        using namespace ::bicameral::fx;
+#define SA_NAMESPACE_BEGIN               \
+    namespace bicameral::soft_air {      \
+        using namespace ::bicameral::fx; \
+        using namespace ::bicameral::f16_pack;
 #define SA_NAMESPACE_END }
 #else
 #define SA_NAMESPACE_BEGIN
@@ -186,6 +188,39 @@ FX_FN uint32_t SaMixTemperature(uint32_t temperature, int32_t heatIn, uint32_t c
 
 FX_FN int32_t SaHeatIn(uint32_t courant, uint32_t myTemperature, uint32_t neighborTemperature) {
     return (int32_t)(courant >> 4u) * ((int32_t)neighborTemperature - (int32_t)myTemperature);
+}
+
+// --- ページの面に f16 で持つ(T-1651・ADR-0644・design-gpuworld-pages §2)---
+// 面の速さ(面 D)・q と前の Δp'(面 C)は値そのものを f16 に詰める(最も近い f16。f16_pack.hlsli)。
+// p'(面 D)は値そのものではなく「ページの基準の値からのずれ」を f16 に詰める: 閉じた部屋に圧が溜まった所(p' が 150 m²/s² 以上)では
+// f16 の刻み(p' 1000 の近くで 0.5)が静水の釣り合いの差(温度の層で 1 セルあたり 0.5 m²/s² 前後)より粗く、部屋がいつまでも
+// 静かにならない(soft_air_test の温度の層の部屋で測った・T-1651)。基準の値はページごとの int32 で、小刻みの初めのページの
+// 最初のセル(ページの中の番号 0)の p'(読みのページの値)= どのスレッドも同じ値を読める。基準の置き場(ページの見出しの隣の 4 B)は
+// 段 2(T-1652)で決める。基準 0 で呼べば値そのものを詰める形と同じ。
+FX_FN uint32_t SaSpeedBits(int32_t speed) {
+    return F16NearestFromFixed(speed, SA_SPEED_SHIFT);
+}
+
+FX_FN int32_t SaSpeedFromBits(uint32_t bits) {
+    return FixedFromF16Bits(bits, SA_SPEED_SHIFT);
+}
+
+// q・前の Δp'(Q10)
+FX_FN uint32_t SaPressureBits(int32_t value) {
+    return F16NearestFromFixed(value, SA_PRESSURE_SHIFT);
+}
+
+FX_FN int32_t SaPressureFromBits(uint32_t bits) {
+    return FixedFromF16Bits(bits, SA_PRESSURE_SHIFT);
+}
+
+// p'(Q10)をページの基準の値 pageBase からのずれで。p' と基準は ±SA_PRESSURE_LIMIT の内なので差は int32 に収まる
+FX_FN uint32_t SaPagePressureBits(int32_t pressure, int32_t pageBase) {
+    return F16NearestFromFixed(pressure - pageBase, SA_PRESSURE_SHIFT);
+}
+
+FX_FN int32_t SaPagePressureFromBits(uint32_t bits, int32_t pageBase) {
+    return SaClamp(pageBase + SaPressureFromBits(bits), -SA_PRESSURE_LIMIT, SA_PRESSURE_LIMIT);
 }
 
 #ifdef __cplusplus

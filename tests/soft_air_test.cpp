@@ -5,6 +5,11 @@
 //   4. 浮動小数点の模型と許容誤差(D-709 = CPU は許容誤差つきの参照): 同じ列を試作 shaders/bench/soft_pressure.hlsl の式(double)で回し、
 //      p' と面の速さが 1 秒で最大の振れの 3 % + 小さい値 以内
 //   5. 浮力: 縦の閉じた列の下を暖めると、初めの小刻みで暖かい所の上の面が上向きになる
+//   6. ページに詰めて戻す(T-1651・ADR-0644・design-gpuworld-pages §2): 毎小刻みの終わりに面の速さ・p'・q・Δp' を f16 に詰めて戻しても、
+//      2〜4 が保たれる。詰め方は 2 つ: 値そのもの / p' だけページ(8 セル)の基準の値からのずれ(SaPagePressureBits)
+//   7. 温度の層のある閉じた部屋(段 1 の打ち切り条件): 上半分が暖かい縦の列が、圧の溜まった部屋(p' 0・1000・10 万 m²/s²)でも
+//      静かになる(最後の 10 秒で面の速さが全部 0)。整数のまま・ページの基準からのずれの形で合格。値そのものの f16 は p' 1000 の部屋で
+//      静かにならない(測った値を出す。合否にしない = 退けた形の記録)
 // 列は 1 次元(面 = セル i と i + 1 の間・両端は閉じた壁)。回し方は試作の ②③④ と同じ順(式の芯だけを呼ぶ試験の回し方)。
 #include "common/soft_air.hlsli"
 #include "bench/soft_air_check.hlsli"
@@ -154,6 +159,40 @@ namespace {
         Apply(params, column, faces);
     }
 
+    // --- ページに詰めて戻す(T-1651)---
+    enum class PageForm {
+        Integer,   // 詰めない(整数のまま)
+        Value,     // 値そのものを f16 に
+        PageBase,  // p' だけページの基準の値からのずれを f16 に(基準 = 小刻みの初めのページの最初のセルの p')
+    };
+
+    constexpr uint32_t PAGE_CELLS_1D = 8;  // 列の 8 セル = ページの 1 辺
+
+    const char* FormName(PageForm form) {
+        return form == PageForm::Integer ? "整数のまま"
+                                         : (form == PageForm::Value ? "値そのものの f16" : "ページの基準からのずれ");
+    }
+
+    void StepOnPage(const SaParams& params, Column& column, PageForm form) {
+        std::vector<int32_t> bases;
+        for (size_t cell = 0; cell < column.pressure.size(); cell += PAGE_CELLS_1D)
+            bases.push_back(form == PageForm::PageBase ? column.pressure[cell].pressure : 0);
+
+        Step(params, column);
+        if (form == PageForm::Integer)
+            return;
+
+        for (int32_t& speed : column.faces)
+            speed = SaSpeedFromBits(SaSpeedBits(speed));
+        for (size_t cell = 0; cell < column.pressure.size(); ++cell) {
+            SaPressureState& state = column.pressure[cell];
+            const int32_t base = bases[cell / PAGE_CELLS_1D];
+            state.pressure = SaPagePressureFromBits(SaPagePressureBits(state.pressure, base), base);
+            state.oscillation = SaPressureFromBits(SaPressureBits(state.oscillation));
+            state.previousChange = SaPressureFromBits(SaPressureBits(state.previousChange));
+        }
+    }
+
     uint64_t GasSum(const Column& column) {
         uint64_t sum = 0;
         for (const uint32_t amount : column.gas)
@@ -229,14 +268,14 @@ namespace {
                     made.soundSquaredDtOverDx, made.oscillationRelax, made.memoryKeep);
     }
 
-    void TestQuiet() {
+    void TestQuiet(PageForm form) {
         const SaParams params = SaMakeParams(SaWorldValues{});
         for (const bool vertical : {false, true}) {
             Column column = MakeColumn(24, params.referenceTemperature);
             column.vertical = vertical;
             const Column start = column;
             for (int step = 0; step < 600; ++step)
-                Step(params, column);
+                StepOnPage(params, column, form);
 
             bool same = column.gas == start.gas && column.temperature == start.temperature;
             for (size_t i = 0; i < column.faces.size(); ++i)
@@ -252,7 +291,7 @@ namespace {
     constexpr uint32_t WAVE_HIGH_CELLS = 8;
     constexpr int32_t WAVE_PRESSURE = 50;  // m²/s²(圧の高い部屋の p'。試作の場面 2 の桁)
 
-    void TestConservationAndFloat() {
+    void TestConservationAndFloat(PageForm form) {
         const SaParams params = SaMakeParams(SaWorldValues{});
         Column column = MakeColumn(WAVE_CELLS, params.referenceTemperature);
         FloatColumn model;
@@ -274,7 +313,7 @@ namespace {
         double peakSpeed = 0;
         const FloatParams floatParams;
         for (int step = 0; step < 60; ++step) {
-            Step(params, column);
+            StepOnPage(params, column, form);
             StepFloat(floatParams, model);
             conserved = conserved && GasSum(column) == startGas;
             for (uint32_t cell = 0; cell < WAVE_CELLS; ++cell) {
@@ -291,8 +330,8 @@ namespace {
 
         Expect(conserved, "気体の量の和が毎小刻みビット単位で同じ");
         Expect(GasSum(column) == startGas && column.gas[WAVE_CELLS - 1] != 30000, "気体が列の端まで動いた");
-        std::printf("浮動小数点の模型との差(1 秒): p' %.4f / 振れ %.3f m²/s²・面の速さ %.5f / 振れ %.4f m/s\n",
-                    worstPressure, peakPressure, worstSpeed, peakSpeed);
+        std::printf("浮動小数点の模型との差(1 秒・%s): p' %.4f / 振れ %.3f m²/s²・面の速さ %.5f / 振れ %.4f m/s\n",
+                    FormName(form), worstPressure, peakPressure, worstSpeed, peakSpeed);
         Expect(worstPressure <= 0.03 * peakPressure + 0.05, "p' が浮動小数点の模型と許容誤差の内");
         Expect(worstSpeed <= 0.03 * peakSpeed + 0.005, "面の速さが浮動小数点の模型と許容誤差の内");
     }
@@ -305,6 +344,68 @@ namespace {
         Step(params, column);
         Expect(column.faces[2] > 0 && column.faces[1] > 0, "暖かいセルの上下の面が上向きに動き出す");
         Expect(column.faces[8] == 0, "離れた所の面は動かない(1 小刻みでは届かない)");
+    }
+
+    // --- 7. 温度の層のある閉じた部屋(段 1 の打ち切り条件)---
+    constexpr uint32_t ROOM_CELLS = 24;       // 縦 12 m(ページ 3 つ)
+    constexpr int ROOM_SUBSTEPS = 7200;       // 2 分
+    constexpr int ROOM_QUIET_SUBSTEPS = 600;  // 最後の 10 秒
+
+    struct RoomResult {
+        bool quiet = false;  // 最後の 10 秒で面の速さが全部 0
+        bool conserved = true;
+        int lastMoving = -1;  // 面が動いていた最後の小刻み
+        double maxSpeed = 0;  // 最後の 10 秒の面の速さの最大(m/s)
+        double bottomPressure = 0;
+        double topPressure = 0;
+    };
+
+    RoomResult RunRoom(PageForm form, int32_t pressureOffset, uint32_t warmerKelvin) {
+        const SaParams params = SaMakeParams(SaWorldValues{});
+        Column column = MakeColumn(ROOM_CELLS, params.referenceTemperature);
+        column.vertical = true;
+        for (uint32_t cell = 0; cell < ROOM_CELLS; ++cell) {
+            column.temperature[cell] = params.referenceTemperature + (cell >= ROOM_CELLS / 2 ? warmerKelvin * 16 : 0);
+            column.pressure[cell].pressure = pressureOffset << SA_PRESSURE_SHIFT;
+        }
+
+        RoomResult result;
+        const uint64_t startGas = GasSum(column);
+        int32_t maxSpeed = 0;
+        for (int step = 0; step < ROOM_SUBSTEPS; ++step) {
+            StepOnPage(params, column, form);
+            result.conserved = result.conserved && GasSum(column) == startGas;
+            for (const int32_t speed : column.faces) {
+                if (speed != 0)
+                    result.lastMoving = step;
+                if (step >= ROOM_SUBSTEPS - ROOM_QUIET_SUBSTEPS)
+                    maxSpeed = std::max(maxSpeed, static_cast<int32_t>(SaMagnitude(speed)));
+            }
+        }
+
+        result.quiet = result.lastMoving < ROOM_SUBSTEPS - ROOM_QUIET_SUBSTEPS;
+        result.maxSpeed = static_cast<double>(maxSpeed) / (1 << SA_SPEED_SHIFT);
+        result.bottomPressure = static_cast<double>(column.pressure.front().pressure) / (1 << SA_PRESSURE_SHIFT);
+        result.topPressure = static_cast<double>(column.pressure.back().pressure) / (1 << SA_PRESSURE_SHIFT);
+        return result;
+    }
+
+    void TestStratifiedRoom() {
+        for (const PageForm form : {PageForm::Integer, PageForm::Value, PageForm::PageBase}) {
+            for (const int32_t offset : {0, 1000, 100000}) {
+                for (const uint32_t warmer : {10u, 300u}) {
+                    const RoomResult room = RunRoom(form, offset, warmer);
+                    std::printf(
+                        "温度の層の部屋(%s・p' %d・上が %u K 暖かい): 静か %s・最後に動いた小刻み %d・"
+                        "最後の 10 秒の最大 %.5f m/s・p' 下 %.3f 上 %.3f\n",
+                        FormName(form), offset, warmer, room.quiet ? "はい" : "いいえ", room.lastMoving, room.maxSpeed,
+                        room.bottomPressure, room.topPressure);
+                    Expect(room.conserved, "温度の層の部屋で気体の量の和が毎小刻み同じ");
+                    if (form != PageForm::Value || offset == 0)
+                        Expect(room.quiet, "温度の層のある閉じた部屋が静かになる");
+                }
+            }
+        }
     }
 
     // GPU の確かめと同じ入力が CPU で溢れずに回る(値の範囲の見張り。GPU との比べは gpu_soft_air_test)
@@ -322,9 +423,12 @@ namespace {
 
 int main() {
     TestParams();
-    TestQuiet();
-    TestConservationAndFloat();
+    for (const PageForm form : {PageForm::Integer, PageForm::Value, PageForm::PageBase}) {
+        TestQuiet(form);
+        TestConservationAndFloat(form);
+    }
     TestBuoyancy();
+    TestStratifiedRoom();
     TestCheckCases();
     if (failureCount != 0) {
         std::printf("soft_air_test: FAILED (%d)\n", failureCount);

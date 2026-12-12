@@ -3,8 +3,8 @@
 // 試験の入力の作り方(F16PackCaseInput)も CPU と GPU の試験(tests/f16_pack_test.cpp・gpu_f16_pack_test.cpp)で同じ。
 #pragma once
 
-#include "common/f16_pack.hlsli"
 #include "bench/f16_pack_check.hlsli"
+#include "common/f16_pack.hlsli"
 
 #include <algorithm>
 #include <bit>
@@ -59,6 +59,40 @@ namespace bicameral::test {
         const double above = values[low + 1u] - magnitude;
         const uint32_t nearest = below <= above ? low : low + 1u;
         return {sign | nearest, sign | low, below == above, false};
+    }
+
+    // 有限の値(double で正確に表せるもの)→ 決まりの f16(同じ距離なら 0 に近い方・最大を越えたら最大)。0 は +0(T-1651)
+    inline uint32_t ReferenceF16FromValue(double value) {
+        if (value == 0.0)
+            return 0u;
+
+        const uint32_t sign = value < 0.0 ? f16_pack::F16_SIGN : 0u;
+        const double magnitude = std::fabs(value);
+        const std::vector<double>& values = F16Values();
+        const auto low = static_cast<uint32_t>(std::upper_bound(values.begin(), values.end(), magnitude) -
+                                               values.begin() - 1);
+        if (low == f16_pack::F16_MAX_FINITE)
+            return sign | low;
+
+        const double below = magnitude - values[low];
+        const double above = values[low + 1u] - magnitude;
+        return sign | (below <= above ? low : low + 1u);
+    }
+
+    // f16 → 固定小数点の参照(値 × 2^fractionBits を 0 に向けて切る・±(2^31 − 1) で止める・NaN は 0。T-1651)
+    inline int64_t ReferenceFixedFromF16(uint32_t bits, uint32_t fractionBits) {
+        constexpr double LIMIT = 2147483647.0;
+        const bool negative = (bits & f16_pack::F16_SIGN) != 0u;
+        const uint32_t magnitudeBits = bits & 0x7FFFu;
+        if (magnitudeBits > f16_pack::F16_EXPONENT_MASK)
+            return 0;
+
+        const double magnitude = magnitudeBits == f16_pack::F16_EXPONENT_MASK
+                                     ? LIMIT
+                                     : std::min(std::trunc(std::ldexp(F16Values()[magnitudeBits],
+                                                                      static_cast<int>(fractionBits))),
+                                                LIMIT);
+        return static_cast<int64_t>(negative ? -magnitude : magnitude);
     }
 
 }  // namespace bicameral::test

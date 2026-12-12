@@ -3,6 +3,7 @@
 //   - 決まり: CPU の同じ関数とビット単位で一致(合否)。
 //   - 液体の前の形: 決まりと違う所が「ちょうど真ん中」と「f16 の最大を越える」だけか(合否。液体のハッシュが変わりうる所の範囲)。
 //   - f32tof16 のまま: この機械の丸め方(0 へ向かう / 最も近い / ほか)を数えて出す(合否なし。T-1476 の「未確認」の答え)。
+//   - 固定小数点 ↔ f16(T-1651・ADR-0644): F16NearestFromFixed・FixedFromF16Bits・詰めて戻した値が CPU の同じ関数とビット単位で一致(合否)。
 // 引数は gpu_test_options.h。
 #include "core/log.h"
 #include "core/singleton.h"
@@ -77,6 +78,7 @@ namespace {
         int rawTowardZero = 0;      // f32tof16 のまま: 0 へ向かう丸めと同じ(最も近いと違う所だけ数える)
         int rawNearest = 0;         // 同: 最も近い値と同じ
         int rawOther = 0;           // 同: どちらでもない(真ん中・NaN を除く)
+        int fixedMismatch = 0;      // 固定小数点 ↔ f16 が CPU と違う(失敗)
     };
 
     void CountRaw(const test::F16Reference& reference, uint32_t raw, Tally& tally) {
@@ -100,6 +102,17 @@ namespace {
             Log(Channel::Gpu, Level::Error, "決まりが食い違う: f32 {:08x} gpu {:04x} cpu {:04x}", input, rule,
                 F16NearestFromF32Bits(input));
 
+        const int32_t fixedValue = F16FixedCheckValue(caseIndex);
+        const uint32_t fraction = F16FixedCheckFraction(caseIndex);
+        const uint32_t packed = F16NearestFromFixed(fixedValue, fraction);
+        const bool fixedSame = words[3] == packed &&
+                               words[4] == static_cast<uint32_t>(FixedFromF16Bits(caseIndex & 0xFFFFu, fraction)) &&
+                               words[5] == static_cast<uint32_t>(FixedFromF16Bits(packed, fraction));
+        if (!fixedSame && tally.fixedMismatch++ < MAX_REPORTED)
+            Log(Channel::Gpu, Level::Error,
+                "固定小数点 ↔ f16 が食い違う: 件 {} 値 {} 小数 {} gpu {:04x} {} {} cpu {:04x}", caseIndex, fixedValue,
+                fraction, words[3], static_cast<int32_t>(words[4]), static_cast<int32_t>(words[5]), packed);
+
         const bool nan = std::isnan(std::bit_cast<float>(input));
         if (!nan)
             CountRaw(reference, words[2], tally);
@@ -122,14 +135,15 @@ namespace {
         for (uint32_t caseIndex = 0; caseIndex < F16_CHECK_CASES; ++caseIndex)
             CompareCase(caseIndex, words.subspan(size_t{caseIndex} * F16_CHECK_OUTPUTS, F16_CHECK_OUTPUTS), tally);
 
-        Log(Channel::Gpu, Level::Info, "f16_pack: {} 件・決まりの食い違い {}", F16_CHECK_CASES, tally.ruleMismatch);
+        Log(Channel::Gpu, Level::Info, "f16_pack: {} 件・決まりの食い違い {}・固定小数点 ↔ f16 の食い違い {}",
+            F16_CHECK_CASES, tally.ruleMismatch, tally.fixedMismatch);
         Log(Channel::Gpu, Level::Info, "液体の前の形と違う所: 真ん中 {}・最大越え {}・ほか {}", tally.previousAtTie,
             tally.previousBeyondMax, tally.previousOther);
         Log(Channel::Gpu, Level::Info,
             "f32tof16 のまま(最も近い値と 0 へ向かう丸めが違う所): 0 へ向かう {}・最も近い {}・ほか {}",
             tally.rawTowardZero, tally.rawNearest, tally.rawOther);
 
-        return tally.ruleMismatch == 0 && tally.previousOther == 0;
+        return tally.ruleMismatch == 0 && tally.previousOther == 0 && tally.fixedMismatch == 0;
     }
 
     int Run(std::span<char*> arguments) {

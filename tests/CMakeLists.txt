@@ -517,6 +517,7 @@ target_link_libraries(placement_refine_test PRIVATE bicameral_multires bicameral
 add_test(NAME placement_refine COMMAND placement_refine_test)
 add_executable(cell_plane_layout_test cell_plane_layout_test.cpp)  # 新しいセルの欄の型と頁の面の並び(T-1407 = C-0)
 target_link_libraries(cell_plane_layout_test PRIVATE bicameral_multires bicameral_core)
+target_compile_definitions(cell_plane_layout_test PRIVATE BICAMERAL_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # 手で書いた番地をファイルから読む(T-1651)
 add_test(NAME cell_plane_layout COMMAND cell_plane_layout_test)
 add_executable(cell_page_store_test cell_page_store_test.cpp)  # 新しいセルのページの見出し・密な並び・疎なフィールドの器(T-1539)
 target_link_libraries(cell_page_store_test PRIVATE bicameral_multires bicameral_core)
