@@ -26,6 +26,10 @@
 //         docs/tickets/T-0491-slope-check-gauge.md と docs/design/19 §8(基準は D-507 で定圧の比熱の既定で取り直した)。
 // 開発ビルドの坂の計器(sim/slope_gauge。整数。T-0518)を同じ木箱に並べて走らせ、この倍精度の数え上げと進行度・坂を上った回が
 // 同じことを確かめる(合成のセルでも ΔG を 1 J/mol の中で比べる)。
+// 坂の場面(T-1614・T-1609 の案 1): 木箱の火は現実の伝導率では燃え広がらず(D-637)、坂を上る反応が起きないので、試験の中だけで
+// 世界の組み立てに「炭 + CO の多い気体を 1,700 K に置いたセルの塊」(SLOPE_SCENE_*)を足す。boudouard(C + CO2 → 2CO)は CO が多く
+// CO2 が少ないと活量込みで坂を上る(T-0491 の行き過ぎの帯)。塊のセルは毎刻みどこかで坂を上り、計器と倍精度の回・ξ の比べが本物になる。
+// パッケージ(data/packages/combustion_test)は変えない。燃え方の計器(3)は塊のセルを数えない(木箱の燃え方のまま)。
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -64,6 +68,19 @@ namespace {
     constexpr double MICRO = 1.0e-6;                    // µmol → mol
     constexpr double MILLI = 1.0e-3;                    // mJ → J・mK → K
     constexpr double CELLULOSE_ENTROPY_SPREAD = 100.0;  // J/(mol·K)。推定値(未確認)を動かして符号が変わらないかを見る幅
+
+    // --- 坂の場面(T-1614): 炭 + CO の多い気体の塊。量は µmol・温度は mK(試験の値。ゲームの中身ではない)---
+    // 速さ(boudouard は次数 1 の反応物 2 つ: 1 刻みの進み ≈ k(T) × 炭 × CO2 × 1e-6 / (0.125 m³ × 60)。1,700 K で
+    // 約 2.8 × 10^-5 / µmol²)が 1 セル 1 刻み 1 µmol 前後になるよう、炭と CO2 を 100 µmol にした(数百刻み続く)。
+    // CO 5 mol・CO2 100 µmol・1,700 K の ΔG は約 +30 kJ/mol(標準の ΔG° 約 −146 kJ/mol を活量の項が越える)。CO2 が減るほど上る
+    constexpr std::array<uint32_t, 3> SLOPE_SCENE_MIN_CELL = {19, 19, 19};  // 世界のセル(箱は 16〜47・木箱は 28〜35)
+    constexpr uint32_t SLOPE_SCENE_EDGE_CELLS = 4;                          // 4³ = 64 セル
+    constexpr uint64_t SLOPE_SCENE_CARBON = 100;
+    constexpr uint64_t SLOPE_SCENE_MONOXIDE = 5000000;
+    constexpr uint64_t SLOPE_SCENE_DIOXIDE = 100;
+    constexpr int32_t SLOPE_SCENE_MILLIKELVIN = 1700000;
+    // ctest の合格: boudouard が坂を上った回(延べのセル × 刻み)がこれ以上。600 刻みの測りは 4,010 回(2026-12-05・T-1614)の半分ほど
+    constexpr uint64_t SLOPE_SCENE_MIN_UPHILL_EVENTS = 2000;
 
     int failureCount = 0;
 
@@ -349,6 +366,20 @@ namespace {
         [[nodiscard]] uint32_t Index(uint32_t x, uint32_t y, uint32_t z) const { return x + (edge * (y + (edge * z))); }
     };
 
+    // 箱のセル index が坂の場面の塊に入るか(燃え方の計器は数えない)
+    bool InSlopeScene(const BoxState& box, size_t index) {
+        const auto cell = static_cast<uint32_t>(index);
+        const std::array<uint32_t, 3> position = {cell % box.edge, (cell / box.edge) % box.edge,
+                                                  cell / (box.edge * box.edge)};
+        for (size_t axis = 0; axis < 3; ++axis) {
+            const uint32_t world = position[axis] + NEW_WORLD_REFERENCE_BOX_ORIGIN_CELLS;
+            if (world < SLOPE_SCENE_MIN_CELL[axis] || world >= SLOPE_SCENE_MIN_CELL[axis] + SLOPE_SCENE_EDGE_CELLS)
+                return false;
+        }
+
+        return true;
+    }
+
     BoxState ReadBox(const MultiresNest& nest, const BakedReactionTable& table, lab::LabBoxShape shape) {
         const ReactionTableView view = table.View();
         const std::array<uint32_t, 3> boxCells = GpuWorldBoxCells(shape);
@@ -495,9 +526,14 @@ namespace {
 
     // --- (3) 燃え方の計器 ---
 
-    uint64_t TotalAmount(std::span<const reaction::RxCell> cells, uint32_t speciesId) {
+    // 箱の物質 speciesId の量(µmol。坂の場面の塊のセルは数えない = 木箱の燃え方だけ)
+    uint64_t TotalAmount(const BoxState& box, uint32_t speciesId) {
         uint64_t total = 0;
-        for (const reaction::RxCell& cell : cells) {
+        for (size_t index = 0; index < box.cells.size(); ++index) {
+            if (InSlopeScene(box, index))
+                continue;
+
+            const reaction::RxCell& cell = box.cells[index];
             for (uint32_t i = 0; i < cell.speciesCount; ++i)
                 total += cell.species[i] == speciesId ? cell.amounts[i] : 0;
         }
@@ -510,7 +546,11 @@ namespace {
     void GaugeBurn(const BakedReactionTable& table, const BoxState& box, uint64_t tick, BurnGauge& gauge) {
         uint64_t hotCells = 0;
         gauge.currentMaxTemperature = 0;
-        for (const reaction::HcThermalCache& cache : box.sides) {
+        for (size_t index = 0; index < box.sides.size(); ++index) {
+            if (InSlopeScene(box, index))
+                continue;  // 坂の場面の塊(1,700 K)は木箱の火ではない
+
+            const reaction::HcThermalCache& cache = box.sides[index];
             hotCells += cache.temperature >= HOT_MILLIKELVIN ? 1 : 0;
             gauge.currentMaxTemperature = std::max(gauge.currentMaxTemperature, cache.temperature);
             if (cache.temperature > gauge.maxTemperature) {
@@ -526,7 +566,7 @@ namespace {
 
         gauge.lastHotTick = hotCells > 0 ? tick : gauge.lastHotTick;
         if (gauge.celluloseGoneTick == 0 &&
-            TotalAmount(box.cells, table.SpeciesId("cellulose")) * 100 <= gauge.initialCellulose)
+            TotalAmount(box, table.SpeciesId("cellulose")) * 100 <= gauge.initialCellulose)
             gauge.celluloseGoneTick = tick;
     }
 
@@ -614,6 +654,44 @@ namespace {
         }
     }
 
+    // --- 坂の場面を世界の組み立てに足す(試験の中だけ。パッケージは変えない)---
+
+    void AddSlopeScene(ReactionTableDefinition& definition) {
+        definition.worldLayout.cellRegions.push_back(
+            {.name = "slope_scene",
+             .layer = 2,
+             .wholeWorld = false,
+             .minCell = SLOPE_SCENE_MIN_CELL,
+             .sizeCells = {SLOPE_SCENE_EDGE_CELLS, SLOPE_SCENE_EDGE_CELLS, SLOPE_SCENE_EDGE_CELLS},
+             .contents = {{.species = "carbon", .micromoles = SLOPE_SCENE_CARBON},
+                          {.species = "carbon_monoxide", .micromoles = SLOPE_SCENE_MONOXIDE},
+                          {.species = "carbon_dioxide", .micromoles = SLOPE_SCENE_DIOXIDE}},
+             .temperatureMilliKelvin = SLOPE_SCENE_MILLIKELVIN});
+    }
+
+    // 坂の場面が本物か: boudouard が計器(整数)でも倍精度でも坂を上った(同じ回は CheckGaugeAgainstDouble が見る)
+    void CheckSlopeScene(const BakedReactionTable& table, const Tally& tally, uint64_t ticks) {
+        const auto found = rng::find(table.ruleNames, std::string("boudouard"));
+        EXPECT(found != table.ruleNames.end());
+        if (found == table.ruleNames.end())
+            return;
+
+        const auto ruleId = static_cast<size_t>(found - table.ruleNames.begin());
+        EXPECT(ruleId < tally.gauge.rules.size() && ruleId < tally.rules.size());
+        if (ruleId >= tally.gauge.rules.size() || ruleId >= tally.rules.size())
+            return;
+
+        const uint64_t integer = tally.gauge.rules[ruleId].uphillEvents;
+        std::printf("  坂の場面: boudouard が坂を上った 整数 %llu 回・倍精度 %llu 回(1 刻み平均 %.2f セル)\n",
+                    static_cast<unsigned long long>(integer),
+                    static_cast<unsigned long long>(tally.rules[ruleId].uphillEvents),
+                    static_cast<double>(integer) / static_cast<double>(ticks));
+        EXPECT(integer > 0);
+        EXPECT(tally.rules[ruleId].uphillEvents > 0);
+        if (ticks >= SHORT_TICKS)
+            EXPECT(integer >= SLOPE_SCENE_MIN_UPHILL_EVENTS);
+    }
+
     // --- 木箱を進める ---
 
     // 遊びの指標 sealed_fire_out と同じ: 木箱の壁(世界のセル (28, 32, 32))を刻み 0 につつく
@@ -628,8 +706,7 @@ namespace {
         MultiresNest nest = MakeGpuWorldNest(table, options);
         Tally tally;
         tally.rules.resize(table.rules.size());
-        tally.burn.initialCellulose = TotalAmount(ReadBox(nest, table, options.shape).cells,
-                                                  table.SpeciesId("cellulose"));
+        tally.burn.initialCellulose = TotalAmount(ReadBox(nest, table, options.shape), table.SpeciesId("cellulose"));
         for (uint64_t tick = 0; tick < ticks; ++tick) {
             // --- 刻み tick: コマンドを当てる(単位 0)→ 写す → 刻む(単位 1)= StepGpuWorldReference と同じ ---
             std::vector<Command> now;
@@ -659,7 +736,7 @@ namespace {
 
         const BoxState last = ReadBox(nest, table, options.shape);
         for (size_t i = 0; i < FINAL_SPECIES.size(); ++i)
-            tally.burn.finalAmounts[i] = TotalAmount(last.cells, table.SpeciesId(FINAL_SPECIES[i]));
+            tally.burn.finalAmounts[i] = TotalAmount(last, table.SpeciesId(FINAL_SPECIES[i]));
 
         return tally;
     }
@@ -718,6 +795,7 @@ int main(int argc, char** argv) {
 
     ReactionTableDefinition definition = MakeCombustionTestTable();
     definition.gasHeatCapacityAtConstantPressure = !writtenHeatCapacity;
+    AddSlopeScene(definition);  // T-1614: 坂を上る反応が毎刻み起きる塊(試験の中だけ)
     const auto table = BakeReactionTable(definition);
     if (!table) {
         std::printf("FAILED: 表を作れない: %s\n", table.error().c_str());
@@ -742,6 +820,7 @@ int main(int argc, char** argv) {
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
     PrintTally(*table, tally, ticks);
     CheckGaugeAgainstDouble(*table, tally);
+    CheckSlopeScene(*table, tally, ticks);
     std::printf("CPU の時間 %.1f 秒(%.1f ms/刻み)\n", seconds, seconds * 1000.0 / static_cast<double>(ticks));
 
     // --- 次へ進む条件(19 §5 の段 0): 伝導で坂を上る流れが 0・なぞりが一致(規則ごとの数が本物)・燃えている ---
