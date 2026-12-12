@@ -40,3 +40,6 @@
 - 2026-12-12 wt2: 設計 §2・§4・ADR-0643 を読み、f16_pack.hlsli に固定小数点 ↔ f16・cell_planes.hlsli(登録と番地)・soft_air.hlsli にページの f16 の呼び名を足した。
   Linux 側の下書き(リポジトリの外)で p' を値そのものの f16 で詰めると圧の溜まった部屋が静かにならないことを見つけ、ページの基準からのずれで合格することを確かめてから試験に入れた。
   試験: cell_plane_layout(手で書いた番地の突き合わせ)・f16_pack・soft_air(詰めて戻す 2 形・温度の層の部屋)・gpu_f16_pack / _warp(固定小数点の 3 出力)。
+- 2026-12-12 wt2: main(60b4d1f3 = t-1535e・t-1627 のマージ後)へ rebase・release のビルド警告 0・cell_plane_layout・f16_pack・soft_air・float_check 5 本・dxil_alloca_check・
+  gpu_f16_pack / _warp・gpu_soft_air・gpu_world・gpu_world_reference・gpu_crossdevice_world が通った(GpuWorld の木の道のハッシュ不変)。archmap --check OK。
+  段 2(T-1652 ページの表と置き場)は p' の基準の置き場(上の判断待ち)と 2 時間の目安のため未着手で区切った。
