@@ -22,6 +22,8 @@
 //   --penetration-trace mm: 食い込みがこれを超えた刻み(CPU は一番深い組の点も)を出す / --pile-rounding-divisor n: convex_pile の丸め(T-1592)
 //   --scene convex_contacts: 当たりの有無の比べ(T-1591)。向きの違う丸めた凸(3 種)を格子に近づけて置き、無重力で 1 刻み進め、
 //     組ができた物の対の集まりを CPU と GPU で比べる(違う対の数 / 両方の和集合 < 1 %)
+//   --crossdevice: CPU と比べず、同じ場面を本物の GPU と WARP で回して結論の量(山の重心の高さ・頂上・広がり・床の下の物・
+//     convex_drop は止まった位置)を比べる(T-1620・D-755 = 端末をまたいで法則が同じ。許容は ADR-0638。--warp は使わない)
 #include "sim/gpu_physics.h"
 #include "core/aliases.h"
 #include "core/log.h"
@@ -81,6 +83,7 @@ namespace {
         double positionToleranceMillimeters = 5.0;                  // 丸めた凸の場面の位置の差の上限(T-1591)
         bool tolerant = false;             // 丸めた凸の場面: CPU とは許容誤差で比べる(場面から決める。T-1591)
         bool toleranceReportOnly = false;  // 軌跡の差を出すだけ(--tolerance-report-only)
+        bool crossDevice = false;          // 本物の GPU と WARP で回して結論を比べるだけ(--crossdevice。T-1620)
         int impactIndex = 0;               // impact_rounded / impact_box の 7 場面の番号(--impact。T-1592)
         // convex_pile の丸め = 一番短い半分の辺 / これ(0 = 丸め 0。T-1592 の切り分け)
         uint32_t pileRoundingDivisor = 4;
@@ -132,6 +135,7 @@ namespace {
         double gpuMilliseconds = 0;    // 投げてから終わるまで(読み戻しを含む)の合計
         Settling settling;
         Tolerance tolerance;
+        std::vector<sim::PhysicsBody> finalBodies;  // 最後の区間の終わり(T-1620)
     };
 
     int64_t AbsoluteValue(int64_t value) {
@@ -687,6 +691,7 @@ namespace {
             UpdateSettling(run.settling, stats, bodies, previousBodies, end);
             TracePenetration(options, "GPU", end, stats.maxPenetration);
             previousBodies = bodies;
+            run.finalBodies = bodies;
             if (world == nullptr)
                 continue;
 
@@ -748,8 +753,10 @@ namespace {
         PhysicsTestOptions options;
         for (size_t index = 1; index < arguments.size();) {
             const std::string_view name = arguments[index];
-            if (name == "--profile" || name == "--keep-empty-colors" || name == "--tolerance-report-only") {
+            if (name == "--profile" || name == "--keep-empty-colors" || name == "--tolerance-report-only" ||
+                name == "--crossdevice") {
                 options.profile = options.profile || name == "--profile";
+                options.crossDevice = options.crossDevice || name == "--crossdevice";
                 options.skipEmptyColors = options.skipEmptyColors && name != "--keep-empty-colors";
                 options.toleranceReportOnly = options.toleranceReportOnly || name == "--tolerance-report-only";
                 arguments.erase(arguments.begin() + (std::ptrdiff_t)index);
@@ -908,6 +915,124 @@ namespace {
         return {};
     }
 
+    // ===== T-1620: 端末をまたいで法則が同じか(D-755・ADR-0638)=====
+    // 同じ場面を本物の GPU と WARP で GPU だけ回し(CPU と比べない)、最後の区間の終わりの結論の量を比べる。山は軌跡が分かれていく
+    // (当たりの式の float の丸めの差が育つ = D-755 で許す)ので、物ごとの位置ではなく山の形(重心の高さ・頂上・広がり)を物 1 つの
+    // 大きさの許容で比べる。落とした 1 つ(convex_drop)は止まった位置を物ごとに比べる
+    constexpr int64_t CROSS_BODY_TOLERANCE = METER * 5 / 1000;   // 止まった位置(物ごと)5 mm
+    constexpr int64_t CROSS_CENTER_TOLERANCE = METER * 5 / 100;  // 山の重心の高さ 5 cm
+    constexpr int64_t CROSS_SHAPE_TOLERANCE = METER * 35 / 100;  // 山の頂上・広がり 0.35 m(格子の間隔の半分 = 物 1 つ)
+
+    struct HeapShape {
+        int64_t centerHeight = 0;  // 動く物の重心の高さの平均(2^-20 m)
+        int64_t top = 0;           // 一番高い物の中心
+        int64_t spread = 0;        // 原点からの水平の一番遠い物(各軸の最大)
+        uint32_t belowFloor = 0;   // 床(y = 0)より下の物の数
+        int64_t maxSpeed = 0;      // 一番速い物(各軸の最大。2^-20 m/s)
+    };
+
+    HeapShape ShapeOf(const std::vector<sim::PhysicsBody>& bodies) {
+        HeapShape shape{.top = INT64_MIN};
+        int64_t sum = 0;
+        int64_t count = 0;
+        for (const sim::PhysicsBody& body : bodies) {
+            if (body.massMilligrams == 0)
+                continue;
+
+            sum += body.position.y;
+            ++count;
+            shape.top = std::max(shape.top, body.position.y);
+            shape.spread = std::max({shape.spread, AbsoluteValue(body.position.x), AbsoluteValue(body.position.z)});
+            shape.belowFloor += body.position.y < 0 ? 1 : 0;
+            shape.maxSpeed = std::max(shape.maxSpeed, MaxComponent(body.velocity));
+        }
+
+        shape.centerHeight = count == 0 ? 0 : sum / count;
+        return shape;
+    }
+
+    std::expected<GpuRun, std::string> RunOnAdapter(gpu::AdapterKind adapter, D3D12_COMMAND_LIST_TYPE queueType,
+                                                    const sim::PhysicsScene& scene, const PhysicsTestOptions& options,
+                                                    uint64_t tickCount) {
+        gpu::DeviceOptions deviceOptions = gpu::DefaultDeviceOptions();
+        deviceOptions.gpuBasedValidation = false;
+        const auto device = gpu::Device::Create(adapter, deviceOptions);
+        if (!device)
+            return std::unexpected("デバイスを作れない");
+
+        auto parts = CreateGpuParts(device->Get(), queueType, scene, options);
+        if (!parts)
+            return std::unexpected(parts.error());
+
+        auto run = RunGpu(*parts, options, tickCount, nullptr);
+        if (run && !test::PassesValidation(*device, "gpu_physics_test"))
+            return std::unexpected("debug layer のエラー");
+
+        return run;
+    }
+
+    // 結論の量を比べて、外れた量の説明(合えば空)
+    std::string CompareHeaps(const sim::PhysicsScene& scene, const GpuRun& hardware, const GpuRun& warp) {
+        const HeapShape a = ShapeOf(hardware.finalBodies);
+        const HeapShape b = ShapeOf(warp.finalBodies);
+        int64_t bodyDifference = 0;
+        const size_t count = std::min(hardware.finalBodies.size(), warp.finalBodies.size());
+        for (size_t index = 0; index < count; ++index) {
+            const physics::PxVec3& p = hardware.finalBodies[index].position;
+            const physics::PxVec3& q = warp.finalBodies[index].position;
+            bodyDifference = std::max(bodyDifference,
+                                      MaxComponent(physics::PxMakeVec3(p.x - q.x, p.y - q.y, p.z - q.z)));
+        }
+
+        Log(Channel::Physics, Level::Info,
+            "記録 T-1620 {}: 重心の高さ {:.3f} / {:.3f} m・頂上 {:.3f} / {:.3f} m・広がり {:.3f} / {:.3f} m・"
+            "床の下 {} / {}・一番速い物 {:.4f} / {:.4f} m/s・物ごとの位置の差の最大 {:.3f} mm(ハードウェア / WARP)",
+            scene.name, Millimeters(a.centerHeight) / 1000, Millimeters(b.centerHeight) / 1000,
+            Millimeters(a.top) / 1000, Millimeters(b.top) / 1000, Millimeters(a.spread) / 1000,
+            Millimeters(b.spread) / 1000, a.belowFloor, b.belowFloor, Millimeters(a.maxSpeed) / 1000,
+            Millimeters(b.maxSpeed) / 1000, Millimeters(bodyDifference));
+        if (a.belowFloor != 0 || b.belowFloor != 0)
+            return "床の下へ抜けた物がある";
+        if (AbsoluteValue(a.centerHeight - b.centerHeight) > CROSS_CENTER_TOLERANCE)
+            return "重心の高さの差が 5 cm を超えた";
+        if (AbsoluteValue(a.top - b.top) > CROSS_SHAPE_TOLERANCE ||
+            AbsoluteValue(a.spread - b.spread) > CROSS_SHAPE_TOLERANCE)
+            return "頂上か広がりの差が 0.35 m を超えた";
+        if (scene.name == "convex_drop" && bodyDifference > CROSS_BODY_TOLERANCE)
+            return "落とした物の止まった位置の差が 5 mm を超えた";
+
+        return {};
+    }
+
+    int RunCrossDevice(const sim::PhysicsScene& scene, const PhysicsTestOptions& options,
+                       D3D12_COMMAND_LIST_TYPE queueType, uint64_t tickCount) {
+        auto hardware = RunOnAdapter(gpu::AdapterKind::Hardware, queueType, scene, options, tickCount);
+        auto warp = RunOnAdapter(gpu::AdapterKind::Warp, queueType, scene, options, tickCount);
+        if (!hardware || !warp) {
+            Log(Channel::Physics, Level::Error, "gpu_physics_test --crossdevice: FAILED({})",
+                hardware ? warp.error() : hardware.error());
+            return 1;
+        }
+
+        if ((hardware->settling.overflow | warp->settling.overflow) != 0) {
+            Log(Channel::Physics, Level::Error, "gpu_physics_test --crossdevice: FAILED(固定の数があふれた)");
+            return 1;
+        }
+
+        const std::string error = CompareHeaps(scene, *hardware, *warp);
+        Log(Channel::Physics, Level::Info, "  最後のハッシュ {:016x} / {:016x}({}。記録。合否に入れない)",
+            hardware->hashes.back(), warp->hashes.back(),
+            hardware->hashes == warp->hashes ? "全区間で同じ" : "違う区間がある");
+        if (!error.empty()) {
+            Log(Channel::Physics, Level::Error, "gpu_physics_test --crossdevice: FAILED({}: {})", scene.name, error);
+            return 1;
+        }
+
+        Log(Channel::Physics, Level::Info, "gpu_physics_test --crossdevice: OK({} を {} 刻み。結論の量が許容の中)",
+            scene.name, tickCount);
+        return 0;
+    }
+
     int Run(std::vector<char*> arguments) {
         auto physicsOptions = TakePhysicsOptions(arguments);
         const auto options = test::ParseGpuTestOptions(std::span(arguments));
@@ -940,6 +1065,9 @@ namespace {
             tickCount, physicsOptions->segmentTicks, physicsOptions->world.gravityMicrometersPerSecond2,
             gpu::AdapterKindName(options->adapter), test::QueueTypeName(options->queueType),
             physicsOptions->broadphaseGraph ? "Work Graph" : "Compute");
+
+        if (physicsOptions->crossDevice)
+            return RunCrossDevice(scene, *physicsOptions, options->queueType, tickCount);
 
         // GPU-based validation は切る: 物理のシェーダー(-Od の debug)の計装で、パイプラインを作るのが数分を超えて終わらなかった
         // (gpu_reaction_test の WARP と同じ症状)。debug layer は残す

@@ -18,6 +18,8 @@
 // 測り(--channel。T-1545): W-2 の水路をページの上で(上流 0.5 m・下流 1 m)。境目の跳ね返り ÷ 入った波を gpu_liquid_levels_bench --fine の
 //   細かい単位の行(T-1478)と並べる。合格は打ち切りの線 5 % の内・量が毎ティック厳密・入った波が bench と ±0.5 mm(±0.5 点は記録)
 // 測り(--measure): 液体 約 39 万セル(22×2×22 ページ)の ms/ティック(中央値 30 ティック)。--int で解きの数の形 (b) も。
+// 端末をまたいで(--crossdevice。T-1620・D-755・ADR-0638): 堤を抜く場面(Ritter・Stoker)を本物の GPU と WARP で回し、
+//   液体の総量が差 0・前の位置の差 ≤ 0.5 m・3 秒の水面の差 ≤ 1 cm・形の誤差の差 ≤ 0.01 か(ctest の gpu_crossdevice_liquid)
 // 走らせ方: `job.py test -Filter gpu_liquid_pages` / `job.py run -Preset release -Exe gpu_liquid_pages_test -- --measure [--int]`
 #include <algorithm>
 #include <array>
@@ -1319,6 +1321,8 @@ namespace {
         double front[3] = {};
         double shape[3] = {};
         bool conserved = true;
+        uint64_t total = 0;           // 液体の総量(初め。T-1620 で端末をまたいで比べる)
+        std::vector<double> lastEta;  // 最後の秒の水面(列ごと。T-1620)
     };
 
     std::expected<DamResult, std::string> RunDam(Context& context, Solve solve, double h0, double h1) {
@@ -1362,7 +1366,10 @@ namespace {
 
             result.front[second] = (FrontOf(eta, scene.dx, level) - DAM_X) / (speed * t);
             result.shape[second] = error / change;
+            result.lastEta = eta;
         }
+
+        result.total = startTotal;
 
         return result;
     }
@@ -2511,7 +2518,8 @@ namespace {
     struct Arguments {
         bool measure = false;
         bool withInt = false;
-        bool channel = false;  // T-1545 の W-2 の水路だけを測る
+        bool channel = false;      // T-1545 の W-2 の水路だけを測る
+        bool crossDevice = false;  // T-1620: 堤を抜く場面を本物の GPU と WARP で回して結論を比べる(だけ)
     };
 
     Arguments TakeArguments(std::vector<char*>& arguments) {
@@ -2524,6 +2532,8 @@ namespace {
                 taken.withInt = true;
             else if (name == "--channel")
                 taken.channel = true;
+            else if (name == "--crossdevice")
+                taken.crossDevice = true;
             else
                 return false;
 
@@ -3332,6 +3342,83 @@ namespace {
         return {};
     }
 
+    // ===== T-1620: 端末をまたいで法則が同じか(D-755・ADR-0638)=====
+    // 堤を抜く場面(Ritter = 乾いた床・Stoker = 下流 0.1 m)を本物の GPU と WARP で回し、結論の量を比べる:
+    //   液体の総量(帳簿)= 差 0・前の位置(1/2/3 秒)の差 ≤ セル 1 つ(0.5 m)・形の誤差の差 ≤ 0.01・最後の水面の列ごとの差 ≤ 1 cm
+    constexpr double CROSS_FRONT_TOLERANCE_M = 0.5;
+    constexpr double CROSS_SHAPE_TOLERANCE = 0.01;
+    constexpr double CROSS_ETA_TOLERANCE_M = 0.01;
+
+    std::expected<DamResult, std::string> RunDamOn(gpu::AdapterKind adapter, D3D12_COMMAND_LIST_TYPE queueType,
+                                                   double h1) {
+        const auto device = gpu::Device::Create(adapter);
+        if (!device)
+            return std::unexpected(device.error());
+
+        auto queue = gpu::ImmediateQueue::Create(device->Get(), queueType);
+        if (!queue)
+            return std::unexpected("キューを作れない");
+
+        auto context = CreateContext(device->Get(), *queue);
+        if (!context)
+            return std::unexpected(context.error());
+
+        return RunDam(*context, Solve::Float32, 1.0, h1);
+    }
+
+    void CompareDams(std::string_view kind, const DamResult& hardware, const DamResult& warp) {
+        double shape = 0;
+        for (uint32_t second = 0; second < 3; ++second)
+            shape = std::max(shape, std::abs(hardware.shape[second] - warp.shape[second]));
+
+        double eta = 0;
+        for (size_t x = 0; x < hardware.lastEta.size() && x < warp.lastEta.size(); ++x)
+            eta = std::max(eta, std::abs(hardware.lastEta[x] - warp.lastEta[x]));
+
+        Log(Channel::Gpu, Level::Info,
+            "記録 T-1620 堤 {}: 前の比 ハードウェア {:.4f}/{:.4f}/{:.4f}・WARP {:.4f}/{:.4f}/{:.4f}", kind,
+            hardware.front[0], hardware.front[1], hardware.front[2], warp.front[0], warp.front[1], warp.front[2]);
+        Expect(hardware.total == warp.total && hardware.conserved && warp.conserved,
+               std::format("T-1620 堤 {}: 液体の総量が両方で同じ・毎秒保たれる({} / {})", kind, hardware.total,
+                           warp.total));
+        Expect(hardware.lastEta.size() == warp.lastEta.size() && eta <= CROSS_ETA_TOLERANCE_M,
+               std::format("T-1620 堤 {}: 3 秒の水面の列ごとの差の最大 {:.6f} m(≤ {} m)", kind, eta,
+                           CROSS_ETA_TOLERANCE_M));
+        Expect(shape <= CROSS_SHAPE_TOLERANCE,
+               std::format("T-1620 堤 {}: 形の誤差の差の最大 {:.6f}(≤ {})", kind, shape, CROSS_SHAPE_TOLERANCE));
+    }
+
+    int RunCrossDevice(D3D12_COMMAND_LIST_TYPE queueType) {
+        for (const double h1 : {0.0, 0.1}) {
+            const std::string kind = h1 <= 0 ? std::string("Ritter") : std::format("Stoker h1 {}", h1);
+            auto hardware = RunDamOn(gpu::AdapterKind::Hardware, queueType, h1);
+            auto warp = RunDamOn(gpu::AdapterKind::Warp, queueType, h1);
+            if (!hardware || !warp) {
+                Log(Channel::Gpu, Level::Error, "gpu_liquid_pages_test --crossdevice: {}",
+                    hardware ? warp.error() : hardware.error());
+                return 1;
+            }
+
+            CompareDams(kind, *hardware, *warp);
+            const double c0 = std::sqrt(GRAVITY * 1.0);
+            const double speed = h1 <= 0 ? 2 * c0 - 3 * std::sqrt(0.1 * GRAVITY) : StokerMiddle(1.0, h1).shock;
+            double frontMeters = 0;  // 前の比(÷ 解析解の進み)の差 × 解析解の進み = 前の位置の差(m)
+            for (uint32_t second = 0; second < 3; ++second)
+                frontMeters = std::max(
+                    frontMeters, std::abs(hardware->front[second] - warp->front[second]) * speed * (second + 1.0));
+
+            Expect(frontMeters <= CROSS_FRONT_TOLERANCE_M,
+                   std::format("T-1620 堤 {}: 前の位置の差の最大 {:.6f} m(≤ {} m = セル 1 つ)", kind, frontMeters,
+                               CROSS_FRONT_TOLERANCE_M));
+        }
+
+        if (failureCount != 0)
+            Log(Channel::Gpu, Level::Error, "gpu_liquid_pages_test --crossdevice: 確かめ {} 件が合わない",
+                failureCount);
+
+        return failureCount == 0 ? 0 : 1;
+    }
+
     int Run(std::vector<char*> arguments) {
         const Arguments taken = TakeArguments(arguments);
         const auto options = test::ParseGpuTestOptions(std::span(arguments));
@@ -3341,6 +3428,9 @@ namespace {
                 "[--channel]");
             return 2;
         }
+
+        if (taken.crossDevice)
+            return RunCrossDevice(options->queueType);
 
         const auto device = gpu::Device::Create(options->adapter);
         if (!device) {

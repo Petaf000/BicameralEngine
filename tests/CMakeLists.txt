@@ -829,6 +829,12 @@ bicameral_add_gpu_test(gpu_world_reference_test)
 target_link_libraries(gpu_world_reference_test PRIVATE bicameral_sim bicameral_test_reaction_table)
 bicameral_add_gpu_test_case(gpu_world_reference gpu_world_reference_test gpu --queue compute --no-gbv)
 set_tests_properties(gpu_world_reference PROPERTIES TIMEOUT 900)  # debug のパイプラインの作成に数分
+# 端末をまたいで法則が同じか(T-1620・D-755・ADR-0638): 新しい世界の同じ場面(火・熱の伝導・坂の反応)を本物の GPU と WARP で回し、
+# 結論の量(世界の問い合わせ)が許容の中・帳簿が刻みごとに差 0。液体と物の場面は gpu_liquid_pages_test・gpu_physics_test の --crossdevice
+bicameral_add_gpu_test(gpu_crossdevice_test)
+target_link_libraries(gpu_crossdevice_test PRIVATE bicameral_sim bicameral_test_reaction_table)
+bicameral_add_gpu_test_case(gpu_crossdevice_world gpu_crossdevice_test gpu --queue compute --no-gbv)
+set_tests_properties(gpu_crossdevice_world PROPERTIES TIMEOUT 900)
 
 bicameral_add_gpu_test(gpu_lab_world_test)  # 新しい世界の実験室の物質の付け替え(T-1542)
 target_link_libraries(gpu_lab_world_test PRIVATE bicameral_sim)
@@ -891,6 +897,11 @@ bicameral_add_gpu_test_case(gpu_physics_pile_moon gpu_physics_test gpu --scene p
 # 当たりの有無(向きの違う丸めた凸 3 種 216 個を近づけて置き、無重力で 1 刻み後の組のある対の集まりを比べる。違う対 1 % 未満)
 bicameral_add_gpu_test_case(gpu_physics_convex_contacts gpu_physics_test gpu --scene convex_contacts --gravity 0)
 bicameral_add_gpu_test_case(gpu_physics_convex_drop gpu_physics_test gpu --scene convex_drop --segment 10)
+# 端末をまたいで法則が同じか(T-1620・D-755・ADR-0638): 丸めた凸(当たりの式 = float の例外)を本物の GPU と WARP で。
+# 落とした 1 つは止まった位置 5 mm・山は重心の高さ 5 cm・頂上と広がり 0.35 m
+bicameral_add_gpu_test_case(gpu_crossdevice_physics_drop gpu_physics_test gpu --scene convex_drop --segment 10 --crossdevice)
+bicameral_add_gpu_test_case(gpu_crossdevice_physics_heap gpu_physics_test gpu --scene convex_heap --segment 10 --crossdevice)
+set_tests_properties(gpu_crossdevice_physics_heap PROPERTIES TIMEOUT 900)
 bicameral_add_gpu_test_case(gpu_physics_convex_heap gpu_physics_test gpu --scene convex_heap --segment 10)
 # 採らなかった方(広域の選別を Compute・色ごとの解を Work Graph)でも丸めた凸のパスが同じに入る
 bicameral_add_gpu_test_case(gpu_physics_convex_heap_alternative gpu_physics_test gpu --scene convex_heap --segment 10
@@ -944,6 +955,8 @@ bicameral_add_gpu_test(gpu_liquid_levels_bench)
 bicameral_add_gpu_test(gpu_liquid_pages_test)
 target_link_libraries(gpu_liquid_pages_test PRIVATE bicameral_multires)  # 器の CPU の像(sim/cell_page_store。T-1544)
 bicameral_add_gpu_test_case(gpu_liquid_pages gpu_liquid_pages_test gpu --queue compute --no-gbv)
+# 端末をまたいで法則が同じか(T-1620・D-755・ADR-0638): 堤を抜く場面を本物の GPU と WARP で(液体の圧の解き = float の例外)
+bicameral_add_gpu_test_case(gpu_crossdevice_liquid gpu_liquid_pages_test gpu --queue compute --no-gbv --crossdevice)
 
 # セルのページのスリープ(静か・預かり・ウェイク・日の熱・コスト。T-1470 = C-5。捨てる試作)。確かめを含む計測なので ctest には登録しない。
 # 走らせ方: job.py run -Preset release -Exe gpu_cell_sleep_bench [-- --only rooms,wind,sun,blast,cost] [--pages 32 8 32]
