@@ -516,8 +516,12 @@ namespace bicameral::frame {
                 // 描画の質の段(T-1576・D-745): 線は絵の 1 フレーム(既定 60 fps・画質優先のモードは 30 fps)。--render-quality なら固定
                 m_quality = RenderQualityGovernor(
                     DebugViewQualityLevels(), {.frameMilliseconds = 1000.0 / static_cast<double>(options.targetFps)});
+                // --screenshot-tick(基準の絵と比べる)で段を指定しない時は段 0 に固定する: 自動の段は GPU の重さで変わり、
+                // 重い世界(仮の世界)では写す時に段 4(解像度 50 %)へ下がって基準と合わなかった(T-1625)
                 if (options.renderQuality >= 0)
                     m_quality.Fix(static_cast<uint32_t>(options.renderQuality));
+                else if (options.screenshotTick)
+                    m_quality.Fix(0);
 
                 // --trace: 起動時の範囲(ProbeSim を作った時に GPU へ渡した)を集める
                 if (!options.tracePath.empty())
