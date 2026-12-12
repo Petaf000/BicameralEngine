@@ -42,7 +42,10 @@ T-1592 の道の案 ① 広域の選別を格子のハッシュに(3.0 → 0.2�
 - 色ごとの解の既定を GpuPhysicsSolver::ComputeList(色ごとの物の一覧〔FinishColoring が作る。Work Graph の解きと同じ一覧〕を、その色の物の数の ExecuteIndirect で)にする。
   空の色は 0 グループになるので述語は要らない。前の Compute(全部の物の Dispatch + 述語)・Graph は口として残す。
 
+- 小さめの場面も遅くならない: れんが 300 の壁(120 ティック)は同じビルドの前の形 3.51 → 2.80 ms(同じハッシュ)。
+
 ## メモ
+- dxil_alloca_check の上限に physics_solve_color_list 11 を足した(中身は SolveColor と同じ SolveBodyInGroup で、SolveColor の上限も 11)。格子の 6 パスは 0。
 - 格子の置き場は g_candidates(u3)の枠の後ろ(ルート署名が 63/64 語なのでバッファを足さない)。物 1000 で約 4.6 万語(184 KB)増える。
 - 格子と箱は 32bit の粗い単位(2^-12 m。位置 >> 8)で持つ(64bit の引き算の後に同じ値を比べる形を避ける。CLAUDE.md §4)。±500 km を超える世界は粗い単位があふれる(今の世界は十分小さい。広い世界にする時に見直す)。
 - 格子の 1 辺 = この小刻みの動く物の箱の半分の幅(外接球の半径 + 余裕の半分 + 速さ × 小刻み)の最大 × 2 を、[半径の最大 × 2, その 4 倍] に収める。
@@ -54,3 +57,4 @@ T-1592 の道の案 ① 広域の選別を格子のハッシュに(3.0 → 0.2�
 ## 作業ログ
 - 2026-12-12 wt3: 前を測り(11.31 ms・同じ日)、--solver graph(色ごとの一覧の Work Graph)で空のグループの費用が小さいことを先に確かめた(--dispatch-colors 4 で 1 回 142 µs vs Compute 153 µs)。
   ① 格子(2 版)→ ② ComputeList → 候補集めを Compute へ移す、の順に入れ、毎回ハッシュ 438a03887671a542 が同じことを見た。7.71 ms。
+  試験(release): gpu_physics_* 26 本・gpu_probe_physics 4 本(warp・compute・gravity_swap)・physics_* の CPU 12 本・dxil_alloca_check が合格。

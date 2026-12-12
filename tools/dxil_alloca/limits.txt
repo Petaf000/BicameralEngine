@@ -59,6 +59,7 @@ physics_narrowphase 62
 physics_prepare_manifolds 0
 physics_recollide 62
 physics_solve_color 11
+physics_solve_color_list 11
 physics_update_duals 0
 probe_conduct 4
 probe_surface_mask 1
