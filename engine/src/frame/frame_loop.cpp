@@ -38,6 +38,7 @@
 #include "editor/time_control.h"
 #include "frame/auto_play.h"
 #include "frame/play_metric_runner.h"
+#include "frame/queue_overlap.h"
 #include "frame/render_quality.h"
 #include "frame/replay_machine.h"
 #include "frame/sim_scheduler.h"
@@ -331,6 +332,8 @@ namespace bicameral::frame {
             uint64_t simSubmissionsMeasured = 0;
             double renderGpuMilliseconds = 0.0;
             uint64_t renderFramesMeasured = 0;
+            // 2 つのキュー(シミュの COMPUTE・描画の DIRECT)の重なり(CPU の時計に揃えた GPU の時間。T-1643・ADR-0645)
+            QueueOverlapWindow queues;
 
             // 伝導のグラフのノードのカウンタ(足したもの・最大。T-0008)
             gpu::GraphStatsSnapshot conductGraph;
@@ -592,6 +595,9 @@ namespace bicameral::frame {
             void CheckPhysics(const sim::WorldTickSummary& summary);
             void NotePhysicsCheckGravity();
             void CollectFrameSlot(uint32_t slotIndex);
+            void CalibrateQueueClocks();
+            void AdvanceQueueOverlap();
+            void LogQueueOverlap(const Stats& stats, std::string_view label) const;
 
             // --- コマンド(クリックと再生)---
             void QueueClicks();
@@ -798,6 +804,10 @@ namespace bicameral::frame {
             // --- 計測 ---
             uint64_t m_computeFrequency = 0;
             uint64_t m_directFrequency = 0;
+            // 2 つのキューの重なりの計器(T-1643・ADR-0645): キューごとの時刻を CPU の時計へ揃える組(1 秒ごとに揃え直す)
+            QueueClock m_simClock;
+            QueueClock m_renderClock;
+            QueueOverlapMeter m_queueOverlap;
             Stats m_interval;      // この 1 秒
             Stats m_lastInterval;  // 前の 1 秒(エディタの表示)
             double m_lastIntervalSeconds = 0.0;
@@ -1314,6 +1324,14 @@ namespace bicameral::frame {
 
             m_interval.simGpuMilliseconds += TimestampMilliseconds(readback.gpuBeginTimestamp, readback.gpuEndTimestamp,
                                                                    m_computeFrequency);
+            if (readback.gpuEndTimestamp > readback.gpuBeginTimestamp) {
+                double unitMilliseconds = 0.0;
+                for (const uint64_t ticks : readback.unitGpuTicks)
+                    unitMilliseconds += TimestampMilliseconds(ticks, m_computeFrequency);
+                m_queueOverlap.AddSim(m_simClock.Milliseconds(readback.gpuBeginTimestamp),
+                                      m_simClock.Milliseconds(readback.gpuEndTimestamp),
+                                      static_cast<uint32_t>(readback.unitGpuTicks.size()), unitMilliseconds);
+            }
             ++m_interval.simSubmissionsMeasured;
             m_interval.ticks += readback.summaries.size();
             if (!readback.summaries.empty())
@@ -1503,9 +1521,81 @@ namespace bicameral::frame {
                 m_quality.Report(slot.qualityLevel, milliseconds, SimDemandMilliseconds());
                 m_interval.renderGpuMilliseconds += milliseconds;
                 ++m_interval.renderFramesMeasured;
+                if (timestamps[first + 1] > timestamps[first]) {
+                    m_queueOverlap.AddRender(m_renderClock.Milliseconds(timestamps[first]),
+                                             m_renderClock.Milliseconds(timestamps[first + 1]));
+                }
             }
 
             slot.renderFence = 0;
+        }
+
+        // --- 2 つのキューの重なりの計器(T-1643・ADR-0645。frame/queue_overlap.h)---
+
+        // キューごとの GPU の時刻と CPU の時計(QPC)の組を取り直す。どちらかが取れなければ前の組のまま
+        void FrameLoop::CalibrateQueueClocks() {
+            LARGE_INTEGER frequency{};
+            QueryPerformanceFrequency(&frequency);
+            const auto calibrate = [&](const gpu::Queue& queue, uint64_t gpuFrequency, QueueClock& clock) {
+                uint64_t gpuTimestamp = 0;
+                uint64_t cpuTimestamp = 0;
+                if (gpuFrequency == 0 || FAILED(queue.Native()->GetClockCalibration(&gpuTimestamp, &cpuTimestamp)))
+                    return;
+
+                clock = {.gpuFrequency = gpuFrequency,
+                         .cpuFrequency = static_cast<uint64_t>(frequency.QuadPart),
+                         .gpuReference = gpuTimestamp,
+                         .cpuReference = cpuTimestamp};
+            };
+
+            calibrate(m_compute, m_computeFrequency, m_simClock);
+            calibrate(m_direct, m_directFrequency, m_renderClock);
+        }
+
+        // 届いた区間を 1 秒の区切りへ数え、時計を揃え直す。シミュのリストが GPU に 1 つも無ければ「今」まで進める
+        void FrameLoop::AdvanceQueueOverlap() {
+            const bool simInFlight = std::ranges::any_of(
+                std::span(m_simSubmissions).first(m_simSlotCount),
+                [](const SimSubmission& submission) { return !submission.read; });
+            std::optional<double> simIdleFrom;
+            if (!simInFlight && m_simClock.Valid()) {
+                LARGE_INTEGER now{};
+                QueryPerformanceCounter(&now);
+                simIdleFrom = m_simClock.CpuMilliseconds(static_cast<uint64_t>(now.QuadPart));
+            }
+
+            m_queueOverlap.Advance(m_interval.queues, simIdleFrom);
+            CalibrateQueueClocks();
+        }
+
+        // 重なり・1 フレームの GPU 時間(どちらかが動いていた時間)・単位あたりのシミュの GPU 時間(重ならなかった / 重なった投入)。
+        // 重なった投入の単位の時間は描画の間に伸びた長さで、重さではない(SimScheduler の見積もりの読み違え。T-1644 の前提)
+        void FrameLoop::LogQueueOverlap(const Stats& stats, std::string_view label) const {
+            const QueueOverlapWindow& queues = stats.queues;
+            if (queues.renderCount == 0 || queues.spanMilliseconds <= 0.0)
+                return;
+
+            const auto percent = [](double part, double whole) {
+                return whole > 0.0 ? part * 100.0 / whole : 0.0;
+            };
+            const double alone = queues.AloneMillisecondsPerUnit();
+            const double overlapped = queues.OverlappedMillisecondsPerUnit();
+            Log(Channel::Core, Level::Info,
+                "{}: 2 つのキュー{}: 1 フレームの GPU 時間(どちらかが動いていた)平均 {:.3f}・最大 {:.3f} ms  "
+                "描画 {:.3f} ms/フレーム(1 回の最大 {:.3f})  シミュ {:.3f} ms/フレーム(1 回の最大 {:.3f})  "
+                "重なり {:.3f} ms/フレーム(シミュの {:.1f} %)  GPU の空き {:.1f} %",
+                label, m_options.simOnDirect ? "(重ねない = --sim-on-direct)" : "", queues.BusyPerFrameMilliseconds(),
+                queues.busyPerFrameMaxMilliseconds, queues.renderMilliseconds / static_cast<double>(queues.renderCount),
+                queues.renderMaxMilliseconds, queues.simMilliseconds / static_cast<double>(queues.renderCount),
+                queues.simMaxMilliseconds, queues.overlapMilliseconds / static_cast<double>(queues.renderCount),
+                percent(queues.overlapMilliseconds, queues.simMilliseconds),
+                percent(queues.spanMilliseconds - queues.busyMilliseconds, queues.spanMilliseconds));
+            Log(Channel::Core, Level::Info,
+                "{}: 単位あたりのシミュの GPU 時間 描画と重ならない投入 {:.4f} ms({} 回・{} 単位)  重なった投入 {:.4f} "
+                "ms"
+                "({} 回・{} 単位)  伸び ×{:.2f}(重なった投入の単位の時間は重さではない。T-1644)",
+                label, alone, queues.aloneSubmissions, queues.aloneUnits, overlapped, queues.overlappedSubmissions,
+                queues.overlappedUnits, alone > 0.0 && overlapped > 0.0 ? overlapped / alone : 0.0);
         }
 
         // --- 入力 → コマンド ---
@@ -1906,6 +1996,11 @@ namespace bicameral::frame {
                     true;  // 編集の状態で置いたものを当てた状態を、まだ見せていない(T-0509。刻みの番号は同じ)
             }
 
+            // --sim-on-direct(T-1643・ADR-0645): 重ねない形 = シミュは前に投げた描画が GPU で終わってから走る(描画の側も同じく待つ)。
+            // いつ走るかだけが変わり、世界の結果は変わらない(D-709。window_newworld_sim_on_direct が再生のハッシュで確かめる)
+            if (m_options.simOnDirect)
+                m_compute.GpuWait(m_direct, m_direct.LastSubmitted());
+
             submission = {.fence = m_compute.Submit(list),
                           .extraction = extract ? mainExtraction : 0,
                           .extractionTick = extractionTick,
@@ -1939,6 +2034,8 @@ namespace bicameral::frame {
             ApplyRenderQuality(constants, slot);
             *slot.mappedConstants = constants;
             m_direct.GpuWait(m_compute, m_completedExtraction.fence);
+            if (m_options.simOnDirect)  // 重ねない形: 描画は前に投げたシミュが終わってから(SubmitSim)
+                m_direct.GpuWait(m_compute, m_compute.LastSubmitted());
             slot.renderFence = m_direct.Submit(RenderListFor(slot, m_quality.Current().resolutionPercent));
             m_lastRenderReading[blend.current] = slot.renderFence;
             m_lastRenderReading[blend.previous] = slot.renderFence;
@@ -3370,6 +3467,7 @@ namespace bicameral::frame {
             m_total.simSubmissionsMeasured += frame.simSubmissionsMeasured;
             m_total.renderGpuMilliseconds += frame.renderGpuMilliseconds;
             m_total.renderFramesMeasured += frame.renderFramesMeasured;
+            m_total.queues.Add(frame.queues);
             m_total.cpuWaits += frame.cpuWaits;
             m_total.skippedSubmissions += frame.skippedSubmissions;
             m_total.skippedExtractions += frame.skippedExtractions;
@@ -3434,6 +3532,7 @@ namespace bicameral::frame {
             Log(Channel::Core, Level::Info,
                 "{}: 60 fps を割ったフレーム(間隔 > 20.8 ms){} / {}  最大のフレームの間隔 {:.2f} ms", label,
                 stats.slowFrames, stats.frames, stats.frameIntervalMaxMilliseconds);
+            LogQueueOverlap(stats, label);
 
             // 描画の質の段(T-1576・D-745): 今の段・いちばん下げた段・段を変えた回数(起動から)・下げて描いたフレーム
             Log(Channel::Render, Level::Info,
@@ -3506,6 +3605,11 @@ namespace bicameral::frame {
             }
 
             SetWorldSpeed(m_options.worldSpeed);  // 作り手の起動の時の速さ(--world-speed。既定 1。T-1578)
+            CalibrateQueueClocks();
+            if (m_options.simOnDirect)
+                Log(Channel::Core, Level::Info,
+                    "--sim-on-direct: シミュと描画を GPU の上で重ねない(2 "
+                    "つのキューを交互に待たせる。比べる用。T-1643)");
             if (m_options.qualityMode)
                 Log(Channel::Render, Level::Info,
                     "画質優先のモード: 描画 30 fps・シミュ 60 Hz(1 フレーム 2 ティック。D-745)");
@@ -3585,6 +3689,7 @@ namespace bicameral::frame {
                 if (frameStart - intervalStart < STATS_INTERVAL)
                     continue;
 
+                AdvanceQueueOverlap();
                 LogStats(m_interval, frameStart - intervalStart, "1 秒");
                 ReportWeightWatch();
                 AddStats(m_interval);
@@ -3641,6 +3746,7 @@ namespace bicameral::frame {
             }
 
             CollectSimSubmissions();
+            AdvanceQueueOverlap();
             AddStats(m_interval);
             LogStats(m_total, Clock::now() - start, "全体");
             ReportWeightWatch();

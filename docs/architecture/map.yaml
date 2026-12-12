@@ -67,6 +67,9 @@ views:
       - { id: scheduler, group: framelib, label: "SimScheduler<br/>1 フレームに投げる単位の数(予算・単位の GPU 時間)",
           code: "engine/src/frame/sim_scheduler.cpp::SimScheduler::TakeUnits", ticket: T-0012, doc: docs/decisions/ADR-0011-sim-frame-budget.md,
           note: "予算 = 1000 / 目標 fps − 描画 − 余裕。刻みはフレームをまたぐ。追いつけない分は捨てる(D-202)。sim_scheduler_test" }
+      - { id: queueoverlap, group: framelib, label: "QueueOverlapMeter<br/>2 つのキュー(シミュ COMPUTE・描画 DIRECT)の重なりの計器",
+          code: "engine/src/frame/queue_overlap.cpp::QueueOverlapMeter::Advance", ticket: T-1643, doc: docs/decisions/ADR-0645-queue-overlap-meter.md,
+          note: "キューの時刻を GetClockCalibration で CPU の時計へ揃え、重なり・1 フレームの GPU 時間・単位あたりのシミュの時間(重ならない / 重なった)を 1 秒ごとに。--sim-on-direct で重ねない形と比べる。queue_overlap_test" }
       - { id: editoroverlay, group: framelib, label: "EditorOverlay<br/>ImGui のパネル(時間の操作・状態の表示。--editor)",
           code: "engine/src/editor/editor_overlay.cpp::EditorOverlay::Build", ticket: T-0023, doc: docs/design/14-editor-tools.md,
           note: "描画の後・Present の前に重ねる。パネルの上の入力はカメラとつつきに渡さない。世界には触れない(D-107)" }
