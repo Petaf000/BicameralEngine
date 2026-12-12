@@ -110,6 +110,7 @@ namespace {
         ApplyInterior,
         ApplyBorder,
         Settle,
+        Quiet,
         Sleep,
         WakeList,
         Wake,
@@ -134,6 +135,7 @@ namespace {
                                            "apply_interior",
                                            "apply_border",
                                            "settle",
+                                           "quiet",
                                            "sleep",
                                            "wake_list",
                                            "wake"};
@@ -696,8 +698,10 @@ namespace {
         recorder.DispatchAll(Entry::Outflow, args);
         recorder.Split(Entry::ApplyInterior, args);
         recorder.Dispatch(Entry::Settle, ColumnGroups(world));
-        if ((recorder.context->flags & FLAG_SLEEP) != 0)
-            recorder.DispatchAll(Entry::Sleep, args);  // 静かなページを眠らせる(T-1535 3 本目)
+        if ((recorder.context->flags & FLAG_SLEEP) != 0) {
+            recorder.DispatchAll(Entry::Quiet, args);  // 静かなティックを数える(T-1535 3 本目)
+            recorder.DispatchAll(Entry::Sleep, args);  // 隣も静かなページを眠らせる(T-1535 5 本目・ADR-0637)
+        }
         TransitionArgs(recorder, world, false);
         recorder.Stamp();
         world.readIndex = 1 - world.readIndex;
@@ -2518,8 +2522,10 @@ namespace {
     struct Arguments {
         bool measure = false;
         bool withInt = false;
-        bool channel = false;      // T-1545 の W-2 の水路だけを測る
-        bool crossDevice = false;  // T-1620: 堤を抜く場面を本物の GPU と WARP で回して結論を比べる(だけ)
+        bool channel = false;       // T-1545 の W-2 の水路だけを測る
+        bool crossDevice = false;   // T-1620: 堤を抜く場面を本物の GPU と WARP で回して結論を比べる(だけ)
+        bool wakeTrace = false;     // T-1535 5 本目: 眠りと起きの繰り返しの原因を数える
+        bool wakeTraceAll = false;  // 同じく眠る値の ε の倍率 1〜4 を並べる
     };
 
     Arguments TakeArguments(std::vector<char*>& arguments) {
@@ -2534,6 +2540,10 @@ namespace {
                 taken.channel = true;
             else if (name == "--crossdevice")
                 taken.crossDevice = true;
+            else if (name == "--wake-trace")
+                taken.wakeTrace = true;
+            else if (name == "--wake-trace-all")
+                taken.wakeTrace = taken.wakeTraceAll = true;
             else
                 return false;
 
@@ -3276,9 +3286,336 @@ namespace {
         return {};
     }
 
+    // ===== T-1535 5 本目: 眠りと起きの繰り返しの原因を数える(--wake-trace)=====
+    // 1 ティックずつ回して見出しを読み、起きたページを前の読みのウェイクの要求の bit で分ける(LqWakeList は次のティックの初めに
+    // 前のティックの Velocity・Apply・Settle が立てた bit を読む = ティックの終わりの読みがそのまま原因)。境の面の速さの比べ
+    // (起きた隣が計算した速さのスクラッチ − 凍った面 E)と預かりの大きさも、起きる前のティックの値を残す。
+    std::expected<std::vector<float>, std::string> ReadVelocity(const Context& context, const World& world) {
+        const uint64_t bytes = world.scene.CellCount() * 12;  // f32 × 3(+x・+y・+z)= 速さのスクラッチの頭
+        const ComPtr<ID3D12Resource> back = gpu::CreateBuffer(context.device, bytes, gpu::BufferKind::Readback);
+        ID3D12GraphicsCommandList10* list = context.queue->Begin();
+        if (!back || list == nullptr)
+            return std::unexpected("速さのスクラッチの読み戻しを作れない");
+
+        list->CopyBufferRegion(back.Get(), 0, world.velocity.Get(), 0, bytes);
+        std::vector<float> speeds(bytes / 4);
+        if (!context.queue->ExecuteAndWait() || !gpu::ReadBuffer(back.Get(), std::as_writable_bytes(std::span(speeds))))
+            return std::unexpected("速さのスクラッチを読み戻せない");
+
+        return speeds;
+    }
+
+    // スリープしたページの、速さのスクラッチと凍った面 E の差の最大(m/s)
+    double FrozenDeviation(const Scene& scene, uint32_t slot, const std::vector<float>& speeds, const Snapshot& now) {
+        double most = 0;
+        for (uint32_t local = 0; local < PAGE_CELLS; ++local) {
+            const uint64_t cell = uint64_t{slot} * PAGE_CELLS + local;
+            for (uint32_t axis = 0; axis < 3; ++axis) {
+                const uint64_t address = cell / PAGE_CELLS * PAGE_BYTES + PLANE_E + local * 8 + axis * 2;
+                const double frozen = HalfToFloat(LoadAt<uint16_t>(now.pages, address));
+                most = std::max(most, std::abs(speeds[cell * 3 + axis] - frozen));
+            }
+        }
+
+        (void)scene;
+        return most;
+    }
+
+    uint32_t DepositMagnitude(uint32_t slot, const std::vector<uint32_t>& side) {
+        using namespace bicameral::cell_page;
+        uint32_t total = 0;
+        for (uint32_t face = 0; face < CP_FACES; ++face) {
+            const auto deposit = static_cast<int32_t>(side[CpDepositWord(slot, face, CP_FACE_LIQUID)]);
+            total += static_cast<uint32_t>(std::abs(deposit));
+        }
+
+        return total;
+    }
+
+    constexpr uint32_t WAKE_DEPOSIT_UNITS = 16 * 64;  // 預かりで起きる量(LQ_WAKE_DEPOSIT_UNITS。ADR-0637)
+
+    constexpr uint32_t FLAG_SLEEP_EPS_SHIFT = 8;  // 比べだけ: 眠る値の ε の倍率 − 1(bit 8〜10。LQ_FLAG_SLEEP_EPS_SHIFT)
+
+    uint32_t EpsScaleOf(uint32_t flags) {
+        return 1 + ((flags >> FLAG_SLEEP_EPS_SHIFT) & 7);
+    }
+
+    struct WakeTrace {
+        // --- 起きた原因(起きる前のティックの終わりの bit)---
+        uint32_t neighbor = 0;  // CP_WAKE_NEIGHBOR だけ
+        uint32_t deposit = 0;   // CP_WAKE_DEPOSIT だけ(預かりが閾値に届いた)
+        uint32_t both = 0;      // 両方
+        uint32_t other = 0;     // コマンドなど
+
+        // --- 起きる前のティックの値の分布 ---
+        std::array<uint32_t, 5> deviation{};  // 境の面の速さ − 凍った値: < 0.006・< 0.01・< 0.02・< 0.05・それ以上(m/s)
+        std::array<uint32_t, 5> amount{};     // 預かりの大きさ: < 64・< 256・< 1024・< 4096・それ以上(単位)
+
+        // --- 眠り ---
+        uint32_t sleeps = 0;
+        uint64_t asleepTicks = 0;    // 眠ったページ × ティック(後半)
+        uint64_t pageTicks = 0;      // ページ × ティック(後半)
+        uint32_t neighborEarly = 0;  // 眠った後 4 ティック以内に境の面の速さで起きた
+        std::string series;          // 60 ティックごとの眠ったページの数
+        uint64_t asleepSum = 0;      // 眠りの長さの和(ティック。起きた時に足す)
+
+        // --- 起きたページが眠れない訳(後半)---
+        uint32_t spikeResets = 0;  // 1 ティックの変わりが ε を超えて数えが 0 に
+        uint32_t driftResets = 0;  // 32 ティック静かだったが和が上限を超えて測り直し
+        // 起きたページの 1 ティックの変わり(ε = 16 の整数。ページの最大)の分布: < 12・< 16・< 24・< 32・それ以上 × 量・面の速さ・P のずれ
+        std::array<std::array<uint32_t, 5>, 3> change{};
+        std::array<double, 3> changeSum{};  // 平均を出す和
+        uint64_t changeTicks = 0;
+        double etaGap = 0;  // 何も眠らない世界との水面の差の最大(m。30 ティックごと)
+        // 何も眠らない世界の 1 ティックの変わり(後半・全部のページ。眠る世界と同じ分け方 = 揺れの床)
+        std::array<std::array<uint32_t, 5>, 3> plainChange{};
+        std::array<double, 3> plainSum{};
+        uint64_t plainTicks = 0;
+    };
+
+    // ページごとの 1 ティックの変わり(16 = 今の ε: 量 16 単位・面の速さ 0.004 m/s・P のずれ 0.02 m²/s²)
+    std::vector<std::array<double, 3>> PageChanges(const Scene& scene, const Snapshot& before, const Snapshot& after) {
+        std::vector<std::array<double, 3>> changes(scene.PoolPages(), std::array<double, 3>{});
+        for (uint32_t y = 0; y < scene.Y(); ++y) {
+            for (uint32_t z = 0; z < scene.Z(); ++z) {
+                for (uint32_t x = 0; x < scene.X(); ++x) {
+                    const uint32_t slot = scene.SlotOf((x / 8) + scene.pagesX * ((z / 8) + scene.pagesZ * (y / 8)));
+                    const uint64_t index = scene.Index(x, y, z);
+                    const double amount = std::abs(static_cast<double>(after.amounts[index]) -
+                                                   static_cast<double>(before.amounts[index]));
+                    std::array<double, 3>& page = changes[slot];
+                    page[0] = std::max(page[0], amount);
+                    for (uint32_t axis = 0; axis < 3; ++axis) {
+                        const uint64_t address = scene.Address(x, y, z, PLANE_E, 8) + axis * 2;
+                        const double speed = HalfToFloat(LoadAt<uint16_t>(after.pages, address)) -
+                                             HalfToFloat(LoadAt<uint16_t>(before.pages, address));
+                        page[1] = std::max(page[1], std::abs(speed) * 16.0 / 0.004);
+                    }
+
+                    const uint64_t warm = scene.Address(x, y, z, PLANE_C, 8) + WARM_OFFSET;
+                    const double difference = HalfToFloat(LoadAt<uint16_t>(after.pages, warm)) -
+                                              HalfToFloat(LoadAt<uint16_t>(before.pages, warm));
+                    page[2] = std::max(page[2], std::abs(difference) * 16.0 / 0.02);
+                }
+            }
+        }
+
+        return changes;
+    }
+
+    uint32_t BinOf(double value, std::span<const double> limits) {
+        uint32_t bin = 0;
+        while (bin < limits.size() && value >= limits[bin])
+            ++bin;
+        return bin;
+    }
+
+    // world を ticks ティック回して原因を数える(change はティックの前に呼ぶ = 堰を外すなど)
+    template <typename Change>
+    std::expected<WakeTrace, std::string> TraceWakes(Context& context, World& world, World* plain, uint32_t ticks,
+                                                     uint32_t flags, Change change) {
+        using namespace bicameral::cell_page;
+        const Scene& scene = world.scene;
+        constexpr std::array<double, 4> DEVIATION_LIMITS = {0.006, 0.01, 0.02, 0.05};
+        constexpr std::array<double, 4> AMOUNT_LIMITS = {64, 256, 1024, 4096};
+        WakeTrace trace;
+        std::vector<uint32_t> before(scene.PoolPages(), 0);  // 前の読みの bit
+        std::vector<bool> wasAsleep(scene.PoolPages(), false);
+        std::vector<double> deviationBefore(scene.PoolPages(), 0);
+        std::vector<uint32_t> amountBefore(scene.PoolPages(), 0);
+        std::vector<uint32_t> sleptAt(scene.PoolPages(), 0);
+        std::vector<uint32_t> quietBefore(scene.PoolPages(), 0);
+        std::optional<Snapshot> previous;
+        std::optional<Snapshot> previousPlain;
+        constexpr std::array<double, 4> CHANGE_LIMITS = {12, 16, 24, 32};
+        for (uint32_t tick = 1; tick <= ticks; ++tick) {
+            if (auto changed = change(tick); !changed)
+                return std::unexpected(changed.error());
+            if (auto run = RunWith(context, world, flags, 1); !run)
+                return std::unexpected(run.error());
+            if (plain != nullptr) {
+                if (auto run = RunWith(context, *plain, 0, 1); !run)
+                    return std::unexpected(run.error());
+            }
+
+            auto side = ReadSide(context, world);
+            auto speeds = ReadVelocity(context, world);
+            auto now = ReadWorld(context, world, false);
+            if (!side || !speeds || !now)
+                return std::unexpected("原因の読みに失敗");
+
+            if (plain != nullptr && (tick % 30 == 0 || tick > ticks / 2)) {
+                auto other = ReadWorld(context, *plain, false);
+                if (!other)
+                    return std::unexpected(other.error());
+                if (tick % 30 == 0)
+                    trace.etaGap = std::max(trace.etaGap, EtaGap(scene, *now, *other));
+                if (previousPlain && tick > ticks / 2) {
+                    for (const std::array<double, 3>& page : PageChanges(scene, *previousPlain, *other)) {
+                        for (uint32_t part = 0; part < 3; ++part) {
+                            ++trace.plainChange[part][BinOf(page[part], CHANGE_LIMITS)];
+                            trace.plainSum[part] += page[part];
+                        }
+                        ++trace.plainTicks;
+                    }
+                }
+                previousPlain = std::move(*other);
+            }
+
+            const std::vector<bool> asleep = AsleepSlots(scene, *side);
+            const bool late = tick > ticks / 2;
+            std::vector<std::array<double, 3>> changes;
+            if (previous && late)
+                changes = PageChanges(scene, *previous, *now);
+            uint32_t count = 0;
+            for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot) {
+                count += asleep[slot] ? 1 : 0;
+                const uint32_t quiet = (*side)[CpSideWord(slot, CP_H_QUIET)] & 0xFFFF;
+                if (late && !asleep[slot] && !wasAsleep[slot]) {
+                    trace.spikeResets += quiet == 0 && quietBefore[slot] != 0 && quietBefore[slot] + 1 < 32 ? 1 : 0;
+                    trace.driftResets += quiet == 0 && quietBefore[slot] + 1 >= 32 ? 1 : 0;
+                    for (uint32_t part = 0; part < 3 && !changes.empty(); ++part) {
+                        ++trace.change[part][BinOf(changes[slot][part], CHANGE_LIMITS)];
+                        trace.changeSum[part] += changes[slot][part];
+                    }
+                    trace.changeTicks += changes.empty() ? 0 : 1;
+                }
+
+                quietBefore[slot] = quiet;
+                if (asleep[slot] && !wasAsleep[slot]) {
+                    ++trace.sleeps;
+                    sleptAt[slot] = tick;
+                }
+
+                if (!asleep[slot] && wasAsleep[slot]) {
+                    const uint32_t bits = before[slot];
+                    const bool byNeighbor = (bits & CP_WAKE_NEIGHBOR) != 0;
+                    const bool byDeposit = (bits & CP_WAKE_DEPOSIT) != 0 &&
+                                           amountBefore[slot] >= WAKE_DEPOSIT_UNITS * EpsScaleOf(flags);
+                    if ((bits & ~(CP_WAKE_NEIGHBOR | CP_WAKE_DEPOSIT)) != 0)
+                        ++trace.other;
+                    else if (byNeighbor && byDeposit)
+                        ++trace.both;
+                    else if (byNeighbor)
+                        ++trace.neighbor;
+                    else
+                        ++trace.deposit;
+
+                    trace.neighborEarly += byNeighbor && tick - sleptAt[slot] <= 4 ? 1 : 0;
+                    trace.asleepSum += tick - sleptAt[slot];
+                    ++trace.deviation[BinOf(deviationBefore[slot], DEVIATION_LIMITS)];
+                    ++trace.amount[BinOf(amountBefore[slot], AMOUNT_LIMITS)];
+                }
+
+                before[slot] = (*side)[CpSideWord(slot, CP_H_WAKE)];
+                deviationBefore[slot] = asleep[slot] ? FrozenDeviation(scene, slot, *speeds, *now) : 0.0;
+                amountBefore[slot] = DepositMagnitude(slot, *side);
+            }
+
+            if (tick > ticks / 2) {
+                trace.asleepTicks += count;
+                trace.pageTicks += scene.PoolPages();
+            }
+
+            if (tick % 60 == 0)
+                trace.series += std::format(" {}", count);
+            wasAsleep = asleep;
+            previous = std::move(*now);
+        }
+
+        return trace;
+    }
+
+    void LogTrace(std::string_view name, const WakeTrace& trace) {
+        Log(Channel::Gpu, Level::Info,
+            "原因 | {} | 眠った {} 回 | 起きた: 境の面の速さ {}・預かり {}・両方 {}・ほか {} | 眠って 4 "
+            "ティック以内に境の面の速さで {} | "
+            "後半に眠っていた割合 {:.1f} % | 起きる前の速さの差(<0.006/<0.01/<0.02/<0.05/以上 m/s){} {} {} {} {} | "
+            "起きる前の預かり(<64/<256/<1024/<4096/以上){} {} {} {} {} | 60 ティックごとの眠ったページ{}",
+            name, trace.sleeps, trace.neighbor, trace.deposit, trace.both, trace.other, trace.neighborEarly,
+            trace.pageTicks == 0 ? 0.0 : 100.0 * static_cast<double>(trace.asleepTicks) / trace.pageTicks,
+            trace.deviation[0], trace.deviation[1], trace.deviation[2], trace.deviation[3], trace.deviation[4],
+            trace.amount[0], trace.amount[1], trace.amount[2], trace.amount[3], trace.amount[4], trace.series);
+        const uint32_t woke = trace.neighbor + trace.deposit + trace.both + trace.other;
+        const double ticks = static_cast<double>(std::max<uint64_t>(trace.changeTicks, 1));
+        Log(Channel::Gpu, Level::Info,
+            "原因 | {} | 何も眠らない世界との水面の差の最大 {:.4f} m | 眠りの長さの平均 {:.0f} ティック | "
+            "後半の起きたページ: 数えが ε で 0 に {} 回・32 "
+            "ティックの和で測り直し {} 回 | "
+            "1 ティックの変わり(ε = 16。<12/<16/<24/<32/以上・平均)量 {} {} {} {} {} {:.1f}・面の速さ {} {} {} {} {} "
+            "{:.1f}・"
+            "P のずれ {} {} {} {} {} {:.1f}",
+            name, trace.etaGap, woke == 0 ? 0.0 : static_cast<double>(trace.asleepSum) / woke, trace.spikeResets,
+            trace.driftResets, trace.change[0][0], trace.change[0][1], trace.change[0][2], trace.change[0][3],
+            trace.change[0][4], trace.changeSum[0] / ticks, trace.change[1][0], trace.change[1][1], trace.change[1][2],
+            trace.change[1][3], trace.change[1][4], trace.changeSum[1] / ticks, trace.change[2][0], trace.change[2][1],
+            trace.change[2][2], trace.change[2][3], trace.change[2][4], trace.changeSum[2] / ticks);
+        const double plainTicks = static_cast<double>(std::max<uint64_t>(trace.plainTicks, 1));
+        Log(Channel::Gpu, Level::Info,
+            "原因 | {} | 何も眠らない世界の後半の 1 ティックの変わり(同じ分け方)量 {} {} {} {} {} {:.1f}・面の速さ {} "
+            "{} {} {} {} "
+            "{:.1f}・P のずれ {} {} {} {} {} {:.1f}",
+            name, trace.plainChange[0][0], trace.plainChange[0][1], trace.plainChange[0][2], trace.plainChange[0][3],
+            trace.plainChange[0][4], trace.plainSum[0] / plainTicks, trace.plainChange[1][0], trace.plainChange[1][1],
+            trace.plainChange[1][2], trace.plainChange[1][3], trace.plainChange[1][4], trace.plainSum[1] / plainTicks,
+            trace.plainChange[2][0], trace.plainChange[2][1], trace.plainChange[2][2], trace.plainChange[2][3],
+            trace.plainChange[2][4], trace.plainSum[2] / plainTicks);
+    }
+
+    // all = 眠る値の ε の倍率 1〜4 を並べる(--wake-trace-all)。無ければ今の値だけ
+    std::expected<void, std::string> TraceWakeCauses(Context& context, bool all) {
+        for (const uint32_t scale : {1u, 2u, 3u, 4u}) {
+            if (!all && scale != 1)
+                break;
+
+            const uint32_t flags = FLAG_SLEEP | ((scale - 1) << FLAG_SLEEP_EPS_SHIFT);
+            const std::string tag = std::format(" ε × {}", scale);
+            // 水路 60 秒(CheckWakeChannel と同じ場面)
+            {
+                Scene scene{.pagesX = 8, .pagesY = 1, .pagesZ = 2, .dx = 0.5, .frictionShift = 8, .listStride = 3};
+                const double k = 2.0 * PI / 16.0;
+                FillScene(scene, [&](double x, double) { return 2.0 + 0.25 * std::cos(k * x); });
+                auto world = StartWorld(context, scene);
+                auto plain = StartWorld(context, scene);
+                if (!world || !plain)
+                    return std::unexpected(!world ? world.error() : plain.error());
+
+                auto trace = TraceWakes(context, *world, &*plain, 3600, flags,
+                                        [](uint32_t) -> std::expected<void, std::string> { return {}; });
+                if (!trace)
+                    return std::unexpected(trace.error());
+                LogTrace("水路 60 秒" + tag, *trace);
+            }
+
+            // 堰を壊す(全部が眠った後に開けて 20 秒)
+            {
+                auto world = StartWorld(context, DamScene());
+                auto plain = StartWorld(context, DamScene());
+                if (!world || !plain)
+                    return std::unexpected(!world ? world.error() : plain.error());
+
+                auto trace = TraceWakes(context, *world, &*plain, DAM_SETTLE_TICKS + 1200, flags,
+                                        [&](uint32_t tick) -> std::expected<void, std::string> {
+                                            if (tick != DAM_SETTLE_TICKS + 1)
+                                                return {};
+                                            if (auto removed = RemoveDam(context, *plain, WAKE_DAM_X); !removed)
+                                                return removed;
+                                            return RemoveDam(context, *world, WAKE_DAM_X);
+                                        });
+                if (!trace)
+                    return std::unexpected(trace.error());
+                LogTrace("堰を壊す 20 秒" + tag, *trace);
+            }
+        }
+
+        return {};
+    }
+
     std::expected<void, std::string> RunAll(Context& context, const Arguments& arguments) {
         if (arguments.channel)
             return MeasureChannel(context);
+        if (arguments.wakeTrace)
+            return TraceWakeCauses(context, arguments.wakeTraceAll);
 
         Expect(LayoutMatches(), "面 C の液体の P の暖めた始まり(f16)= 登録の計算で C の 2 B 目・ページ 24 KB");
         if (auto height = CheckHeightReference(context, Solve::Float32); !height)
@@ -3425,7 +3762,7 @@ namespace {
         if (!options) {
             Log(Channel::Gpu, Level::Error,
                 "使い方: gpu_liquid_pages_test [--warp] [--queue direct|compute] [--no-gbv] [--measure] [--int] "
-                "[--channel]");
+                "[--channel] [--wake-trace] [--wake-trace-all]");
             return 2;
         }
 

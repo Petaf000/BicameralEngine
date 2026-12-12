@@ -59,6 +59,8 @@
 #define LQ_FLAG_SLEEP 64u
 // ウェイクの要求の bit は器の CP_WAKE_*(common/cell_page_store.hlsli)。液体は CP_WAKE_NEIGHBOR(境の面の速さ)と CP_WAKE_DEPOSIT(預かり)
 static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
+// 比べだけ: 眠る値の ε(量・面の速さ・預かりの閾値)の倍率 − 1(flags の bit 8〜10 = 倍率 1〜8。T-1535 5 本目の測り・ADR-0637)
+#define LQ_FLAG_SLEEP_EPS_SHIFT 8u
 
 // --- 眠る段の値(T-1535 3 本目・design-cells §5.1・C-5 の一旦の値。仮 = 測って直す)---
 // 変わった量は「ε を 16 とする整数」(C-5 の SL_H_CHANGE と同じ単位)。ページの最大が 16 未満のティックが N_s 続き、その間の和が
@@ -69,13 +71,19 @@ static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
 #define LQ_SLEEP_DRIFT_LIMIT 384u
 #define LQ_SLEEP_EPS_AMOUNT 16u  // 量の ε(単位。満ち = 60000。C-5 の 16)
 #define LQ_SLEEP_GROUP 64u       // LqSleep のスレッドの数(ページの写し = 64 × 24 × 16 B)
+#define LQ_QUIET_GROUP 1u        // LqQuiet のスレッドの数(ページの見出しの 3 語だけ)
 #define LQ_CHANGE_STILL 16u      // ε の 1 倍
 // P のずれ(面 C の暖めた始まり)の ε(m²/s²。C-5 の εp。液体の値は未確認)
 static const float LQ_SLEEP_EPS_PRESSURE = 0.02f;
+// 面の速さの変わりの ε(m/s。静かの判定。C-5 の εu)
+static const float LQ_SLEEP_EPS_SPEED = 0.004f;
 
 // --- 起きる段の値(T-1535 4 本目・ADR-0628。仮 = 測って直す)---
-// 預かり(6 面の |液体の体積| の和)がこの量に届いたら起こす(量の ε と同じ。届かない預かりは見出しに溜めたまま眠り続ける)
-#define LQ_WAKE_DEPOSIT_UNITS LQ_SLEEP_EPS_AMOUNT
+// 預かり(6 面の |液体の体積| の和)がこの量に届いたら起こす(届かない預かりは見出しに溜めたまま眠り続ける)。
+// = 量の ε × ページの柱の数(64): 預かりを解きに任せればページの水面に広がる = 柱ごとの変わりが ε に届く量(T-1535 5 本目・ADR-0637。
+// 前の 16 = セル 1 つの ε では、揺れの収まった水路の起きた 528 回のうち 526 回が預かり〔起きる前の預かり 16〜1024 単位〕で、眠り続けなかった)
+#define LQ_PAGE_COLUMNS 64u
+#define LQ_WAKE_DEPOSIT_UNITS (LQ_SLEEP_EPS_AMOUNT * LQ_PAGE_COLUMNS)
 #define LQ_WAKE_GROUP 64u  // LqWake のスレッドの数(面の 1 層 = 8 × 8 セル)
 
 static const uint LQ_FULL = 60000u;      // 量の 1.0(design-cells §1 の注)
@@ -560,13 +568,22 @@ void RequestWake(uint slot, uint reason) {
 
 // --- 起きる段(T-1535 4 本目・ADR-0628)---
 // スリープしたページの預かりの大きさ(6 面の |液体の体積| の和。LQ_WAKE_DEPOSIT_UNITS で止める = 足しても溢れない)
+uint SleepEpsScale() {
+    return 1u + ((flags >> LQ_FLAG_SLEEP_EPS_SHIFT) & 7u);
+}
+
+uint WakeDepositUnits() {
+    return LQ_WAKE_DEPOSIT_UNITS * SleepEpsScale();
+}
+
 uint DepositMagnitude(uint slot) {
+    const uint limit = WakeDepositUnits();
     uint total = 0;
 
     [unroll] for (uint face = 0; face < CP_FACES; ++face) {
         const uint bits = pageSide[CpDepositWord(slot, face, CP_FACE_LIQUID)];
         const uint magnitude = (bits & 0x80000000u) != 0u ? 0u - bits : bits;
-        total = min(total + min(magnitude, LQ_WAKE_DEPOSIT_UNITS), LQ_WAKE_DEPOSIT_UNITS);
+        total = min(total + min(magnitude, limit), limit);
     }
 
     return total;
@@ -577,7 +594,7 @@ bool WakeRequested(uint slot, uint wake) {
     if ((wake & ~CP_WAKE_DEPOSIT) != 0u)
         return true;
 
-    return (wake & CP_WAKE_DEPOSIT) != 0u && DepositMagnitude(slot) >= LQ_WAKE_DEPOSIT_UNITS;
+    return (wake & CP_WAKE_DEPOSIT) != 0u && DepositMagnitude(slot) >= WakeDepositUnits();
 }
 
 // --- 静かの判定(T-1535 3 本目・design-cells §5.1): セルの変わった量を「ε を 16 とする整数」でページの最大(CP_H_CHANGE)へ ---
@@ -591,9 +608,14 @@ uint ChangeOf(float difference, float epsilon) {
     return (uint)min(abs(difference) * (16.0f / epsilon), 65535.0f);
 }
 
+// 面の速さの変わり(静かの判定の ε = LQ_SLEEP_EPS_SPEED。起こす方の LQ_WAKE_SPEED とは別に測って決める)
+uint SpeedChange(float difference) {
+    return ChangeOf(difference, LQ_SLEEP_EPS_SPEED * (float)SleepEpsScale());
+}
+
 uint AmountChange(uint before, uint after) {
     const uint difference = before > after ? before - after : after - before;
-    return min(difference, 65535u) * LQ_CHANGE_STILL / LQ_SLEEP_EPS_AMOUNT;
+    return min(difference, 65535u) * LQ_CHANGE_STILL / (LQ_SLEEP_EPS_AMOUNT * SleepEpsScale());
 }
 
 void NoteChange(uint slot, uint change) {

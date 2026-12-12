@@ -92,6 +92,7 @@ namespace {
         ApplyInterior,
         ApplyBorder,
         Settle,
+        Quiet,
         Sleep,
         WakeList,
         Wake,
@@ -116,6 +117,7 @@ namespace {
                                             "apply_interior",
                                             "apply_border",
                                             "settle",
+                                            "quiet",
                                             "sleep",
                                             "wake_list",
                                             "wake"};
@@ -639,8 +641,10 @@ namespace {
             recorder.Split(Same::ApplyInterior, listArgs);
             recorder.Run(Same::Settle, ColumnGroups(world.scene));
         }
-        if (recorder.context->sleep)
+        if (recorder.context->sleep) {
+            recorder.RunAll(Liquid::Quiet, listArgs);  // 静かなティックを数える
             recorder.RunAll(Liquid::Sleep, listArgs);  // 静かなページを眠らせる(全部を起こしたまま = 何も眠らない)
+        }
         TransitionArgs(recorder, world, false);
         recorder.Stamp();
         world.readIndex = 1 - world.readIndex;
