@@ -13,6 +13,7 @@
   試験(release 警告 0 = 20261212-075220-build): dxil_alloca_check・float_check 5 本・gpu_probe_place / physics / physics_compute / blank・window_place_* 8 本(20261212-075711-test)・image_probe_* 8 本・image_newworld_* 4 本(20261212-075823-test)。全部合格 → push。ROADMAP に T-1625 Done。
 - **入れた(4 巡目)**: t-1620-cross-device-laws(wt6・908ca302。T-1620 = 端末をまたいで法則が同じかの試験・D-755。1 プロセスで RTX と WARP の 2 デバイスに同じ場面を回し結論の量を比べる gpu_crossdevice_world / liquid / physics_drop / physics_heap の 4 本・許容は ADR-0638 Accepted〔絶対の下限と初めから変わった量の 1 % の大きい方〕・結果は全部許容の 1/10 以下〔world は 9 個とも差 0〕)。衝突なし。CLAUDE.md §4 に「float の例外を足す・広げる時は gpu_crossdevice_* を通し足す ADR に書く」を 1 行。
   試験(release 警告 0 = 20261212-080724-build): dxil_alloca_check・float_check 5 本・gpu_crossdevice_* 4 本・gpu_physics_convex_drop / heap・gpu_liquid_pages(20261212-081039-test。world は 8 秒 = 中身を run 20261212-081410-run で確かめた)。全部合格 → push。ROADMAP に T-1620 Done。
+- **入れた(5 巡目)**: t-1639-r13a-gate(wt2・930d89bc・文書だけ)。T-1639 = R-13a の関門は D-750(既定の世界の切り替えは気体・液体・物が新しい世界に入ってから)の 3 条件が未達で**通らない → R-13a-9 はしていない**(Blocked)。T-1640(気体と液体の流れを GpuWorld の刻みに・段 a〜d)・T-1641(物の物理を GpuWorld に・段 a〜c)を起票(親の票)。archmap --check OK(237)→ push。ROADMAP・NEXT に「関門は未達・次は T-1640 / T-1641」。
   記録: ROADMAP の ★★ の列に T-1621 Done・QUESTIONS に **Q240【エンジン】**(ADR-0636 の仮 2 つ = 直接の値と材料の両方を書いたら止める〔おすすめ〕か向きごとに直接の値が勝つか / 曲げの断面係数は弱い軸の 1 つだけ)。番号: 本体の次は D-767・Q241。
 
 ## 2026-12-05 朝 本体 40 回目(本体の作業役・t-1596 のマージ)
