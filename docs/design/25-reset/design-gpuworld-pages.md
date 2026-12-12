@@ -91,21 +91,21 @@ ADR-0622(要約の ledger の残り = D-763)・ADR-0642(柔らかい圧の整数
 - **D-763 の 4 つの守り方**: (1) 押す物質の ledger = pushed の印の物質の量の和(液体の印も付けば両方)→ 同じ定義で単位だけ体積 / (2) 体のエネルギーは体ごとの合計 1 つ → 変えない /
   (3) 体のエネルギーは CPU の参照と差 0 → 変えない / (4) ledger の印は 1 バッファ 128 語 → 変えない(物質 ID u8 で 256 種 = 8 語で足りる)。
 
-## 4. 移す順(段 1〜8。各 2 時間以内。番号は司令塔が振る)
+## 4. 移す順(段 1〜8。各 2 時間以内。番号 = 2026-12-12 本体: 段 1 T-1651・段 2 T-1652・段 3 T-1653・段 4 T-1654・段 5 T-1655・段 6 T-1646・段 7 T-1647・段 8 T-1656)
 
 **移す間の約束**: GpuWorldOptions に真実の置き場の切り替え(`truth = Tree | Pages` 仮名)を足し、**既定は段 8 まで Tree**。Tree の道のハッシュ・試験は段 1〜7 で変わらない。
 Pages の道は段ごとに中身を足し、段ごとの合格で確かめる。CPU の参照(StepGpuWorldReference)にも同じ切り替えを足す(Pages の道の CPU の参照は、同じ .hlsli を呼ぶ形)。
 
 | 段 | 中身 | 触る所 | 合格 |
 |---|---|---|---|
-| 1 | **登録と道具**: 面 A〜E の登録を §2 の表に(SfPlaceOnPage)・手で書いた番地(LQ_PLANE_*・bench の定数)と登録の定数の突き合わせの試験 / f16_pack.hlsli に整数 ↔ f16 の道具 / soft_air の試験に「毎小刻み f16 に詰めて戻す」形 | state_field・f16_pack.hlsli・tests(cell_plane_layout・f16_pack・soft_air・gpu_f16_pack)| cell_plane_layout・f16_pack・soft_air(詰めて戻す形も §2 の 3 つ)・gpu_f16_pack / _warp がビット単位で同じ・float_check 系。打ち切りは §2 |
-| 2 | **ページの表と密な面の置き場**(Pages の道の骨組み): `cell_page_table.hlsli`(レベルごとの表の入り口の形・液体の pageOf と同じ並び)・ページのプール・一様の値・初めの世界を組み立て(world_cells・lab_fill)から CPU で作って写す(§3.1 の入口の直し)・StateSpans へ | gpu_world(新しいファイル gpu_world_pages.cpp)・common の新しい .hlsli | Tree の道: gpu_world・window_newworld_* のハッシュ不変 / Pages の道: 作って読み戻すと CPU の像とビット単位で同じ・セーブポイントへ写して戻すとビット単位で同じ・早送り(adoptFrom)で同じ |
-| 3 | **入口と出口**: 置く・つつく(世界の mm → ページ。粗いセルには体積の割合で)・見る体積(ページから。覆われたレベルは細かい側の体積の重みの平均)・要約(ledger = §3.1 の単位・状態のハッシュ)・表の差し替えの物質の付け替え(ページの面 A) | gpu_world・gpu_world.hlsl の Pages の版 | Pages の道の CPU の参照とビット単位で同じ(反応なし・伝導なし)・record/play を 2 回で同じハッシュ・ledger が置いた量と一致 |
-| 4 | **温度の伝導 + スリープの見出し**(④ の温度の分・C-1a の形)・ウェイク(コマンド・隣) | 共通の伝導の式(transport_apply の器・32bit の和) | CPU の参照とビット単位で同じ(整数)・gpu_crossdevice の組に Pages の道を足して RTX と WARP で同じ・C-3 の bench の温度だけ ≤ 0.1 ns/セル(C-1 で 0.05 = 測った) |
-| 5 | **反応の新しい行を ④ の終わりに**(T-1450 の段 1・3・4 が前に要る = 共通へ移す・ベイク・溢れの箱)| T-1450 の段 | cell_rows の試験を共通の上で・燃える場面で ledger 差 0・反応しないセル ≤ 0.5 ns・燃えるセル ≤ 40 ns(C-4 の合格。測った 0.42・2.8)|
-| 6 | **気体**(= T-1646 をページの上で): ②③④ の気体を soft_air の芯で・T-1519 のまとめた形の書く順(② は液体 → 気体・④ は気体 → 液体)を液体の無い場面から | gpu_world の段・soft_air | CPU の参照とビット単位で同じ(整数 + 整数の f16 の道具)・RTX と WARP で同じ・煙が昇る場面の record/play 一致・気体の量の和が毎ティック同じ・C-3 の bench の気体と伝導 ≤ 0.45 ms / 99 万セル(測った 0.435)|
-| 7 | **液体**(= T-1647 をページの上で): 液体のコアが GpuWorld の表・プール・見出しを読む(液体のページの表 = GpuWorld の表)・T-1519 のまとめたパス・T-1535 のスリープ | liquid_pressure の束ね(**wt5 の T-1535 の後**)| gpu_liquid_pages と同じ場面を GpuWorld で回して量のずれ 0・CPU の参照と許容誤差の内(D-735)・C-3 の bench のまとめた ≤ 2.6 ns/セル(測った 2.53)|
-| 8 | **既定を Pages に・木の道を GpuWorld から外す**: window_newworld_*・gpu_world・gpu_crossdevice の基準を取り直す(ハッシュが 1 回変わる = D-709 の範囲)・Tree の道の削除・design-rehome / 01-architecture / map.yaml の直し・T-1566 / T-1567 の待ちを解く | gpu_world・試験の基準・文書 | 窓の試験全部・release の警告 0・archmap --check・dxil_alloca_check |
+| 1(T-1651) | **登録と道具**: 面 A〜E の登録を §2 の表に(SfPlaceOnPage)・手で書いた番地(LQ_PLANE_*・bench の定数)と登録の定数の突き合わせの試験 / f16_pack.hlsli に整数 ↔ f16 の道具 / soft_air の試験に「毎小刻み f16 に詰めて戻す」形 | state_field・f16_pack.hlsli・tests(cell_plane_layout・f16_pack・soft_air・gpu_f16_pack)| cell_plane_layout・f16_pack・soft_air(詰めて戻す形も §2 の 3 つ)・gpu_f16_pack / _warp がビット単位で同じ・float_check 系。打ち切りは §2 |
+| 2(T-1652) | **ページの表と密な面の置き場**(Pages の道の骨組み): `cell_page_table.hlsli`(レベルごとの表の入り口の形・液体の pageOf と同じ並び)・ページのプール・一様の値・初めの世界を組み立て(world_cells・lab_fill)から CPU で作って写す(§3.1 の入口の直し)・StateSpans へ | gpu_world(新しいファイル gpu_world_pages.cpp)・common の新しい .hlsli | Tree の道: gpu_world・window_newworld_* のハッシュ不変 / Pages の道: 作って読み戻すと CPU の像とビット単位で同じ・セーブポイントへ写して戻すとビット単位で同じ・早送り(adoptFrom)で同じ |
+| 3(T-1653) | **入口と出口**: 置く・つつく(世界の mm → ページ。粗いセルには体積の割合で)・見る体積(ページから。覆われたレベルは細かい側の体積の重みの平均)・要約(ledger = §3.1 の単位・状態のハッシュ)・表の差し替えの物質の付け替え(ページの面 A) | gpu_world・gpu_world.hlsl の Pages の版 | Pages の道の CPU の参照とビット単位で同じ(反応なし・伝導なし)・record/play を 2 回で同じハッシュ・ledger が置いた量と一致 |
+| 4(T-1654) | **温度の伝導 + スリープの見出し**(④ の温度の分・C-1a の形)・ウェイク(コマンド・隣) | 共通の伝導の式(transport_apply の器・32bit の和) | CPU の参照とビット単位で同じ(整数)・gpu_crossdevice の組に Pages の道を足して RTX と WARP で同じ・C-3 の bench の温度だけ ≤ 0.1 ns/セル(C-1 で 0.05 = 測った) |
+| 5(T-1655) | **反応の新しい行を ④ の終わりに**(T-1450 の段 1・3・4 が前に要る = 共通へ移す・ベイク・溢れの箱)| T-1450 の段 | cell_rows の試験を共通の上で・燃える場面で ledger 差 0・反応しないセル ≤ 0.5 ns・燃えるセル ≤ 40 ns(C-4 の合格。測った 0.42・2.8)|
+| 6(T-1646) | **気体**(= T-1646 をページの上で): ②③④ の気体を soft_air の芯で・T-1519 のまとめた形の書く順(② は液体 → 気体・④ は気体 → 液体)を液体の無い場面から | gpu_world の段・soft_air | CPU の参照とビット単位で同じ(整数 + 整数の f16 の道具)・RTX と WARP で同じ・煙が昇る場面の record/play 一致・気体の量の和が毎ティック同じ・C-3 の bench の気体と伝導 ≤ 0.45 ms / 99 万セル(測った 0.435)|
+| 7(T-1647) | **液体**(= T-1647 をページの上で): 液体のコアが GpuWorld の表・プール・見出しを読む(液体のページの表 = GpuWorld の表)・T-1519 のまとめたパス・T-1535 のスリープ | liquid_pressure の束ね(**wt5 の T-1535 の後**)| gpu_liquid_pages と同じ場面を GpuWorld で回して量のずれ 0・CPU の参照と許容誤差の内(D-735)・C-3 の bench のまとめた ≤ 2.6 ns/セル(測った 2.53)|
+| 8(T-1656) | **既定を Pages に・木の道を GpuWorld から外す**: window_newworld_*・gpu_world・gpu_crossdevice の基準を取り直す(ハッシュが 1 回変わる = D-709 の範囲)・Tree の道の削除・design-rehome / 01-architecture / map.yaml の直し・T-1566 / T-1567 の待ちを解く | gpu_world・試験の基準・文書 | 窓の試験全部・release の警告 0・archmap --check・dxil_alloca_check |
 - 段 1・段 2 は並べられる(触る所が違う)。段 5 は T-1450 の段 1〜3(パッケージの書き方を含む)が前。段 5 を待つ間に段 6 を先に入れてよい(気体は反応を読まない)。
 - **段の数の見込みは未確認**(段 2・段 5 の前の T-1450 は 2 時間を超えうる。超えたら段の中で割る)。
 

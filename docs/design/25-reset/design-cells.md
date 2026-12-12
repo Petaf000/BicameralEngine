@@ -49,6 +49,8 @@ transport_apply.hlsli・state_field.hlsli・multires.hlsli・multires_field_page
   wt4 が欄を足しても、頁の大きさと面の始まりが登録から出る(今の「欄を足しても 2〜3 か所を直さない」の約束のまま)。
 
 ### 1.3 GPU の器(生かす所・足す所)
+- **2026-12-12 追記**: 下の表の「MrBlock の木・索引をそのまま」(木を索引に残す案)は、ADR-0643(GpuWorld の真実は 48 B のページだけ・木の形はレベルごとのページの平らな表)で**平らな表に替わった**(docs/design/25-reset/design-gpuworld-pages.md)。
+
 | 今の器 | 新しい形 |
 |---|---|
 | MrBlock の木・索引・要求・活性の印(multires.hlsli・multires_tree) | **そのまま**(level・page・busyTick・wakeTick・quietCheck)。印の意味だけ §5 に合わせる |
