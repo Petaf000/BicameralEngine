@@ -524,16 +524,11 @@ void StoreBodyHash() {
                   uint4((uint32_t)tick, (uint32_t)(tick >> 32), (uint32_t)(key >> 32), (uint32_t)key));
 }
 
-// --- 描画用の抽出: 刻み(ルート定数)の始めの状態の全部のセルの温度と見る物質の量、ブロックごとの活性の印を、抽出の 3 組のうち argument の組へ写す ---
+// --- 描画用の抽出: 刻み(ルート定数)の始めの状態の全部のセルの温度と見る物質の量、ブロックごとの活性の印を、CPU が u2 に結んだ抽出の組へ写す ---
 // 活性の印: 予定の印(最後に計算した刻み + 1)が「この刻み」か「この刻み + 1」= 前の刻みか、途中まで進んだこの刻みで計算した。
 // 刻みの境界(単位 0)で写すなら前の刻みの分だけになり、ハッシュの表の「計算したブロックの数」と同じ数になる。
 void StoreExtraction(uint32_t index, uint32_t value) {
-    if (argument == 0)
-        extraction0[index] = value;
-    else if (argument == 1)
-        extraction1[index] = value;
-    else
-        extraction2[index] = value;
+    extraction[index] = value;
 }
 
 // 物の欄(T-0098。並びは probe_sim.hlsli): 物 1 つの姿勢と形と印

@@ -14,10 +14,10 @@
 // --- バッファ(ROOT_LAYOUT の順)---
 RWStructuredBuffer<RxCell> cells : register(u0);          // 2 世代 × PROBE_CELL_COUNT(成分 + エネルギー。T-0089)
 RWByteAddressBuffer events : register(u1);                // イベントのリング: 見出し + レコード(probe_sim.hlsli)
-RWStructuredBuffer<uint32_t> extraction0 : register(u2);  // 描画用の抽出(3 組。中身は probe_sim.hlsli。06 §4)
-RWStructuredBuffer<uint32_t> extraction1 : register(u3);
+// 描画用の抽出の書き先(PROBE_EXTRACTION_COUNT 組のうち、CPU が抽出のたびに結んだ 1 組。中身は probe_sim.hlsli。06 §4・T-1625)。
+// u3・u5 は前の 3 組の口の空き(ルートの並びを変えないために CPU は結ぶが、シェーダーは読まない)
+RWStructuredBuffer<uint32_t> extraction : register(u2);
 RWStructuredBuffer<uint32_t> busySink : register(u4);  // 重さの試験の計算結果の捨て場(誰も読まない)
-RWStructuredBuffer<uint32_t> extraction2 : register(u5);
 RWByteAddressBuffer hashes : register(u6);        // 刻みごとの状態のハッシュの表(probe_sim.hlsli)
 RWByteAddressBuffer commandQueue : register(u7);  // GPU のコマンドキュー(環状。probe_sim.hlsli)
 RWByteAddressBuffer tickEvents : register(u8);    // 刻みの中のイベントの一時置き場(順不同。刻みの最後に並べてリングへ)

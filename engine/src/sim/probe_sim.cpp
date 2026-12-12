@@ -36,10 +36,12 @@ namespace bicameral::sim {
 
         constexpr uint32_t UAV_CELLS = 0;
         constexpr uint32_t UAV_EVENTS = 1;
-        constexpr uint32_t UAV_EXTRACTION0 = 2;
-        constexpr uint32_t UAV_EXTRACTION1 = 3;
+        // 抽出の書き先は 1 つの口(u2)に、抽出のたびにその組(m_extractions[target])を結ぶ(T-1625)。u3・u5 は前の 3 組の口の空き
+        // (ルートの並びを変えないために残す。シェーダーは読まない)
+        constexpr uint32_t UAV_EXTRACTION = 2;
+        constexpr uint32_t UAV_UNUSED3 = 3;
         constexpr uint32_t UAV_BUSY_SINK = 4;
-        constexpr uint32_t UAV_EXTRACTION2 = 5;
+        constexpr uint32_t UAV_UNUSED5 = 5;
         constexpr uint32_t UAV_HASHES = 6;
         constexpr uint32_t UAV_COMMAND_QUEUE = 7;
         constexpr uint32_t UAV_TICK_EVENTS = 8;
@@ -867,9 +869,9 @@ namespace bicameral::sim {
         list->SetComputeRootUnorderedAccessView(UAV_CELLS, m_cells->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(UAV_THERMAL, m_thermal->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(UAV_EVENTS, m_events.GpuAddress());
-        list->SetComputeRootUnorderedAccessView(UAV_EXTRACTION0, m_extractions[0]->GetGPUVirtualAddress());
-        list->SetComputeRootUnorderedAccessView(UAV_EXTRACTION1, m_extractions[1]->GetGPUVirtualAddress());
-        list->SetComputeRootUnorderedAccessView(UAV_EXTRACTION2, m_extractions[2]->GetGPUVirtualAddress());
+        list->SetComputeRootUnorderedAccessView(UAV_EXTRACTION, m_extractions[0]->GetGPUVirtualAddress());
+        list->SetComputeRootUnorderedAccessView(UAV_UNUSED3, m_busySink->GetGPUVirtualAddress());
+        list->SetComputeRootUnorderedAccessView(UAV_UNUSED5, m_busySink->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(UAV_BUSY_SINK, m_busySink->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(UAV_HASHES, m_hashes->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(UAV_COMMAND_QUEUE, m_commandQueue->GetGPUVirtualAddress());
@@ -1298,7 +1300,10 @@ namespace bicameral::sim {
         list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
     }
 
+    // 抽出の段の口は 1 つ(u2)なので、書き先の組をここで結ぶ。前は口が 3 つ(extraction0〜2)で、組 2 以上は全部 m_extractions[2] に
+    // 書いていた = 抽出が 5 組・7 組になってから(T-1575・T-1593)、組 3〜6 の抽出は書かれず、描画は古い中身を見せた(T-1625)
     void ProbeSim::RecordExtract(ID3D12GraphicsCommandList10* list, uint64_t tick, uint32_t target) const {
+        list->SetComputeRootUnorderedAccessView(UAV_EXTRACTION, m_extractions[target]->GetGPUVirtualAddress());
         SetUnitConstants(list, tick, target);
         list->SetPipelineState(m_extractPipeline.Get());
         list->Dispatch(LINEAR_CELL_GROUPS, 1, 1);
