@@ -27,6 +27,11 @@ add_executable(render_quality_test render_quality_test.cpp)
 target_link_libraries(render_quality_test PRIVATE bicameral_frame)
 add_test(NAME render_quality COMMAND render_quality_test)
 
+# 2 つのキュー(シミュの COMPUTE・描画の DIRECT)の重なりを数える計器(T-1643・ADR-0645)を CPU だけで
+add_executable(queue_overlap_test queue_overlap_test.cpp)
+target_link_libraries(queue_overlap_test PRIVATE bicameral_frame)
+add_test(NAME queue_overlap COMMAND queue_overlap_test)
+
 # 重さの検査(T-0413・ADR-0204): 予算・スローの窓の判定と、単位の GPU 時間を刻みにまとめる部品(GPU を使わない)
 add_executable(weight_check_test weight_check_test.cpp)
 target_link_libraries(weight_check_test PRIVATE bicameral_frame bicameral_sim)
@@ -1730,6 +1735,17 @@ set_tests_properties(window_render_quality_recover PROPERTIES LABELS gpu TIMEOUT
 add_test(NAME window_newworld_render_resolution COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --render-quality 3)
 set_tests_properties(window_newworld_render_resolution PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: 描画の質 今の段 3「解像度 50 %.*再生: OK.*一致 [1-9]")
+# 2 つのキューの重なりの計器(T-1643・ADR-0645): 早送り 4 倍 + 重い描画で、1 秒ごと・全体に「重なり・1 フレームの GPU 時間・
+# 単位あたりのシミュの GPU 時間(重ならない / 重なった投入)」が出る。ハッシュは記録と全部一致(測るだけ)
+add_test(NAME window_newworld_queue_overlap COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --world-speed 4 --render-load 1500)
+set_tests_properties(window_newworld_queue_overlap PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: 2 つのキュー: 1 フレームの GPU 時間.*全体: 単位あたりのシミュの GPU 時間.*再生: OK.*一致 [1-9]")
+# 重ねない形(--sim-on-direct = シミュと描画を GPU の上で交互に待たせる)で再生しても、ハッシュは記録(重ねる形)と全部一致(D-709)。
+# どの投入も描画と重ならない(重なった投入 0 回。時計の揃えの揺れ 0.02 ms 以下は重なりと数えない)
+add_test(NAME window_newworld_sim_on_direct
+         COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --world-speed 4 --render-load 1500 --sim-on-direct)
+set_tests_properties(window_newworld_sim_on_direct PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: 2 つのキュー\\(重ねない = --sim-on-direct\\).*全体: 単位あたりのシミュの GPU 時間.*重なった投入 [0-9.]+ ms\\(0 回.*再生: OK.*一致 [1-9]")
 # 別の機械の記録(D-709・T-1516): 指紋を変えて真ん中のハッシュを 1 つ変えた記録を流すと、止まらずに最後まで進み「ティック t からずれた」を出す。
 # --replay-strict なら今まで通り失敗(終了コードを見ない形で、FAILED と不一致の数を見る)
 set(WINDOW_NEWWORLD_OTHER_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_other.bcreplay)
