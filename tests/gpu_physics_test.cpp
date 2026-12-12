@@ -4,7 +4,9 @@
 // GPU はもう 1 回走らせ、区間ごとのハッシュが 1 回目と同じこと(2 回の実行で一致)も確かめる。
 // 引数: gpu_test_options.h(--warp・--queue)と --scene stack|mass_ratio|pile|wall・--gravity µm/s²(既定は標準の重力。T-0423)・--ticks n(既定: release は場面の全部、debug は 120)・--segment n(既定 60)
 //   --broadphase compute|graph: 広域の選別 → 接触の幾何を Compute の 2 パスか Work Graph か(既定 graph。T-0092)
-//   --solver compute|graph: 色ごとの解き方を Compute の Dispatch か Work Graph か(既定 compute。T-0092)
+//   --solver compute|graph|list: 色ごとの解き方を Compute の Dispatch か Work Graph か、色ごとの物の一覧の間接の Dispatch か
+//     (既定 list。T-0092・T-1627)
+//   --broadphase-pairs grid|all: 広域の選別の候補を格子のハッシュから探すか総当たりか(既定 grid。同じ結果。T-1627)
 //   --scene wall: れんが 300 個の壁(1 つの大きな島)
 //   --scene pendulum|chain|bridge|bridge_break|bridge_break_material: ジョイントの場面(振り子・鎖 10 本・板 2 枚の橋・切れる橋・材料で書いた切れる橋。T-1556・T-1570・T-1621)
 //   --keep-empty-colors: 使わない色の解も投げる(述語で飛ばさない。T-0094 の比べる用)
@@ -71,7 +73,8 @@ namespace {
         uint64_t segmentTicks = 60;
         bool profile = false;
         bool broadphaseGraph = true;
-        sim::GpuPhysicsSolver solver = sim::GpuPhysicsSolver::Compute;
+        bool broadphaseGrid = true;                                         // T-1627
+        sim::GpuPhysicsSolver solver = sim::GpuPhysicsSolver::ComputeList;  // 既定(T-1627)
         bool skipEmptyColors = true;
         uint32_t iterations = 0;                                    // 0 = 既定(PxDefaultParameters)。T-1410
         uint32_t dispatchedColors = 0;                              // 0 = 全部(T-1523 の測り)
@@ -525,6 +528,7 @@ namespace {
 
         sim::GpuPhysicsOptions physicsOptions{.broadphaseGraph = testOptions.broadphaseGraph,
                                               .solver = testOptions.solver,
+                                              .broadphaseGrid = testOptions.broadphaseGrid,
                                               .skipEmptyColors = testOptions.skipEmptyColors};
         if (testOptions.colorRounds != 0)
             physicsOptions.colorRounds = testOptions.colorRounds;
@@ -732,7 +736,10 @@ namespace {
     }
 
     sim::GpuPhysicsSolver ParseSolver(std::string_view name) {
-        return name == "graph" ? sim::GpuPhysicsSolver::Graph : sim::GpuPhysicsSolver::Compute;
+        if (name == "graph")
+            return sim::GpuPhysicsSolver::Graph;
+
+        return name == "compute" ? sim::GpuPhysicsSolver::Compute : sim::GpuPhysicsSolver::ComputeList;
     }
 
     // 「刻み:µm/s²」をカンマで並べたもの
@@ -775,6 +782,8 @@ namespace {
                 options.broadphaseGraph = value == "graph";
             else if (name == "--solver")
                 options.solver = ParseSolver(value);
+            else if (name == "--broadphase-pairs")
+                options.broadphaseGrid = value != "all";
             else if (name == "--iterations")
                 options.iterations = (uint32_t)std::stoul(std::string(value));
             else if (name == "--rolling")
@@ -1043,7 +1052,7 @@ namespace {
                 "[--count n] [--position-tolerance mm] "
                 "[--ticks n] [--segment n] [--gravity µm/s²] [--gravity-change 刻み:µm/s²,...] [--broadphase "
                 "compute|graph] "
-                "[--solver compute|graph] "
+                "[--solver compute|graph|list] [--broadphase-pairs grid|all] "
                 "[--keep-empty-colors] [--profile] [--iterations n] [--color-rounds n]");
             return 2;
         }
@@ -1061,10 +1070,11 @@ namespace {
 
         const uint64_t tickCount = std::min(physicsOptions->tickLimit, scene.tickCount);
         Log(Channel::Physics, Level::Info,
-            "gpu_physics_test: {} を {} 刻み(区間 {}・重力 {} µm/s²)、adapter {}, queue {}, 広域の選別 {}", scene.name,
-            tickCount, physicsOptions->segmentTicks, physicsOptions->world.gravityMicrometersPerSecond2,
+            "gpu_physics_test: {} を {} 刻み(区間 {}・重力 {} µm/s²)、adapter {}, queue {}, 広域の選別 {}・{}",
+            scene.name, tickCount, physicsOptions->segmentTicks, physicsOptions->world.gravityMicrometersPerSecond2,
             gpu::AdapterKindName(options->adapter), test::QueueTypeName(options->queueType),
-            physicsOptions->broadphaseGraph ? "Work Graph" : "Compute");
+            physicsOptions->broadphaseGraph ? "Work Graph" : "Compute",
+            physicsOptions->broadphaseGrid ? "格子" : "総当たり");
 
         if (physicsOptions->crossDevice)
             return RunCrossDevice(scene, *physicsOptions, options->queueType, tickCount);

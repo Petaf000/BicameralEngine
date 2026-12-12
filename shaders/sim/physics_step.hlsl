@@ -20,6 +20,9 @@
             g_heat.Store<uint64_t>(offset, 0);
     }
 
+    if (i < GRID_HEADER_WORDS)  // 広域の選別の格子の見出し(GridPrepare・GridClear が書く。T-1627)
+        g_candidates[GridHeaderIndex(i)] = 0;
+
     if (i < g_jointCount)
         g_joints[i] = g_initialJoints[i];
 
@@ -58,6 +61,7 @@
     if (i < PX_GPU_MAX_COLORS) {
         g_colorInputs.Store(i * COLOR_INPUT_BYTES + 4, 0);  // 色の物の一覧を空に
         g_colorPredicates.Store<uint64_t>(i * 8, 0);        // その色の物がいる(T-0094)
+        g_colorInputs.Store3(COLOR_DISPATCH_ARGS_OFFSET + i * COLOR_DISPATCH_ARGS_BYTES, uint3(0, 1, 1));  // T-1627
     }
 
     if (i < 3)
@@ -77,12 +81,156 @@
 }
 
     // --- 広域の選別: 持ち主の物ごとに、近い相手を番号の昇順に枠へ ------------------------------------------
-    [numthreads(64, 1, 1)] void Broadphase(uint3 id : SV_DispatchThreadID) {
+    // 1 スレッドの仕事が長く(格子の箱を順に回す)スレッドの数は物の数だけなので、グループを小さくして多くの SM に散らす(T-1627)。
+    // Work Graph の広域の選別(physics_graph.hlsl の BroadphaseNode)も、このパスが書いた枠を読んで接触の幾何を起動する
+    [numthreads(BROADPHASE_GROUP_THREADS, 1, 1)] void Broadphase(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
 
     g_slotCounts[g_currentHalf * g_bodyCount + i] = CollectCandidates(i);
+}
+
+// --- 広域の選別の格子(T-1627・ADR-0635。physics_bindings.hlsli の「広域の選別の格子」)-------------------------------
+// 初めに 1 回: 動く物の外接球の半径の最大(格子の 1 辺の範囲を決める。Initialize が見出しを 0 にした後)
+[numthreads(64, 1, 1)] void GridPrepare(uint3 id : SV_DispatchThreadID) {
+    const uint32_t i = id.x;
+    if (i >= g_bodyCount || !PxIsDynamic(g_bodies[i]))
+        return;
+
+    InterlockedMax(g_candidates[GridHeaderIndex(GRID_HEADER_MAX_RADIUS)], GridCoarseLength(g_bodies[i].boundingRadius));
+}
+
+    // 小刻みごと 1: 箱の数・大きい物の数・箱の幅の最大を 0 に(スレッド = 箱)
+    [numthreads(64, 1, 1)] void GridClear(uint3 id : SV_DispatchThreadID) {
+    const uint32_t bucket = id.x;
+    if (bucket == 0) {
+        g_candidates[GridHeaderIndex(GRID_HEADER_READY)] = 1;
+        g_candidates[GridHeaderIndex(GRID_HEADER_BIG_COUNT)] = 0;
+        g_candidates[GridHeaderIndex(GRID_HEADER_MAX_REACH)] = 0;
+    }
+
+    if (bucket < GridBucketCount())
+        g_candidates[GridCountIndex(bucket)] = 0;
+}
+
+// 小刻みごと 2: 物の箱(粗い単位)を決め、動く物の箱の半分の幅の最大を取る
+[numthreads(64, 1, 1)] void GridMeasure(uint3 id : SV_DispatchThreadID) {
+    const uint32_t i = id.x;
+    if (i >= g_bodyCount)
+        return;
+
+    const PxBody body = g_bodies[i];
+    if (body.active == 0)
+        return;
+
+    const PxParameters p = g_parameters[0];
+    const int32_t reach = (int32_t)GridCoarseLength(GridReach(body, p, PxStepRate(p)));
+    const int3 center = GridCoarsePosition(body.position);
+    GridStore3(i, GRID_BODY_BOX_LOW, center - reach);
+    GridStore3(i, GRID_BODY_BOX_HIGH, center + reach);
+    if (PxIsDynamic(body))
+        InterlockedMax(g_candidates[GridHeaderIndex(GRID_HEADER_MAX_REACH)], (uint32_t)reach);
+}
+
+    // 小刻みごと 3: 物の格子の範囲を決めて箱ごとに数える。1 軸で 3 格子以上にかかる物は大きい物の一覧へ
+    [numthreads(64, 1, 1)] void GridCount(uint3 id : SV_DispatchThreadID) {
+    const uint32_t i = id.x;
+    if (i >= g_bodyCount)
+        return;
+
+    uint32_t info = 0;
+    int3 low = int3(0, 0, 0);
+    if (g_bodies[i].active != 0) {
+        const int32_t size = GridCellSize();
+        const int3 boxLow = GridLoad3(i, GRID_BODY_BOX_LOW);
+        const int3 boxHigh = GridLoad3(i, GRID_BODY_BOX_HIGH);
+        low = int3(GridFloorDivide(boxLow.x, size), GridFloorDivide(boxLow.y, size), GridFloorDivide(boxLow.z, size));
+        const int3 top = int3(GridFloorDivide(boxHigh.x, size), GridFloorDivide(boxHigh.y, size),
+                              GridFloorDivide(boxHigh.z, size));
+        const int3 span = top - low;
+        if (any(span > 1)) {
+            info = GRID_INFO_BIG;
+            uint32_t position = 0;
+            InterlockedAdd(g_candidates[GridHeaderIndex(GRID_HEADER_BIG_COUNT)], 1, position);
+            g_candidates[GridBigIndex(position)] = i;
+        } else {
+            info = GRID_INFO_IN_GRID | (uint32_t)span.x | ((uint32_t)span.y << 1) | ((uint32_t)span.z << 2);
+        }
+    }
+
+    GridStore3(i, GRID_BODY_CELL, low);
+    g_candidates[GridBodyIndex(i, GRID_BODY_INFO)] = info;
+    if ((info & GRID_INFO_IN_GRID) == 0)
+        return;
+
+    for (uint32_t cell = 0; cell < GRID_CELLS_PER_BODY; ++cell) {
+        int3 offset;
+        if (GridCellOffset(info, cell, offset))
+            InterlockedAdd(g_candidates[GridCountIndex(GridHash(low + offset))], 1);
+    }
+}
+
+// 小刻みごと 4: 箱の始まり(数の前置和)。1 グループ(GRID_SCAN_THREADS)で、スレッドごとに続いた箱をまとめてから共有メモリで和を取る。
+// 数は 0 に戻して GridFill の書き込み位置に使う
+groupshared uint32_t g_gridScan[GRID_SCAN_THREADS];
+
+[numthreads(GRID_SCAN_THREADS, 1, 1)] void GridScan(uint32_t thread : SV_GroupIndex) {
+    const uint32_t buckets = GridBucketCount();
+    const uint32_t perThread = (buckets + GRID_SCAN_THREADS - 1) / GRID_SCAN_THREADS;
+    const uint32_t first = thread * perThread;
+    uint32_t sum = 0;
+    for (uint32_t k = 0; k < perThread; ++k) {
+        if (first + k < buckets)
+            sum += g_candidates[GridCountIndex(first + k)];
+    }
+
+    g_gridScan[thread] = sum;
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint32_t stride = 1; stride < GRID_SCAN_THREADS; stride <<= 1) {
+        const uint32_t added = thread >= stride ? g_gridScan[thread - stride] : 0;
+        GroupMemoryBarrierWithGroupSync();
+        g_gridScan[thread] += added;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint32_t running = g_gridScan[thread] - sum;
+    for (uint32_t k = 0; k < perThread; ++k) {
+        const uint32_t bucket = first + k;
+        if (bucket >= buckets)
+            break;
+
+        g_candidates[GridStartIndex(bucket)] = running;
+        running += g_candidates[GridCountIndex(bucket)];
+        g_candidates[GridCountIndex(bucket)] = 0;
+    }
+
+    if (thread == GRID_SCAN_THREADS - 1)
+        g_candidates[GridStartIndex(buckets)] = g_gridScan[thread];
+}
+
+    // 小刻みごと 5: 物を箱へ入れる(箱の中の並びは原子的な加算の順で決まらないが、読む側は番号の昇順に並べ直す)
+    [numthreads(64, 1, 1)] void GridFill(uint3 id : SV_DispatchThreadID) {
+    const uint32_t i = id.x;
+    if (i >= g_bodyCount)
+        return;
+
+    const uint32_t info = GridInfo(i);
+    if ((info & GRID_INFO_IN_GRID) == 0)
+        return;
+
+    const int3 low = GridLoad3(i, GRID_BODY_CELL);
+    for (uint32_t cell = 0; cell < GRID_CELLS_PER_BODY; ++cell) {
+        int3 offset;
+        if (!GridCellOffset(info, cell, offset))
+            continue;
+
+        const uint32_t bucket = GridHash(low + offset);
+        uint32_t position = 0;
+        InterlockedAdd(g_candidates[GridCountIndex(bucket)], 1, position);
+        g_candidates[GridEntryIndex(g_candidates[GridStartIndex(bucket)] + position)] = i * GRID_CELLS_PER_BODY + cell;
+    }
 }
 
 // --- 接触の生成: 枠ごとに接触を作り、前の小刻みの同じ組から引き継ぐ。β の質量と物の一覧も -----------------------
@@ -195,6 +343,8 @@
     uint32_t position = 0;
     g_colorInputs.InterlockedAdd(color * COLOR_INPUT_BYTES + 4, 1, position);
     g_colorBodies[color * g_bodyCount + position] = i;
+    g_colorInputs.InterlockedAdd(COLOR_DISPATCH_ARGS_OFFSET + color * COLOR_DISPATCH_ARGS_BYTES,
+                                 1);  // 間接の Dispatch の x
 }
 
 // --- 反復の途中の探し直し(組ごと)----------------------------------------------------------------
@@ -225,8 +375,18 @@
     SolveBodyInGroup(i, thread);
 }
 
-// --- λ と硬さの更新(組ごと。枠の後ろのスレッドはジョイントごと。T-1556)---------------------------------------
-[numthreads(64, 1, 1)] void UpdateDuals(uint3 id : SV_DispatchThreadID) {
+// --- 1 つの色の物を、色ごとの物の一覧から解く(1 グループ = 一覧の 1 物。間接の Dispatch でその色の物の数だけ起動する。
+// 色の違う物のグループを起動しない。GpuPhysicsSolver::ComputeList・T-1627)------------------------------------------
+[numthreads(SOLVE_GROUP_THREADS, 1, 1)] void SolveColorList(uint3 groupId : SV_GroupID,
+                                                            uint32_t thread : SV_GroupIndex) {
+    if (groupId.x >= g_bodyCount)
+        return;
+
+    SolveBodyInGroup(g_colorBodies[g_color * g_bodyCount + groupId.x], thread);
+}
+
+    // --- λ と硬さの更新(組ごと。枠の後ろのスレッドはジョイントごと。T-1556)---------------------------------------
+    [numthreads(64, 1, 1)] void UpdateDuals(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     const uint32_t slotCount = g_bodyCount * g_slotsPerBody;
     if (slot < slotCount) {
@@ -241,8 +401,8 @@
         UpdateJointDualsOf(joint, (int64_t)g_alphaQ16);
 }
 
-    // --- ジョイントの傷みと切れ(刻みの終わり・ジョイントごと。PhysicsWorld::UpdateJointDamage と同じ。T-1570)-------------
-    [numthreads(64, 1, 1)] void UpdateJointDamage(uint3 id : SV_DispatchThreadID) {
+// --- ジョイントの傷みと切れ(刻みの終わり・ジョイントごと。PhysicsWorld::UpdateJointDamage と同じ。T-1570)-------------
+[numthreads(64, 1, 1)] void UpdateJointDamage(uint3 id : SV_DispatchThreadID) {
     const uint32_t joint = id.x;
     if (joint >= g_jointCount || !IsJointLive(joint))
         return;
@@ -250,8 +410,8 @@
     g_joints[joint] = PxJointDamageStep(g_joints[joint]);
 }
 
-// --- 刻みの終わり(物ごと)--------------------------------------------------------------------------
-[numthreads(64, 1, 1)] void UpdateVelocity(uint3 id : SV_DispatchThreadID) {
+    // --- 刻みの終わり(物ごと)--------------------------------------------------------------------------
+    [numthreads(64, 1, 1)] void UpdateVelocity(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -259,7 +419,7 @@
     g_bodies[i] = PxUpdateVelocity(g_bodies[i], PxStepRate(g_parameters[0]));
 }
 
-    [numthreads(64, 1, 1)] void Finish(uint3 id : SV_DispatchThreadID) {
+[numthreads(64, 1, 1)] void Finish(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -267,9 +427,9 @@
     g_bodies[i] = PxFinishBody(g_bodies[i], CurrentGravity());
 }
 
-// --- 熱を世界へ返す(T-0542・common/physics_heat.hlsli。CPU の PhysicsWorld::CollectHeatEntries・ReturnHeat と同じ)----------
-// 小刻みごと(最後の本反復の後・UpdateVelocity の前。組ごと): 枠の全部の点の入口を書く(点の無い所は重み 0)。g_color = 小刻みの番号
-[numthreads(64, 1, 1)] void CollectHeat(uint3 id : SV_DispatchThreadID) {
+    // --- 熱を世界へ返す(T-0542・common/physics_heat.hlsli。CPU の PhysicsWorld::CollectHeatEntries・ReturnHeat と同じ)----------
+    // 小刻みごと(最後の本反復の後・UpdateVelocity の前。組ごと): 枠の全部の点の入口を書く(点の無い所は重み 0)。g_color = 小刻みの番号
+    [numthreads(64, 1, 1)] void CollectHeat(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     if (slot >= g_bodyCount * g_slotsPerBody)
         return;
@@ -294,8 +454,8 @@
     }
 }
 
-    // 刻みの終わり 1: Σ 物の dissipatedEnergy(物ごと)
-    [numthreads(64, 1, 1)] void HeatSum(uint3 id : SV_DispatchThreadID) {
+// 刻みの終わり 1: Σ 物の dissipatedEnergy(物ごと)
+[numthreads(64, 1, 1)] void HeatSum(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
@@ -307,8 +467,8 @@
     }
 }
 
-// 刻みの終わり 2: 入口ごとに返す熱を分ける(入口の全部の小刻み)
-[numthreads(64, 1, 1)] void HeatShare(uint3 id : SV_DispatchThreadID) {
+    // 刻みの終わり 2: 入口ごとに返す熱を分ける(入口の全部の小刻み)
+    [numthreads(64, 1, 1)] void HeatShare(uint3 id : SV_DispatchThreadID) {
     const uint32_t entryIndex = id.x;
     if (entryIndex >= g_parameters[0].substeps * g_bodyCount * g_slotsPerBody * PX_MANIFOLD_POINTS)
         return;
@@ -325,8 +485,8 @@
     }
 }
 
-    // 刻みの終わり 3(1 スレッド): 帳簿を進め、刻みの中の和を 0 に戻す
-    [numthreads(1, 1, 1)] void HeatFinish(uint3 id : SV_DispatchThreadID) {
+// 刻みの終わり 3(1 スレッド): 帳簿を進め、刻みの中の和を 0 に戻す
+[numthreads(1, 1, 1)] void HeatFinish(uint3 id : SV_DispatchThreadID) {
     const int64_t dissipated = (int64_t)g_heat.Load<uint64_t>(HEAT_SUM_DISSIPATED);
     const int64_t tickMilliJoules = (int64_t)g_heat.Load<uint64_t>(HEAT_SUM_RETURNED);
     const int64_t returned = (int64_t)g_heat.Load<uint64_t>(HEAT_LEDGER_RETURNED) + tickMilliJoules;
