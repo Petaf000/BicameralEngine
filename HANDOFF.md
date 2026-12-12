@@ -9,6 +9,8 @@
 - 記録: ROADMAP の ★★ の列に T-1614・R-13a-7 Done・T-1563 の R-13a-7 を済。古い印 t-1227-1228-stage2・t-1356・t-1392 は入れていない(runner/ready に残る)。番号: 本体の次は D-767・Q240。
 - **入れた(2 巡目)**: t-1621-joint-strength-material(wt4・f6749350。T-1621 = ジョイントの強さを材料の強さ〔Pa〕と断面からも書ける・D-761。PhysicsSceneJoint に material〔σ・τ・断面積・断面係数〕・MakePhysicsJoint の中の ResolveJointStrength が載せる時に CPU の整数で引き・ずれ・曲げの 3 つへ・両方書いた / 欠け / 負 / あふれは std::invalid_argument・GPU とジョイントの池は不変・ADR-0636 Proposed)。衝突なし(main df526d22 の上)。
   試験(release 警告 0 = 20261212-073314-build): CPU 27 本(physics_* 全部〔physics_joint_strength を含む〕・physics_lab_impact・physics_lab_impact_convex・float_check 5 本・dxil_alloca_check = 20261212-073721-test)・gpu_physics_stack・pendulum・chain・bridge・bridge_break・bridge_break_material(20261212-074533-test)。archmap --check OK(237)。全部合格 → push。
+- **入れた(3 巡目)**: t-1625-image-probe-bisect(wt2・252ae03d。T-1625 = **前からの落ち〔古い世界の image_probe_volume・image_probe_slice・ずれた画素 15.7 %〕を直した**。原因 ① 古い世界の抽出のパス〔shaders/sim/probe_tick.hlsl の StoreExtraction〕の書き先が 3 つのままで、T-1593 で抽出が 7 組に増えた後は組 3〜6 の古い中身が描かれていた → 書き先を u2 の 1 つにし RecordExtract が抽出ごとに m_extractions[target] を結ぶ〔probe_sim.cpp・probe_bindings.hlsli・probe_tick.hlsl。u3・u5 は空き〕/ ② --screenshot-tick の時は --render-quality の指定が無ければ描画の質の段を 0 に固定〔frame_loop.cpp〕。基準の絵は取り直していない)。衝突なし。
+  試験(release 警告 0 = 20261212-075220-build): dxil_alloca_check・float_check 5 本・gpu_probe_place / physics / physics_compute / blank・window_place_* 8 本(20261212-075711-test)・image_probe_* 8 本・image_newworld_* 4 本(20261212-075823-test)。全部合格 → push。ROADMAP に T-1625 Done。
   記録: ROADMAP の ★★ の列に T-1621 Done・QUESTIONS に **Q240【エンジン】**(ADR-0636 の仮 2 つ = 直接の値と材料の両方を書いたら止める〔おすすめ〕か向きごとに直接の値が勝つか / 曲げの断面係数は弱い軸の 1 つだけ)。番号: 本体の次は D-767・Q241。
 
 ## 2026-12-05 朝 本体 40 回目(本体の作業役・t-1596 のマージ)
