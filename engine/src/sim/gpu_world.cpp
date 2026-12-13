@@ -1237,6 +1237,8 @@ namespace bicameral::sim {
         const uint32_t blocks = nest.BlockCapacity();
         if (m_options.truth == GpuWorldTruth::Pages) {
             RecordPageSummarize(list, slot, summaryIndex);  // ledger はページから(T-1653)
+            // 区画のハッシュの出口(u4)は要約。結ばないと前の段(保存点の置き場など)が残り、そこへ足してしまう
+            nest.SetExternalViews(summary, 0);
         } else {
             nest.SetExternalViews(summary, m_ledgerMask->GetGPUVirtualAddress());
             nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_summarizePipeline.Get(), blocks,
