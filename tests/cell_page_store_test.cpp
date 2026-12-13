@@ -68,7 +68,9 @@ namespace {
         Expect(CpsFieldPageWords(PUSH_FLOW) * 4 == 4096,
                "押す物質の流れのページ = 4 KB(512 セル × (16 bit × 3 + 印 u16))");
         Expect(CpDepositWord(1, 5, CP_FACE_LIQUID_HEAT) < CpSideWord(2, 0), "預かりの最後の語がページの中");
-        Expect(CpSlotMapWord(0, 7) == CpSideWord(0, CP_SIDE_WORDS - 1), "枠の対応がページの最後の語");
+        Expect(CpSlotMapWord(0, 7) == CpSideWord(0, CP_SIDE_GAS_PRESSURE_BASE - 1), "枠の対応が p' の基準の前の語");
+        Expect(CpSideWord(0, CP_SIDE_GAS_PRESSURE_BASE) == CpSideWord(0, CP_SIDE_WORDS - 1),
+               "p' の基準がページの最後の語(D-768)");
     }
 
     void CheckTakeOrder() {
