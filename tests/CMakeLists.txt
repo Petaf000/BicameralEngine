@@ -1307,10 +1307,15 @@ set_tests_properties(window_copy_play PROPERTIES LABELS gpu FIXTURES_REQUIRED wi
 # 予算に十分入るので、重い場面を「早送り ×16(D-754: 1 刻みの予算 = 予算 ÷ 速さ)+ 試験用の描画の負荷 1500(段 0 に固定 = 描画約 8.7 ms。
 # シミュの予算は描画の残り = ADR-0011)」で作る。1 刻みの予算は約 0.44 ms に縮み、刻みが入らず世界が遅れる = 警告が出る(2026-12-05 の測り:
 # 211 刻みのうち 184 刻みが超えた・60 fps は保つ)。世界の結果は変えない(空回しの段を GpuWorld に足さない)
-add_test(NAME window_weight_warn
-         COMMAND bicameral --new-world --world sample --frames 240 --world-speed 16 --render-load 1500 --render-quality 0)
-set_tests_properties(window_weight_warn PROPERTIES LABELS gpu TIMEOUT 300
-  PASS_REGULAR_EXPRESSION "刻みが世界の速さ ×16 の予算 [0-9.]+ ms を超えた")
+# T-1644・ADR-0651 で前提が変わった: 上の「超えた」は、描画(DIRECT・HIGH)と重なって伸びた単位の時間(×5〜×500)を重さと読んだ読み違いだった。
+# 単独の時間で読むと、この場面の刻み(約 0.2 ms)は予算(約 0.5 ms)に入り、世界は目標の 960 刻み/秒で進む(2026-12-14: 959.3 刻み/秒・
+# 超えた刻み 1 / 6134。前の読み方 --sim-budget-stretched では 515 刻み/秒・772 / 4571)。そこで「重い描画と重ねても読み違えて遅れない」
+# 試験に変えた(名前も)。起動の初めの 1 秒(シェーダーの初回など)を含むので閾値は 700 刻み/秒。警告の道は window_weight_warn_probe
+# (仮の世界・結果に入らない重さ 約 22 ms/刻み)が見る。新しい世界でシミュ自身が重い場面を作る口は無い(仮の世界を外す時に要る。T-1644 の判断待ち)
+add_test(NAME window_weight_warn_render_overlap
+         COMMAND bicameral --new-world --world sample --frames 900 --world-speed 16 --render-load 1500 --render-quality 0)
+set_tests_properties(window_weight_warn_render_overlap PROPERTIES LABELS gpu TIMEOUT 300
+  PASS_REGULAR_EXPRESSION "全体: [0-9.]+ fps.*世界 ([7-9][0-9][0-9]|1[0-9][0-9][0-9])\\.[0-9] 刻み/秒.*全体: シミュの予算: 今")
 # 仮の世界の版(結果に入らない重さ〔約 22 ms/刻み〕を足すと、本物の刻みが等速の予算を超えた警告が出る)。R-13a-9 で ctest から外す
 add_test(NAME window_weight_warn_probe COMMAND bicameral --frames 240 --sim-load 5200000 --sim-split 16)
 set_tests_properties(window_weight_warn_probe PROPERTIES LABELS gpu TIMEOUT 300
@@ -1738,8 +1743,9 @@ set_tests_properties(window_newworld_no_lead PROPERTIES LABELS gpu FIXTURES_REQU
 add_test(NAME window_newworld_two_tick_extract COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --world-speed 4)
 set_tests_properties(window_newworld_two_tick_extract PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: シミュの先行.*前のティックの抽出 [1-9].*再生: OK.*一致 [1-9]")
-# 描画の質を下げてフレームに収める(T-1576・D-745): 重い描画(試験用の負荷)で段を下げても、ハッシュは記録(段 0)と全部一致(描画は世界に入らない)
-add_test(NAME window_newworld_render_quality COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --render-load 1500)
+# 描画の質を下げてフレームに収める(T-1576・D-745): 重い描画(試験用の負荷)で段を下げても、ハッシュは記録(段 0)と全部一致(描画は世界に入らない)。
+# 負荷は 3000(T-1644・ADR-0651 の後は 1500 では段を下げなくてよくなった = 予算の読み違いで下げていた。描画 8.6 ms/フレームで 60 fps に収まる)
+add_test(NAME window_newworld_render_quality COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --render-load 3000)
 set_tests_properties(window_newworld_render_quality PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: 描画の質 今の段 [0-9]+.*いちばん下げた段 [1-9].*再生: OK.*一致 [1-9]")
 # 画質優先のモード(描画 30 fps・シミュ 60 Hz。T-1576・D-745): 1 フレーム 2 ティックで、前のティックの抽出が出て・ハッシュは記録と一致。

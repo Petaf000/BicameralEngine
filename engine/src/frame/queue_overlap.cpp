@@ -4,14 +4,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 namespace bicameral::frame {
     namespace {
-
-        // 重なりが長さのこの割合か決まった長さより短い投入は「描画と重ならなかった」(2 つのキューの時計の揃えの揺れ
-        // 〔GetClockCalibration の組ごとに数 µs〕とタイムスタンプの切れ目を重なりと数えない)
-        constexpr double ALONE_OVERLAP_RATIO = 0.01;
-        constexpr double ALONE_OVERLAP_MILLISECONDS = 0.02;
 
         double Clip(double begin, double end, double from, double to) {
             return std::max(0.0, std::min(end, to) - std::max(begin, from));
@@ -66,6 +62,10 @@ namespace bicameral::frame {
         overlappedUnitMilliseconds += other.overlappedUnitMilliseconds;
     }
 
+    void QueueOverlapWindow::CloseInterval() {
+        busyPerFrameMaxMilliseconds = std::max(busyPerFrameMaxMilliseconds, BusyPerFrameMilliseconds());
+    }
+
     double QueueOverlapWindow::BusyPerFrameMilliseconds() const {
         return Divide(busyMilliseconds, renderCount);
     }
@@ -89,16 +89,21 @@ namespace bicameral::frame {
     }
 
     void QueueOverlapMeter::AddSim(double beginMilliseconds, double endMilliseconds, uint32_t units,
-                                   double unitMilliseconds) {
+                                   double unitMilliseconds, uint64_t id, std::span<const double> unitEndsMilliseconds) {
         if (endMilliseconds < beginMilliseconds)
             return;
 
-        m_sim.push_back(
-            {.begin = beginMilliseconds, .end = endMilliseconds, .units = units, .unitMilliseconds = unitMilliseconds});
+        m_sim.push_back({.begin = beginMilliseconds,
+                         .end = endMilliseconds,
+                         .units = units,
+                         .unitMilliseconds = unitMilliseconds,
+                         .id = id,
+                         .unitEnds = {unitEndsMilliseconds.begin(), unitEndsMilliseconds.end()}});
         m_simLatestEnd = std::max(m_simLatestEnd.value_or(endMilliseconds), endMilliseconds);
     }
 
-    void QueueOverlapMeter::Advance(QueueOverlapWindow& window, std::optional<double> simIdleFromMilliseconds) {
+    void QueueOverlapMeter::Advance(QueueOverlapWindow& window, std::optional<double> simIdleFromMilliseconds,
+                                    std::vector<SimVerdict>* verdicts) {
         if (!m_renderLatestEnd)
             return;
 
@@ -132,11 +137,9 @@ namespace bicameral::frame {
             window.renderMaxMilliseconds = std::max(window.renderMaxMilliseconds, render.end - render.begin);
         }
 
-        ClassifySims(window, horizon);
+        ClassifySims(window, horizon, verdicts);
         DropFinished(horizon);
         m_counted = horizon;
-        window.busyPerFrameMaxMilliseconds = std::max(window.busyPerFrameMaxMilliseconds,
-                                                      window.BusyPerFrameMilliseconds());
     }
 
     // 描画の区間と [begin, end) が重なった長さ(残っている描画の区間すべてと)
@@ -173,19 +176,32 @@ namespace bicameral::frame {
 
     // 終わりが確かな所に入ったシミュの投入: 回数・最大・描画と重なったかで単位あたりの GPU 時間を分ける。
     // その投入と重なり得る描画はもう全部届いている(この後の描画は確かな所より後に始まる)
-    void QueueOverlapMeter::ClassifySims(QueueOverlapWindow& window, double horizon) {
+    void QueueOverlapMeter::ClassifySims(QueueOverlapWindow& window, double horizon,
+                                         std::vector<SimVerdict>* verdicts) {
         for (const SimInterval& sim : m_sim) {
             if (sim.end > horizon)
                 continue;
 
             const double length = sim.end - sim.begin;
+            const double overlap = OverlapWithRender(sim.begin, sim.end);
+            const bool alone = OverlapCountsAsAlone(overlap, length);
+            if (verdicts != nullptr) {
+                SimVerdict verdict{
+                    .id = sim.id, .alone = alone, .lengthMilliseconds = length, .overlapMilliseconds = overlap};
+                double unitBegin = sim.begin;
+                for (const double unitEnd : sim.unitEnds) {
+                    verdict.unitOverlapMilliseconds.push_back(OverlapWithRender(unitBegin, unitEnd));
+                    unitBegin = unitEnd;
+                }
+                verdicts->push_back(std::move(verdict));
+            }
+
             ++window.simCount;
             window.simMaxMilliseconds = std::max(window.simMaxMilliseconds, length);
             if (sim.units == 0)
                 continue;  // 抽出だけの投入は単位の重さに入らない
 
-            if (OverlapWithRender(sim.begin, sim.end) <=
-                std::max(length * ALONE_OVERLAP_RATIO, ALONE_OVERLAP_MILLISECONDS)) {
+            if (alone) {
                 ++window.aloneSubmissions;
                 window.aloneUnits += sim.units;
                 window.aloneUnitMilliseconds += sim.unitMilliseconds;

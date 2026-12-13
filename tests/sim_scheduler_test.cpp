@@ -121,6 +121,37 @@ namespace {
         EXPECT(at30.BudgetMilliseconds() > 32.3 && at30.BudgetMilliseconds() < 32.4);
     }
 
+    // 描画の陰で進む分(T-1644・ADR-0651): 予算 = 1 フレーム − 描画 − 余裕 + 陰の分。陰の分は平均で、描画の時間を超えない
+    void TestOverlapCredit() {
+        SimScheduler scheduler(1, {.targetFps = 60.0, .marginMilliseconds = 1.0, .smoothing = 0.5});
+        scheduler.ReportRenderTime(8.0);
+        EXPECT(scheduler.BudgetMilliseconds() > 7.66 && scheduler.BudgetMilliseconds() < 7.67);
+        EXPECT(scheduler.OverlapCreditMilliseconds() == 0.0);
+
+        scheduler.ReportOverlapCredit(4.0);  // 0 からの平均(重み 0.5)= 2
+        EXPECT(scheduler.OverlapCreditMilliseconds() > 1.99 && scheduler.OverlapCreditMilliseconds() < 2.01);
+        EXPECT(scheduler.BudgetMilliseconds() > 9.66 && scheduler.BudgetMilliseconds() < 9.67);
+
+        for (int sample = 0; sample < 60; ++sample)
+            scheduler.ReportOverlapCredit(20.0);  // 描画(8 ms)より長い陰は無い
+        EXPECT(scheduler.OverlapCreditMilliseconds() > 7.99 && scheduler.OverlapCreditMilliseconds() < 8.01);
+        EXPECT(scheduler.BudgetMilliseconds() > 15.66 && scheduler.BudgetMilliseconds() < 15.67);
+
+        for (int sample = 0; sample < 60; ++sample)
+            scheduler.ReportOverlapCredit(0.0);  // 陰が無くなれば戻る
+        EXPECT(scheduler.BudgetMilliseconds() > 7.66 && scheduler.BudgetMilliseconds() < 7.67);
+
+        // 陰の分だけ 1 フレームに積める単位が増える(単位 1 ms・描画 8 ms: 陰 0 → 7 単位・陰 4 → 11 単位)
+        SimScheduler packed(1,
+                            {.targetFps = 60.0, .marginMilliseconds = 1.0, .smoothing = 1.0, .maxBacklogTicks = 100.0});
+        packed.ReportRenderTime(8.0);
+        packed.ReportUnitTime(0, 1.0);
+        packed.AddRealTime(1.0);
+        EXPECT(packed.TakeUnits() == 7);
+        packed.ReportOverlapCredit(4.0);
+        EXPECT(packed.TakeUnits() == 11);
+    }
+
     // 重い: 1 刻み = 適用 0.1 + 拡散 0.1 + 重さ 3 ms × 12 + ハッシュ 0.1 ≈ 36 ms(予算より重い)
     // → 刻みはフレームをまたぎ、1 フレームに投げる時間は予算以下(1 単位の分だけ超えうる)、世界は遅くなる
     void TestHeavySpansFrames() {
@@ -327,6 +358,7 @@ int main() {
     TestRealTimeRates();
     TestWorldSpeed();
     TestBudget();
+    TestOverlapCredit();
     TestHeavySpansFrames();
     TestUnitHeavierThanBudget();
     TestUnmeasuredIsCautious();

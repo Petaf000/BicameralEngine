@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
+#include <vector>
 
 namespace {
 
@@ -131,6 +133,43 @@ namespace {
         EXPECT(second.simCount == 1 && second.overlappedSubmissions == 1);
     }
 
+    // 投入ごとの分け方(T-1644): id ごとに、重ならなかったか・長さ・描画と重なった長さを届いた順に返す
+    void Verdicts() {
+        QueueOverlapMeter meter;
+        meter.AddRender(0.0, 8.0);
+        const std::vector<double> unitEnds{4.0, 8.0, 10.0};
+        meter.AddSim(2.0, 10.0, 3, 8.0, 11, unitEnds);  // 描画と 6 ms 重なる(単位ごとに 2・4・0 ms)
+        meter.AddSim(10.0, 11.0, 2, 1.0, 12);           // 重ならない
+        meter.AddRender(20.0, 28.0);
+        meter.AddSim(28.0, 28.01, 0, 0.0, 13);  // 抽出だけ(揺れの 0.02 ms 以下 = 重ならない)
+
+        QueueOverlapWindow window;
+        std::vector<frame::SimVerdict> verdicts;
+        meter.Advance(window, std::nullopt, &verdicts);  // 確かな所 = min(28, 28.01) = 28
+        EXPECT(verdicts.size() == 2);
+        EXPECT(verdicts.size() == 2 && verdicts[0].id == 11 && !verdicts[0].alone);
+        EXPECT(verdicts.size() == 2 && Near(verdicts[0].lengthMilliseconds, 8.0));
+        EXPECT(verdicts.size() == 2 && Near(verdicts[0].overlapMilliseconds, 6.0));
+        EXPECT(verdicts.size() == 2 && verdicts[1].id == 12 && verdicts[1].alone);
+        EXPECT(verdicts.size() == 2 && verdicts[0].unitOverlapMilliseconds.size() == 3);
+        EXPECT(verdicts.size() == 2 && verdicts[0].unitOverlapMilliseconds.size() == 3 &&
+               Near(verdicts[0].unitOverlapMilliseconds[0], 2.0) && Near(verdicts[0].unitOverlapMilliseconds[1], 4.0) &&
+               Near(verdicts[0].unitOverlapMilliseconds[2], 0.0));
+        EXPECT(verdicts.size() == 2 && verdicts[1].unitOverlapMilliseconds.empty());  // 単位の終わりを渡さなければ空
+        EXPECT(frame::OverlapCountsAsAlone(0.02, 1.0) && !frame::OverlapCountsAsAlone(0.03, 1.0));
+        EXPECT(frame::OverlapCountsAsAlone(0.09, 10.0) && !frame::OverlapCountsAsAlone(0.11, 10.0));
+
+        meter.AddRender(40.0, 48.0);
+        meter.AddSim(48.0, 49.0, 1, 1.0, 14);
+        meter.Advance(window, std::nullopt, &verdicts);
+        EXPECT(verdicts.size() == 3 && verdicts[2].id == 13 && verdicts[2].alone);
+
+        // 区切りを閉じると 1 フレームあたりの busy を最大に足す(Advance では足さない)
+        EXPECT(Near(window.busyPerFrameMaxMilliseconds, 0.0));
+        window.CloseInterval();
+        EXPECT(window.busyPerFrameMaxMilliseconds > 0.0);
+    }
+
     // 時計の揃え: GPU 10 MHz・QPC 10 MHz。揃えた瞬間の前後を符号付きで戻す
     void Clock() {
         const frame::QueueClock clock{.gpuFrequency = 10'000'000,
@@ -151,6 +190,7 @@ int main() {
     OverlappedFrame();
     SimIdle();
     SimAcrossWindows();
+    Verdicts();
     Clock();
 
     if (failureCount > 0)
