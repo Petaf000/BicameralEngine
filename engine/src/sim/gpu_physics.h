@@ -39,7 +39,9 @@ namespace bicameral::sim {
     struct GpuPhysicsOptions {
         uint32_t slotsPerBody = 16;     // 持ち主の物 1 つあたりの組の枠(PX_GPU_MAX_SLOTS_PER_BODY = 32 まで。T-1602)
         uint32_t incidentPerBody = 24;  // 動く物 1 つあたりの、入っている組の数
-        uint32_t colorRounds = 24;      // 彩色(Jones-Plassmann)の回数(剥がしの PX_COLOR_PEEL_ROUNDS + 1 パスは別)
+        // 彩色(Jones-Plassmann)の並列の回の数(剥がしの PX_COLOR_PEEL_ROUNDS + 1 パスは別)。残りは ColorRemaining が 1 グループで
+        // 塗り切るので、どの数でも同じ色になる(費用だけが変わる。T-1638・ADR-0653)
+        uint32_t colorRounds = 24;
 
         // 広域の選別 → 接触の幾何を Work Graph(physics_graph.hlsl)で走らせる。false なら Compute の 2 パス(T-0092。ADR-0002「計測」)
         // slotsPerBody が 16 を超える時は Compute で(Work Graph の 1 グループの出力の上限。結果は同じ。T-1602)
@@ -176,6 +178,7 @@ namespace bicameral::sim {
             GridScan,           // 格子: 箱の始まり(1 グループ)
             GridFill,           // 格子: 物を箱へ
             SolveColorList,     // 色ごとの物の一覧を間接の Dispatch で解く(GpuPhysicsSolver::ComputeList。T-1627)
+            ColorRemaining,     // 彩色の残りを 1 グループで塗り切る(T-1638)
             BroadphaseGraph,    // Work Graph(Pipeline は無い。m_graph)
             SolveColorGraph,    // Work Graph(GpuPhysicsSolver::Graph)
             Count,

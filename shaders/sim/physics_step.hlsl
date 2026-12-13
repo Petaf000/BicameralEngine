@@ -316,6 +316,53 @@ groupshared uint32_t g_gridScan[GRID_SCAN_THREADS];
     g_colors[(1 - g_colorIn) * g_bodyCount + i] = NextColor(i, g_colorIn * g_bodyCount);
 }
 
+// --- 彩色の残りを塗り切る(1 グループ。T-1638・ADR-0653)-------------------------------------------------
+// ColorRound の回(固定の数)の後に残った物を、最後の回の組(g_colorIn)の中でその場で塗る。グループの壁を挟んで回し、
+// 塗れていない物が残る間だけ続ける(回数は GPU が決める。読み戻さない)。
+// 結果は回の分け方・同じ回の中の読み書きの順に依らない: 物は「自分より優先度の高い隣が全部塗れた時」にだけ、隣の色を避けた
+// 一番小さい色になり、塗れた色は変わらない(優先度の順に 1 つずつ塗る greedy と同じ = CPU の PhysicsWorld::ColorBodies と同じ)。
+// 隣がまだ PX_NO_COLOR に見えたら次の回に待つだけ。1 回ごとに一番優先度の高い残りの物が必ず塗れるので、g_bodyCount 回で終わる
+static const uint32_t COLOR_REMAINING_THREADS = 1024;
+groupshared uint32_t gs_uncolored[3];  // 回ごとの「まだ塗れていない物の数」(3 つの置き場を回す)
+
+bool NeedsColor(uint32_t i) {
+    const PxBody body = g_bodies[i];
+    return PxIsDynamic(body) && body.active != 0;
+}
+
+// 1 回: このスレッドの受け持ちの物を塗り、まだ塗れない物を数える
+void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
+    for (uint32_t i = lane; i < g_bodyCount; i += COLOR_REMAINING_THREADS) {
+        if (g_colors[base + i] >= 0)
+            continue;
+
+        const int32_t color = NextColor(i, base);
+        if (color >= 0)
+            g_colors[base + i] = color;
+        else if (NeedsColor(i))
+            InterlockedAdd(gs_uncolored[sweep % 3], 1);
+    }
+}
+
+[numthreads(COLOR_REMAINING_THREADS, 1, 1)] void ColorRemaining(uint3 id : SV_GroupThreadID) {
+    const uint32_t lane = id.x;
+    const uint32_t base = g_colorIn * g_bodyCount;
+    if (lane == 0)
+        gs_uncolored[0] = 0;
+
+    GroupMemoryBarrierWithGroupSync();
+    for (uint32_t sweep = 0; sweep <= g_bodyCount; ++sweep) {
+        if (lane == 0)
+            gs_uncolored[(sweep + 1) %
+                         3] = 0;  // 次の回の置き場(2 つ前の回の数は、前の壁より前に全部のスレッドが読み終えた)
+
+        ColorRemainingSweep(lane, base, sweep);
+        DeviceMemoryBarrierWithGroupSync();  // 塗った色をグループの全部のスレッドに見せる
+        if (gs_uncolored[sweep % 3] == 0)
+            return;
+    }
+}
+
     // 最後の回の色を物に移す。塗れなかった物・色が多すぎるのは印
     [numthreads(64, 1, 1)] void FinishColoring(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
