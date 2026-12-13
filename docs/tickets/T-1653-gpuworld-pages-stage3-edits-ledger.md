@@ -51,6 +51,11 @@ Pages の道(GpuWorldOptions::truth = Pages。既定は木のまま = 段 8 の 
   読みうる(ルートの UAV は範囲を見ない = 機械が落ちうる)。cell_page_edit.hlsli の CpeEntryValid(スロットの番号がプール・一様の値の数の中か)で
   要約・解く・見る体積が範囲の外を読まない形にし、段の定数を 8 語(4 = プール・5 = 一様の値のスロットの数)にした。直す前の gpu_world_pages_test.exe は
   GPU の順番待ちの間に _to_delete/from_wt2/ へ退けた(流れなかった = Not Run)。
-- 引き継ぎ(返す時点): rebase main(t-1652 は main に入った)→ release のビルド → GPU の試験(gpu_world_pages は初回のシェーダーのキャッシュで 10〜15 分・上限 1800 秒)を
+- 2026-12-14 wt2(再開): GPU で gpu_world_pages を流して 2 つ直した。(1) Pages の道の要約で区画のハッシュの段の出口(u4 = GpuMultires の外の器 0)を
+  要約へ結んでいなかった → 前の段(保存点)の置き場へ足し、保存点の見出しの失敗の印が立って「プールが尽きて写せなかった」になった
+  (gpu_world.cpp の RecordSummarize で nest.SetExternalViews(summary, 0))。(2) 試験の 4 の球の置くが大きさ 2・3 に半径を入れていた →
+  球は大きさ 1 だけ(cell_edit.hlsli の CellEditDecodePlace は大きさ 2・3 が 0 でない球を読まない)なので刻み 1・13 の球が置かれなかった
+  (CPU の参照も同じく読まないので GPU と CPU は合い、置いた量との比べで分かった)。直した後 gpu_world_pages は通った(段 3 の比べ・record/play の 2 回目とも)。
+- (前の作業役の)引き継ぎ: rebase main(t-1652 は main に入った)→ release のビルド → GPU の試験(gpu_world_pages は初回のシェーダーのキャッシュで 10〜15 分・上限 1800 秒)を
   順に投げた。gpu_world_pages の 4(段 3 の比べ)はまだ一度も GPU で流していない。落ちたら: 区画のハッシュ・使う印(器の段がスロットを返すか)・見る体積の順に疑う。
 
