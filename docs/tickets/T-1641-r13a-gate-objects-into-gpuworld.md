@@ -25,3 +25,4 @@ GpuWorld に物(GpuPhysics)を持たせ、窓の既定の世界を替えても�
 
 ## 作業ログ
 - 2026-12-12 wt2: T-1639 から起票(コードなし)。
+- 2026-12-14 wt6: 段 a を T-1685(docs/tickets/T-1685-gpuworld-objects-stage-a.md・ADR-0659)として作った(ブランチ t-1641a-gpuworld-objects)。

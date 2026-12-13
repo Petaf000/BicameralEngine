@@ -412,6 +412,15 @@ namespace bicameral::frame {
             return options.physics && !table.worldLayout.bodies.empty();
         }
 
+        // 新しい世界に物を持たせる(--new-world-objects・仮。T-1685 = T-1641 段 a・ADR-0659): 仮の世界と同じ場面・同じ物理の値。
+        // scene は GpuWorld::Create を呼ぶ間だけ生きていればよい
+        void SetNewWorldObjects(sim::GpuWorldOptions& worldOptions, const sim::PhysicsScene& scene,
+                                const sim::BakedReactionTable& table, bool broadphaseGraph) {
+            worldOptions.physicsScene = &scene;
+            worldOptions.physicsOptions = {.broadphaseGraph = broadphaseGraph};
+            worldOptions.physicsParameters = sim::PhysicsParametersFor(table.environment);
+        }
+
         // 足す標準パッケージ(--mix)のフォルダ。棚が読めない・棚に無い・依存が足りなければ誤り(T-0373)
         std::expected<std::vector<fs::path>, std::string> MixFolders(const FrameLoopOptions& options) {
             if (options.mix.empty())
@@ -491,7 +500,11 @@ namespace bicameral::frame {
         // --record・--replay: 世界の作りと、今の機械の指紋を記録と再生に渡す(R-10・T-1516・D-709)。指紋は起動の時に 1 回取る
         void AttachReplayMachine(const FrameLoopOptions& options, ID3D12Device* device, save::ReplayRecorder& recorder,
                                  std::vector<save::ReplayPlayer>& replay) {
-            recorder.SetSimulation(options.newWorld ? save::ReplaySimulation::GpuWorld : save::ReplaySimulation::Probe);
+            const save::ReplaySimulation simulation = !options.newWorld ? save::ReplaySimulation::Probe
+                                                      : options.newWorldObjects
+                                                          ? save::ReplaySimulation::GpuWorldObjects
+                                                          : save::ReplaySimulation::GpuWorld;
+            recorder.SetSimulation(simulation);
             if (options.recordPath.empty() && replay.empty())
                 return;
 
@@ -959,6 +972,12 @@ namespace bicameral::frame {
 
             sim::GpuWorldOptions worldOptions = NewWorldOptions(reactionTable);
             worldOptions.viewSolidMark = options.editor;  // 固い物の印はエディタの時だけ(T-1441・D-733)
+
+            // 物(--new-world-objects・仮。T-1685 = T-1641 段 a・ADR-0659): 仮の世界と同じ場面・同じ物理の値
+            const sim::PhysicsScene physicsScene = sim::MakeLayoutPhysicsScene(reactionTable.worldLayout);
+            if (options.newWorldObjects && HasStackScene(options, reactionTable))
+                SetNewWorldObjects(worldOptions, physicsScene, reactionTable, !options.physicsComputeBroadphase);
+
             auto world = sim::GpuWorld::Create(device, reactionTable, worldOptions);
             if (!world)
                 return std::unexpected(std::format("新しい世界: {}", world.error()));
@@ -968,6 +987,11 @@ namespace bicameral::frame {
                 "熱の伝導だけ(流れ・物はまだ)",
                 NEW_WORLD_ROOTS_PER_AXIS * sim::LAB_BOX_EDGE, NEW_WORLD_BOX_ORIGIN_CELLS,
                 (*world)->ViewVolume().cellsPerSide);
+            if (const sim::GpuPhysics* objects = (*world)->Physics())
+                Log(Channel::Sim, Level::Info,
+                    "新しい世界の物: {} 個(--new-world-objects・T-1685。押す・物とセルの間はまだ)",
+                    objects->BodyCount());
+
             return CreatedWorld{.world = std::move(*world)};
         }
 
@@ -1154,6 +1178,11 @@ namespace bicameral::frame {
 
             if (simulation == save::ReplaySimulation::GpuWorld)
                 options.newWorld = true;
+
+            if (simulation == save::ReplaySimulation::GpuWorldObjects) {  // 新しい世界 + 物(T-1685)
+                options.newWorld = true;
+                options.newWorldObjects = true;
+            }
 
             return {};
         }
@@ -2845,11 +2874,21 @@ namespace bicameral::frame {
                 };
             }
 
-            // 新しい世界: 同じ形の GpuWorld(初めの箱は写す元で上書きされる。VRAM は口が数えない = 0)
+            const sim::BakedReactionTable& initial = m_tableReload.Find(m_tableReload.InitialVersion())->table;
+
+            // 新しい世界: 同じ形の GpuWorld(初めの箱は写す元で上書きされる。VRAM は口が数えない = 0)。
+            // 物を持つ世界は同じ物の場面で(物の状態の置き場の大きさが同じでないと写せない。T-1685)
             if (m_probe == nullptr) {
-                return [device = m_device.Get(),
-                        table = m_world->Table()]() -> std::expected<sim::WorldCopy, std::string> {
-                    auto created = sim::GpuWorld::Create(device, table, NewWorldOptions(table));
+                return [device = m_device.Get(), table = m_world->Table(), layout = initial.worldLayout,
+                        objects = m_options.newWorldObjects && HasStackScene(m_options, initial),
+                        broadphaseGraph = !m_options.physicsComputeBroadphase]()
+                           -> std::expected<sim::WorldCopy, std::string> {
+                    sim::GpuWorldOptions copyOptions = NewWorldOptions(table);
+                    const sim::PhysicsScene scene = sim::MakeLayoutPhysicsScene(layout);
+                    if (objects)
+                        SetNewWorldObjects(copyOptions, scene, table, broadphaseGraph);
+
+                    auto created = sim::GpuWorld::Create(device, table, copyOptions);
                     if (!created)
                         return std::unexpected(std::format("スナップショットの世界を作れない: {}", created.error()));
 
@@ -2859,8 +2898,6 @@ namespace bicameral::frame {
                     return sim::WorldCopy::Create(std::move(*created), 0);
                 };
             }
-
-            const sim::BakedReactionTable& initial = m_tableReload.Find(m_tableReload.InitialVersion())->table;
 
             return [device = m_device.Get(), table = m_world->Table(), layout = initial.worldLayout,
                     stack = HasStackScene(m_options, initial), broadphaseGraph = !m_options.physicsComputeBroadphase]()

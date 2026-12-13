@@ -18,6 +18,8 @@
 //   [40..41] 体のエネルギーの合計の下位・上位(mJ。体ごとの帳簿の和。D-708 の土台なので D-709 で特に厳しく守る = CPU の参照と差 0)。
 //         口だけ(T-1596・ADR-0622): 体の状態はまだ無い。体の段が入ったら、その段が体ごとの帳簿の合計を GwAddWide で足す
 //         (セルではないのでレベルの余りは無い)。体を持たない世界は 0
+//   [42..43] 物の状態のハッシュの下位・上位(T-1685・ADR-0659。物を持つ世界だけ。仮の世界と同じ式 = PxHashBody を物の番号の順に。
+//         書くのは gpu_world_bodies.hlsl の SummarizeWorldBodies〔足し算でなく書く〕)。物を持たない世界は 0 = 世界のハッシュは前と同じ
 // コマンドのリング(T-1436。GpuWorld が持つ UAV。仮の世界の commandQueue と同じ形。段は gpu_world.hlsl の EnqueueWorldCommands・ApplyWorldCommands):
 //   見出し GW_RING_HEADER_WORDS 語([0] 先頭 = 次に当てるコマンドの通し番号・[1] 末尾 = 次に足す通し番号。通し番号は 2^32 で一周)
 //   + GW_RING_CAPACITY 個 × GW_COMMAND_WORDS 語(sim::Command の 64 バイト。場所は通し番号 & (容量 - 1))。
@@ -55,7 +57,7 @@ namespace bicameral::gpuworld {
 #endif
 
     // --- 刻みの要約 ---
-    FX_CONST uint32_t GW_SUMMARY_WORDS = 42;
+    FX_CONST uint32_t GW_SUMMARY_WORDS = 44;
     FX_CONST uint32_t GW_SUMMARY_ENERGY_LOW = 0;
     FX_CONST uint32_t GW_SUMMARY_ENERGY_HIGH = 1;
     FX_CONST uint32_t GW_SUMMARY_LIQUID_LOW = 2;
@@ -77,6 +79,8 @@ namespace bicameral::gpuworld {
     FX_CONST uint32_t GW_SUMMARY_PUSHED_REMAINDER_HIGH = 39;
     FX_CONST uint32_t GW_SUMMARY_BODY_ENERGY_LOW = 40;  // 体のエネルギー(口だけ。T-1596・ADR-0622)
     FX_CONST uint32_t GW_SUMMARY_BODY_ENERGY_HIGH = 41;
+    FX_CONST uint32_t GW_SUMMARY_BODY_HASH_LOW = 42;  // 物の状態のハッシュ(T-1685・ADR-0659)
+    FX_CONST uint32_t GW_SUMMARY_BODY_HASH_HIGH = 43;
 
     // 区画の要約の段(SummarizeWorldRegion)の読み方: 語の並び(u5)か、セルの密な並び(u1。GPU と同じ並びの列 DenseCellImage)
     FX_CONST uint32_t GW_REGION_WORDS = 0;
