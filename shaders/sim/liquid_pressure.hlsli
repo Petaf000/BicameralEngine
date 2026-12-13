@@ -70,6 +70,8 @@ static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
 #define LQ_FLAG_REFINE_SHIFT 14u
 // 比べだけ: 位相の種を全部 0 に(位相の組の境目を無くす = 時間の粗さだけの差を測る。T-1663)
 #define LQ_FLAG_PHASE_ONE 65536u
+// 比べだけ: 長い側の境目の Neumann を切る(T-1623 の形 = 待つ持ち主の面も凍った隣として解く。T-1663)
+#define LQ_FLAG_NO_NEUMANN 131072u
 
 // --- 時間幅の値(T-1622・D-765 = ADR-0632 の仮 3 つを確定)---
 // 目標の時間幅 = 2^レベル(セルの大きさに比例 = v·dt/dx を全部の輪で揃える)・上限 8 ティック(k = 3)。
@@ -686,7 +688,7 @@ uint FaceStepTicks(uint awake, uint cellA, uint cellB) {
 // 持ち主の時間幅が自分と同じなら固定の速さ = 持ち主の ∫u dt ÷ 自分の時間幅 と同じ。短い持ち主は最後のステップの値(近似。量は厳密)。
 // 時間幅の違う所の境目が 2 回流れる(持ち主の窓と相手の窓で同じ面を数える)のを止める。内側の版はコンパイルで消える
 bool NeumannFace(uint awake, uint cellA, uint cellB) {
-    if (!LQ_NEAR_ASLEEP || !MultirateOn())
+    if (!LQ_NEAR_ASLEEP || !MultirateOn() || (flags & LQ_FLAG_NO_NEUMANN) != 0u)
         return false;
 
     const bool otherIsMinus = (cellA >> 9u) != (awake >> 9u);

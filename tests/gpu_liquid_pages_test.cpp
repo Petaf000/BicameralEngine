@@ -87,7 +87,9 @@ namespace {
         FLAG_REFINE_SHIFT = 14;  // 比べだけ: 速い流れで細かくする閾値(0 = 既定・1 = しない・2 = 1.0・3 = 0.25)
     constexpr uint32_t FLAG_NO_REFINE = 1u << FLAG_REFINE_SHIFT;
     constexpr uint32_t FLAG_PHASE_ONE = 65536;  // 比べだけ: 位相の種を全部 0 に(位相の組の境目なし。LQ_FLAG_PHASE_ONE)
-    constexpr uint32_t RUN_COLUMNS = 64;        // ページの柱の数(runTops の 1 ページ分)
+    constexpr uint32_t
+        FLAG_NO_NEUMANN = 131072;         // 比べだけ: 長い側の境目の Neumann を切る(T-1623 の形。LQ_FLAG_NO_NEUMANN)
+    constexpr uint32_t RUN_COLUMNS = 64;  // ページの柱の数(runTops の 1 ページ分)
     constexpr uint32_t ITERATIONS = 8;
     constexpr uint32_t MAX_QUERIES = 1024;
     constexpr float WET_DEPTH_METERS = 0.001f;  // 濡れの線(T-1464 の仮。液体の表の値)
@@ -2267,6 +2269,25 @@ namespace {
         return gauge;
     }
 
+    std::expected<std::vector<uint32_t>, std::string> ReadSide(const Context& context, const World& world);
+
+    // 預かりの和(細かい単位。粗いページの預かりは粗いセルの単位 = × 8。時間幅の段の窓の途中の量)
+    std::expected<int64_t, std::string> FineDepositTotal(const Context& context, const World& world) {
+        using namespace bicameral::cell_page;
+        auto side = ReadSide(context, world);
+        if (!side)
+            return std::unexpected(side.error());
+
+        int64_t total = 0;
+        for (uint32_t slot = 0; slot < world.scene.PoolPages(); ++slot) {
+            const int64_t scale = slot < world.scene.PageCount() ? 1 : 8;
+            for (uint32_t face = 0; face < CP_FACES; ++face)
+                total += scale * static_cast<int32_t>((*side)[CpDepositWord(slot, face, CP_FACE_LIQUID)]);
+        }
+
+        return total;
+    }
+
     struct ChannelResult {
         std::vector<double> etaA;
         double incoming = 0;
@@ -2301,7 +2322,15 @@ namespace {
             if (!snapshot)
                 return std::unexpected(snapshot.error());
 
-            const uint64_t total = FineUnitsTotal(*snapshot);
+            uint64_t total = FineUnitsTotal(*snapshot);
+            if ((context.flags & FLAG_MULTIRATE) != 0) {  // 時間幅の段は窓の途中の量が預かりにある(T-1663)
+                auto deposits = FineDepositTotal(context, *world);
+                if (!deposits)
+                    return std::unexpected(deposits.error());
+
+                total = static_cast<uint64_t>(static_cast<int64_t>(total) + *deposits);
+            }
+
             start = tick == 0 ? total : start;
             result.conserved = result.conserved && total == start && snapshot->missingFields == 0;
             if (tick == 0)
@@ -3683,6 +3712,8 @@ namespace {
         return record;
     }
 
+    std::expected<void, std::string> CheckCommandConsumed(Context& context);
+
     std::expected<void, std::string> CheckMultirate(Context& context) {
         constexpr uint32_t TICKS = 240;
 
@@ -3714,8 +3745,9 @@ namespace {
         if (!plain)
             return std::unexpected(plain.error());
 
-        // 1 本目(T-1622・各パスが幅を読まない)の 4 秒の水面の差(m。2026-12-12 RTX)
-        constexpr std::array<double, 4> GAP_T1622 = {0.0, 0.63, 1.01, 1.07};
+        // 2 本目(T-1623・境目の面が 2 回流れる・速い流れで細かくしない)の 4 秒の水面の差(m。2026-12-14 RTX)。
+        // T-1663(長い側の境目の Neumann・速い流れで細かくする・預かりを段ごとに比例で配る)はこれより小さい
+        constexpr std::array<double, 4> GAP_T1623 = {0.0, 0.423, 0.253, 0.544};
         for (const uint32_t extra : {1u, 2u, 3u}) {
             const uint32_t flags = FLAG_MULTIRATE | (extra << FLAG_STEP_EXTRA_SHIFT);
             auto first = RunMultirate(context, MultirateScene(), flags, TICKS);
@@ -3727,21 +3759,101 @@ namespace {
             Expect(first->conserved && second->conserved,
                    std::format("T-1622: 時間幅 {}(位相の組 2 つ)の液体の量(セル + 預かり)が毎ティック ビット単位で同じ",
                                1u << extra));
-            Expect(first->waitingMax > 0 && first->log2Last[extra] == pages,
-                   std::format("T-1622: 時間幅 {} で窓の途中のページが待つ(1 ティックの最大 {} ページ)・最後に全部 {} "
-                               "ページが k {}"
-                               "(k ごと {}/{}/{}/{})",
-                               1u << extra, first->waitingMax, pages, extra, first->log2Last[0], first->log2Last[1],
-                               first->log2Last[2], first->log2Last[3]));
+            uint32_t above = 0;
+            for (uint32_t k = extra + 1; k < 4; ++k)
+                above += first->log2Last[k];
+            Expect(
+                first->waitingMax > 0 && first->log2Last[extra] > 0 && above == 0,
+                std::format("T-1622: 時間幅 {} で窓の途中のページが待つ(1 ティックの最大 {} ページ)・最後に {} ページの"
+                            "うち k {} があり、それより粗いページは無い(速い流れの所は細かい。k ごと {}/{}/{}/{})",
+                            1u << extra, first->waitingMax, pages, extra, first->log2Last[0], first->log2Last[1],
+                            first->log2Last[2], first->log2Last[3]));
             Expect(first->last.pages == second->last.pages,
                    std::format("T-1622: 時間幅 {} を 2 回流してページがビット単位で同じ", 1u << extra));
             const double gap = EtaGap(MultirateScene(), plain->last, first->last);
             Expect(
-                gap < GAP_T1622[extra],
-                std::format("T-1623: 時間幅 {} の 4 秒の水面の差(毎ティックと){:.3f} m が 1 本目の {:.2f} m より小さい",
-                            1u << extra, gap, GAP_T1622[extra]));
+                gap < GAP_T1623[extra],
+                std::format("T-1663: 時間幅 {} の 4 秒の水面の差(毎ティックと){:.3f} m が 2 本目の {:.3f} m より小さい",
+                            1u << extra, gap, GAP_T1623[extra]));
         }
 
+        if (auto command = CheckCommandConsumed(context); !command)
+            return command;
+
+        // ② W-2 の水路(深さ 2.25 m・λ 4 m)の下流 1 m(案 C = レベル 1 は時間幅 2)の跳ね返りが打ち切りの線 5 % の内・量が厳密
+        // (一様 0.5 m の毎ティックと比べる = T-1577 の試作の物差し。試作 joint の x2 = 1.8 %)
+        const uint32_t saved = context.flags;
+        context.flags = 0;
+        auto uniform = RunChannel(context, false, 2.25, 4.0);
+        context.flags = FLAG_MULTIRATE;
+        auto rate = RunChannel(context, true, 2.25, 4.0);
+        context.flags = saved;
+        if (!uniform || !rate)
+            return std::unexpected(!uniform ? uniform.error() : rate.error());
+
+        double difference = 0;
+        for (size_t tick = 0; tick < std::min(uniform->etaA.size(), rate->etaA.size()); ++tick)
+            difference = std::max(difference, std::abs(uniform->etaA[tick] - rate->etaA[tick]));
+
+        const double percent = 100.0 * difference / uniform->incoming;
+        Expect(rate->conserved && percent <= 5.0, std::format("T-1663: W-2 の水路の案 C(下流 1 m を時間幅 2)の跳ね返り "
+                                                              "{:.1f} % ≤ 5 %(試作 1.8 %)・量(セル + 預かり)が"
+                                                              "毎ティック厳密",
+                                                              percent));
+        return {};
+    }
+
+    // ③ 起きて進むページのコマンドの要求は、読んだティックに消える(T-1663。前は消えず、そのページは時間幅 1 のままだった)
+    std::expected<void, std::string> CheckCommandConsumed(Context& context) {
+        using namespace bicameral::cell_page;
+        const Scene scene = MultirateScene();
+        const uint32_t flags = FLAG_MULTIRATE | (2u << FLAG_STEP_EXTRA_SHIFT) | FLAG_NO_REFINE;
+        auto world = StartWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+        if (auto run = RunWith(context, *world, flags, 40); !run)
+            return run;
+
+        auto side = ReadSide(context, *world);
+        if (!side)
+            return std::unexpected(side.error());
+
+        for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot) {
+            if (((*side)[CpSideWord(slot, CP_H_FLAGS)] & CP_FLAG_IN_USE) != 0)
+                (*side)[CpSideWord(slot, CP_H_WAKE)] |= CP_WAKE_COMMAND;
+        }
+
+        if (!Upload(context, world->pageSide.Get(), std::as_bytes(std::span(*side))))
+            return std::unexpected("コマンドのウェイクの要求を送れない");
+        if (auto run = RunWith(context, *world, flags, 1); !run)
+            return run;
+
+        auto refined = ReadSide(context, *world);
+        if (auto run = RunWith(context, *world, flags, 8); !run)
+            return run;
+
+        auto after = ReadSide(context, *world);
+        if (!refined || !after)
+            return std::unexpected(!refined ? refined.error() : after.error());
+
+        uint32_t stepped = 0;
+        uint32_t commands = 0;
+        uint32_t coarse = 0;
+        for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot) {
+            if (((*after)[CpSideWord(slot, CP_H_FLAGS)] & CP_FLAG_IN_USE) == 0)
+                continue;
+
+            stepped += CpStepTicks((*refined)[CpSideWord(slot, CP_H_FLAGS)]) != 0 ? 1 : 0;
+            commands += ((*after)[CpSideWord(slot, CP_H_WAKE)] & CP_WAKE_COMMAND) != 0 ? 1 : 0;
+            coarse += CpStepLog2((*after)[CpSideWord(slot, CP_H_FLAGS)]) == 2 ? 1 : 0;
+        }
+
+        Expect(
+            stepped == scene.PageCount() && commands == 0 && coarse == scene.PageCount(),
+            std::format(
+                "T-1663: 時間幅 4 でコマンドの要求を受けたページは次のティックに全部進み({}/{})、要求は消え(残り {})、"
+                "8 ティック後に時間幅 4 へ戻る({}/{})",
+                stepped, scene.PageCount(), commands, coarse, scene.PageCount()));
         return {};
     }
 
@@ -3822,9 +3934,10 @@ namespace {
         Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|---|---|---|---|");
         for (const uint32_t extra : {1u, 2u, 3u}) {
             for (const bool phaseOne : {false, true}) {
-                for (const uint32_t refine : {1u, 0u, 2u}) {
+                for (const uint32_t refine : {1u, 0u, 2u, 5u}) {  // 5 = 細かくしない・Neumann なし(T-1623 の形)
                     const uint32_t flags = FLAG_MULTIRATE | (extra << FLAG_STEP_EXTRA_SHIFT) |
-                                           (refine << FLAG_REFINE_SHIFT) | (phaseOne ? FLAG_PHASE_ONE : 0u);
+                                           ((refine & 3u) << FLAG_REFINE_SHIFT) | (phaseOne ? FLAG_PHASE_ONE : 0u) |
+                                           (refine == 5u ? FLAG_NO_NEUMANN : 0u);
                     auto trace = TraceMultirate(context, flags, &plain, nullptr);
                     if (!trace)
                         return std::unexpected(trace.error());
@@ -3834,9 +3947,11 @@ namespace {
                         "| {} | {} | {} | {:.3f} | {:.3f} | {:.3f} | {:.3f} | {:.2f} | {:.2f} | {} | {}/{}/{}/{} | "
                         "{:.1f} |",
                         1u << extra, phaseOne ? "全部 0" : "組 2 つ",
-                        refine == 1u ? "しない" : (refine == 2u ? "1.0" : "既定 0.5"), trace->gaps[0], trace->gaps[1],
-                        trace->gaps[2], trace->gaps[3], trace->speedMax, courant, trace->fastFaces, trace->log2Last[0],
-                        trace->log2Last[1], trace->log2Last[2], trace->log2Last[3], trace->seconds);
+                        refine == 5u ? "しない・Neumann なし"
+                                     : (refine == 1u ? "しない" : (refine == 2u ? "1.0" : "既定 0.5")),
+                        trace->gaps[0], trace->gaps[1], trace->gaps[2], trace->gaps[3], trace->speedMax, courant,
+                        trace->fastFaces, trace->log2Last[0], trace->log2Last[1], trace->log2Last[2],
+                        trace->log2Last[3], trace->seconds);
                 }
             }
         }
@@ -3847,11 +3962,14 @@ namespace {
     // W-2 の水路の跳ね返り(÷ 入った波)。一様 0.5 m の時間幅 2・4・8(位相の組 = 横 4 ページごと)と、下流 1 m(案 C = レベル 1 は時間幅 2)。
     // 参照はどちらも同じ場面の毎ティック。T-1577 の試作(joint)の値: 時間幅 2 で位相 1 ずらし 2.5 %・案 C 1.8 %・時間幅 8(境目 1 つ)4.9 %
     std::expected<void, std::string> MultirateChannel(Context& context) {
-        Log(Channel::Gpu, Level::Info, "| 深さ | λ | 場面 | 細かくする | 入った波 | 跳ね返り(差)| ÷ 入った波 | 量 |");
-        Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|");
+        Log(Channel::Gpu, Level::Info,
+            "| 深さ | λ | 場面 | 細かくする | 入った波 | 跳ね返り(差)| ÷ 入った波(同じ場面の毎ティックと)| "
+            "÷ 入った波(一様 0.5 m の毎ティックと = 試作の物差し)| 量 |");
+        Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|---|");
         const uint32_t saved = context.flags;
         for (const double wavelength : {4.0, 8.0}) {
             constexpr double DEPTH = 2.25;
+            std::optional<ChannelResult> uniform;
             for (const bool cross : {false, true}) {
                 context.flags = 0;
                 auto base = RunChannel(context, cross, DEPTH, wavelength);
@@ -3859,28 +3977,43 @@ namespace {
                     context.flags = saved;
                     return std::unexpected(base.error());
                 }
+                if (!cross)
+                    uniform = *base;
 
-                for (const uint32_t extra : cross ? std::vector<uint32_t>{0u} : std::vector<uint32_t>{1u, 2u, 3u}) {
-                    for (const uint32_t refine : {1u, 0u}) {
-                        context.flags = FLAG_MULTIRATE | (extra << FLAG_STEP_EXTRA_SHIFT) |
-                                        (refine << FLAG_REFINE_SHIFT);
-                        auto rate = RunChannel(context, cross, DEPTH, wavelength);
-                        if (!rate) {
-                            context.flags = saved;
-                            return std::unexpected(rate.error());
-                        }
-
-                        double difference = 0;
-                        for (size_t tick = 0; tick < std::min(base->etaA.size(), rate->etaA.size()); ++tick)
-                            difference = std::max(difference, std::abs(base->etaA[tick] - rate->etaA[tick]));
-
-                        Log(Channel::Gpu, Level::Info,
-                            "| {} | {:.0f} m | {} | {} | {:.1f} mm | {:.2f} mm | {:.1f} % | {} |", DEPTH, wavelength,
-                            cross ? std::string("下流 1 m(レベル 1 = 時間幅 2)")
-                                  : std::format("0.5 m・時間幅 {}", 1u << extra),
-                            refine == 1u ? "しない" : "既定 0.5", base->incoming * 1e3, difference * 1e3,
-                            100.0 * difference / base->incoming, rate->conserved ? "厳密" : "ずれ");
+                // 比べ(時間幅の足し, その他の flags): 位相を全部 0(境目なし)・Neumann を切る(T-1623 の形)・細かくしない
+                using Row = std::pair<uint32_t, uint32_t>;
+                const std::vector<Row> rows = cross ? std::vector<Row>{{0u, 0u}, {0u, FLAG_NO_NEUMANN}}
+                                                    : std::vector<Row>{{1u, 0u},
+                                                                       {1u, FLAG_PHASE_ONE},
+                                                                       {1u, FLAG_NO_NEUMANN},
+                                                                       {2u, 0u},
+                                                                       {2u, FLAG_PHASE_ONE},
+                                                                       {3u, 0u},
+                                                                       {3u, FLAG_NO_REFINE}};
+                for (const auto& [extra, more] : rows) {
+                    context.flags = FLAG_MULTIRATE | (extra << FLAG_STEP_EXTRA_SHIFT) | more;
+                    auto rate = RunChannel(context, cross, DEPTH, wavelength);
+                    if (!rate) {
+                        context.flags = saved;
+                        return std::unexpected(rate.error());
                     }
+
+                    double difference = 0;
+                    double fromUniform = 0;
+                    for (size_t tick = 0; tick < std::min(base->etaA.size(), rate->etaA.size()); ++tick)
+                        difference = std::max(difference, std::abs(base->etaA[tick] - rate->etaA[tick]));
+                    for (size_t tick = 0; tick < std::min(uniform->etaA.size(), rate->etaA.size()); ++tick)
+                        fromUniform = std::max(fromUniform, std::abs(uniform->etaA[tick] - rate->etaA[tick]));
+
+                    const std::string name = (cross ? std::string("下流 1 m(レベル 1 = 時間幅 2)")
+                                                    : std::format("0.5 m・時間幅 {}", 1u << extra)) +
+                                             ((more & FLAG_PHASE_ONE) != 0 ? "・位相 全部 0" : "") +
+                                             ((more & FLAG_NO_NEUMANN) != 0 ? "・Neumann なし" : "");
+                    Log(Channel::Gpu, Level::Info,
+                        "| {} | {:.0f} m | {} | {} | {:.1f} mm | {:.2f} mm | {:.1f} % | {:.1f} % | {} |", DEPTH,
+                        wavelength, name, (more & FLAG_NO_REFINE) != 0 ? "しない" : "既定 0.5", base->incoming * 1e3,
+                        difference * 1e3, 100.0 * difference / base->incoming, 100.0 * fromUniform / uniform->incoming,
+                        rate->conserved ? "厳密" : "ずれ");
                 }
             }
         }
