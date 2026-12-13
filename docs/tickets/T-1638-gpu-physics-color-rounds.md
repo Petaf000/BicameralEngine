@@ -21,3 +21,18 @@ wt3 の色ごとの間接 Dispatch の形に合わせて決める。色の数の
 - 試験の --color-rounds 64 を外した(割れた直後の 7 場面・impact_box_2・impact_box_2_all_joints)。PX_GPU_MAX_COLORS 16 は据え置き(7 場面とも overflow 8〔色が多すぎる〕なし。
   上げると反復ごとに空の色の間接の Dispatch が増えるだけ)。
 - physics_bindings.hlsli は変えていない(新しい入口は physics_step.hlsl の ColorRemaining だけ。wt4 の T-1637 と重ならない)。
+
+## マージの注意(2026-12-14 wt3。wt4 の T-1637〔物の物理の組の枠を池に〕と同じ辺りを触る)
+- 文字の衝突(どちらも残す。T-1637 の票にも同じ一覧がある):
+  - engine/src/sim/gpu_physics.cpp の SHADER_NAMES・PASS_NAMES の配列(こちらは ColorRemaining、T-1637 は PairScan・PairFill を足す。数は両方の和)。
+  - engine/src/sim/gpu_physics.h の Pass の enum と GpuPhysicsOptions(こちらは colorRounds 24 → 8、T-1637 は slotsPerBody → pairsPerBody。隣の行)。
+  - shaders/CMakeLists.txt の物理のパスの foreach の 1 行(末尾に ColorRemaining PairScan PairFill)。
+  - tests/CMakeLists.txt の impact_rounded 0〜6・impact_box_2・impact_box_2_all_joints(こちらは --color-rounds 64 を外した、T-1637 は --slots-per-body 32 を外す = 両方外す。コメントも両方残す)。
+  - shaders/sim/physics_step.hlsl(こちらは ColorRound の後に ColorRemaining を足しただけ。T-1637 の書き換えとは離れている)。
+- 意味の衝突は無いと見ている: ColorRemaining は NextColor → physics_bindings.hlsli の NeighborCount・NeighborOf(隣の一覧)だけを読み、組の枠(g_slotsPerBody)を直接使わない。
+  T-1637 が隣の一覧の作り方を変えても、ColorRemaining はそのまま付いていく。マージ後に impact_rounded 0〜6 と convex_heap のハッシュ・overflow 0 で確かめる。
+
+## 試験(2026-12-14 wt3。rebase main〔26d539d0〕の後)
+- release のビルド 20261213-205409-build(警告 0。float_check はビルドの中)。
+- GPU の物理の組 20261213-210307-test(8 本)・CPU の physics 22 本 + dxil_alloca_check + GPU の丸めた凸の組 20261213-210353-test(22 + 6 本)。
+- 7 場面 + impact_box_2・all_joints(--color-rounds なし)20261213-222149-test。archmap --check OK。
