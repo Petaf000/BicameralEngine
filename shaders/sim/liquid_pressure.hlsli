@@ -72,6 +72,9 @@ static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
 #define LQ_FLAG_PHASE_ONE 65536u
 // 比べだけ: 長い側の境目の Neumann を切る(T-1623 の形 = 待つ持ち主の面も凍った隣として解く。T-1663)
 #define LQ_FLAG_NO_NEUMANN 131072u
+// 比べだけ: 位相の種の並び(bit 18〜19。T-1664 = 位相の組の境目で波が育つ所を分ける)。0 = 既定(組 = 横 4 ページの塊の斜めの番号)・
+// 1 = 境目 1 つ(ページの x が 16 から位相 1)・2 = 組ごとに位相 0 と 1 を交互・3 = 組ごとに位相 0 と 2 を交互
+#define LQ_FLAG_PHASE_PATTERN_SHIFT 18u
 
 // --- 時間幅の値(T-1622・D-765 = ADR-0632 の仮 3 つを確定)---
 // 目標の時間幅 = 2^レベル(セルの大きさに比例 = v·dt/dx を全部の輪で揃える)・上限 8 ティック(k = 3)。
@@ -725,6 +728,12 @@ uint PhaseSeedOf(uint entry) {
         return 0u;
 
     const uint3 page = PageCoordOf(entry & LQ_COORD_MASK, entry >> LQ_LEVEL_SHIFT);
+    const uint pattern = (flags >> LQ_FLAG_PHASE_PATTERN_SHIFT) & 3u;
+    if (pattern == 1u)
+        return page.x >= 16u ? 1u : 0u;
+    if (pattern != 0u)
+        return ((page.x >> LQ_PHASE_CHUNK_SHIFT) & 1u) * (pattern == 2u ? 1u : 2u);
+
     return ((page.x >> LQ_PHASE_CHUNK_SHIFT) + (page.z >> LQ_PHASE_CHUNK_SHIFT)) & CP_STEP_PHASE_MASK;
 }
 
