@@ -5,6 +5,7 @@
 // 3〜5 は固定小数点 ↔ f16(T-1651): F16NearestFromFixed・FixedFromF16Bits・詰めて戻した値(CPU の同じ関数とビット単位で比べる)。
 // common/cell_planes.hlsli(面 A〜E の登録・T-1651)を HLSL でもコンパイルできることもここで確かめる(使う段は T-1652 から)。
 #include "bench/f16_pack_check.hlsli"
+#include "common/cell_page_table.hlsli"  // レベルごとのページの表(T-1652)も HLSL でコンパイルできるか
 #include "common/cell_planes.hlsli"
 
 RWByteAddressBuffer outputs : register(u0);

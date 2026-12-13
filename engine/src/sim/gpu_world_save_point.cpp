@@ -13,8 +13,10 @@
 // どれもフレームのリストの先頭(コマンドを足す前・単位の前)で記録する: 置き場を空にする(最初だけ)→ 捨てる → 戻す / 写す → 締め。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <memory>
+#include <utility>
 
 #include "core/log.h"
 #include "gpu/resources.h"
@@ -58,7 +60,65 @@ namespace bicameral::sim {
             spans.push_back({.address = m_cellCoarsen->GetGPUVirtualAddress(), .bytes = m_cellCoarsenBytes});
         }
 
+        // ページの道(T-1652): 表・プール・一様の値(見出しと密な並びは上の器の置き場)
+        if (m_pageTable) {
+            spans.push_back({.address = m_pageTable->GetGPUVirtualAddress(), .bytes = m_pageTableBytes});
+            spans.push_back({.address = m_pagePool->GetGPUVirtualAddress(), .bytes = m_pagePoolBytes});
+            spans.push_back({.address = m_pageUniform->GetGPUVirtualAddress(), .bytes = m_pageUniformBytes});
+        }
+
         return spans;
+    }
+
+    // ページの道の置き場(T-1652・ADR-0648): 初めの世界の像(BuildGpuWorldPages)を写す元に置き、最初のフレームで既定のヒープへ写す
+    bool GpuWorld::CreatePageTruth(ID3D12Device5* device) {
+        if (!m_pagesInitial)
+            return true;
+
+        const GpuWorldPagesImage& image = *m_pagesInitial;
+        m_pageTableBytes = image.table.size() * 4;
+        m_pagePoolBytes = image.pool.size() * 4;
+        m_pageUniformBytes = image.uniform.size() * 4;
+        m_pageTableUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(image.table)));
+        m_pagePoolUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(image.pool)));
+        m_pageUniformUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(image.uniform)));
+        m_pageTable = gpu::CreateBuffer(device, m_pageTableBytes, gpu::BufferKind::UnorderedAccess);
+        m_pagePool = gpu::CreateBuffer(device, m_pagePoolBytes, gpu::BufferKind::UnorderedAccess);
+        m_pageUniform = gpu::CreateBuffer(device, m_pageUniformBytes, gpu::BufferKind::UnorderedAccess);
+        if (!m_pageTableUpload || !m_pagePoolUpload || !m_pageUniformUpload || !m_pageTable || !m_pagePool ||
+            !m_pageUniform)
+            return false;
+
+        Log(Channel::Sim, Level::Info,
+            "GpuWorld のページの道: 表 {} 語・プール {} ページ(初め {})・一様 {} スロット(初め {})・{} KiB",
+            image.table.size(), image.poolPages, image.usedPages, image.uniformSlots, image.usedUniform,
+            (m_pageTableBytes + m_pagePoolBytes + m_pageUniformBytes) >> 10);
+        const GpuWorldPagesStats& stats = image.stats;
+        if (stats.missingDensity + stats.idTooLarge + stats.tooManySpecies + stats.clamped != 0) {
+            Log(Channel::Sim, Level::Warning,
+                "GpuWorld のページの道の入口の直し: 密度の無い物質 {}・ID が u8 を超える {}・9 種以上 {}・65535 "
+                "で止めた {} セル",
+                stats.missingDensity, stats.idTooLarge, stats.tooManySpecies, stats.clamped);
+        }
+
+        return true;
+    }
+
+    // 最初のフレーム: 表・プール・一様の値を既定のヒープへ(器の見出しは CreateCellPageStore の像 = 同じ像から)
+    void GpuWorld::RecordPageTruthUpload(ID3D12GraphicsCommandList10* list) {
+        if (!m_pageTable)
+            return;
+
+        const std::array<std::pair<ID3D12Resource*, ID3D12Resource*>, 3> copies = {
+            {{m_pageTable.Get(), m_pageTableUpload.Get()},
+             {m_pagePool.Get(), m_pagePoolUpload.Get()},
+             {m_pageUniform.Get(), m_pageUniformUpload.Get()}}};
+        for (const auto& [to, from] : copies) {
+            list->CopyBufferRegion(to, 0, from, 0, to->GetDesc().Width);
+            const D3D12_RESOURCE_BARRIER toUav = gpu::Transition(to, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &toUav);
+        }
     }
 
     // セルのページの器(T-1541・ADR-0598): 空の器の像(CellPageStore と同じ並び)を最初のフレームで既定のヒープへ写す
@@ -66,11 +126,14 @@ namespace bicameral::sim {
         if (m_options.cellPages.poolPages == 0)
             return true;
 
-        const CellPageStore store(m_options.cellPages);
-        m_cellPageSideBytes = store.SideImage().size() * 4;
-        m_cellPageBundleBytes = store.BundleImage().size() * 4;
-        m_cellPageSideUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(store.SideImage())));
-        m_cellPageBundleUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(store.BundleImage())));
+        // ページの道なら器の像は初めの世界の像(使うスロットに CP_FLAG_IN_USE。T-1652)・ほかは空の器
+        const CellPageStore empty(m_options.cellPages);
+        const std::vector<uint32_t>& sideImage = m_pagesInitial ? m_pagesInitial->side : empty.SideImage();
+        const std::vector<uint32_t>& bundleImage = m_pagesInitial ? m_pagesInitial->bundle : empty.BundleImage();
+        m_cellPageSideBytes = sideImage.size() * 4;
+        m_cellPageBundleBytes = bundleImage.size() * 4;
+        m_cellPageSideUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(sideImage)));
+        m_cellPageBundleUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(bundleImage)));
         m_cellPageSide = gpu::CreateBuffer(device, m_cellPageSideBytes, gpu::BufferKind::UnorderedAccess);
         m_cellPageBundle = gpu::CreateBuffer(device, m_cellPageBundleBytes, gpu::BufferKind::UnorderedAccess);
         if (!m_cellPageSideUpload || !m_cellPageBundleUpload || !m_cellPageSide || !m_cellPageBundle)

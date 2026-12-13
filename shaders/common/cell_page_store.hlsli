@@ -3,9 +3,9 @@
 // HLSL と C++ の両方でコンパイルする(fixed.hlsli の約束)。CPU の参照は sim/cell_page_store.h(同じ並びの uint32 の像を書き換える)、
 // GPU は shaders/sim/cell_page_store.hlsl(取る・返す・ページを返す を前置和の共通の部品 page_scan.hlsli で並べて回す段。T-1540)。中身の式(液体のコア・スリープ)はここに無い。
 //
-// ページの見出し + 密な並び(ページのプールの番号 page で引く。ページ 1 つ = CP_SIDE_WORDS 語 = 616 B。スリープしたページも持つ):
+// ページの見出し + 密な並び(ページのプールの番号 page で引く。ページ 1 つ = CP_SIDE_WORDS 語 = 620 B。スリープしたページも持つ):
 //   [見出し 8 語: CP_H_*(C-5 の試作 SL_H_* と同じ意味)]
-//   [面の凍った流れ F0 6 面 × 12 語][預かり 6 面 × 12 語][枠の対応 u8 × 8 = 2 語]
+//   [面の凍った流れ F0 6 面 × 12 語][預かり 6 面 × 12 語][枠の対応 u8 × 8 = 2 語][気体の p' の基準 1 語(D-768・T-1652)]
 //   面の 12 語 = 枠 0〜7 の物質の量(i32)・熱(Q8 の 1/16 K)・液体の体積・液体の運ぶ熱・空き(CP_FACE_*)。
 //   F0 と預かりの中身(式)は C-5(T-1470・T-1471)のまま、ここは置き場だけ。枠の対応 = 面の 12 語の枠 k がどの物質 ID か(0 = 空き。B-4)。
 //
@@ -131,7 +131,10 @@ FX_CONST uint32_t CP_FACES = 6;  // + x・+ y・+ z・− x・− y・− z
 FX_CONST uint32_t CP_SIDE_FROZEN = CP_HEADER_WORDS;                               // 面の凍った流れ F0
 FX_CONST uint32_t CP_SIDE_DEPOSIT = CP_SIDE_FROZEN + CP_FACES * CP_FACE_WORDS;    // 預かり
 FX_CONST uint32_t CP_SIDE_SLOT_MAP = CP_SIDE_DEPOSIT + CP_FACES * CP_FACE_WORDS;  // 枠の対応 u8 × 8
-FX_CONST uint32_t CP_SIDE_WORDS = CP_SIDE_SLOT_MAP + 2;                           // 154 語 = 616 B
+// 気体の圧のずれ p' の基準(int32 の Q10。面 D の p' はこの値からのずれを f16 に詰める = ADR-0644 の 3・soft_air.hlsli の
+// SaPagePressureBits)。小刻みの初めのページの最初のセルの p'(D-768 = 見出しの隣の密な並びに 1 語・見出しは 8 語のまま。T-1652)
+FX_CONST uint32_t CP_SIDE_GAS_PRESSURE_BASE = CP_SIDE_SLOT_MAP + 2;
+FX_CONST uint32_t CP_SIDE_WORDS = CP_SIDE_GAS_PRESSURE_BASE + 1;  // 155 語 = 620 B
 
 FX_FN uint32_t CpSideWord(uint32_t page, uint32_t word) {
     return page * CP_SIDE_WORDS + word;

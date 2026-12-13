@@ -377,8 +377,24 @@ namespace bicameral::sim {
             return std::unexpected(
                 "GpuWorld の要約の帳簿の印(液体・押す物質)に表の物質が入らない(GW_LIQUID_MASK_WORDS)");
 
+        // --- ページの道(T-1652): 初めの世界の木からページの像を作り、プールと一様の値の数を決める ---
+        GpuWorldOptions effective = options;
+        MultiresNest initial = MakeGpuWorldNest(table, options);
+        std::optional<GpuWorldPagesImage> pages;
+        if (options.truth == GpuWorldTruth::Pages) {
+            auto built = BuildGpuWorldPages(initial, table, shape, CELL_SIZE_MM, options.cellPages,
+                                            options.uniformSlots);
+            if (!built)
+                return std::unexpected(built.error());
+
+            effective.cellPages.poolPages = built->poolPages;
+            effective.uniformSlots = built->uniformSlots;
+            pages = std::move(*built);
+        }
+
         std::unique_ptr<GpuWorld> world(
-            new GpuWorld(table, std::move(*box), std::move(*ring), MakeGpuWorldNest(table, options), options));
+            new GpuWorld(table, std::move(*box), std::move(*ring), std::move(initial), effective));
+        world->m_pagesInitial = std::move(pages);
         if (!world->MakeStateRegions())
             return std::unexpected("GpuWorld の状態の区画を GPU の置き場に合わせられない(ログ)");
 
@@ -472,8 +488,10 @@ namespace bicameral::sim {
         if (!m_ledgerMaskUpload || !m_ledgerMask)
             return false;
 
-        if (!CreateCellPageStore(device))
+        if (!CreatePageTruth(device) || !CreateCellPageStore(device))
             return false;
+
+        m_pagesInitial.reset();  // 写す元(アップロードのヒープ)に置いたので像は要らない
 
         const D3D12_QUERY_HEAP_DESC queryDesc{.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
                                               .Count = FRAME_SLOT_COUNT * TIMESTAMPS_PER_SLOT};
@@ -830,6 +848,7 @@ namespace bicameral::sim {
             RecordRingClear(list);
             list->CopyBufferRegion(m_ledgerMask.Get(), 0, m_ledgerMaskUpload.Get(), 0, LEDGER_MASK_BYTES);
             CopiedToUav(list, m_ledgerMask.Get());
+            RecordPageTruthUpload(list);
             if (m_cellPageSide) {
                 list->CopyBufferRegion(m_cellPageSide.Get(), 0, m_cellPageSideUpload.Get(), 0, m_cellPageSideBytes);
                 list->CopyBufferRegion(m_cellPageBundle.Get(), 0, m_cellPageBundleUpload.Get(), 0,

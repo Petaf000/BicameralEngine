@@ -38,6 +38,10 @@
 //   (LabRefineRounds。CPU の ApplyLabRefines と同じ組・同じ順)にして GpuMultires の要求の段に流す。要求の写しの元は枠ごと
 //   (数フレームが GPU に載っていても上書きしない)。刻みの段は LabStepOptions(細かいレベルの熱を陰解法で)。見る体積は、細かくした
 //   (覆われた)レベル 0 のセルを葉の体積の重みの平均で書く(gpu_world.hlsl の GwLoadViewValues)。
+// 真実の置き場を 48 B のページへ移す途中(ADR-0643・D-767。段 1〜7 の間は既定が木 = GpuWorldOptions::truth): Pages の道は、
+//   初めの世界の木から作ったページの像(sim/gpu_world_pages.h = レベルごとのページの表・ページのプール・一様の値・器の見出し)を
+//   最初のフレームで GPU へ写し、状態の置き場(StateSpans)に入れる(セーブポイント・早送りが写す。T-1652 = 段 2)。
+//   段 2 では刻む段はまだページを読まない・書かない(真実は木のまま・状態のハッシュの区画も木のまま)。段 3 から入口・出口・法則を足す。
 // まだの所(骨組み): 輪(R-11)・組み立ての層(settled_umol。箱の木は層を持たない)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #pragma once
@@ -57,6 +61,7 @@
 #include "sim/cell_coarsen.h"
 #include "sim/cell_page_store.h"
 #include "sim/gpu_lab_box.h"
+#include "sim/gpu_world_pages.h"
 #include "sim/world.h"
 
 namespace bicameral::sim {
@@ -95,6 +100,12 @@ namespace bicameral::sim {
         // C-6 器が尽きたらその場所のセルを粗くする(D-725・T-1565・ADR-0607): 作り手が決める制御の値。器を持つ世界だけが使う。
         // 既定は眠らせる(enabled = 偽: 断った要求を計器で数えるだけ)。ページのプールの上限は上の cellPages
         CellCoarsenSettings coarsen{};
+
+        // --- 真実の置き場(ADR-0643・T-1652。段 1〜7 の間は既定が木 = window_newworld_*・gpu_world のハッシュを変えない)---
+        // Pages ならページの表・プール・一様の値を持つ(プールのスロットの数は上の cellPages.poolPages。0 = 初めの世界が使う数)
+        GpuWorldTruth truth = GpuWorldTruth::Tree;
+        // 一様の値のスロットの数(Pages の時。0 = 初めの世界が使う数)
+        uint32_t uniformSlots = 0;
     };
 
     // 初めの世界の木(CPU。GpuWorld が最初のフレームで GPU へ写すもの = CPU の参照の試験の出発点)。根は x → y → z の順に枠 0 から・
@@ -199,6 +210,17 @@ namespace bicameral::sim {
         [[nodiscard]] ID3D12Resource* CellPageRequests() const { return m_cellPageRequests.Get(); }
         [[nodiscard]] ID3D12Resource* CellCoarsenState() const { return m_cellCoarsen.Get(); }
         [[nodiscard]] uint64_t CellCoarsenBytes() const { return m_cellCoarsenBytes; }
+
+        // --- ページの道の置き場(Pages の時だけ。持たなければ nullptr / 0。並びは common/cell_page_table.hlsli・CPU の像は
+        // BuildGpuWorldPages。T-1652)---
+        [[nodiscard]] ID3D12Resource* PageTable() const { return m_pageTable.Get(); }
+        [[nodiscard]] ID3D12Resource* PagePool() const { return m_pagePool.Get(); }
+        [[nodiscard]] ID3D12Resource* PageUniform() const { return m_pageUniform.Get(); }
+        [[nodiscard]] uint64_t PageTableBytes() const { return m_pageTableBytes; }
+        [[nodiscard]] uint64_t PagePoolBytes() const { return m_pagePoolBytes; }
+        [[nodiscard]] uint64_t PageUniformBytes() const { return m_pageUniformBytes; }
+        // 作った時の大きさ(Pages の時。poolPages・uniformSlots は自動で決めた値)
+        [[nodiscard]] const GpuWorldOptions& Options() const { return m_options; }
 
         // --- World: 保存点(T-1512。gpu_world_save_point.cpp)---
         // 保存点が全部変わっても入るプールの自動の上限(これを超える世界では自動の数を縮める = 古い保存点が失敗しうる)
@@ -307,6 +329,8 @@ namespace bicameral::sim {
 
         [[nodiscard]] bool CreateResources(ID3D12Device5* device);
         [[nodiscard]] bool CreateCellPageStore(ID3D12Device5* device);  // gpu_world_save_point.cpp
+        [[nodiscard]] bool CreatePageTruth(ID3D12Device5* device);      // ページの道の置き場(gpu_world_save_point.cpp)
+        void RecordPageTruthUpload(ID3D12GraphicsCommandList10* list);  // 最初のフレーム(gpu_world_save_point.cpp)
         // --- セルのページの器の段と C-6 の制御(gpu_world_cell_pages.cpp。T-1565)---
         [[nodiscard]] bool CreateCellPageStep(ID3D12Device5* device);
         // ティック tick の初め: 押す物質の流れが止まったページを返す → 器の段 → C-6 の制御(要約 summaryIndex へ計器)→ 要求を 0 に
@@ -426,6 +450,18 @@ namespace bicameral::sim {
         ComPtr<ID3D12Resource> m_cellPageBundleUpload;
         uint64_t m_cellPageSideBytes = 0;
         uint64_t m_cellPageBundleBytes = 0;
+
+        // --- ページの道(T-1652): 最初のフレームで写す像(写した後は捨てる)と置き場 ---
+        std::optional<GpuWorldPagesImage> m_pagesInitial;
+        ComPtr<ID3D12Resource> m_pageTable;
+        ComPtr<ID3D12Resource> m_pagePool;
+        ComPtr<ID3D12Resource> m_pageUniform;
+        ComPtr<ID3D12Resource> m_pageTableUpload;
+        ComPtr<ID3D12Resource> m_pagePoolUpload;
+        ComPtr<ID3D12Resource> m_pageUniformUpload;
+        uint64_t m_pageTableBytes = 0;
+        uint64_t m_pagePoolBytes = 0;
+        uint64_t m_pageUniformBytes = 0;
 
         // --- 器の段と C-6 の制御(T-1565): 要求の語・前置和の作業・制御の並び(状態の置き場に入る)と段 ---
         ComPtr<ID3D12Resource> m_cellPageRequests;
