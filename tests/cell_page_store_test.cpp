@@ -1,5 +1,5 @@
 // cell_page_store_test.cpp — セルのページの器の CPU の試験(T-1539・ADR-0593・sim/cell_page_store.h)。確かめること:
-//   1. 並びの大きさ: 見出し + 密な並び = 616 B / ページ・境目の端数のページ 8 KB・− 側の境目の面の速さのページ 768 B
+//   1. 並びの大きさ: 見出し + 密な並び = 620 B / ページ・境目の端数のページ 8 KB・− 側の境目の面の速さのページ 768 B
 //   2. 取る順: セルのページの番号の順に、空きのスタックの上から・無ければ使った高さから。容量が尽きたら断って数える
 //   3. 同じ段で返したフィールドのページは同じ段の取るで使える・新しく取ったページは 0 から
 //   4. ページを返す = 全部のフィールドを返し見出しと密な並びを 0 に / 使い始める = 見出しが使っている印
@@ -61,14 +61,16 @@ namespace {
     }
 
     void CheckSizes() {
-        Expect(CP_SIDE_WORDS * 4 == 616, "見出し + 密な並び = 616 B");
+        Expect(CP_SIDE_WORDS * 4 == 620, "見出し + 密な並び = 620 B(p' の基準 1 語を含む。D-768)");
         Expect(CP_HEADER_WORDS * 4 == 32, "見出し = 32 B");
         Expect(CpsFieldPageWords(FRACTION) * 4 == 8192, "境目の端数のページ = 8 KB(512 セル × 8 枠 × u16)");
         Expect(CpsFieldPageWords(SPEED) * 4 == 768, "− 側の境目の面の速さのページ = 768 B");
         Expect(CpsFieldPageWords(PUSH_FLOW) * 4 == 4096,
                "押す物質の流れのページ = 4 KB(512 セル × (16 bit × 3 + 印 u16))");
         Expect(CpDepositWord(1, 5, CP_FACE_LIQUID_HEAT) < CpSideWord(2, 0), "預かりの最後の語がページの中");
-        Expect(CpSlotMapWord(0, 7) == CpSideWord(0, CP_SIDE_WORDS - 1), "枠の対応がページの最後の語");
+        Expect(CpSlotMapWord(0, 7) == CpSideWord(0, CP_SIDE_GAS_PRESSURE_BASE - 1), "枠の対応が p' の基準の前の語");
+        Expect(CpSideWord(0, CP_SIDE_GAS_PRESSURE_BASE) == CpSideWord(0, CP_SIDE_WORDS - 1),
+               "p' の基準がページの最後の語(D-768)");
     }
 
     void CheckTakeOrder() {

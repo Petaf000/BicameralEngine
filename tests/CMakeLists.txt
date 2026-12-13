@@ -524,6 +524,11 @@ add_executable(cell_plane_layout_test cell_plane_layout_test.cpp)  # 新しい�
 target_link_libraries(cell_plane_layout_test PRIVATE bicameral_multires bicameral_core)
 target_compile_definitions(cell_plane_layout_test PRIVATE BICAMERAL_SOURCE_DIR="${PROJECT_SOURCE_DIR}")  # 手で書いた番地をファイルから読む(T-1651)
 add_test(NAME cell_plane_layout COMMAND cell_plane_layout_test)
+# GpuWorld をページへ移す段 2(T-1652・ADR-0648): レベルごとのページの表の並び・入口の直し(µmol → 体積の単位)・初めの世界の像(CPU)
+add_executable(cell_page_table_test cell_page_table_test.cpp)
+target_precompile_headers(cell_page_table_test PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/pch.h)  # gpu_world.h が D3D12 の型を使う
+target_link_libraries(cell_page_table_test PRIVATE bicameral_test_reaction_table bicameral_sim bicameral_core)
+add_test(NAME cell_page_table COMMAND cell_page_table_test)
 add_executable(cell_page_store_test cell_page_store_test.cpp)  # 新しいセルのページの見出し・密な並び・疎なフィールドの器(T-1539)
 target_link_libraries(cell_page_store_test PRIVATE bicameral_multires bicameral_core)
 add_test(NAME cell_page_store COMMAND cell_page_store_test)
@@ -839,6 +844,15 @@ target_link_libraries(gpu_world_test PRIVATE bicameral_sim bicameral_test_reacti
 # GBV を切る(debug で GBV ありは 856 s = TIMEOUT の際。ほとんどが Work Graph の作成。debug layer と FX_ASSERT は残る)
 bicameral_add_gpu_test_case(gpu_world gpu_world_test gpu --queue compute --no-gbv)
 set_tests_properties(gpu_world PROPERTIES TIMEOUT 900)  # debug のパイプラインの作成に数分
+
+# GpuWorld をページへ移す段 2(T-1652・ADR-0648): Pages の道の置き場(表・プール・一様の値・器)が CPU の像と同じ・セーブポイントと早送りで写る・
+# Tree と Pages で木の道の要約が同じ。HW だけ
+bicameral_add_gpu_test(gpu_world_pages_test)
+target_link_libraries(gpu_world_pages_test PRIVATE bicameral_sim bicameral_test_reaction_table)
+bicameral_add_gpu_test_case(gpu_world_pages gpu_world_pages_test gpu --queue compute --no-gbv)
+# 新しい実行ファイルの初回はドライバーのシェーダーのキャッシュが無く、Work Graph Multires のプログラムの作成だけで約 550 秒(RTX 3070 Ti の release・
+# 2026-12-14 T-1652。2 回目から 34 秒)
+set_tests_properties(gpu_world_pages PROPERTIES TIMEOUT 1800)
 
 # GpuWorld を CPU の参照と許容誤差で比べる(R-6a・T-1436・ADR-0561・D-709): 組み立ての世界・GPU のコマンドのリング・256 スレッドで当てる。HW だけ
 bicameral_add_gpu_test(gpu_world_reference_test)
