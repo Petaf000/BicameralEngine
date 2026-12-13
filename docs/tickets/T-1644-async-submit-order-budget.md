@@ -45,3 +45,9 @@
 ## 作業ログ
 - 2026-12-14 wt6: 順・単位ごとの見積もり・陰の分・重ねずに測る投入・重さの見張りの下限・比べる口 2 つ・CPU の試験(sim_scheduler の陰の分・queue_overlap の単位ごとの分け方)。
   投入ごとに分けた 1 版目は、描画より長いシミュのリストが測れず(仮の世界の重さの見張りが見えない)単位ごとに直した。PC の再起動(2026-12-14 04:10 ごろ)の前の測りは捨て、後で取り直した。
+- 2026-12-14 wt6(2 人目。前の作業役はサーバー停止で切れた): main(26d539d0)へ rebase・release ビルド(警告 0)。
+  window_newworld_render_quality が落ちた: 負荷 1500 ではこの票の後は段を下げなくてよくなった(読み違いで下げていた = 票の狙い通り)。
+  試験の負荷を 3000 に上げた(段 1 まで下げ・ハッシュ 112 / 112 一致)。試験: CPU 9 本(sim_scheduler・render_quality・queue_overlap・float_check_* 5・dxil_alloca_check)
+  ・GPU 8 + 8 本(window_newworld_*〔record・play・world_speed・fast・no_lead・two_tick_extract・render_quality・quality_mode・render_resolution・queue_overlap・sim_on_direct〕
+  ・window_weight_warn_render_overlap・window_weight_warn_probe・window_render_quality_recover)・archmap --check。
+  Q243【エンジン】(重なりの読み違いを直すまで既定を重ねない形にするか)はもう要らない(上の判断待ちの 2 つ目。QUESTIONS は本体が閉じる)。

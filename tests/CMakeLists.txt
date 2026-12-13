@@ -1743,8 +1743,9 @@ set_tests_properties(window_newworld_no_lead PROPERTIES LABELS gpu FIXTURES_REQU
 add_test(NAME window_newworld_two_tick_extract COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --world-speed 4)
 set_tests_properties(window_newworld_two_tick_extract PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: シミュの先行.*前のティックの抽出 [1-9].*再生: OK.*一致 [1-9]")
-# 描画の質を下げてフレームに収める(T-1576・D-745): 重い描画(試験用の負荷)で段を下げても、ハッシュは記録(段 0)と全部一致(描画は世界に入らない)
-add_test(NAME window_newworld_render_quality COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --render-load 1500)
+# 描画の質を下げてフレームに収める(T-1576・D-745): 重い描画(試験用の負荷)で段を下げても、ハッシュは記録(段 0)と全部一致(描画は世界に入らない)。
+# 負荷は 3000(T-1644・ADR-0651 の後は 1500 では段を下げなくてよくなった = 予算の読み違いで下げていた。描画 8.6 ms/フレームで 60 fps に収まる)
+add_test(NAME window_newworld_render_quality COMMAND bicameral --replay ${WINDOW_NEWWORLD_FILE} --render-load 3000)
 set_tests_properties(window_newworld_render_quality PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld TIMEOUT 600
   PASS_REGULAR_EXPRESSION "記録と同じ機械.*全体: 描画の質 今の段 [0-9]+.*いちばん下げた段 [1-9].*再生: OK.*一致 [1-9]")
 # 画質優先のモード(描画 30 fps・シミュ 60 Hz。T-1576・D-745): 1 フレーム 2 ティックで、前のティックの抽出が出て・ハッシュは記録と一致。
