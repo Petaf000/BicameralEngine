@@ -405,9 +405,9 @@ uint KeptAmount(uint total, int3 p, uint level) {
     return min(total, CeilingAbove(p, level) ? LQ_HOLD_MAX : LQ_FULL);
 }
 
-// 溢れを 1 ティックで出す面の速さの和(m/s。発散の目標)
-float OverfillSpeed(uint liquid, float edge) {
-    return liquid > LQ_FULL ? (float)(liquid - LQ_FULL) / (float)LQ_FULL * edge / LQ_DT : 0.0f;
+// 溢れを ticks ティック(このページの進む幅。T-1623)で出す面の速さの和(m/s。発散の目標)
+float OverfillSpeed(uint liquid, float edge, uint ticks) {
+    return liquid > LQ_FULL ? (float)(liquid - LQ_FULL) / (float)LQ_FULL * edge / (LQ_DT * (float)ticks) : 0.0f;
 }
 
 // --- 濡れ(T-1464・T-1454 §0): セルの中の水の深さ ≥ 線(m)。未知数・圧の外の横の面・縦の止まりの 3 か所がこれを呼ぶ ---
@@ -486,6 +486,18 @@ bool PageAsleep(uint slot) {
     return (pageSide[CpSideWord(slot, CP_H_FLAGS)] & (CP_FLAG_ASLEEP | CP_FLAG_WAITING)) != 0u;
 }
 
+// --- 各パスが読む時間幅(T-1623・ADR-0632 の 2・ADR-0650)---
+// ページがこのティックに進む幅(ティック。1〜8 = 見出しの CpStepTicks。LqWakeList が書く)。時間幅の段が無い時は 1
+// (× 1 はビット単位で変えない = 時間幅の段なしの結果は前の形のまま)
+static const uint LQ_STEP_FROZEN = 16u;  // 凍った(眠る・待つ)ページ・無いセル = 面の時間幅を決めない
+
+uint PageStepTicks(uint slot) {
+    if ((flags & LQ_FLAG_MULTIRATE) == 0u)
+        return 1u;
+
+    return max(CpStepTicks(pageSide[CpSideWord(slot, CP_H_FLAGS)]), 1u);
+}
+
 // 眠っている(待つページを含まない。眠る段の隣の判定・起こす段)
 bool PageSleeping(uint slot) {
     return (pageSide[CpSideWord(slot, CP_H_FLAGS)] & CP_FLAG_ASLEEP) != 0u;
@@ -496,6 +508,8 @@ bool PageInterior(uint entry) {
     const uint level = entry >> LQ_LEVEL_SHIFT;
     const int3 page = (int3)PageCoordOf(entry & LQ_COORD_MASK, level);
     const int3 pages = (int3)LevelPages(level);
+    // 時間幅の段(T-1623): 進む幅の違う隣もスリープした隣と同じく境へ回す = 内側の版は面の時間幅を自分の幅と読める(隣の見出しを読まない)
+    const uint ownTicks = PageStepTicks(SlotOfEntry(entry));
     bool interior = true;
 
     [unroll] for (uint direction = 0; direction < 6u; ++direction) {
@@ -506,7 +520,7 @@ bool PageInterior(uint entry) {
             continue;
 
         const uint slot = SlotAt((uint3)neighbor, level);
-        interior = interior && (slot == LQ_NONE || !PageAsleep(slot));
+        interior = interior && (slot == LQ_NONE || (!PageAsleep(slot) && PageStepTicks(slot) == ownTicks));
     }
 
     return interior;
@@ -627,6 +641,46 @@ bool SleepOn() {
 // --- 時間幅を場所で変える(T-1622・ADR-0632・D-765)---
 bool MultirateOn() {
     return (flags & LQ_FLAG_MULTIRATE) != 0u;
+}
+
+// awake(起きたセル)から見た cell のページの進む幅。凍ったページ・無いセルは LQ_STEP_FROZEN。
+// awake と同じページと、内側の版(隣は LqSplit が同じ幅で進むページだけにした)は見出しを読まずに own
+uint StepTicksFrom(uint awake, uint cell, uint own) {
+    if (cell == LQ_NONE)
+        return LQ_STEP_FROZEN;
+    if (!LQ_NEAR_ASLEEP || (cell >> 9u) == (awake >> 9u))
+        return own;
+
+    const uint pageFlags = pageSide[CpSideWord(cell >> 9u, CP_H_FLAGS)];
+    if ((pageFlags & (CP_FLAG_ASLEEP | CP_FLAG_WAITING)) != 0u)
+        return LQ_STEP_FROZEN;
+
+    return max(CpStepTicks(pageFlags), 1u);
+}
+
+// 面(a, b)の時間幅(ティック)= 進む側の短い方(ADR-0632 の 2: 持ち主 = 時間幅の短い側・凍った隣との面は起きた側)。
+// 両側のセルが同じ値を出す(行列の係数・移す量が面の両側で同じ = 対称・量は厳密)。両側とも凍っていれば awake の幅
+uint FaceStepTicks(uint awake, uint cellA, uint cellB) {
+    if (!MultirateOn())
+        return 1u;
+
+    const uint own = PageStepTicks(awake >> 9u);
+    const uint ticks = min(StepTicksFrom(awake, cellA, own), StepTicksFrom(awake, cellB, own));
+    return ticks == LQ_STEP_FROZEN ? own : ticks;
+}
+
+// ticks ティック分の時間(s)。幅 1 は LQ_DT そのもの
+float StepSeconds(uint ticks) {
+    return LQ_DT * (float)ticks;
+}
+
+// ticks ティック分の摩擦の掛け目(1 ティックの damp を ticks 回。幅 1 は damp そのもの)
+float DampOver(uint ticks) {
+    float factor = damp;
+    for (uint repeat = 1u; repeat < ticks; ++repeat)
+        factor *= damp;
+
+    return factor;
 }
 
 // 位相の種 = ページの位置の塊(横 2^LQ_PHASE_CHUNK_SHIFT ページ)の斜めの番号(同じ時間幅の組が続いた塊になる)
@@ -1194,13 +1248,15 @@ bool Supported(LqPair pair) {
     return floorCell == LQ_NONE || IsSolid(floorCell) || IsFull(LiquidOf(floorCell), edge);
 }
 
-LqTransfer TransferOf(LqPair pair, uint axis) {
+LqTransfer TransferOf(LqPair pair, uint axis, uint awake) {
     LqTransfer transfer;
     const float speed = LoadVelocity(pair.cellA, axis);
     transfer.upward = speed > 0;
     const uint have = LiquidOf(transfer.upward ? pair.cellA : pair.cellB);
     // 最も近い整数(切り捨ては波を遅らせる = T-1453)
-    const float magnitude = abs(speed) * (LQ_DT / EdgeOf(pair.level)) * (float)LQ_FULL;
+    // 面の時間幅(T-1623): 両側のセルが同じ幅で数える = 出し手と受け手の量が同じ
+    const float seconds = StepSeconds(FaceStepTicks(awake, pair.cellA, pair.cellB));
+    const float magnitude = abs(speed) * (seconds / EdgeOf(pair.level)) * (float)LQ_FULL;
     // 下向き: 水が下に支えられていれば(下のセルが満ちている = 丸めで欠けたセルも満ち、または下のセルが濡れていて、その下が満ちているか床)
     // 水はセルの底に溜まっている = 面いっぱい(柱の和と同じ)。支えが無ければ落ちている水で、面のうち水が掛かるのは満ち具合の分(横の面と同じ。
     // T-1506: 面いっぱいで移すと、薄い幕の水は毎ティック下のセルの底へ移った扱いになり速さ ÷ 満ち具合で落ち、移流した速さが追いつかない)
@@ -1240,7 +1296,7 @@ uint Scaled(LqTransfer transfer, LqPair pair, uint awake) {
 
 // 境目の面の量(細かい単位の最も近い整数・ADR-0590)。出し手の水が掛かるのは面の縦の範囲の濡れの割合
 // (粗い出し手は面の下端 offset から。細かい出し手は満ち具合 = 同じレベルの横の面と同じ)
-LqTransfer BoundaryTransferOf(LqFaceRef face) {
+LqTransfer BoundaryTransferOf(LqFaceRef face, uint awake) {
     LqTransfer transfer;
     const float speed = BoundarySpeed(face);
     transfer.upward = speed > 0;
@@ -1249,7 +1305,8 @@ LqTransfer BoundaryTransferOf(LqFaceRef face) {
     const float offset = transfer.upward ? face.offsetA : face.offsetB;
     const float fill = (float)min(LiquidOf(donor), LQ_FULL) / (float)LQ_FULL;
     const float wet = saturate((fill * EdgeOf(donorLevel) - offset) / face.height);
-    const float magnitude = abs(speed) * (LQ_DT / EdgeOf(min(face.levelA, face.levelB))) * (float)LQ_FULL;
+    const float seconds = StepSeconds(FaceStepTicks(awake, face.cellA, face.cellB));
+    const float magnitude = abs(speed) * (seconds / EdgeOf(min(face.levelA, face.levelB))) * (float)LQ_FULL;
     transfer.amount = (uint)(magnitude * wet + 0.5f);
     return transfer;
 }
@@ -1275,7 +1332,7 @@ float MovedOf(LqPair pair, uint axis, uint awake) {
     if (!pair.open)
         return 0.0f;
 
-    const LqTransfer transfer = TransferOf(pair, axis);
+    const LqTransfer transfer = TransferOf(pair, axis, awake);
     const float moved = (float)Scaled(transfer, pair, awake);
     return transfer.upward ? moved : -moved;
 }
