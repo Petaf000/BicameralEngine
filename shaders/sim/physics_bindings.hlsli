@@ -134,7 +134,8 @@ void Flag(uint32_t bit) {
 // --- 組の池(T-1637・ADR-0649。広域の選別の格子〔GridCount・GridScan・GridFill〕と同じ「数える → 前の和 → 埋める」)---
 // u2: 小刻みの組ごとに持ち主の始まり [2][bodyCount + 1](最後 = その小刻みの組の数。Broadphase が数を書き、PairScan が始まりに直す)。
 //     池より多い時は始まりを池の大きさで切る(後ろの持ち主の組が落ちる。overflow の印)。その後ろに組の池のパスの間接の引数(PAIR_ARGS_*)。
-// u3: [0, pairCapacity) 枠の相手 / [pairCapacity, 2 × pairCapacity) 枠の持ち主(PairFill が書く)/ その後ろに広域の選別の格子
+// u3: [0, pairCapacity) 枠の相手 / [pairCapacity, 2 × pairCapacity) 枠の持ち主(PairFill が書く)/ その後ろに広域の選別の格子・
+//     数える回の控え(物 × PAIR_SCRATCH_PER_BODY。physics_step.hlsl)
 uint32_t PairStartIndex(uint32_t manifoldHalf, uint32_t owner) {
     return manifoldHalf * (g_bodyCount + 1) + owner;
 }

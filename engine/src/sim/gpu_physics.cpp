@@ -75,6 +75,8 @@ namespace bicameral::sim {
         constexpr uint32_t PAIR_ARGS_JOINTS = 3;  // 組ごと + 後ろにジョイントごと
         constexpr uint32_t PAIR_ARGS_CONVEX = 6;  // 組 1 つ = 1 グループ(丸めた凸の当たり)
         constexpr uint64_t PAIR_ARGS_WORDS = 9;
+        constexpr uint64_t
+            PAIR_SCRATCH_PER_BODY = 16;  // physics_step.hlsl の数える回の控え(上限ではない。u3 の格子の後ろ)
 
         // physics_bindings.hlsli の BROADPHASE_GROUP_THREADS(Compute の Broadphase の 1 グループ。T-1627)
         constexpr uint32_t BROADPHASE_GROUP_THREADS = 16;
@@ -258,10 +260,11 @@ namespace bicameral::sim {
             n * sizeof(PhysicsBody),                             // u0 物
             2 * slots * MANIFOLD_HEADER_BYTES,                   // u1 組の見出し
             (2 * (n + 1) + PAIR_ARGS_WORDS) * sizeof(uint32_t),  // u2 持ち主の組の始まり + 組の池の間接の引数(T-1637)
-            (2 * slots + GridWords(n)) * sizeof(uint32_t),       // u3 枠の相手と持ち主 + 広域の選別の格子(T-1627)
-            n * m_options.incidentPerBody * sizeof(uint32_t),    // u4 物の組の一覧
-            n * sizeof(uint32_t),                                // u5 一覧の数
-            n * sizeof(uint64_t),                                // u6 触れている質量
+            (2 * slots + GridWords(n) + n * PAIR_SCRATCH_PER_BODY) *
+                sizeof(uint32_t),  // u3 枠の相手と持ち主 + 広域の選別の格子(T-1627)+ 数える回の控え(T-1637)
+            n * m_options.incidentPerBody * sizeof(uint32_t),  // u4 物の組の一覧
+            n * sizeof(uint32_t),                              // u5 一覧の数
+            n * sizeof(uint64_t),                              // u6 触れている質量
             (4 * n + 3) * sizeof(int32_t),  // u7 彩色の回ごとの色・剥がした回・残りの隣の数の最小(T-1524)
             STATS_BYTES,                    // u8 統計
             2 * slots * PX_MANIFOLD_POINTS * sizeof(PhysicsContactPoint),  // u9 組の点

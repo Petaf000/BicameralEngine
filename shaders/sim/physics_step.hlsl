@@ -85,15 +85,23 @@
     g_colors[PeelBase(0) + i] = PX_NO_COLOR;  // 剥がしの最初のパスも 0 の組から読む(T-1524)
 }
 
-    // --- 広域の選別: 持ち主の物ごとに近い相手を数える → 前の和で池の始まり → 番号の昇順に池へ(T-1637・ADR-0649)-----------
-    // 1 スレッドの仕事が長く(格子の箱を順に回す)スレッドの数は物の数だけなので、グループを小さくして多くの SM に散らす(T-1627)。
-    // Work Graph の広域の選別(physics_graph.hlsl の BroadphaseNode)も、PairFill が書いた池を読んで接触の幾何を起動する
-    [numthreads(BROADPHASE_GROUP_THREADS, 1, 1)] void Broadphase(uint3 id : SV_DispatchThreadID) {
+// --- 広域の選別: 持ち主の物ごとに近い相手を数える → 前の和で池の始まり → 番号の昇順に池へ(T-1637・ADR-0649)-----------
+// 1 スレッドの仕事が長く(格子の箱を順に回す)スレッドの数は物の数だけなので、グループを小さくして多くの SM に散らす(T-1627)。
+// Work Graph の広域の選別(physics_graph.hlsl の BroadphaseNode)も、PairFill が書いた池を読んで接触の幾何を起動する。
+// 数える回は小さい番号の PAIR_SCRATCH_PER_BODY 個を控え(u3 の格子の後ろ)に番号の昇順で残し、埋める回は控えに収まる持ち主なら写すだけ
+// (控えは上限ではない: 収まらない持ち主は埋める回でもう 1 度回る。1000 個の山で 2 回回ると広域の選別が 2 倍になった。T-1637)
+static const uint32_t PAIR_SCRATCH_PER_BODY = 16;  // gpu_physics.cpp の PAIR_SCRATCH_PER_BODY
+
+uint32_t PairScratchIndex(uint32_t i) {
+    return GridBigIndex(g_bodyCount) + i * PAIR_SCRATCH_PER_BODY;
+}
+
+[numthreads(BROADPHASE_GROUP_THREADS, 1, 1)] void Broadphase(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
 
-    g_slotCounts[PairStartIndex(g_currentHalf, i)] = CollectCandidates(i, 0, 0);  // 数えるだけ
+    g_slotCounts[PairStartIndex(g_currentHalf, i)] = CollectCandidates(i, PairScratchIndex(i), PAIR_SCRATCH_PER_BODY);
 }
 
 // 持ち主ごとの数の前の和(その場で始まりに直す。1 グループ = GRID_SCAN_THREADS。GridScan と同じ形)。
@@ -152,7 +160,8 @@ groupshared uint32_t g_pairScan[GRID_SCAN_THREADS];
     g_slotCounts[PairArgsIndex(PAIR_ARGS_CONVEX + 2)] = 1;
 }
 
-    // 持ち主ごとに、近い相手を番号の昇順に池の自分の範囲へ(Broadphase と同じ判定でもう 1 度回る)。枠の持ち主も書く
+    // 持ち主ごとに、近い相手を番号の昇順に池の自分の範囲へ。枠の持ち主も書く。控えは小さい番号から昇順なので、範囲が控えに収まれば
+    // (池があふれて切られた時も)前から写せばよい。収まらない持ち主だけ Broadphase と同じ判定でもう 1 度回る
     [numthreads(BROADPHASE_GROUP_THREADS, 1, 1)] void PairFill(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
@@ -163,7 +172,15 @@ groupshared uint32_t g_pairScan[GRID_SCAN_THREADS];
     if (end == start)
         return;
 
-    CollectCandidates(i, start, end - start);
+    const uint32_t count = end - start;
+    if (count <= PAIR_SCRATCH_PER_BODY) {
+        const uint32_t scratch = PairScratchIndex(i);
+        for (uint32_t k = 0; k < count; ++k)
+            g_candidates[start + k] = g_candidates[scratch + k];
+    } else {
+        CollectCandidates(i, start, count);
+    }
+
     for (uint32_t slot = start; slot < end; ++slot)
         g_candidates[g_pairCapacity + slot] = i;
 }
