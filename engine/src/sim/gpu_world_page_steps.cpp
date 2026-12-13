@@ -19,7 +19,7 @@ namespace bicameral::sim {
     namespace {
 
         constexpr uint32_t PAGE_UAVS = 6;
-        constexpr uint32_t PAGE_CONSTANTS = 4;
+        constexpr uint32_t PAGE_CONSTANTS = 8;  // 0〜3 = 段ごと・4 = プールのスロットの数・5 = 一様の値のスロットの数
         constexpr uint64_t SUMMARY_BYTES = uint64_t{gpuworld::GW_SUMMARY_WORDS} * 4;
         constexpr uint64_t MASK_BYTES = uint64_t{cell_page_edit::CPE_MASK_TOTAL_WORDS} * 4;
 
@@ -142,15 +142,22 @@ namespace bicameral::sim {
         list->SetComputeRootUnorderedAccessView(3, m_cellPageSide->GetGPUVirtualAddress());
         list->SetComputeRootUnorderedAccessView(4, out);
         list->SetComputeRootUnorderedAccessView(5, in);
-        list->SetComputeRoot32BitConstants(PAGE_UAVS, PAGE_CONSTANTS, constants.data(), 0);
+        const std::array<uint32_t, PAGE_CONSTANTS> words = {constants[0],
+                                                            constants[1],
+                                                            constants[2],
+                                                            constants[3],
+                                                            m_options.cellPages.poolPages,
+                                                            m_options.uniformSlots,
+                                                            0,
+                                                            0};
+        list->SetComputeRoot32BitConstants(PAGE_UAVS, PAGE_CONSTANTS, words.data(), 0);
     }
 
     // 当てる単位: リングの先頭からこの刻みのコマンド(1 グループ)
     void GpuWorld::RecordPageApply(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick) {
         const uint32_t speciesCount = static_cast<uint32_t>(m_table.species.size());
         BindPageSteps(list, m_commandRing->GetGPUVirtualAddress(), frame.events->GetGPUVirtualAddress(),
-                      {static_cast<uint32_t>(tick), static_cast<uint32_t>(tick >> 32), PackedPages(),
-                       speciesCount | (m_options.cellPages.poolPages << 16)});
+                      {static_cast<uint32_t>(tick), static_cast<uint32_t>(tick >> 32), PackedPages(), speciesCount});
         list->SetPipelineState(m_pagePipelines[Apply].Get());
         list->Dispatch(1, 1, 1);
     }
@@ -203,7 +210,7 @@ namespace bicameral::sim {
         const uint32_t pool = m_options.cellPages.poolPages;
         const uint32_t uniform = m_options.uniformSlots;
         BindPageSteps(list, m_pageMask->GetGPUVirtualAddress(), table->GetGPUVirtualAddress(),
-                      {pool, uniform, static_cast<uint32_t>(newIds.size()), 0});
+                      {0, 0, static_cast<uint32_t>(newIds.size()), 0});
         list->SetPipelineState(m_pagePipelines[Remap].Get());
         list->Dispatch(DivideUp((pool * cell_planes::CELL_PAGE_CELLS) + uniform, gpuworld::GW_GROUP_THREADS), 1, 1);
         UavBarrier(list);

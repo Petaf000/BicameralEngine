@@ -34,7 +34,9 @@ Pages の道(GpuWorldOptions::truth = Pages。既定は木のまま = 段 8 の 
 - ゲームの中身へ: なし。
 
 ## 数え(段 2 の残り = design-gpuworld-pages §8)
-- 密度を書いていない凝縮相: (cell_page_edit の試験のログで数える。下の作業ログ)
+- 密度を書いていない凝縮相: **0 種**(2026-12-14 cell_page_edit_test のログ。試験の表 = 燃焼の試験のパッケージ + 標準の物質〔data/standard/real_matter〕の凝縮相 4 種
+  = 黒鉛・水・氷・セルロースは全部に density_kg_per_m3 がある。標準の real_matter の凝縮相もこの 4 種だけ)。
+- 気体の基準のモル体積: 試験の表(標準の基準の大気あり)で 24 617 209 mm³/mol(段 2 の仮の 298.15 K・101 325 Pa は 24 465 000)。
 
 ## 土台に足りないもの・後へ
 - 問い合わせ(WorldQuery・AnswerQueries)は Pages の道でもまだ木を読む(古い値)。段 4 でページから答える形へ。
@@ -44,3 +46,11 @@ Pages の道(GpuWorldOptions::truth = Pages。既定は木のまま = 段 8 の 
 - 2026-12-14 wt2: cell_page_edit.hlsli(1 セルの式・範囲・一様なページを使い始める・粗いセルの割合・ledger・見る体積・付け替え)・gpu_world_pages.hlsl(5 つの段)・
   gpu_world_page_steps.cpp・CPU の参照・ADR-0654。GwRecordWord / GwCompareTick を common/gpu_world.hlsli へ・GwAddWide / GwWaveAddWide を sim/gpu_world_wide_add.hlsli へ移した(木の道の動きは同じ)。
   試験: cell_page_edit(CPU)・gpu_world_pages の 4 を段 3 の比べに替えた(段 2 の「Tree と Pages の要約が同じ」は Pages の要約がページから出るので外した)。release のビルドは通った(警告 0)。
+- 2026-12-14 wt2: CPU の試験 cell_page_edit・cell_page_table(気体の参照を GasReferenceMolarVolume に直した)・cell_page_store・cell_plane_layout・dxil_alloca_check が通った。
+  気付いて直した: 段 2 の試験 2(セーブポイント)は表・プール・一様の値に意味の無い値を写してから刻む → Pages の道の要約が壊れた表の入り口でプールの外を
+  読みうる(ルートの UAV は範囲を見ない = 機械が落ちうる)。cell_page_edit.hlsli の CpeEntryValid(スロットの番号がプール・一様の値の数の中か)で
+  要約・解く・見る体積が範囲の外を読まない形にし、段の定数を 8 語(4 = プール・5 = 一様の値のスロットの数)にした。直す前の gpu_world_pages_test.exe は
+  GPU の順番待ちの間に _to_delete/from_wt2/ へ退けた(流れなかった = Not Run)。
+- 引き継ぎ(返す時点): rebase main(t-1652 は main に入った)→ release のビルド → GPU の試験(gpu_world_pages は初回のシェーダーのキャッシュで 10〜15 分・上限 1800 秒)を
+  順に投げた。gpu_world_pages の 4(段 3 の比べ)はまだ一度も GPU で流していない。落ちたら: 区画のハッシュ・使う印(器の段がスロットを返すか)・見る体積の順に疑う。
+

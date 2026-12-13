@@ -4,7 +4,8 @@
 // (sim/gpu_world_pages_reference.cpp)が同じ関数を呼ぶので、結果はビット単位で同じ(反応・伝導は段 4 から)。
 //
 // 置き場の読み書きは呼ぶ側の Pages の約束(Table / SetTable / Pool / SetPool / Uniform / SetUniform / Side / SetSide と
-// レベル 0 のページの数 pagesX・pagesY・pagesZ・プールのスロットの数 poolPages)で行う。並びは cell_page_table.hlsli・cell_planes.hlsli。
+// レベル 0 のページの数 pagesX・pagesY・pagesZ・プールのスロットの数 poolPages・一様の値のスロットの数 uniformSlots)で行う。
+// 表の入り口がスロットの数の外を指していたら(壊れた表)無いとみなす(置き場の外を読み書きしない)。並びは cell_page_table.hlsli・cell_planes.hlsli。
 //
 // 量の単位(Q241 の仮 = 体積。design-gpuworld-pages §3.1): セルの量は「そのセルの体積の 1/60000」の u16。レベル L のセルの 1 単位は
 // レベル 0 の 8^L 単位。置くコマンドの量はレベル 0 のセルあたりの体積の単位(CPU の入口 GpuWorldPlaceUnits で 1 回だけ直したもの)。
@@ -384,6 +385,15 @@ FX_FN void CpeStoreCell(Pages pages, uint32_t slot, uint32_t cell, CpeCell value
         pages.SetPool(CpePoolWord(slot, cell, word), value.words[word]);
 }
 
+// 表の入り口がページか一様の値で、スロットの番号が置き場の中か
+template <typename Pages>
+FX_FN bool CpeEntryValid(Pages pages, uint32_t entry) {
+    if (CptEntryIsPage(entry))
+        return CptEntrySlot(entry) < pages.poolPages;
+
+    return CptEntryIsUniform(entry) && CptEntrySlot(entry) < pages.uniformSlots;
+}
+
 // 箱のレベル 0 のセル (x, y, z) を、細かいレベルから順に表を引いて当たる真実へ(無いレベルは粗い方へ。覆われたに当たれば無し)
 template <typename Pages>
 FX_FN CpeAt CpeResolve(Pages pages, uint32_t x, uint32_t y, uint32_t z) {
@@ -410,7 +420,7 @@ FX_FN CpeAt CpeResolve(Pages pages, uint32_t x, uint32_t y, uint32_t z) {
             continue;
 
         done = 1;
-        if (entry == CPT_COVERED)
+        if (!CpeEntryValid(pages, entry))
             continue;
 
         at.entry = entry;

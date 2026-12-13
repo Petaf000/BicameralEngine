@@ -162,6 +162,7 @@ namespace bicameral::sim {
             uint32_t pagesY = 0;
             uint32_t pagesZ = 0;
             uint32_t poolPages = 0;
+            uint32_t uniformSlots = 0;
 
             [[nodiscard]] uint32_t Table(uint32_t index) const { return image->table.at(index); }
             void SetTable(uint32_t index, uint32_t value) const { image->table.at(index) = value; }
@@ -180,6 +181,7 @@ namespace bicameral::sim {
             uint32_t pagesY = 0;
             uint32_t pagesZ = 0;
             uint32_t poolPages = 0;
+            uint32_t uniformSlots = 0;
 
             [[nodiscard]] uint32_t Table(uint32_t index) const { return image->table.at(index); }
             [[nodiscard]] uint32_t Pool(uint32_t word) const { return image->pool.at(word); }
@@ -191,7 +193,8 @@ namespace bicameral::sim {
                     .pagesX = image.pages0[0],
                     .pagesY = image.pages0[1],
                     .pagesZ = image.pages0[2],
-                    .poolPages = image.poolPages};
+                    .poolPages = image.poolPages,
+                    .uniformSlots = image.uniformSlots};
         }
 
         ImagePages MakeImagePages(GpuWorldPagesImage& image) {
@@ -199,7 +202,8 @@ namespace bicameral::sim {
                     .pagesX = image.pages0[0],
                     .pagesY = image.pages0[1],
                     .pagesZ = image.pages0[2],
-                    .poolPages = image.poolPages};
+                    .poolPages = image.poolPages,
+                    .uniformSlots = image.uniformSlots};
         }
 
         // 使い始めた一様なページの並び(GPU は groupshared)
@@ -473,7 +477,7 @@ namespace bicameral::sim {
         for (uint32_t index = CPT_LEVELS; index < image.table.size(); ++index) {
             const uint32_t entry = image.table[index];
             const bool page = CptEntryIsPage(entry);
-            if (!page && !CptEntryIsUniform(entry))
+            if (!CpeEntryValid(pages, entry))
                 continue;
 
             uint64_t liquid = 0;

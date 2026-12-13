@@ -7,7 +7,7 @@
 //   ExtractWorldPageView / ExtractWorldPageSolidMark: 見る体積(並びは common/view_volume.hlsli。量は体積の単位・温度は mK)
 //   RemapWorldPages: 表の差し替えで物質 ID を名前で付け替える(プールの全部のセルと一様の値。消える物質の無い差し替えだけ)
 // ルート署名: u0 表・u1 プール・u2 一様の値・u3 器の見出し + 密な並び・u4 出口(リング / 要約 / 見る体積)・u5 入口(出来事 / 物質の印 /
-//   付け替えの表)/ 定数 4 語(段ごとに頭に書く)。
+//   付け替えの表)/ 定数 8 語(0〜3 は段ごと・4 = プールのスロットの数・5 = 一様の値のスロットの数)。
 // 浮動小数点は使わない(シミュのコード)。
 #include "common/cell_page_edit.hlsli"
 #include "common/gpu_world.hlsli"
@@ -18,6 +18,10 @@ cbuffer GwPageConstants : register(b0) {
     uint32_t g_constant1;
     uint32_t g_constant2;
     uint32_t g_constant3;
+    uint32_t g_poolPages;
+    uint32_t g_uniformSlots;
+    uint32_t g_constant6;
+    uint32_t g_constant7;
 };
 
 RWStructuredBuffer<uint32_t> g_table : register(u0);
@@ -36,6 +40,7 @@ struct GwpPages {
     uint32_t pagesY;
     uint32_t pagesZ;
     uint32_t poolPages;
+    uint32_t uniformSlots;
 
     uint32_t Table(uint32_t index) { return g_table[index]; }
     void SetTable(uint32_t index, uint32_t value) { g_table[index] = value; }
@@ -47,13 +52,14 @@ struct GwpPages {
     void SetSide(uint32_t word, uint32_t value) { g_side[word] = value; }
 };
 
-// レベル 0 のページの数(x | y << 8 | z << 16)とプールのスロットの数から
-GwpPages MakeGwpPages(uint32_t packedPages, uint32_t poolPages) {
+// レベル 0 のページの数(x | y << 8 | z << 16)から(スロットの数は定数 4・5)
+GwpPages MakeGwpPages(uint32_t packedPages) {
     GwpPages pages;
     pages.pagesX = packedPages & 0xFFu;
     pages.pagesY = (packedPages >> 8) & 0xFFu;
     pages.pagesZ = (packedPages >> 16) & 0xFFu;
-    pages.poolPages = poolPages;
+    pages.poolPages = g_poolPages;
+    pages.uniformSlots = g_uniformSlots;
 
     return pages;
 }
@@ -137,13 +143,13 @@ void GwpRecordEvent(uint32_t base, CpeRange range, uint32_t tickLow, uint32_t ti
 
 // 属性つき([numthreads])の入口が続くと clang-format が並べ崩すので、ここから下(入口だけ)は整形を止める
 // clang-format off
-// g_constant0・1 = 刻みの下位・上位・g_constant2 = レベル 0 のページの数(x | y << 8 | z << 16)・g_constant3 = 表の物質の数 | プールのスロットの数 << 16。
+// g_constant0・1 = 刻みの下位・上位・g_constant2 = レベル 0 のページの数(x | y << 8 | z << 16)・g_constant3 = 表の物質の数。
 // リングは (targetTick, sequence) の昇順。今の刻みより前のものは当てずに捨てる。コマンドの間・コマンドの中の段の間にグループの同期
 // (全部のスレッドが同じリングの語を読むので、ループの回り方はグループの中で揃う)
 [numthreads(GW_APPLY_GROUP_THREADS, 1, 1)] void ApplyWorldPageCommands(uint3 groupThreadId : SV_GroupThreadID) {
     const uint32_t thread = groupThreadId.x;
-    GwpPages pages = MakeGwpPages(g_constant2, g_constant3 >> 16);
-    const uint32_t speciesCount = g_constant3 & 0xFFFFu;
+    GwpPages pages = MakeGwpPages(g_constant2);
+    const uint32_t speciesCount = g_constant3;
     const uint32_t tail = g_worldOut[GW_RING_TAIL];
     uint32_t head = g_worldOut[GW_RING_HEAD];
     GwpList list;
@@ -198,10 +204,10 @@ void GwpRecordEvent(uint32_t base, CpeRange range, uint32_t tickLow, uint32_t ti
     if (index >= g_constant0)
         return;
 
-    GwpPages pages = MakeGwpPages(g_constant2, 0);
+    GwpPages pages = MakeGwpPages(g_constant2);
     const uint32_t entry = g_table[index];
     const bool page = CptEntryIsPage(entry);
-    if (!page && !CptEntryIsUniform(entry))
+    if (!CpeEntryValid(pages, entry))
         return;
 
     GwpMasks masks;
@@ -237,7 +243,7 @@ void GwpRecordEvent(uint32_t base, CpeRange range, uint32_t tickLow, uint32_t ti
     if (cellIndex >= side * side * side)
         return;
 
-    GwpPages pages = MakeGwpPages(g_constant1, 0);
+    GwpPages pages = MakeGwpPages(g_constant1);
     const uint32_t boxX = pages.pagesX * CPT_PAGE_EDGE;
     const uint32_t boxY = pages.pagesY * CPT_PAGE_EDGE;
     const uint32_t boxZ = pages.pagesZ * CPT_PAGE_EDGE;
@@ -286,7 +292,7 @@ void GwpRecordEvent(uint32_t base, CpeRange range, uint32_t tickLow, uint32_t ti
     if (word >= ViewVolumeSolidMarkWords(side))
         return;
 
-    GwpPages pages = MakeGwpPages(g_constant1, 0);
+    GwpPages pages = MakeGwpPages(g_constant1);
     GwpMasks masks;
     masks.unused = 0;
     uint32_t bits = 0;
@@ -305,14 +311,14 @@ void GwpRecordEvent(uint32_t base, CpeRange range, uint32_t tickLow, uint32_t ti
     g_worldOut[ViewVolumeSolidMarkOffset(side) + word] = bits;
 }
 
-// g_constant0 = プールのスロットの数・g_constant1 = 一様の値のスロットの数・g_constant2 = 今の表の物質の数(付け替えの表の大きさ)。
+// g_constant2 = 今の表の物質の数(付け替えの表の大きさ)。スロットの数は定数 4・5。
 // 1 スレッド = 1 セル(プールの全部のスロットのセル → 一様の値。使っていないスロットは 0 のままなので付け替えても同じ)
 [numthreads(GW_GROUP_THREADS, 1, 1)] void RemapWorldPages(uint3 dispatchThreadId : SV_DispatchThreadID) {
     const uint32_t index = dispatchThreadId.x;
-    const uint32_t poolCells = g_constant0 * CELL_PAGE_CELLS;
+    const uint32_t poolCells = g_poolPages * CELL_PAGE_CELLS;
     GwpRemap remap;
     remap.limit = g_constant2;
-    GwpPages pages = MakeGwpPages(0, g_constant0);
+    GwpPages pages = MakeGwpPages(0);
     if (index < poolCells) {
         const uint32_t slot = index / CELL_PAGE_CELLS;
         const uint32_t cell = index % CELL_PAGE_CELLS;
@@ -321,7 +327,7 @@ void GwpRecordEvent(uint32_t base, CpeRange range, uint32_t tickLow, uint32_t ti
     }
 
     const uint32_t uniformSlot = index - poolCells;
-    if (uniformSlot >= g_constant1)
+    if (uniformSlot >= g_uniformSlots)
         return;
 
     const CpeCell value = CpeRemapCell(remap, CpeLoadCell(pages, CptMakeUniformEntry(uniformSlot), 0));
