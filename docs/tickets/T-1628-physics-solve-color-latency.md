@@ -46,3 +46,4 @@
 - 2026-12-14 作業役(wt3): 残っていた変更をコメントを直してコミット(8fdcdb63)・測り直し(2.81 ms)。(b) の近道と点を詰める形を試して退け、内訳を測った。ADR-0646・docs/perf.md・T-1659 を書いた。
   physics_bindings.hlsli で wt4(T-1637)とぶつかりうる所: SolveBodyInGroup の後ろ半分と、その前に足した SolveSystemInWave・ReduceSystemInWave・SolveSystemInGroup(組の枠の番号には触れていない)。
 
+- 2026-12-14 rebase main(2d89e44f)の後の試験: release のビルド(警告 0)・physics_* と float_check_* と dxil_alloca_check の 27 本・gpu_physics_(stack|stack_warp|wall|convex_heap|convex_heap_alternative|bridge_break)・gpu_crossdevice_physics_heap の 7 本がすべて通った。archmap --check OK。測りの比べ(2.81 / 3.46〜3.56 / 4.44 / 2.86 ms)はどれも 2026-12-14 の PC の再起動より前の同じ側で取った。
