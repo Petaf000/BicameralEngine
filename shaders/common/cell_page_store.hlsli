@@ -60,6 +60,19 @@ FX_CONST uint32_t CP_FLAG_JUST_WOKE = 4u;  // 起きたばかり(C-5)
 FX_CONST uint32_t CP_FLAG_SUNLIT = 8u;     // 日の当たるセルがある(C-5・T-1471)
 FX_CONST uint32_t
     CP_FLAG_WRITTEN = 16u;  // 前のセーブポイントの後に書いた(T-1512 の案 C の置き場。立てるのは当てるパス = 後)
+// 時間幅の窓の途中 = このティックにステップしない(T-1622・ADR-0632。隣からはスリープしたページと同じに見える = 凍った隣・預かり)
+FX_CONST uint32_t CP_FLAG_WAITING = 32u;
+
+// --- 時間幅と位相(CP_H_FLAGS の上の bit。T-1622・ADR-0632・D-765)---
+// ページは時間幅 2^k ティックの窓の終わり((ティック + 位相) mod 2^k = 2^k − 1)のティックに、窓の分だけ進む。
+// 位相 = 位相の種 mod 2^k(種はページの位置から使う段が決める)。k の上限・決め方は使う段の値(液体は液体の段)。
+// このティックに進む幅(ティック)は窓の決めが書き、各パスが読む(0 = ステップしない)
+FX_CONST uint32_t CP_STEP_LOG2_SHIFT = 8;  // k(3 bit)
+FX_CONST uint32_t CP_STEP_LOG2_MASK = 7u;
+FX_CONST uint32_t CP_STEP_TICKS_SHIFT = 12;  // このティックに進む幅(4 bit。1〜8)
+FX_CONST uint32_t CP_STEP_TICKS_MASK = 15u;
+FX_CONST uint32_t CP_STEP_PHASE_SHIFT = 16;  // 位相の種(8 bit)
+FX_CONST uint32_t CP_STEP_PHASE_MASK = 255u;
 
 // --- ウェイクの要求(CP_H_WAKE の bit。原子的な OR。C-5 の試作 SL_WAKE_* と同じ値。T-1535 2 本目で器へ寄せた)---
 FX_CONST uint32_t CP_WAKE_NEIGHBOR = 1u;  // 起きた隣が計算した境の面の速さが凍った値から εu を超えて変わった
@@ -68,6 +81,43 @@ FX_CONST uint32_t CP_WAKE_COMMAND = 4u;   // 外からの書き込み(コマン�
 FX_CONST uint32_t CP_WAKE_PERIODIC = 8u;  // 定期の見回り
 FX_CONST uint32_t CP_WAKE_FORCED = 16u;   // 起こしたままにする所(試験・計器)
 FX_CONST uint32_t CP_WAKE_SUN = 32u;      // 溜めた日の熱が預かりの閾値を超えた(D-729。T-1471)
+
+FX_FN uint32_t CpStepLog2(uint32_t flags) {
+    return (flags >> CP_STEP_LOG2_SHIFT) & CP_STEP_LOG2_MASK;
+}
+
+FX_FN uint32_t CpStepTicks(uint32_t flags) {
+    return (flags >> CP_STEP_TICKS_SHIFT) & CP_STEP_TICKS_MASK;
+}
+
+FX_FN uint32_t CpStepPhase(uint32_t flags) {
+    return (flags >> CP_STEP_PHASE_SHIFT) & CP_STEP_PHASE_MASK;
+}
+
+// 見出しの印の語 flags の時間幅・進む幅・位相の種を置き換える
+FX_FN uint32_t CpWithStep(uint32_t flags, uint32_t exponent, uint32_t ticks, uint32_t phase) {
+    const uint32_t mask = (CP_STEP_LOG2_MASK << CP_STEP_LOG2_SHIFT) | (CP_STEP_TICKS_MASK << CP_STEP_TICKS_SHIFT) |
+                          (CP_STEP_PHASE_MASK << CP_STEP_PHASE_SHIFT);
+    return (flags & ~mask) | (exponent << CP_STEP_LOG2_SHIFT) | (ticks << CP_STEP_TICKS_SHIFT) |
+           (phase << CP_STEP_PHASE_SHIFT);
+}
+
+// 時間幅 2^exponent の窓の中の位置(0〜2^exponent − 1。窓の終わり = 2^exponent − 1 = このティックに進む)
+FX_FN uint32_t CpStepWindowPosition(uint32_t tick, uint32_t exponent, uint32_t phase) {
+    return (tick + phase) & ((1u << exponent) - 1u);
+}
+
+// tick に進んだ後の時間幅: 目標 target 以下で、次の窓が今の終わりに続く(tick + 1 + 位相 が 2^k で割り切れる)いちばん大きい k。
+// 細かくする向きはいつも選べ、粗くする向きは窓の揃うティックまで待つ(ADR-0632 の 1・4)
+FX_FN uint32_t CpNextStepLog2(uint32_t tick, uint32_t target, uint32_t phase) {
+    uint32_t exponent = 0;
+    for (uint32_t k = 1; k <= CP_STEP_LOG2_MASK; ++k) {
+        if (k <= target && ((tick + 1u + phase) & ((1u << k) - 1u)) == 0u)
+            exponent = k;
+    }
+
+    return exponent;
+}
 
 // --- 面の 12 語(F0・預かり)---
 FX_CONST uint32_t CP_FACE_SLOTS = 8;         // 0〜7 = 枠 k の物質の量(枠の対応で物質 ID)

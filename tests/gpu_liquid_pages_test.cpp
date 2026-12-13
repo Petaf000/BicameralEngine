@@ -69,7 +69,7 @@ namespace {
     constexpr uint32_t LEVEL_HEADER = 4;  // pageOf の頭(レベルごとの表の始まり。liquid_pressure.hlsli の LQ_LEVELS)
     constexpr uint32_t LEVEL_SHIFT = 30;  // awakeList の値 = 位置 | レベル << 30
     constexpr uint32_t NO_PAGE = 0xFFFFFFFFu;
-    constexpr uint32_t ROOT_CONSTANTS = 12;
+    constexpr uint32_t ROOT_CONSTANTS = 13;  // 最後 = ティックの番号(時間幅の窓。T-1622)
     constexpr uint32_t VELOCITY_BYTES = 20;  // セルの +x・+y・+z の f32 × 3 + − 側の境目の面の f32 × 2(T-1544)
     constexpr uint32_t REDUCE_MODE_CONSTANT = 7;
     constexpr uint32_t FLAGS_CONSTANT = 11;
@@ -80,6 +80,8 @@ namespace {
     constexpr uint32_t FLAG_FALL_WHOLE_FACE = 16;   // 支えの無い水の下向きの移しを面いっぱいで(比べ = T-1477 の形)
     constexpr uint32_t FLAG_OVERFLOW_JUMP = 32;     // オーバーフローが壁を飛び越える(比べ = T-1506 までの形)
     constexpr uint32_t FLAG_SLEEP = 64;             // 眠る段を使う(静かの判定・Sleep。T-1535 3 本目)
+    constexpr uint32_t FLAG_MULTIRATE = 2048;       // 時間幅を場所で変える(T-1622・ADR-0632。LQ_FLAG_MULTIRATE)
+    constexpr uint32_t FLAG_STEP_EXTRA_SHIFT = 12;  // 比べだけ: 目標の時間幅(k)に足す数(bit 12〜13)
     constexpr uint32_t RUN_COLUMNS = 64;            // ページの柱の数(runTops の 1 ページ分)
     constexpr uint32_t ITERATIONS = 8;
     constexpr uint32_t MAX_QUERIES = 1024;
@@ -342,6 +344,7 @@ namespace {
         ComPtr<ID3D12Resource> amountNext;
         ComPtr<ID3D12Resource> stats;
         ComPtr<ID3D12Resource> runTops;
+        uint32_t tick = 0;  // ティックの番号(時間幅の窓の位置。T-1622)
     };
 
     std::expected<Context, std::string> CreateContext(ID3D12Device5* device, gpu::ImmediateQueue& queue) {
@@ -637,7 +640,8 @@ namespace {
                                                     scene.PoolPages(),
                                                     LIQUID_ID,
                                                     WALL_ID,
-                                                    recorder.context->flags};
+                                                    recorder.context->flags,
+                                                    world.tick};
         list->SetComputeRoot32BitConstants(recorder.context->layout.RootConstantIndex(), ROOT_CONSTANTS, constants, 0);
     }
 
@@ -660,7 +664,9 @@ namespace {
         recorder.Stamp();
 
         // 器の一覧から起きたページを集めて内側と境に分ける(T-1535 2 本目・3 本目。全部の一覧のパスも間接の Dispatch で)
-        if ((recorder.context->flags & FLAG_SLEEP) != 0) {
+        // 時間幅を場所で変える時も眠る段の道具を使う(窓の決め = WakeList・進む待っていたページ = Wake・凍らせる = Sleep。T-1622)
+        const bool frozenPages = (recorder.context->flags & (FLAG_SLEEP | FLAG_MULTIRATE)) != 0;
+        if (frozenPages) {
             // 要求のあるページを起こし、面 E を戻して預かりを配る(T-1535 4 本目)
             recorder.Dispatch(Entry::WakeList, 1);
             TransitionArgs(recorder, world, true);
@@ -698,13 +704,15 @@ namespace {
         recorder.DispatchAll(Entry::Outflow, args);
         recorder.Split(Entry::ApplyInterior, args);
         recorder.Dispatch(Entry::Settle, ColumnGroups(world));
-        if ((recorder.context->flags & FLAG_SLEEP) != 0) {
+        if ((recorder.context->flags & FLAG_SLEEP) != 0)
             recorder.DispatchAll(Entry::Quiet, args);  // 静かなティックを数える(T-1535 3 本目)
-            recorder.DispatchAll(Entry::Sleep, args);  // 隣も静かなページを眠らせる(T-1535 5 本目・ADR-0637)
-        }
+        if (frozenPages)
+            recorder.DispatchAll(Entry::Sleep,
+                                 args);  // 隣も静かなページを眠らせる(T-1535 5 本目・ADR-0637)・待つページを凍らせる
         TransitionArgs(recorder, world, false);
         recorder.Stamp();
         world.readIndex = 1 - world.readIndex;
+        ++world.tick;
     }
 
     bool InitWorld(Context& context, World& world, Solve solve) {
@@ -3611,6 +3619,121 @@ namespace {
         return {};
     }
 
+    // ===== T-1622: 時間幅を場所で変える 1 本目(ADR-0632・D-765)=====
+    // ページの見出しの時間幅と位相・窓の途中のページを一覧から外して凍らせる(スリープした隣と同じ扱い)の確かめ。
+    // 進むティックに dt だけ進む(各パスが進む幅を読むのは T-1623)ので、流れの速さは比べない(記録だけ)
+    struct MultirateRecord {
+        bool conserved = true;               // セル + 預かり が毎ティック ビット単位で同じ
+        uint32_t waitingMax = 0;             // 1 ティックに待つページの数の最大
+        std::array<uint32_t, 4> log2Last{};  // 最後のティックの時間幅(k)ごとのページの数
+        Snapshot last;
+    };
+
+    // 堤を抜く 32 m × 4 m(左 8 m が 2.5 m・右 1 m・壁なし)。位相の組はページ 0〜3 と 4〜7(LQ_PHASE_CHUNK_SHIFT 2)
+    Scene MultirateScene() {
+        Scene scene{.pagesX = 8, .pagesY = 1, .pagesZ = 1, .dx = 0.5, .frictionShift = 7, .listStride = 3};
+        FillScene(scene, [](double x, double) { return x < 8.0 ? 2.5 : 1.0; });
+        return scene;
+    }
+
+    std::expected<MultirateRecord, std::string> RunMultirate(Context& context, const Scene& scene, uint32_t flags,
+                                                             uint32_t ticks) {
+        using namespace bicameral::cell_page;
+        auto world = StartWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+
+        auto start = ReadWorld(context, *world, false);
+        if (!start)
+            return std::unexpected(start.error());
+
+        const auto startTotal = static_cast<int64_t>(TotalAmount(*start));
+        MultirateRecord record;
+        for (uint32_t tick = 0; tick < ticks; ++tick) {
+            if (auto run = RunWith(context, *world, flags, 1); !run)
+                return std::unexpected(run.error());
+
+            auto snapshot = ReadWorld(context, *world, tick + 1 == ticks);
+            auto side = ReadSide(context, *world);
+            if (!snapshot || !side)
+                return std::unexpected(!snapshot ? snapshot.error() : side.error());
+
+            const int64_t total = static_cast<int64_t>(TotalAmount(*snapshot)) + DepositTotal(scene, *side);
+            record.conserved = record.conserved && total == startTotal && snapshot->noSlot == 0;
+            uint32_t waiting = 0;
+            record.log2Last.fill(0);
+            for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot) {
+                const uint32_t pageFlags = (*side)[CpSideWord(slot, CP_H_FLAGS)];
+                waiting += (pageFlags & CP_FLAG_WAITING) != 0 ? 1 : 0;
+                ++record.log2Last[std::min<uint32_t>(CpStepLog2(pageFlags), 3)];
+            }
+
+            record.waitingMax = std::max(record.waitingMax, waiting);
+            record.last = std::move(*snapshot);
+        }
+
+        return record;
+    }
+
+    std::expected<void, std::string> CheckMultirate(Context& context) {
+        constexpr uint32_t TICKS = 240;
+
+        // ① 時間幅 1 だけ(1 レベル = 目標 k 0)は前の形とビット単位で同じ(3 次元の波・堤を抜く)
+        for (const bool wave : {true, false}) {
+            const Scene scene = wave ? CostScene(4, 1) : MultirateScene();
+            Snapshot runs[2];
+            for (uint32_t run = 0; run < 2; ++run) {
+                auto world = StartWorld(context, scene);
+                if (!world)
+                    return std::unexpected(world.error());
+                if (auto ran = RunWith(context, *world, run == 0 ? 0 : FLAG_MULTIRATE, 120); !ran)
+                    return ran;
+
+                auto end = ReadWorld(context, *world, true);
+                if (!end)
+                    return std::unexpected(end.error());
+
+                runs[run] = std::move(*end);
+            }
+
+            Expect(runs[0].pages == runs[1].pages && runs[0].pressure == runs[1].pressure,
+                   std::format("T-1622: 時間幅 1 だけ({})は時間幅の段なしとページ・P がビット単位で同じ",
+                               wave ? "3 次元の波" : "堤を抜く"));
+        }
+
+        // ② 時間幅 2・4・8(比べの値で目標に 1〜3 を足す)= 位相の組 2 つの境目が窓ごとに凍る。量は毎ティック厳密・2 回で同じ
+        auto plain = RunMultirate(context, MultirateScene(), 0, TICKS);
+        if (!plain)
+            return std::unexpected(plain.error());
+
+        for (const uint32_t extra : {1u, 2u, 3u}) {
+            const uint32_t flags = FLAG_MULTIRATE | (extra << FLAG_STEP_EXTRA_SHIFT);
+            auto first = RunMultirate(context, MultirateScene(), flags, TICKS);
+            auto second = RunMultirate(context, MultirateScene(), flags, TICKS);
+            if (!first || !second)
+                return std::unexpected(!first ? first.error() : second.error());
+
+            const uint32_t pages = MultirateScene().PageCount();
+            Expect(first->conserved && second->conserved,
+                   std::format("T-1622: 時間幅 {}(位相の組 2 つ)の液体の量(セル + 預かり)が毎ティック ビット単位で同じ",
+                               1u << extra));
+            Expect(first->waitingMax > 0 && first->log2Last[extra] == pages,
+                   std::format("T-1622: 時間幅 {} で窓の途中のページが待つ(1 ティックの最大 {} ページ)・最後に全部 {} "
+                               "ページが k {}"
+                               "(k ごと {}/{}/{}/{})",
+                               1u << extra, first->waitingMax, pages, extra, first->log2Last[0], first->log2Last[1],
+                               first->log2Last[2], first->log2Last[3]));
+            Expect(first->last.pages == second->last.pages,
+                   std::format("T-1622: 時間幅 {} を 2 回流してページがビット単位で同じ", 1u << extra));
+            Log(Channel::Gpu, Level::Info,
+                "記録 T-1622: 時間幅 {}(進むティックに dt だけ = 各パスの幅は T-1623)4 "
+                "秒の水面の差(毎ティックと){:.3f} m",
+                1u << extra, EtaGap(MultirateScene(), plain->last, first->last));
+        }
+
+        return {};
+    }
+
     std::expected<void, std::string> RunAll(Context& context, const Arguments& arguments) {
         if (arguments.channel)
             return MeasureChannel(context);
@@ -3657,6 +3780,8 @@ namespace {
             return dam;
         if (auto channel = CheckWakeChannel(context); !channel)
             return channel;
+        if (auto rate = CheckMultirate(context); !rate)
+            return rate;
 
         if (!arguments.measure)
             return {};
