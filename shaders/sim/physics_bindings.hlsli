@@ -683,12 +683,15 @@ void BuildSlot(uint32_t slot, uint32_t other, PxContactGeometry geometry) {
 
 // --- 1 つの物を 1 グループで解く(1 スレッド = 1 接触点。T-0092。Compute の SolveColor と Work Graph の SolveBodyNode)---------------
 // 1 スレッド = 1 物で順に足す形(T-0090)と同じ結果: 物の 6×6 は点ごとの寄与の整数の和(2^64 を法とする和なので順番に依存しない)。
-// 点ごとの寄与をスレッドで並列に作り、ウェーブと共有メモリで足してから、ウェーブ(T-0095)か 1 スレッドが解く。
-static const uint32_t SOLVE_GROUP_THREADS = 64;
+// 点ごとの寄与をスレッドで並列に作り、32 レーン以上のウェーブの GPU では 1 ウェーブの中だけで足して解く(共有メモリ・原子的な操作・
+// バリアなし。T-1628)。狭いウェーブの GPU(WARP など)は共有メモリで足して 1 スレッドが解く。
+// グループは 32 スレッド(T-1628・ADR-0646: 64 の時は 1 物 2 ウェーブで、1 色 250 物が SM に載り切らず 2 巡していた。
+// 32 にして同時に載る物を倍にした。1 回に見る組は 8 → 4 になる)。
+static const uint32_t SOLVE_GROUP_THREADS = 32;
 static const uint32_t SOLVE_SYSTEM_WORDS = 42;                                           // 6×6 + 6
 static const uint32_t SOLVE_GROUP_MANIFOLDS = SOLVE_GROUP_THREADS / PX_MANIFOLD_POINTS;  // 1 回にまとめて見る組の数
 
-groupshared uint64_t g_systemSum[SOLVE_SYSTEM_WORDS];
+groupshared uint64_t g_systemSum[SOLVE_SYSTEM_WORDS];  // 狭いウェーブの GPU だけが使う
 
 #include "sim/physics_solve6_wave.hlsli"
 
@@ -751,36 +754,81 @@ PxBodySystem JointRowContribution(uint32_t i, PxBody body, uint32_t e, uint32_t 
     return PxAddJointRow(contribution, row, stiffness, startError, isA, alphaQ16, linearA, angularA, linearB, angularB);
 }
 
-// 1 つの値をグループの和に足す: ウェーブで足して代表が足す(グループは 64 スレッドなので、ウェーブが 2 つのグループにまたがることはない)
+// 1 つの値をグループの和に足す: ウェーブで足して代表が足す(ウェーブが 2 つのグループにまたがることはない)
 void AddToSum(uint32_t word, int64_t value) {
     const uint64_t sum = WaveActiveSum((uint64_t)value);
     if (WaveIsFirstLane())
         InterlockedAdd(g_systemSum[word], sum);
 }
 
+// 下三角(対角を含む)と右辺だけを足す(上三角は 0 のまま)。6×6 の解(PxSolveSymmetric6・ウェーブの解)は下三角しか読まないので解は同じで、
+// 上三角の積(PxAddRow の 36 のうち 15)はどこからも読まれず、コンパイラが省く(T-1628)
 void AddToGroupSum(PxBodySystem system) {
-    for (uint32_t v = 0; v < 36; ++v)
-        AddToSum(v, system.lhs.m[v]);
+    FX_UNROLL
+    for (uint32_t row = 0; row < 6; ++row) {
+        FX_UNROLL
+        for (uint32_t column = 0; column <= row; ++column)
+            AddToSum(row * 6 + column, system.lhs.m[row * 6 + column]);
+    }
 
+    FX_UNROLL
     for (uint32_t v = 0; v < 6; ++v)
         AddToSum(36 + v, system.rhs.v[v]);
 }
 
-// --- グループの 6×6 の和(共有メモリ)を解く ---
-// ウェーブで解けるのは、ウェーブが 32 レーン以上でグループの幅(SOLVE_GROUP_THREADS)以下のとき。そのときグループの先頭のウェーブの
-// レーンの番号 = グループの中の番号(1 次元のグループのスレッドは順にウェーブに入る)
-bool CanSolveInWave() {
-    const uint32_t width = WaveGetLaneCount();
-    return width >= SOLVE6_MIN_WAVE && width <= SOLVE_GROUP_THREADS;
+// --- 1 ウェーブの中で 6×6 の和を作る(T-1628)---
+// 解に要る 27 語(下三角 21 語を Solve6LaneOf の順に + 右辺 6 語)を 32 語に 0 で埋め、5 段の「半分を相手のレーンへ渡して足す」
+// (相手 = レーンの番号のビット 16・8・4・2・1 を反転したレーン)で畳む。終わるとレーン l は語 l の和を持つ = ウェーブの解(T-0095)の
+// レーン l の要素そのもの。足し算は 2^64 を法とするので、共有メモリの原子的な加算と同じ値(順番に依存しない)。
+// 語ごとに WaveActiveSum(64bit は 5 段 × 2 回の受け渡し)を 42 回並べる形より受け渡しが約 1/7。上三角は読まない(AddToGroupSum と同じ)。
+// ウェーブのレーンの番号 = グループの中の番号(32 レーン以上で、1 グループ 32 スレッドは 1 ウェーブに収まる)のときだけ呼ぶ
+static const uint32_t SOLVE_WAVE_WORDS = 32;
+
+uint64_t ReduceSystemInWave(PxBodySystem system, uint32_t lane) {
+    uint64_t words[SOLVE_WAVE_WORDS];
+    FX_UNROLL
+    for (uint32_t row = 0; row < 6; ++row) {
+        FX_UNROLL
+        for (uint32_t column = 0; column <= row; ++column)
+            words[Solve6LaneOf(row, column)] = (uint64_t)system.lhs.m[row * 6 + column];
+    }
+
+    FX_UNROLL
+    for (uint32_t v = 0; v < 6; ++v)
+        words[SOLVE6_RHS_LANE + v] = (uint64_t)system.rhs.v[v];
+
+    FX_UNROLL
+    for (uint32_t v = SOLVE6_USED_LANES; v < SOLVE_WAVE_WORDS; ++v)
+        words[v] = 0;
+
+    // 段 s: 今持つ 2 × split 語のうち、レーンのビット laneBit が 1 なら後ろ半分・0 なら前半分を残し、もう半分を相手へ渡す
+    FX_UNROLL
+    for (uint32_t step = 0; step < 5; ++step) {
+        const uint32_t split = 16u >> step;
+        const uint32_t laneBit = 16u >> step;
+        const bool upper = (lane & laneBit) != 0;
+        FX_UNROLL
+        for (uint32_t j = 0; j < split; ++j) {
+            const uint64_t keep = upper ? words[j + split] : words[j];
+            const uint64_t give = upper ? words[j] : words[j + split];
+            words[j] = keep + WaveReadLaneAt(give, lane ^ laneBit);
+        }
+    }
+
+    return words[0];
 }
 
-// グループの先頭のウェーブの全部のレーンが呼ぶ
-PxSolveResult SolveGroupSystemInWave(uint32_t lane) {
-    const Solve6Element element = MakeSolve6Element(lane);
-    const uint32_t word = element.lower ? element.row * 6 + element.column : 36 + element.row;
-    const int64_t value = lane < SOLVE6_USED_LANES ? (int64_t)g_systemSum[word] : 0;
+// --- 物の 6×6 の和を解く ---
+// ウェーブで解けるのは、ウェーブが 32 レーン以上のとき。そのとき 32 スレッドのグループは 1 ウェーブに収まり、
+// レーンの番号 = グループの中の番号(1 次元のグループのスレッドは順にウェーブに入る。T-1628)
+bool CanSolveInWave() {
+    return WaveGetLaneCount() >= SOLVE6_MIN_WAVE;
+}
 
-    return SolveSymmetric6InWave(element, value, PX_SOLVE_GAIN_SHIFT);
+// 物の 6×6 をウェーブの中で足して解く(グループ = 1 ウェーブの全部のレーンが呼ぶ。T-1628)
+PxSolveResult SolveSystemInWave(PxBodySystem local, uint32_t lane) {
+    const uint64_t value = ReduceSystemInWave(local, lane);
+    return SolveSymmetric6InWave(MakeSolve6Element(lane), (int64_t)value, PX_SOLVE_GAIN_SHIFT);
 }
 
 PxMat6 LoadGroupMatrix() {
@@ -799,14 +847,25 @@ PxVec6 LoadGroupRhs() {
     return rhs;
 }
 
-// 物 i を 1 グループ(SOLVE_GROUP_THREADS 本のスレッド。lane はグループの中の番号)で解く。グループの全部のスレッドが呼ぶ
-// (中でグループのバリアを使う)
-void SolveBodyInGroup(uint32_t i, uint32_t lane) {
-    if (lane < SOLVE_SYSTEM_WORDS)
-        g_systemSum[lane] = 0;
+// 狭いウェーブの GPU: 共有メモリの原子的な加算で足し、スレッド 0 が 1 人で解く(解はスレッド 0 だけが持つ。グループの全部のスレッドが呼ぶ)
+PxSolveResult SolveSystemInGroup(PxBodySystem local, uint32_t lane) {
+    for (uint32_t word = lane; word < SOLVE_SYSTEM_WORDS; word += SOLVE_GROUP_THREADS)
+        g_systemSum[word] = 0;
 
     GroupMemoryBarrierWithGroupSync();
+    AddToGroupSum(local);
+    GroupMemoryBarrierWithGroupSync();
 
+    PxSolveResult solved = (PxSolveResult)0;
+    if (lane == 0)
+        solved = PxSolveSymmetric6(LoadGroupMatrix(), LoadGroupRhs(), PX_SOLVE_GAIN_SHIFT);
+
+    return solved;
+}
+
+// 物 i を 1 グループ(SOLVE_GROUP_THREADS 本のスレッド。lane はグループの中の番号)で解く。グループの全部のスレッドが呼ぶ
+// (狭いウェーブの GPU では中でグループのバリアを使う)
+void SolveBodyInGroup(uint32_t i, uint32_t lane) {
     // --- 点ごとの寄与: スレッド lane は組 base + lane / 8 の点 lane % 8 ---
     // 慣性の項はスレッド 0 が和に入れる(2^64 を法とする和なので、和の後に足す CPU と同じ値)
     const PxParameters p = g_parameters[0];
@@ -850,19 +909,13 @@ void SolveBodyInGroup(uint32_t i, uint32_t lane) {
             local.rhs.v[v] += contribution.rhs.v[v];
     }
 
-    AddToGroupSum(local);
-    GroupMemoryBarrierWithGroupSync();
-
-    // --- 和を解く: ウェーブで解けるならグループの先頭のウェーブで(T-0095)、解けなければスレッド 0 だけで ---
-    const bool inWave = CanSolveInWave();
-    if (inWave ? lane >= WaveGetLaneCount() : lane != 0)
-        return;
-
+    // --- 足して解く: ウェーブで解けるならウェーブの中だけで(T-0095・T-1628)、解けなければ共有メモリで足してスレッド 0 が ---
+    // (WaveGetLaneCount はディスパッチ全体で同じなので、バリアのある側も分岐はグループで一様)
     PxSolveResult solved;
-    if (inWave)
-        solved = SolveGroupSystemInWave(lane);
+    if (CanSolveInWave())
+        solved = SolveSystemInWave(local, lane);
     else
-        solved = PxSolveSymmetric6(LoadGroupMatrix(), LoadGroupRhs(), PX_SOLVE_GAIN_SHIFT);
+        solved = SolveSystemInGroup(local, lane);
 
     if (lane != 0)
         return;
