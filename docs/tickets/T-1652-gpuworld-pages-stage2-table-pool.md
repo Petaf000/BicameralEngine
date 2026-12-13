@@ -1,6 +1,6 @@
 # T-1652 GpuWorld をページへ移す段 2: ページの表と密な面の置き場(Pages の道の骨組み。ADR-0643 の段 2)
 
-- Status: In Progress(2026-12-12 wt2・ブランチ t-1652-pages-stage2)
+- Status: Done(2026-12-14 wt2・ブランチ t-1652-pages-stage2。マージ待ち)
 - 種類: 工学
 - PC: 要る(ビルドと試験)
 - マイルストーン: R-13a の関門(D-750 = 既定の世界の切り替えは気体・液体・物が新しい世界に入ってから)/ 列 C
@@ -13,11 +13,11 @@ GpuWorld に真実の置き場の切り替え(Tree / Pages。既定 Tree)を足�
 刻む段はまだ木(段 3 から入口・出口・法則)。
 
 ## 完了条件
-- [ ] shaders/common/cell_page_table.hlsli(液体の pageOf と同じ並び・入り口の種類・一様の値)・器の p' の基準 1 語(D-768)
-- [ ] sim/gpu_world_pages(BuildGpuWorldPages・CellUnitsFromMicromoles・CellTemperatureFromMilliKelvin)・GpuWorldOptions::truth / uniformSlots・StateSpans
-- [ ] Tree の道: gpu_world・gpu_world_reference・gpu_crossdevice_world が通る(ハッシュ不変)
-- [ ] Pages の道: 作って読み戻すと CPU の像とビット単位で同じ・セーブポイントへ写して戻すとビット単位で同じ・早送り(adoptFrom)で同じ(gpu_world_pages)
-- [ ] cell_page_table(CPU)・cell_page_store・cell_plane_layout・dxil_alloca_check・float_check・archmap --check・release の警告 0
+- [x] shaders/common/cell_page_table.hlsli(液体の pageOf と同じ並び・入り口の種類・一様の値)・器の p' の基準 1 語(D-768)
+- [x] sim/gpu_world_pages(BuildGpuWorldPages・CellUnitsFromMicromoles・CellTemperatureFromMilliKelvin)・GpuWorldOptions::truth / uniformSlots・StateSpans
+- [x] Tree の道: gpu_world・gpu_world_reference・gpu_crossdevice_world が通る(ハッシュ不変)
+- [x] Pages の道: 作って読み戻すと CPU の像とビット単位で同じ・セーブポイントへ写して戻すとビット単位で同じ・早送り(adoptFrom)で同じ(gpu_world_pages)
+- [x] cell_page_table(CPU)・cell_page_store・cell_plane_layout・dxil_alloca_check・float_check・archmap --check・release の警告 0
 
 ## 判断待ち(司令塔へ)
 - 気体を体積の単位へ直す基準のモル体積(仮 24 465 000 mm³/mol = 298.15 K・101 325 Pa)。世界の大気(table.atmosphere)の基準の温度・圧から出す形もある。
@@ -30,3 +30,6 @@ GpuWorld に真実の置き場の切り替え(Tree / Pages。既定 Tree)を足�
   段 2 では液体のファイルを変えない(gpu_liquid_pages の試験の中の表はそのまま)。
 
 ## 作業ログ
+- 2026-12-12 wt2(前の作業役): ADR-0648・cell_page_table.hlsli・sim/gpu_world_pages・GpuWorldOptions::truth / uniformSlots・StateSpans への足し・D-768(p' の基準 CP_SIDE_GAS_PRESSURE_BASE = 器の密な並びの末尾に 1 語・154 → 155 語 = 620 B)・試験 cell_page_table / gpu_world_pages を書いた。release のビルドは通った(警告 0)。19:20 ごろのサーバー停止で未コミットのまま切れた(書きかけで壊れたファイルは無かった)。
+- 2026-12-14 wt2(引き継いだ作業役): 未コミット分をコミット。cell_page_store の試験の「枠の対応がページの最後の語」を D-768 の並び(枠の対応は p' の基準の前の語・p' の基準が最後の語)に直した。CPU の試験(cell_plane_layout・cell_page_table・cell_page_store・float_check・dxil_alloca_check)とGPU の gpu_world・gpu_world_reference・gpu_crossdevice_world・gpu_cell_page_store・gpu_world_copy が通った。gpu_world_pages は初回が 913 秒で時間切れ(新しい実行ファイルはドライバーのシェーダーのキャッシュが無く、Work Graph Multires のプログラムの作成だけで 550 秒)。
+- 2026-12-14: 2 回目の gpu_world_pages は 34 秒で通った(作って読み戻すと CPU の像とビット単位で同じ・セーブポイントで戻る・早送りで写る・Tree と Pages で 16 刻みの要約が同じ)。初回の時間切れに備えて試験の上限を 900 → 1800 秒にした(本体で初めて流す時も同じく遅い)。archmap --check OK。

@@ -850,7 +850,9 @@ set_tests_properties(gpu_world PROPERTIES TIMEOUT 900)  # debug のパイプラ�
 bicameral_add_gpu_test(gpu_world_pages_test)
 target_link_libraries(gpu_world_pages_test PRIVATE bicameral_sim bicameral_test_reaction_table)
 bicameral_add_gpu_test_case(gpu_world_pages gpu_world_pages_test gpu --queue compute --no-gbv)
-set_tests_properties(gpu_world_pages PROPERTIES TIMEOUT 900)  # debug のパイプラインの作成に数分
+# 新しい実行ファイルの初回はドライバーのシェーダーのキャッシュが無く、Work Graph Multires のプログラムの作成だけで約 550 秒(RTX 3070 Ti の release・
+# 2026-12-14 T-1652。2 回目から 34 秒)
+set_tests_properties(gpu_world_pages PROPERTIES TIMEOUT 1800)
 
 # GpuWorld を CPU の参照と許容誤差で比べる(R-6a・T-1436・ADR-0561・D-709): 組み立ての世界・GPU のコマンドのリング・256 スレッドで当てる。HW だけ
 bicameral_add_gpu_test(gpu_world_reference_test)
