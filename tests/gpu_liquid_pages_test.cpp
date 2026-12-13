@@ -3621,7 +3621,7 @@ namespace {
 
     // ===== T-1622: 時間幅を場所で変える 1 本目(ADR-0632・D-765)=====
     // ページの見出しの時間幅と位相・窓の途中のページを一覧から外して凍らせる(スリープした隣と同じ扱い)の確かめ。
-    // 進むティックに dt だけ進む(各パスが進む幅を読むのは T-1623)ので、流れの速さは比べない(記録だけ)
+    // T-1623(ADR-0650): 各パスが面の時間幅(進む側の短い方)× dt で進む = 毎ティックとの水面の差が 1 本目(進むティックに dt だけ)より縮む
     struct MultirateRecord {
         bool conserved = true;               // セル + 預かり が毎ティック ビット単位で同じ
         uint32_t waitingMax = 0;             // 1 ティックに待つページの数の最大
@@ -3706,6 +3706,8 @@ namespace {
         if (!plain)
             return std::unexpected(plain.error());
 
+        // 1 本目(T-1622・各パスが幅を読まない)の 4 秒の水面の差(m。2026-12-12 RTX)
+        constexpr std::array<double, 4> GAP_T1622 = {0.0, 0.63, 1.01, 1.07};
         for (const uint32_t extra : {1u, 2u, 3u}) {
             const uint32_t flags = FLAG_MULTIRATE | (extra << FLAG_STEP_EXTRA_SHIFT);
             auto first = RunMultirate(context, MultirateScene(), flags, TICKS);
@@ -3725,10 +3727,11 @@ namespace {
                                first->log2Last[2], first->log2Last[3]));
             Expect(first->last.pages == second->last.pages,
                    std::format("T-1622: 時間幅 {} を 2 回流してページがビット単位で同じ", 1u << extra));
-            Log(Channel::Gpu, Level::Info,
-                "記録 T-1622: 時間幅 {}(進むティックに dt だけ = 各パスの幅は T-1623)4 "
-                "秒の水面の差(毎ティックと){:.3f} m",
-                1u << extra, EtaGap(MultirateScene(), plain->last, first->last));
+            const double gap = EtaGap(MultirateScene(), plain->last, first->last);
+            Expect(
+                gap < GAP_T1622[extra],
+                std::format("T-1623: 時間幅 {} の 4 秒の水面の差(毎ティックと){:.3f} m が 1 本目の {:.2f} m より小さい",
+                            1u << extra, gap, GAP_T1622[extra]));
         }
 
         return {};

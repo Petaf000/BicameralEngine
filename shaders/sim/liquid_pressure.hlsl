@@ -13,7 +13,8 @@
 // 時間幅を場所で変える(T-1622・ADR-0632・D-765。LQ_FLAG_MULTIRATE の時だけ): WakeList がページの時間幅の窓を決め、窓の途中のページに
 // 待つ印(CP_FLAG_WAITING)を立てる = Split が一覧から外し、各パスからはスリープした隣と同じ。待っていたページが進むティックは
 // 起きるのと同じ(Wake が面 E を戻し預かりを配る)、時間幅が 1 より長いページは進んだティックの終わりに Sleep が 2 枚を揃えて凍らせる。
-// 各パスが進む幅(× dt)を読むのと境目の受け渡しの重みは T-1623(今は進むティックに dt だけ進む)。
+// 各パスは面の時間幅(進む側の短い方 = FaceStepTicks)× dt で進む: Predict の摩擦と重さ・Assemble の行列の重み(係数 × 面の時間幅)・
+// Velocity の P の差・Outflow と Apply の移す量(T-1623・ADR-0650)。
 #include "sim/liquid_pressure.hlsli"
 
 // 細かいセルの − 側の境目の面(粗い隣 = k 0)が使えるか(T-1544。持ち主 = 細かい側 = このセル)
@@ -413,15 +414,18 @@ void VelocityToFaces(uint slot, uint thread) {
     [numthreads(LQ_PAGE_CELLS, 1, 1)] void LqPredict(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID) {
     const LqThread self = ThreadOf(group.x, thread.x);
     const bool unknownSelf = IsUnknown(self.cell, self.p, self.level);
+    // 進む幅(T-1623): 摩擦と重さは面の時間幅の分。レベルをまたぐ面を持つページは時間幅 1(B-8 まで)= 境目の面は自分の幅
+    const uint ownTicks = PageStepTicks(self.slot);
     float speeds[3];
 
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
         const LqPair pair = PairPlus(self.cell, self.p, self.level, axis);
-        float speed = StateVelocity(self.cell, axis) * damp;
+        const uint ticks = FaceStepTicks(self.cell, self.cell, pair.cellB);
+        float speed = StateVelocity(self.cell, axis) * DampOver(ticks);
         if (!pair.open)
             speed = PlusBoundary(self, axis) ? speed : 0.0f;
         else if (axis == 1u && !unknownSelf && !IsUnknown(pair.cellB, pair.pointB, pair.level))
-            speed -= LQ_G * LQ_DT;
+            speed -= LQ_G * StepSeconds(ticks);
 
         speeds[axis] = speed;
     }
@@ -431,7 +435,7 @@ void VelocityToFaces(uint slot, uint thread) {
     [unroll] for (uint boundaryAxis = 0; boundaryAxis < 3u; boundaryAxis += 2u) {
         if (MinusBoundary(self, boundaryAxis))
             velocity.Store(MinusVelocityAddress(self.cell, boundaryAxis),
-                           asuint(StateMinusVelocity(self.cell, self.p, boundaryAxis) * damp));
+                           asuint(StateMinusVelocity(self.cell, self.p, boundaryAxis) * DampOver(ownTicks)));
     }
 
     // − 側の隣がスリープした面(隣の + 側の面。T-1535): 起きたこのセルが隣の凍った面 E から予測し、隣のスクラッチへ(この面を書くのはこのセルだけ)
@@ -444,9 +448,9 @@ void VelocityToFaces(uint slot, uint thread) {
         if (!minus.open || !AsleepFrom(self.cell, minus.cellA))
             continue;
 
-        float speed = StateVelocity(minus.cellA, minusAxis) * damp;
+        float speed = StateVelocity(minus.cellA, minusAxis) * DampOver(ownTicks);
         if (minusAxis == 1u && !IsUnknown(minus.cellA, minus.pointA, minus.level) && !unknownSelf)
-            speed -= LQ_G * LQ_DT;
+            speed -= LQ_G * StepSeconds(ownTicks);
 
         velocity.Store(minus.cellA * 12u + minusAxis * 4u, asuint(speed));
     }
@@ -466,7 +470,7 @@ void BoundaryAssemble(LqThread self, inout float diag, inout uint diagSum, inout
                     continue;
 
                 const LqFace shape = BoundaryShape(face);
-                const float coef = BoundaryCoef(face, shape);
+                const float coef = BoundaryCoef(face, shape) * (float)FaceStepTicks(self.cell, face.cellA, face.cellB);
                 const float flux = face.weight * BoundarySpeed(face);
                 diag += coef;
                 diagSum += CoefBits(coef);
@@ -493,7 +497,8 @@ void BoundaryAssemble(LqThread self, inout float diag, inout uint diagSum, inout
         const LqPair plus = PairPlus(self.cell, self.p, self.level, axis);
         if (plus.open) {
             const LqFace face = FaceOf(plus, axis);
-            const float coef = face.coef * scale;
+            // 行列の重み = 面の係数 × 面の時間幅(ADR-0632 の 2。面の両側で同じ値 = 対称。T-1623)
+            const float coef = face.coef * scale * (float)FaceStepTicks(self.cell, self.cell, plus.cellB);
             // スリープした隣は行列の外: 係数を置かず、両側が未知数なら隣の固定の P を右辺へ(T-1535・T-1454 §6)
             const bool frozen = AsleepFrom(self.cell, plus.cellB);
             plusBits[axis] = face.pressure && !frozen ? CoefBits(coef) : 0u;
@@ -513,7 +518,7 @@ void BoundaryAssemble(LqThread self, inout float diag, inout uint diagSum, inout
             ZeroPlusCoefficient(minus.cellA, axis);
         if (minus.open && unknownSelf) {
             const LqFace face = FaceOf(minus, axis);
-            const float coef = face.coef * scale;
+            const float coef = face.coef * scale * (float)FaceStepTicks(self.cell, minus.cellA, self.cell);
             divergence -= LoadVelocity(minus.cellA, axis) * area;
             diag += coef;
             diagSum += CoefBits(coef);
@@ -529,7 +534,7 @@ void BoundaryAssemble(LqThread self, inout float diag, inout uint diagSum, inout
 
     coefficients[self.cell] = uint4(plusBits[0], plusBits[1], plusBits[2], unknownSelf ? DiagBits(diag, diagSum) : 0u);
     // 天井の下に持った溢れは発散の目標(出す速さの和)にして押し出す(T-1526)
-    const float target = OverfillSpeed(LiquidOf(self.cell), self.edge) * area;
+    const float target = OverfillSpeed(LiquidOf(self.cell), self.edge, PageStepTicks(self.slot)) * area;
     residual[self.cell] = unknownSelf ? ToVec(rhs - (divergence - target) * cellEdge / LQ_DT) : 0;
     const float warm = LQ_G * etaRun[self.cell] + WarmOf(self.cell);
     pressure[self.cell] = unknownSelf ? ToVec(warm) : 0;
@@ -546,7 +551,8 @@ LqSum BoundaryRow(uint cell, int3 p, uint level, uint axis, bool plus, bool useD
         if (!face.found)
             continue;
 
-        const uint bits = CoefBits(BoundaryCoef(face, BoundaryShape(face)));
+        const uint bits = CoefBits(BoundaryCoef(face, BoundaryShape(face)) *
+                                   (float)FaceStepTicks(cell, face.cellA, face.cellB));
         const uint other = plus ? face.cellB : face.cellA;
         if (bits != 0u) {
             const LqVec value = useDirection ? preconditioned[other] + Scale(BetaOf(), directionOld[other])
@@ -710,21 +716,22 @@ float PressureAt(uint cell, bool unknown, LqFace face, bool frozen) {
 }
 
 // 境目の面の新しい速さ(L4。中心の間 d = distance × cellEdge =(dx細 + dx粗)/ 2。式は同じレベルの面と同じ)
-float BoundaryNewSpeed(LqFaceRef face, float speed) {
+float BoundaryNewSpeed(LqFaceRef face, float speed, uint awake) {
     const bool unknownA = IsUnknown(face.cellA, face.pointA, face.levelA);
     const bool unknownB = IsUnknown(face.cellB, face.pointB, face.levelB);
     const LqFace shape = BoundaryShape(face);
     const float distance = face.distance * cellEdge;
+    const float seconds = StepSeconds(FaceStepTicks(awake, face.cellA, face.cellB));
     if (shape.pressure) {
         const float difference = PressureAt(face.cellB, unknownB, shape, unknownB && AsleepAcross(face.cellB)) -
                                  PressureAt(face.cellA, unknownA, shape, unknownA && AsleepAcross(face.cellA));
-        return speed - LQ_DT * difference * shape.coef / distance;
+        return speed - seconds * difference * shape.coef / distance;
     }
 
     const bool wet = IsWet(LiquidOf(face.cellA), EdgeOf(face.levelA)) ||
                      IsWet(LiquidOf(face.cellB), EdgeOf(face.levelB));
     const float slope = etaRun[face.cellB] - etaRun[face.cellA];
-    return wet ? speed - LQ_DT * LQ_G * slope / distance : 0.0f;
+    return wet ? speed - seconds * LQ_G * slope / distance : 0.0f;
 }
 
 // 細かいセルの − 側の境目の面の速さを B-2(f16)とスクラッチへ(このセルだけが書く)
@@ -737,7 +744,7 @@ void MinusBoundaryVelocity(LqThread self, bool keepF32) {
         if (!face.found)
             continue;
 
-        const float speed = BoundaryNewSpeed(face, LoadMinusVelocity(self.cell, axis));
+        const float speed = BoundaryNewSpeed(face, LoadMinusVelocity(self.cell, axis), self.cell);
         const uint bits = ToHalfNearest(speed);
         const uint address = MinusFaceAddress(self.cell, self.p, axis);
         pageStore[address] = (pageStore[address] & 0xFFFFu) | (bits << 16u);
@@ -757,15 +764,16 @@ float NewFaceSpeed(LqPair pair, uint axis, float speed, float edge, uint awake) 
     const bool unknownA = IsUnknown(pair.cellA, pair.pointA, pair.level);
     const bool unknownB = IsUnknown(pair.cellB, pair.pointB, pair.level);
     const LqFace face = FaceOf(pair, axis);
+    const float seconds = StepSeconds(FaceStepTicks(awake, pair.cellA, pair.cellB));  // 面の時間幅(T-1623)
     if (face.pressure) {
         const float difference = PressureAt(pair.cellB, unknownB, face, unknownB && AsleepFrom(awake, pair.cellB)) -
                                  PressureAt(pair.cellA, unknownA, face, unknownA && AsleepFrom(awake, pair.cellA));
-        return speed - LQ_DT * difference * face.coef / edge;
+        return speed - seconds * difference * face.coef / edge;
     }
     if (axis != 1u) {
         const bool wet = IsWet(LiquidOf(pair.cellA), edge) || IsWet(LiquidOf(pair.cellB), edge);
         const float slope = etaRun[pair.cellB] - etaRun[pair.cellA];
-        return wet ? speed - LQ_DT * LQ_G * slope / edge : 0.0f;
+        return wet ? speed - seconds * LQ_G * slope / edge : 0.0f;
     }
 
     return !IsWet(LiquidOf(pair.cellB), edge) && LiquidOf(pair.cellA) < LQ_FULL ? 0.0f : speed;
@@ -806,7 +814,7 @@ void MinusFrozenVelocity(LqThread self, bool keepF32) {
 
         const LqFaceRef face = BoundaryAt(self.cell, self.p, self.level, boundaryAxis, true, 0u);
         if (face.found)
-            speeds[boundaryAxis] = BoundaryNewSpeed(face, LoadVelocity(self.cell, boundaryAxis));
+            speeds[boundaryAxis] = BoundaryNewSpeed(face, LoadVelocity(self.cell, boundaryAxis), self.cell);
     }
 
     // 状態は f16(面 E)。移しはスクラッチを読むので、f16 の時は丸めた値をスクラッチにも置く(面の両側が同じ値)
@@ -883,7 +891,7 @@ uint BoundaryOutflow(LqThread self) {
                 if (!face.found)
                     continue;
 
-                const LqTransfer transfer = BoundaryTransferOf(face);
+                const LqTransfer transfer = BoundaryTransferOf(face, self.cell);
                 if (transfer.upward == plus)
                     total += transfer.amount * BoundaryUnits(face, plus);
             }
@@ -906,7 +914,7 @@ uint BoundaryApply(LqThread self, uint next) {
                 if (!face.found)
                     continue;
 
-                const LqTransfer transfer = BoundaryTransferOf(face);
+                const LqTransfer transfer = BoundaryTransferOf(face, self.cell);
                 const uint units = BoundaryScaled(transfer, face) * BoundaryUnits(face, plus);
                 next = transfer.upward == plus ? next - units : next + units;
             }
@@ -925,13 +933,13 @@ uint BoundaryApply(LqThread self, uint next) {
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
         const LqPair plus = PairPlus(self.cell, self.p, self.level, axis);
         if (plus.open) {
-            const LqTransfer transfer = TransferOf(plus, axis);
+            const LqTransfer transfer = TransferOf(plus, axis, self.cell);
             total += transfer.upward ? transfer.amount * scale : 0u;
         }
 
         const LqPair minus = PairMinus(self.cell, self.p, self.level, axis);
         if (minus.open) {
-            const LqTransfer transfer = TransferOf(minus, axis);
+            const LqTransfer transfer = TransferOf(minus, axis, self.cell);
             total += transfer.upward ? 0u : transfer.amount * scale;
         }
     }
@@ -957,7 +965,7 @@ void CarryMomentum(LqThread self) {
     coefficients[self.cell] = uint4(asuint(speedX), asuint(speedY), asuint(speedZ), 0u);
 
     // 速い面(|v| dt / dx > 1)は D-712 の速い所の刻みへ回す候補。今は数えて計器に出すだけ
-    const float limit = self.edge / LQ_DT;
+    const float limit = self.edge / StepSeconds(PageStepTicks(self.slot));
     const uint fast = (abs(speedX) > limit ? 1u : 0u) + (abs(speedY) > limit ? 1u : 0u) +
                       (abs(speedZ) > limit ? 1u : 0u);
     if (fast != 0u)
@@ -981,7 +989,7 @@ void CarryMomentum(LqThread self) {
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
         const LqPair plus = PairPlus(self.cell, self.p, self.level, axis);
         if (plus.open) {
-            const LqTransfer transfer = TransferOf(plus, axis);
+            const LqTransfer transfer = TransferOf(plus, axis, self.cell);
             const uint units = Scaled(transfer, plus, self.cell);
             const uint moved = units * scale;
             next = transfer.upward ? next - moved : next + moved;
@@ -992,7 +1000,7 @@ void CarryMomentum(LqThread self) {
 
         const LqPair minus = PairMinus(self.cell, self.p, self.level, axis);
         if (minus.open) {
-            const LqTransfer transfer = TransferOf(minus, axis);
+            const LqTransfer transfer = TransferOf(minus, axis, self.cell);
             const uint units = Scaled(transfer, minus, self.cell);
             const uint moved = units * scale;
             next = transfer.upward ? next + moved : next - moved;
