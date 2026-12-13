@@ -55,10 +55,21 @@ namespace bicameral::frame {
         m_renderMilliseconds = Blend(m_renderMilliseconds, gpuMilliseconds, m_settings.smoothing);
     }
 
+    void SimScheduler::ReportOverlapCredit(double hiddenMilliseconds) {
+        const double sample = std::max(hiddenMilliseconds, 0.0);
+        m_overlapCreditMilliseconds += (sample - m_overlapCreditMilliseconds) * m_settings.smoothing;
+    }
+
+    // 描画の陰で進む分は描画の時間を超えない(描画が動いている間しか陰は無い)
+    double SimScheduler::OverlapCreditMilliseconds() const {
+        return std::min(m_overlapCreditMilliseconds, m_renderMilliseconds);
+    }
+
     double SimScheduler::BudgetMilliseconds() const {
         const double frameMilliseconds = 1000.0 / m_settings.targetFps;
-        return std::max(frameMilliseconds - m_renderMilliseconds - m_settings.marginMilliseconds,
-                        m_settings.minBudgetMilliseconds);
+        return std::max(
+            frameMilliseconds - m_renderMilliseconds - m_settings.marginMilliseconds + OverlapCreditMilliseconds(),
+            m_settings.minBudgetMilliseconds);
     }
 
     // まだ測っていない単位は予算いっぱいと見なす(1 フレームに 1 つだけ投げて、測ってから増やす)

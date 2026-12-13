@@ -66,6 +66,10 @@ namespace bicameral::frame {
         overlappedUnitMilliseconds += other.overlappedUnitMilliseconds;
     }
 
+    void QueueOverlapWindow::CloseInterval() {
+        busyPerFrameMaxMilliseconds = std::max(busyPerFrameMaxMilliseconds, BusyPerFrameMilliseconds());
+    }
+
     double QueueOverlapWindow::BusyPerFrameMilliseconds() const {
         return Divide(busyMilliseconds, renderCount);
     }
@@ -89,16 +93,20 @@ namespace bicameral::frame {
     }
 
     void QueueOverlapMeter::AddSim(double beginMilliseconds, double endMilliseconds, uint32_t units,
-                                   double unitMilliseconds) {
+                                   double unitMilliseconds, uint64_t id) {
         if (endMilliseconds < beginMilliseconds)
             return;
 
-        m_sim.push_back(
-            {.begin = beginMilliseconds, .end = endMilliseconds, .units = units, .unitMilliseconds = unitMilliseconds});
+        m_sim.push_back({.begin = beginMilliseconds,
+                         .end = endMilliseconds,
+                         .units = units,
+                         .unitMilliseconds = unitMilliseconds,
+                         .id = id});
         m_simLatestEnd = std::max(m_simLatestEnd.value_or(endMilliseconds), endMilliseconds);
     }
 
-    void QueueOverlapMeter::Advance(QueueOverlapWindow& window, std::optional<double> simIdleFromMilliseconds) {
+    void QueueOverlapMeter::Advance(QueueOverlapWindow& window, std::optional<double> simIdleFromMilliseconds,
+                                    std::vector<SimVerdict>* verdicts) {
         if (!m_renderLatestEnd)
             return;
 
@@ -132,11 +140,9 @@ namespace bicameral::frame {
             window.renderMaxMilliseconds = std::max(window.renderMaxMilliseconds, render.end - render.begin);
         }
 
-        ClassifySims(window, horizon);
+        ClassifySims(window, horizon, verdicts);
         DropFinished(horizon);
         m_counted = horizon;
-        window.busyPerFrameMaxMilliseconds = std::max(window.busyPerFrameMaxMilliseconds,
-                                                      window.BusyPerFrameMilliseconds());
     }
 
     // 描画の区間と [begin, end) が重なった長さ(残っている描画の区間すべてと)
@@ -173,19 +179,26 @@ namespace bicameral::frame {
 
     // 終わりが確かな所に入ったシミュの投入: 回数・最大・描画と重なったかで単位あたりの GPU 時間を分ける。
     // その投入と重なり得る描画はもう全部届いている(この後の描画は確かな所より後に始まる)
-    void QueueOverlapMeter::ClassifySims(QueueOverlapWindow& window, double horizon) {
+    void QueueOverlapMeter::ClassifySims(QueueOverlapWindow& window, double horizon,
+                                         std::vector<SimVerdict>* verdicts) {
         for (const SimInterval& sim : m_sim) {
             if (sim.end > horizon)
                 continue;
 
             const double length = sim.end - sim.begin;
+            const double overlap = OverlapWithRender(sim.begin, sim.end);
+            const bool alone = overlap <= std::max(length * ALONE_OVERLAP_RATIO, ALONE_OVERLAP_MILLISECONDS);
+            if (verdicts != nullptr) {
+                verdicts->push_back(
+                    {.id = sim.id, .alone = alone, .lengthMilliseconds = length, .overlapMilliseconds = overlap});
+            }
+
             ++window.simCount;
             window.simMaxMilliseconds = std::max(window.simMaxMilliseconds, length);
             if (sim.units == 0)
                 continue;  // 抽出だけの投入は単位の重さに入らない
 
-            if (OverlapWithRender(sim.begin, sim.end) <=
-                std::max(length * ALONE_OVERLAP_RATIO, ALONE_OVERLAP_MILLISECONDS)) {
+            if (alone) {
                 ++window.aloneSubmissions;
                 window.aloneUnits += sim.units;
                 window.aloneUnitMilliseconds += sim.unitMilliseconds;

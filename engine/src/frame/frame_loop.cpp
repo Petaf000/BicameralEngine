@@ -264,7 +264,26 @@ namespace bicameral::frame {
             uint64_t extraction = 0;      // このリストが書いた抽出の番号(0 = 写していない)
             uint64_t extractionTick = 0;  // その抽出が写した状態の刻み(S(この刻み))
             bool read = true;
+            bool aloneProbe = false;  // 単位の単独の時間を測るため、このフレームの描画が終わってから走らせた(T-1644)
         };
+
+        // 描画と重なったかが決まるのを待つシミュの投入(T-1644・ADR-0651)。QueueOverlapMeter が数え終えたら(SimVerdict)、
+        // 重ならなかった投入だけ単位の時間を SimScheduler の見積もりと重さの見張りへ・重なった投入からは描画の陰で進んだ分を予算へ
+        struct PendingSimCost {
+            uint64_t id = 0;  // QueueOverlapMeter::AddSim の id
+            bool aloneProbe = false;
+            uint32_t firstUnit = 0;
+            std::vector<uint64_t> unitGpuTicks;
+            std::vector<sim::WorldTickSummary> summaries;  // 重さの見張り(TickCostAccumulator が単位の時間と組にする)
+        };
+
+        // 単独の時間を測り直す間隔(T-1644): 単位の単独の時間がこのフレーム数より古くなったら、重ねずに測る投入を混ぜる(1 秒に 1 回ほど)。
+        // 測れなかった(次の描画と重なった)時はこの間隔で試し直す
+        constexpr uint64_t ALONE_STALE_FRAMES = 60;
+        constexpr uint64_t ALONE_PROBE_RETRY_FRAMES = 15;
+        // 重なった投入で、描画と重ならずに走った長さが単独の見積もりの和をこれだけ超えたら、見積もりが軽すぎる(重くなった)と読んで測り直す
+        constexpr double ALONE_ESTIMATE_LOW_RATIO = 1.25;
+        constexpr double ALONE_ESTIMATE_LOW_MILLISECONDS = 0.05;
 
         // 描画が読む抽出の組と混ぜ方(SubmitRender。T-1575)
         struct ViewBlend {
@@ -308,6 +327,7 @@ namespace bicameral::frame {
             // 1 フレームで 2 ティック以上進んで、前のティックの境界も抽出した回数 / 抽出の約束で諦めた回数(T-1593)
             uint64_t previousExtractions = 0;
             uint64_t skippedPreviousExtractions = 0;
+            uint64_t aloneProbes = 0;  // 単位の単独の時間を測るため描画と重ねなかった投入(T-1644)
 
             // --- 先に進める・補間(T-1575・D-745。時間が流れているフレームだけ数える)---
             uint64_t flowingFrames = 0;
@@ -535,6 +555,7 @@ namespace bicameral::frame {
                 AttachReplayMachine(options, m_device.Get(), m_recorder, m_replay);
                 m_rebuilds = parts.rebuilds;
                 m_tickCosts = sim::TickCostAccumulator(m_world->UnitsPerTick());
+                m_unitAloneFrame.assign(m_world->UnitsPerTick(), UINT64_MAX);
                 m_simSlotCount = m_world->FrameSlotCount();
 
                 // 面に沿っての印は見る体積の区画(エディタの時だけ持つ)を口のフックで読み戻すので、どの世界でも動く(T-1441・D-733)。
@@ -587,8 +608,14 @@ namespace bicameral::frame {
 
             // --- シミュの読み戻し ---
             void CollectSimSubmissions();
-            void ReportSimReadback(const sim::WorldFrameReadback& readback);
-            void WatchWeight(const sim::WorldFrameReadback& readback);
+            void ReportSimReadback(const sim::WorldFrameReadback& readback, bool aloneProbe);
+            void ReportSimCost(const sim::WorldFrameReadback& readback, bool aloneProbe);
+            void ApplySimVerdicts();
+            void ReportAloneUnits(const PendingSimCost& cost);
+            void ReportOverlapCredit(const PendingSimCost& cost, const SimVerdict& verdict);
+            [[nodiscard]] bool WantsAloneProbe(SimCursor start, uint32_t unitCount) const;
+            void WatchWeight(uint32_t firstUnit, std::span<const uint64_t> unitGpuTicks,
+                             std::span<const sim::WorldTickSummary> summaries);
             void ReportWeightWatch();
             [[nodiscard]] double TickBudgetMilliseconds() const;
             void ReportEvents(const sim::WorldFrameReadback& readback);
@@ -808,8 +835,15 @@ namespace bicameral::frame {
             QueueClock m_simClock;
             QueueClock m_renderClock;
             QueueOverlapMeter m_queueOverlap;
-            Stats m_interval;      // この 1 秒
-            Stats m_lastInterval;  // 前の 1 秒(エディタの表示)
+            // 予算の読み方(T-1644・ADR-0651): 描画と重なったかが決まるのを待つ投入・数え終えた分け方・単位ごとの単独の時間の新しさ
+            std::deque<PendingSimCost> m_pendingSimCosts;
+            std::vector<SimVerdict> m_simVerdicts;
+            uint64_t m_simCostCount = 0;             // 読み戻した投入の番号(AddSim の id)
+            std::vector<uint64_t> m_unitAloneFrame;  // 単位ごとに、最後に単独の時間が届いたフレーム(UINT64_MAX = まだ)
+            uint64_t m_lastAloneProbeFrame = 0;
+            bool m_aloneEstimateLow = false;  // 重なった投入が見積もりより長く単独で走った(測り直す)
+            Stats m_interval;                 // この 1 秒
+            Stats m_lastInterval;             // 前の 1 秒(エディタの表示)
             double m_lastIntervalSeconds = 0.0;
             Stats m_total;  // 全体
 
@@ -1295,7 +1329,7 @@ namespace bicameral::frame {
                     continue;
 
                 submission.read = true;
-                ReportSimReadback(m_world->ReadFrame(slot));
+                ReportSimReadback(m_world->ReadFrame(slot), submission.aloneProbe);
                 if (auto surface = m_surface.Read(slot)) {
                     m_latestSurface = std::move(surface->words);
                     m_surfaceChanged = true;
@@ -1307,15 +1341,14 @@ namespace bicameral::frame {
             }
         }
 
-        // 単位ごとの GPU 時間を SimScheduler へ。終えた刻みのハッシュとイベント
-        void FrameLoop::ReportSimReadback(const sim::WorldFrameReadback& readback) {
+        // 単位ごとの GPU 時間を SimScheduler へ(描画と重ならなかった投入だけ。ReportSimCost)。終えた刻みのハッシュとイベント
+        void FrameLoop::ReportSimReadback(const sim::WorldFrameReadback& readback, bool aloneProbe) {
             const uint32_t unitsPerTick = m_world->UnitsPerTick();
             m_interval.unitGpuMilliseconds.resize(unitsPerTick);
             for (size_t index = 0; index < readback.unitGpuTicks.size(); ++index) {
                 const auto unit = static_cast<uint32_t>((readback.firstUnit + index) % unitsPerTick);
-                const double milliseconds = TimestampMilliseconds(readback.unitGpuTicks[index], m_computeFrequency);
-                m_scheduler.ReportUnitTime(unit, milliseconds);
-                m_interval.unitGpuMilliseconds[unit] += milliseconds;
+                m_interval.unitGpuMilliseconds[unit] += TimestampMilliseconds(readback.unitGpuTicks[index],
+                                                                              m_computeFrequency);
             }
 
             // 伝導のグラフのカウンタとトレースは仮の世界だけの読み戻し(口の外。同じフレームの分)
@@ -1324,14 +1357,7 @@ namespace bicameral::frame {
 
             m_interval.simGpuMilliseconds += TimestampMilliseconds(readback.gpuBeginTimestamp, readback.gpuEndTimestamp,
                                                                    m_computeFrequency);
-            if (readback.gpuEndTimestamp > readback.gpuBeginTimestamp) {
-                double unitMilliseconds = 0.0;
-                for (const uint64_t ticks : readback.unitGpuTicks)
-                    unitMilliseconds += TimestampMilliseconds(ticks, m_computeFrequency);
-                m_queueOverlap.AddSim(m_simClock.Milliseconds(readback.gpuBeginTimestamp),
-                                      m_simClock.Milliseconds(readback.gpuEndTimestamp),
-                                      static_cast<uint32_t>(readback.unitGpuTicks.size()), unitMilliseconds);
-            }
+            ReportSimCost(readback, aloneProbe);
             ++m_interval.simSubmissionsMeasured;
             m_interval.ticks += readback.summaries.size();
             if (!readback.summaries.empty())
@@ -1356,7 +1382,6 @@ namespace bicameral::frame {
                     CheckPhysics(summary);
             }
 
-            WatchWeight(readback);
             ReportEvents(readback);
             if (m_probe != nullptr)
                 CollectTrace(m_probe->LastProbeReadback());
@@ -1371,10 +1396,13 @@ namespace bicameral::frame {
         }
 
         // 終えた刻みの重さ(単位の GPU 時間の和)を予算と比べる。写しの重さの検査と同じ部品で集める(sim/tick_cost)。
-        // 作り手が世界の時間の速さを変えている間は 予算 ÷ 速さ(早送りは 1 フレームに速さの数だけ刻みが要る。T-1578・D-754)
-        void FrameLoop::WatchWeight(const sim::WorldFrameReadback& readback) {
+        // 作り手が世界の時間の速さを変えている間は 予算 ÷ 速さ(早送りは 1 フレームに速さの数だけ刻みが要る。T-1578・D-754)。
+        // 渡すのは描画と重ならなかった投入だけ(重なった投入の時間は描画の間に伸びた長さ。T-1644)。飛ばした投入をまたぐ刻みは
+        // TickCostAccumulator が数えない(単位の番号が続かない)
+        void FrameLoop::WatchWeight(uint32_t firstUnit, std::span<const uint64_t> unitGpuTicks,
+                                    std::span<const sim::WorldTickSummary> summaries) {
             std::vector<sim::TickCost> costs;
-            (void)m_tickCosts.Add(readback, costs);
+            (void)m_tickCosts.Add(firstUnit, unitGpuTicks, summaries, costs);
             const double allowance = TickAllowanceAtSpeed(TickBudgetMilliseconds(), m_worldSpeed);
             for (const sim::TickCost& cost : costs) {
                 m_weightWatch.Note(
@@ -1552,7 +1580,8 @@ namespace bicameral::frame {
             calibrate(m_direct, m_directFrequency, m_renderClock);
         }
 
-        // 届いた区間を 1 秒の区切りへ数え、時計を揃え直す。シミュのリストが GPU に 1 つも無ければ「今」まで進める
+        // 届いた区間を 1 秒の区切りへ数え、数え終えたシミュの投入を見積もりへ(毎フレーム。T-1644)。
+        // シミュのリストが GPU に 1 つも無ければ「今」まで進める。時計を揃え直すのは 1 秒ごと(CalibrateQueueClocks)
         void FrameLoop::AdvanceQueueOverlap() {
             const bool simInFlight = std::ranges::any_of(
                 std::span(m_simSubmissions).first(m_simSlotCount),
@@ -1564,8 +1593,130 @@ namespace bicameral::frame {
                 simIdleFrom = m_simClock.CpuMilliseconds(static_cast<uint64_t>(now.QuadPart));
             }
 
-            m_queueOverlap.Advance(m_interval.queues, simIdleFrom);
-            CalibrateQueueClocks();
+            m_queueOverlap.Advance(m_interval.queues, simIdleFrom, &m_simVerdicts);
+            ApplySimVerdicts();
+        }
+
+        // --- 予算の読み方(T-1644・ADR-0651)---
+
+        // 読み戻した投入を、描画と重なったかが決まるまで持つ(区間は計器へ)。--sim-budget-stretched・時計が揃っていない時は、
+        // 前の読み方(重なりを見ずにすぐ見積もりへ。比べる用)
+        void FrameLoop::ReportSimCost(const sim::WorldFrameReadback& readback, bool aloneProbe) {
+            const bool timed = readback.gpuEndTimestamp > readback.gpuBeginTimestamp;
+            const bool classify = timed && !m_options.simBudgetStretched && m_simClock.Valid() && m_renderClock.Valid();
+            if (!classify) {
+                const uint32_t unitsPerTick = m_world->UnitsPerTick();
+                for (size_t index = 0; index < readback.unitGpuTicks.size(); ++index) {
+                    const auto unit = static_cast<uint32_t>((readback.firstUnit + index) % unitsPerTick);
+                    m_scheduler.ReportUnitTime(unit,
+                                               TimestampMilliseconds(readback.unitGpuTicks[index], m_computeFrequency));
+                }
+                WatchWeight(readback.firstUnit, readback.unitGpuTicks, readback.summaries);
+            }
+            if (!timed)
+                return;
+
+            double unitMilliseconds = 0.0;
+            for (const uint64_t ticks : readback.unitGpuTicks)
+                unitMilliseconds += TimestampMilliseconds(ticks, m_computeFrequency);
+
+            const uint64_t id = ++m_simCostCount;
+            m_queueOverlap.AddSim(m_simClock.Milliseconds(readback.gpuBeginTimestamp),
+                                  m_simClock.Milliseconds(readback.gpuEndTimestamp),
+                                  static_cast<uint32_t>(readback.unitGpuTicks.size()), unitMilliseconds, id);
+            if (!classify)
+                return;
+
+            // 分けられないまま溜まり続けない(描画のタイムスタンプが届かない時など。古い方から捨てる = 見積もりに使わないだけ)
+            constexpr size_t MAX_PENDING_SIM_COSTS = 256;
+            if (m_pendingSimCosts.size() >= MAX_PENDING_SIM_COSTS)
+                m_pendingSimCosts.pop_front();
+
+            m_pendingSimCosts.push_back({.id = id,
+                                         .aloneProbe = aloneProbe,
+                                         .firstUnit = readback.firstUnit,
+                                         .unitGpuTicks = readback.unitGpuTicks,
+                                         .summaries = readback.summaries});
+        }
+
+        // 数え終えた投入を見積もりへ。重ならなかった投入: 単位の時間を SimScheduler と重さの見張りへ。重なった投入: 単位の時間は
+        // 描画の間に伸びた長さで重さではない(ADR-0645)ので見積もりに使わず、描画の陰で進んだ分を予算へ
+        void FrameLoop::ApplySimVerdicts() {
+            for (const SimVerdict& verdict : m_simVerdicts) {
+                while (!m_pendingSimCosts.empty() && m_pendingSimCosts.front().id < verdict.id)
+                    m_pendingSimCosts.pop_front();  // 分け方の届かない投入(前の読み方の分)は捨てる
+
+                if (m_pendingSimCosts.empty() || m_pendingSimCosts.front().id != verdict.id)
+                    continue;
+
+                const PendingSimCost cost = std::move(m_pendingSimCosts.front());
+                m_pendingSimCosts.pop_front();
+                if (cost.unitGpuTicks.empty())
+                    continue;  // 抽出だけの投入
+
+                if (verdict.alone)
+                    ReportAloneUnits(cost);
+                else if (!cost.aloneProbe)
+                    ReportOverlapCredit(cost, verdict);
+            }
+
+            m_simVerdicts.clear();
+        }
+
+        // 描画と重ならなかった投入: 単位の単独の時間。重ねずに測った投入でなければ「陰で進んだ分 0」も予算へ(陰が無い場面で予算を戻す)
+        void FrameLoop::ReportAloneUnits(const PendingSimCost& cost) {
+            const uint32_t unitsPerTick = m_world->UnitsPerTick();
+            for (size_t index = 0; index < cost.unitGpuTicks.size(); ++index) {
+                const auto unit = static_cast<uint32_t>((cost.firstUnit + index) % unitsPerTick);
+                m_scheduler.ReportUnitTime(unit, TimestampMilliseconds(cost.unitGpuTicks[index], m_computeFrequency));
+                m_unitAloneFrame[unit] = m_frameNumber;
+            }
+
+            m_aloneEstimateLow = false;
+            WatchWeight(cost.firstUnit, cost.unitGpuTicks, cost.summaries);
+            if (!cost.aloneProbe)
+                m_scheduler.ReportOverlapCredit(0.0);
+        }
+
+        // 描画と重なった投入: シミュが描画の陰で進めた仕事 = 単独の見積もりの和 − 描画と重ならずに走った長さ(0〜重なった長さ)。
+        // リストの長さは抽出と読み戻しの写しも含む(見積もりの和には入らない)ので、陰の分は少なめに出る(予算は控えめの側)
+        void FrameLoop::ReportOverlapCredit(const PendingSimCost& cost, const SimVerdict& verdict) {
+            const uint32_t unitsPerTick = m_world->UnitsPerTick();
+            double aloneMilliseconds = 0.0;
+            for (size_t index = 0; index < cost.unitGpuTicks.size(); ++index) {
+                const double estimate = m_scheduler.UnitMilliseconds(
+                    static_cast<uint32_t>((cost.firstUnit + index) % unitsPerTick));
+                if (estimate <= 0.0)
+                    return;  // まだ単独で測っていない単位がある
+
+                aloneMilliseconds += estimate;
+            }
+
+            const double ranAlone = std::max(verdict.lengthMilliseconds - verdict.overlapMilliseconds, 0.0);
+            if (ranAlone > aloneMilliseconds * ALONE_ESTIMATE_LOW_RATIO + ALONE_ESTIMATE_LOW_MILLISECONDS)
+                m_aloneEstimateLow = true;  // 単独の見積もりが軽すぎる(世界が重くなった)。次の機会に測り直す
+
+            m_scheduler.ReportOverlapCredit(std::clamp(aloneMilliseconds - ranAlone, 0.0, verdict.overlapMilliseconds));
+        }
+
+        // 重ねずに測る投入にするか: このフレームの単位に単独の時間がまだ無い単位があれば毎フレーム。古くなった(ALONE_STALE_FRAMES)か
+        // 見積もりが軽すぎると読んだ時は ALONE_PROBE_RETRY_FRAMES に 1 回まで。描画を先に投げているので、このフレームの描画が終わってから走る
+        bool FrameLoop::WantsAloneProbe(SimCursor start, uint32_t unitCount) const {
+            if (unitCount == 0 || m_options.simOnDirect || m_options.simBudgetStretched)
+                return false;
+
+            const uint32_t unitsPerTick = m_world->UnitsPerTick();
+            bool stale = m_aloneEstimateLow;
+            for (uint32_t index = 0; index < std::min(unitCount, unitsPerTick); ++index) {
+                const uint64_t last = m_unitAloneFrame[(start.unit + index) % unitsPerTick];
+                if (last == UINT64_MAX)
+                    return true;
+
+                if (m_frameNumber - last >= ALONE_STALE_FRAMES)
+                    stale = true;
+            }
+
+            return stale && m_frameNumber - m_lastAloneProbeFrame >= ALONE_PROBE_RETRY_FRAMES;
         }
 
         // 重なり・1 フレームの GPU 時間(どちらかが動いていた時間)・単位あたりのシミュの GPU 時間(重ならなかった / 重なった投入)。
@@ -1596,6 +1747,15 @@ namespace bicameral::frame {
                 "({} 回・{} 単位)  伸び ×{:.2f}(重なった投入の単位の時間は重さではない。T-1644)",
                 label, alone, queues.aloneSubmissions, queues.aloneUnits, overlapped, queues.overlappedSubmissions,
                 queues.overlappedUnits, alone > 0.0 && overlapped > 0.0 ? overlapped / alone : 0.0);
+            Log(Channel::Core, Level::Info,
+                "{}: シミュの予算{}: 今 {:.3f} ms = 1 フレーム − 描画 {:.3f} − 余裕 + 描画の陰で進む分 {:.3f} ms  "
+                "単独の時間を測るため描画と重ねなかった投入 {} 回(T-1644)",
+                label,
+                m_options.simBudgetStretched ? "(前の読み方 = --sim-budget-stretched)"
+                : m_options.simFirst         ? "(シミュを先に投げる = --sim-first)"
+                                             : "",
+                m_scheduler.BudgetMilliseconds(), m_scheduler.RenderMilliseconds(),
+                m_scheduler.OverlapCreditMilliseconds(), stats.aloneProbes);
         }
 
         // --- 入力 → コマンド ---
@@ -1997,14 +2157,22 @@ namespace bicameral::frame {
             }
 
             // --sim-on-direct(T-1643・ADR-0645): 重ねない形 = シミュは前に投げた描画が GPU で終わってから走る(描画の側も同じく待つ)。
+            // 単独の時間を測る投入(T-1644)も、このフレームの描画(先に投げた)が終わってから走る。
             // いつ走るかだけが変わり、世界の結果は変わらない(D-709。window_newworld_sim_on_direct が再生のハッシュで確かめる)
-            if (m_options.simOnDirect)
+            const bool aloneProbe = WantsAloneProbe(start, unitCount);
+            if (m_options.simOnDirect || aloneProbe)
                 m_compute.GpuWait(m_direct, m_direct.LastSubmitted());
+
+            if (aloneProbe) {
+                m_lastAloneProbeFrame = m_frameNumber;
+                ++m_interval.aloneProbes;
+            }
 
             submission = {.fence = m_compute.Submit(list),
                           .extraction = extract ? mainExtraction : 0,
                           .extractionTick = extractionTick,
-                          .read = false};
+                          .read = false,
+                          .aloneProbe = aloneProbe};
             ++m_simSubmissionCount;
             ++m_interval.simSubmissions;
             m_interval.units += unitCount;
@@ -2089,9 +2257,12 @@ namespace bicameral::frame {
             return (found != slot.lists.end() ? *found : slot.lists.front()).list.Get();
         }
 
-        // シミュが絵の 1 フレームに要る GPU の時間(1 ティックの平均 × 1 フレームのティックの数 = 60 ÷ 目標 fps。描画の質の段の判断。T-1576)
+        // シミュが絵の 1 フレームに要る GPU の時間(1 ティックの単独の時間の平均 × 1 フレームのティックの数 = 60 ÷ 目標 fps。
+        // 描画の質の段の判断。T-1576)から、描画の陰で進む分を引く(SimScheduler の予算と同じ読み方。T-1644・ADR-0651)
         double FrameLoop::SimDemandMilliseconds() const {
-            return m_scheduler.TickMilliseconds() * 60.0 / static_cast<double>(m_options.targetFps);
+            const double demand = m_scheduler.TickMilliseconds() * 60.0 / static_cast<double>(m_options.targetFps);
+
+            return std::max(demand - m_scheduler.OverlapCreditMilliseconds(), 0.0);
         }
 
         // 時間が流れている(止めていない・編集の状態でない・流し直しでも止まる場所でもない)。この間だけシミュを先に進め、描画は補間する
@@ -3462,6 +3633,7 @@ namespace bicameral::frame {
             m_total.presentMilliseconds += frame.presentMilliseconds;
             m_total.ticks += frame.ticks;
             m_total.simSubmissions += frame.simSubmissions;
+            m_total.aloneProbes += frame.aloneProbes;
             m_total.units += frame.units;
             m_total.simGpuMilliseconds += frame.simGpuMilliseconds;
             m_total.simSubmissionsMeasured += frame.simSubmissionsMeasured;
@@ -3558,11 +3730,23 @@ namespace bicameral::frame {
             if (m_autoReload)
                 m_autoReload->Update(m_scheduler.Cursor().tick, m_tableReload);
 
-            if (!SubmitSim())
-                return false;
+            // 描画を先に投げる(T-1644・ADR-0651): 描画は単独の長さのまま、シミュが描画の空きに入る。描画は CPU から見て終わっている
+            // 抽出の組を読むので、順を変えても世界の結果は変わらない。--sim-first は前の順(比べる用)
+            if (m_options.simFirst) {
+                if (!SubmitSim())
+                    return false;
 
-            UpdateWorldCopy();
-            SubmitRender();
+                UpdateWorldCopy();
+                SubmitRender();
+                AdvanceQueueOverlap();
+            } else {
+                SubmitRender();
+                AdvanceQueueOverlap();  // このフレームで読んだ描画の時間までで、数え終えた投入を見積もりへ(TakeUnits の前に)
+                if (!SubmitSim())
+                    return false;
+
+                UpdateWorldCopy();
+            }
             BuildEditor();
             if (!SubmitEditor() || !SubmitScreenshot())
                 return false;
@@ -3689,7 +3873,8 @@ namespace bicameral::frame {
                 if (frameStart - intervalStart < STATS_INTERVAL)
                     continue;
 
-                AdvanceQueueOverlap();
+                CalibrateQueueClocks();
+                m_interval.queues.CloseInterval();
                 LogStats(m_interval, frameStart - intervalStart, "1 秒");
                 ReportWeightWatch();
                 AddStats(m_interval);
@@ -3747,6 +3932,7 @@ namespace bicameral::frame {
 
             CollectSimSubmissions();
             AdvanceQueueOverlap();
+            m_interval.queues.CloseInterval();
             AddStats(m_interval);
             LogStats(m_total, Clock::now() - start, "全体");
             ReportWeightWatch();

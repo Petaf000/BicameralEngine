@@ -26,6 +26,9 @@
 //   --render-normal                  描画のキューの優先度を NORMAL にする(既定 HIGH。比較用)
 //   --sim-on-direct                  シミュと描画を GPU の上で重ねない(2 つのキューを交互に待たせる。重なりの計器と比べる用。
 //                                    結果は変えない。T-1643・ADR-0645)
+//   --sim-first                      シミュを先に投げてから描画を投げる(前の順。既定は描画を先に。比べる用。T-1644・ADR-0651)
+//   --sim-budget-stretched           シミュの予算を前の読み方で(描画と重なって伸びた単位の時間も見積もりに使い、描画の陰で進む分を
+//                                    予算に足さない。比べる用。結果は変えない。T-1644・ADR-0651)
 //   --world-speed <x>                作り手が決める世界の時間の速さ(0 = 止める・0.25 = スロー・2 = 早送り。0 か 1/64〜16。既定 1。
 //                                    結果は変えない。早送りは 1 ティックの予算が ÷ 速さになる。T-1578・D-754)
 //   --auto-click                     決まった場所を自動でクリックする(人がいない確認でイベントの流れを通す)
@@ -400,6 +403,10 @@ namespace {
             loop.renderHighPriority = false;
         else if (argument == L"--sim-on-direct")
             loop.simOnDirect = true;
+        else if (argument == L"--sim-first")
+            loop.simFirst = true;
+        else if (argument == L"--sim-budget-stretched")
+            loop.simBudgetStretched = true;
         else if (argument == L"--quality-mode") {
             loop.qualityMode = true;  // 画質優先のモード: 描画 30 fps・シミュ 60 Hz(D-745・T-1576)
             loop.targetFps = 30;

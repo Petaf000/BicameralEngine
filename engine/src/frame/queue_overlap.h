@@ -9,6 +9,8 @@
 // 読み違えの計器(T-1644 の前提): 重ねるとシミュのタイムスタンプは描画の間ずっと伸びる(試作 alu × chain: 単独 3.5 → 重ねて 12.2 ms。
 //   ADR-0641)。SimScheduler の単位ごとの GPU 時間はこの伸びた長さを重さと読む。そこで、描画と重ならなかった投入と重なった投入とで
 //   「単位あたりの GPU 時間」を分けて出す(重なった ÷ 重ならなかった = 伸びの倍率)。
+// 予算の読み方(T-1644・ADR-0651): 投入ごとに「描画と重ならなかったか・重なった長さ」を SimVerdict で返す。窓はそれで、
+//   重ならなかった投入の単位の時間だけを SimScheduler の見積もりに使い、重なった投入からは「描画の陰で進んだ分」を予算に足す。
 #pragma once
 
 #include <cstdint>
@@ -56,23 +58,37 @@ namespace bicameral::frame {
         double overlappedUnitMilliseconds = 0.0;
 
         void Add(const QueueOverlapWindow& other);
+        // 区切り(1 秒・全体)を閉じる: 1 フレームあたりの busy をその区切りの平均で最大に足す(Advance は毎フレーム呼ぶので、そこでは見ない)
+        void CloseInterval();
 
         [[nodiscard]] double BusyPerFrameMilliseconds() const;
         [[nodiscard]] double AloneMillisecondsPerUnit() const;
         [[nodiscard]] double OverlappedMillisecondsPerUnit() const;
     };
 
+    // 数え終えたシミュの投入 1 つの分け方(AddSim の id で返す。T-1644)
+    struct SimVerdict {
+        uint64_t id = 0;
+        bool alone = false;                // 描画と重ならなかった(重なりが長さの 1 % か 0.02 ms 以下)
+        double lengthMilliseconds = 0.0;   // リストの始めから終わりまで
+        double overlapMilliseconds = 0.0;  // そのうち描画と重なった長さ
+    };
+
     class QueueOverlapMeter {
     public:
         // 終わったリストの始めと終わり(CPU の時計の ms)。キューごとに投げた順に届く(キューは 1 本ずつ流す)
         void AddRender(double beginMilliseconds, double endMilliseconds);
-        // units: その投入の単位の数・unitMilliseconds: 単位の GPU 時間の和(SimScheduler が読むのと同じ測り)
-        void AddSim(double beginMilliseconds, double endMilliseconds, uint32_t units, double unitMilliseconds);
+        // units: その投入の単位の数・unitMilliseconds: 単位の GPU 時間の和(SimScheduler が読むのと同じ測り)・
+        // id: 数え終えた時に SimVerdict で返す印(呼ぶ側の読み戻しと組にする)
+        void AddSim(double beginMilliseconds, double endMilliseconds, uint32_t units, double unitMilliseconds,
+                    uint64_t id = 0);
 
         // 両方のキューで確かになった所まで(この後に届く区間はそこより後に始まる)を数えて window に足す。
         // simIdleFromMilliseconds: シミュのリストが GPU に 1 つも無い時の「今」(この後のシミュは今より後に始まる)。
-        // シミュが止まっている間も描画の分を進めるため(無ければ最後に届いたシミュの終わりで止まる)
-        void Advance(QueueOverlapWindow& window, std::optional<double> simIdleFromMilliseconds = std::nullopt);
+        // シミュが止まっている間も描画の分を進めるため(無ければ最後に届いたシミュの終わりで止まる)。
+        // verdicts があれば、数え終えたシミュの投入の分け方を届いた順に後ろへ足す(T-1644)
+        void Advance(QueueOverlapWindow& window, std::optional<double> simIdleFromMilliseconds = std::nullopt,
+                     std::vector<SimVerdict>* verdicts = nullptr);
 
         // 数えずに残っている区間の数(試験と見張り)
         [[nodiscard]] size_t PendingCount() const { return m_render.size() + m_sim.size(); }
@@ -89,11 +105,12 @@ namespace bicameral::frame {
             double end = 0.0;
             uint32_t units = 0;
             double unitMilliseconds = 0.0;
+            uint64_t id = 0;
         };
 
         [[nodiscard]] double OverlapWithRender(double begin, double end) const;
         void CountClipped(QueueOverlapWindow& window, double from, double to) const;
-        void ClassifySims(QueueOverlapWindow& window, double horizon);
+        void ClassifySims(QueueOverlapWindow& window, double horizon, std::vector<SimVerdict>* verdicts);
         void DropFinished(double horizon);
 
         std::vector<RenderInterval> m_render;

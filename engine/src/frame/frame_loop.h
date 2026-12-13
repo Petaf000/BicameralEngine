@@ -55,6 +55,11 @@ namespace bicameral::frame {
         // シミュと描画を GPU の上で重ねない(--sim-on-direct。2 つのキューを交互に待たせる = 同じキューに積むのと同じ並び。
         // 重なりの計器と比べる用。世界の結果は変えない。T-1643・ADR-0645)
         bool simOnDirect = false;
+        // 前の投げ方・読み方に戻す(比べる用。世界の結果は変えない。T-1644・ADR-0651):
+        // simFirst = シミュを先に投げてから描画(--sim-first。既定は描画を先に)・
+        // simBudgetStretched = 単位の時間を描画と重なったかを見ずに見積もりへ・予算に描画の陰の分を足さない(--sim-budget-stretched)
+        bool simFirst = false;
+        bool simBudgetStretched = false;
         // 静かなフレームにシミュを現実の時間より先に進めてよいティックの数(--sim-lead。0〜2・既定 2。描画はティックの間を補間する。
         // 先に進めた分は入力の遅れになる。世界の結果は変えない。T-1575・D-745・ADR-0621)
         uint32_t simLeadTicks = 2;
