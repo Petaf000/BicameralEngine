@@ -3123,7 +3123,11 @@ namespace {
         }
 
         // 遅れ = 眠る段のある世界でページが見て分かるほど変わったティック − 何も眠らない世界のそれ(何も眠らない世界で変わったページだけ)
+        // 遅れを数えるのは、何も眠らない世界で変わったティックにまだ眠っていたページだけ(起きる遅れ)。それより前に起きていたページの
+        // 見える変わりの差は眠った間の状態の差 = 水面の差の確かめが見る(T-1663: 預かりを段ごとに比例で配ってから、起きたティックに
+        // 列へ寄った預かりで「見て分かるほど」変わることが無くなり、閾値を超えるティックが数ティック前後する。記録だけ)
         int32_t maxDelay = 0;
+        int32_t awakeDelay = 0;
         std::string table;
         for (uint32_t coord = 0; coord < scene.PageCount(); ++coord) {
             table += std::format(" {}:{}/{}/{}", coord, firstPlain[coord], firstSlept[coord], wokeAt[coord]);
@@ -3133,14 +3137,18 @@ namespace {
             const int32_t delay = firstSlept[coord] == 0 ? static_cast<int32_t>(DAM_TICKS)
                                                          : static_cast<int32_t>(firstSlept[coord]) -
                                                                static_cast<int32_t>(firstPlain[coord]);
-            maxDelay = std::max(maxDelay, delay);
+            if (wokeAt[coord] != 0 && wokeAt[coord] < firstPlain[coord])
+                awakeDelay = std::max(awakeDelay, delay);
+            else
+                maxDelay = std::max(maxDelay, delay);
         }
 
         Log(Channel::Gpu, Level::Info,
             "起きる段: 堰を壊す ページ:眠らない世界で変わった/眠る世界で変わった/起きた ティック{}", table);
         Log(Channel::Gpu, Level::Info,
-            "起きる段: 堰を壊す 水面の差 最大 {:.4f} m(ティック {}・柱 x = {})・最後 {:.4f} m・20 ティックごと(cm){}",
-            etaGap, gapTick, gapColumn, lastGap, gaps);
+            "起きる段: 堰を壊す 水面の差 最大 {:.4f} m(ティック {}・柱 x = {})・最後 {:.4f} m・20 ティックごと(cm){}・"
+            "先に起きていたページの見える変わりの差 最大 {} ティック",
+            etaGap, gapTick, gapColumn, lastGap, gaps, awakeDelay);
         Expect(asleepBefore == scene.PageCount(),
                std::format("起きる段: 堰を壊す前に全部のページが眠る({} / {})", asleepBefore, scene.PageCount()));
         Expect(conserved, "起きる段: 堰を壊す 4 秒の量(セル + 預かり)が毎ティック厳密(眠らない世界も)");
@@ -3818,10 +3826,9 @@ namespace {
         if (!side)
             return std::unexpected(side.error());
 
-        for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot) {
-            if (((*side)[CpSideWord(slot, CP_H_FLAGS)] & CP_FLAG_IN_USE) != 0)
-                (*side)[CpSideWord(slot, CP_H_WAKE)] |= CP_WAKE_COMMAND;
-        }
+        // この試験の世界は器の取る要求を通さずに置く = CP_FLAG_IN_USE が立たない。ページは場面の位置から数える
+        for (uint32_t coord = 0; coord < scene.PageCount(); ++coord)
+            (*side)[CpSideWord(scene.SlotOf(coord), CP_H_WAKE)] |= CP_WAKE_COMMAND;
 
         if (!Upload(context, world->pageSide.Get(), std::as_bytes(std::span(*side))))
             return std::unexpected("コマンドのウェイクの要求を送れない");
@@ -3839,10 +3846,8 @@ namespace {
         uint32_t stepped = 0;
         uint32_t commands = 0;
         uint32_t coarse = 0;
-        for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot) {
-            if (((*after)[CpSideWord(slot, CP_H_FLAGS)] & CP_FLAG_IN_USE) == 0)
-                continue;
-
+        for (uint32_t coord = 0; coord < scene.PageCount(); ++coord) {
+            const uint32_t slot = scene.SlotOf(coord);
             stepped += CpStepTicks((*refined)[CpSideWord(slot, CP_H_FLAGS)]) != 0 ? 1 : 0;
             commands += ((*after)[CpSideWord(slot, CP_H_WAKE)] & CP_WAKE_COMMAND) != 0 ? 1 : 0;
             coarse += CpStepLog2((*after)[CpSideWord(slot, CP_H_FLAGS)]) == 2 ? 1 : 0;
