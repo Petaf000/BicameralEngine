@@ -157,7 +157,10 @@ uint32_t PairOwner(uint32_t slot) {
 }
 
 // 組の池のパスの間接の Dispatch の引数(u2 の始まりの後ろ。PairScan が書き、gpu_physics.cpp が引数のバッファへ写す)
-static const uint32_t PAIR_ARGS_SLOTS = 0;   // 組ごと(64 スレッドのグループ)
+// 組ごとのパス(Narrowphase・BuildManifolds・PrepareManifolds・Recollide・UpdateDuals)の 1 グループのスレッド数。池は詰まっているので
+// 64 だとグループが少なく(1000 個の山で組 約 3800 = 60 グループ)SM に散らない(UpdateDuals が 1 回 34 → 41 µs。T-1637)
+static const uint32_t PAIR_GROUP_THREADS = 16;
+static const uint32_t PAIR_ARGS_SLOTS = 0;   // 組ごと(PAIR_GROUP_THREADS のグループ)
 static const uint32_t PAIR_ARGS_JOINTS = 3;  // 組ごと + 後ろにジョイントごと
 static const uint32_t PAIR_ARGS_CONVEX = 6;  // 組 1 つ = 1 グループ(x を CONVEX_GRID_WIDTH で折り返す)
 static const uint32_t PAIR_ARGS_WORDS = 9;

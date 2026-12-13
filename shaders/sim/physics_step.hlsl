@@ -149,10 +149,10 @@ groupshared uint32_t g_pairScan[GRID_SCAN_THREADS];
 
     const uint32_t used = min(total, g_pairCapacity);
     const uint32_t withJoints = used + g_jointCount;
-    g_slotCounts[PairArgsIndex(PAIR_ARGS_SLOTS)] = (used + 63) / 64;
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_SLOTS)] = (used + PAIR_GROUP_THREADS - 1) / PAIR_GROUP_THREADS;
     g_slotCounts[PairArgsIndex(PAIR_ARGS_SLOTS + 1)] = 1;
     g_slotCounts[PairArgsIndex(PAIR_ARGS_SLOTS + 2)] = 1;
-    g_slotCounts[PairArgsIndex(PAIR_ARGS_JOINTS)] = (withJoints + 63) / 64;
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_JOINTS)] = (withJoints + PAIR_GROUP_THREADS - 1) / PAIR_GROUP_THREADS;
     g_slotCounts[PairArgsIndex(PAIR_ARGS_JOINTS + 1)] = 1;
     g_slotCounts[PairArgsIndex(PAIR_ARGS_JOINTS + 2)] = 1;
     g_slotCounts[PairArgsIndex(PAIR_ARGS_CONVEX)] = min(used, PAIR_CONVEX_GRID_WIDTH);
@@ -329,7 +329,7 @@ groupshared uint32_t g_gridScan[GRID_SCAN_THREADS];
 
 // --- 接触の生成: 枠ごとに接触を作り、前の小刻みの同じ組から引き継ぐ。β の質量と物の一覧も -----------------------
 // 組の池のパスは間接の Dispatch(PairScan の引数 = 今の小刻みの組の数だけ。T-1637)。池の使っていない枠は読む側が飛ばす(IsLiveSlot)
-[numthreads(64, 1, 1)] void Narrowphase(uint3 id : SV_DispatchThreadID) {
+[numthreads(PAIR_GROUP_THREADS, 1, 1)] void Narrowphase(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     if (slot >= PairsUsed(g_currentHalf))
         return;
@@ -339,7 +339,7 @@ groupshared uint32_t g_gridScan[GRID_SCAN_THREADS];
 }
 
     // Work Graph の広域の選別 → 接触の幾何(physics_graph.hlsl)の後で、枠ごとに組を作る(T-0092)。使わない枠は BroadphaseNode が空にした
-    [numthreads(64, 1, 1)] void BuildManifolds(uint3 id : SV_DispatchThreadID) {
+    [numthreads(PAIR_GROUP_THREADS, 1, 1)] void BuildManifolds(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     if (slot >= PairsUsed(g_currentHalf))
         return;
@@ -348,7 +348,7 @@ groupshared uint32_t g_gridScan[GRID_SCAN_THREADS];
 }
 
 // --- β・硬さの引き継ぎ・線形化(組ごと。組の後ろのスレッドはジョイントごと。T-1556)-----------------------------
-[numthreads(64, 1, 1)] void PrepareManifolds(uint3 id : SV_DispatchThreadID) {
+[numthreads(PAIR_GROUP_THREADS, 1, 1)] void PrepareManifolds(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     const uint32_t slotCount = PairsUsed(g_currentHalf);  // 間接の Dispatch(組の数 + ジョイントの数。T-1637)
     if (slot >= slotCount) {
@@ -480,7 +480,7 @@ void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
 }
 
 // --- 反復の途中の探し直し(組ごと)----------------------------------------------------------------
-[numthreads(64, 1, 1)] void Recollide(uint3 id : SV_DispatchThreadID) {
+[numthreads(PAIR_GROUP_THREADS, 1, 1)] void Recollide(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     const uint32_t slotCount = PairsUsed(g_currentHalf);  // 間接の Dispatch(T-1637)
     if (slot < slotCount) {
@@ -518,7 +518,7 @@ void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
 }
 
     // --- λ と硬さの更新(組ごと。枠の後ろのスレッドはジョイントごと。T-1556)---------------------------------------
-    [numthreads(64, 1, 1)] void UpdateDuals(uint3 id : SV_DispatchThreadID) {
+    [numthreads(PAIR_GROUP_THREADS, 1, 1)] void UpdateDuals(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
     const uint32_t slotCount = PairsUsed(g_currentHalf);  // 間接の Dispatch(T-1637)
     if (slot < slotCount) {

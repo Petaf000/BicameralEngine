@@ -71,7 +71,7 @@ namespace bicameral::sim {
         constexpr uint32_t BROADPHASE_MAX_GROUPS = 65535;
 
         // physics_bindings.hlsli の PAIR_ARGS_*(組の池のパスの間接の Dispatch の引数。u2 の持ち主の始まり [2][n + 1] の後ろ。T-1637)
-        constexpr uint32_t PAIR_ARGS_SLOTS = 0;   // 組ごと(64 スレッドのグループ)
+        constexpr uint32_t PAIR_ARGS_SLOTS = 0;   // 組ごと(PAIR_GROUP_THREADS = 16 スレッドのグループ)
         constexpr uint32_t PAIR_ARGS_JOINTS = 3;  // 組ごと + 後ろにジョイントごと
         constexpr uint32_t PAIR_ARGS_CONVEX = 6;  // 組 1 つ = 1 グループ(丸めた凸の当たり)
         constexpr uint64_t PAIR_ARGS_WORDS = 9;
