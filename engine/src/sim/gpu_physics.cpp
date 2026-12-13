@@ -1,7 +1,7 @@
 // gpu_physics.cpp — 整数の AVBD の 1 刻みを GPU の Compute で走らせる(gpu_physics.h)。
 // パスを呼ぶ順番は CPU の PhysicsWorld::Substep と同じ。パスの間は全部の UAV の書き込みを待つ(グローバルな UAV バリア)。
-// 色の数と彩色の回数は GPU の中で決まるので、読み戻さずに固定の回数(PX_GPU_MAX_COLORS・colorRounds)だけ投げる
-// (空の色・塗る物の無い回は何もしない)。回数を詰めるのは T-0092(Work Graphs・間接の起動)。
+// 色の数は GPU の中で決まるので、読み戻さずに固定の数(PX_GPU_MAX_COLORS)だけ投げる(空の色は 0 グループの間接の Dispatch)。
+// 彩色は固定の回数(colorRounds)の並列の回の後、残りを 1 グループが塗り切る(ColorRemaining。回数は GPU が決める。T-1638)。
 #include "sim/gpu_physics.h"
 
 #include "gpu/resources.h"
@@ -25,7 +25,7 @@ namespace bicameral::sim {
         constexpr uint32_t COLOR_PREDICATE_UAV = 13;  // u13 色ごとの「その色の物がいる」(述語。T-0094)
 
         // shaders/CMakeLists.txt で入口ごとに作る .cso(Pass の順)
-        constexpr std::array<const char*, 29> SHADER_NAMES = {
+        constexpr std::array<const char*, 30> SHADER_NAMES = {
             "sim/physics_initialize.cso",         "sim/physics_begin_substep.cso",
             "sim/physics_broadphase.cso",         "sim/physics_narrowphase.cso",
             "sim/physics_prepare_manifolds.cso",  "sim/physics_color_round.cso",
@@ -40,17 +40,17 @@ namespace bicameral::sim {
             "sim/physics_grid_prepare.cso",       "sim/physics_grid_clear.cso",
             "sim/physics_grid_measure.cso",       "sim/physics_grid_count.cso",
             "sim/physics_grid_scan.cso",          "sim/physics_grid_fill.cso",
-            "sim/physics_solve_color_list.cso"};
+            "sim/physics_solve_color_list.cso",   "sim/physics_color_remaining.cso"};
 
         // 計測の表示名(Pass の順)
-        constexpr std::array<const char*, 31> PASS_NAMES = {
+        constexpr std::array<const char*, 32> PASS_NAMES = {
             "Initialize",        "BeginSubstep",    "Broadphase",     "Narrowphase",     "PrepareManifolds",
             "ColorRound",        "FinishColoring",  "Recollide",      "SolveColor",      "UpdateDuals",
             "UpdateVelocity",    "Finish",          "BuildManifolds", "CollectHeat",     "HeatSum",
             "HeatShare",         "HeatFinish",      "PeelRound",      "BuildJointLists", "UpdateJointDamage",
             "ConvexNarrowphase", "ConvexRecollide", "GridPrepare",    "GridClear",       "GridMeasure",
-            "GridCount",         "GridScan",        "GridFill",       "SolveColorList",  "BroadphaseGraph",
-            "SolveColorGraph"};
+            "GridCount",         "GridScan",        "GridFill",       "SolveColorList",  "ColorRemaining",
+            "BroadphaseGraph",   "SolveColorGraph"};
 
         // physics_bindings.hlsli の HEAT_BUFFER_BYTES(熱の帳簿 + 刻みの中の和。T-0542)
         constexpr uint64_t HEAT_BUFFER_BYTES = 56;
@@ -615,7 +615,8 @@ namespace bicameral::sim {
         RecordPass(list, debugRing, Pass::Finish, constants, m_bodyCount);
     }
 
-    // 彩色: 優先度を決める剥がし(PX_COLOR_PEEL_ROUNDS + 1 パス。T-1524)→ 回ごとに色の組を入れ替え、最後の回の結果を物に移す
+    // 彩色: 優先度を決める剥がし(PX_COLOR_PEEL_ROUNDS + 1 パス。T-1524)→ 回ごとに色の組を入れ替える並列の回(colorRounds)→
+    // 残りを 1 グループで塗り切る(T-1638)→ 最後の組の結果を物に移す
     void GpuPhysics::RecordColoring(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                     Constants constants) {
         for (uint32_t pass = 0; pass <= (uint32_t)PX_COLOR_PEEL_ROUNDS; ++pass) {
@@ -629,6 +630,7 @@ namespace bicameral::sim {
         }
 
         constants.colorIn = m_options.colorRounds % 2;
+        RecordPassGroups(list, debugRing, Pass::ColorRemaining, constants, 1);
         RecordPass(list, debugRing, Pass::FinishColoring, constants, m_bodyCount);
     }
 
