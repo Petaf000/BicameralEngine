@@ -70,7 +70,7 @@ namespace {
         const uint64_t micromoles = sim::LabGasMicromoles(80000, test::PAGES_ROOM_MILLIKELVIN);
         const auto units = sim::CellUnitsFromMicromoles(table, nitrogen, micromoles, 0, CELL_MM);
         const double reference = static_cast<double>(micromoles) * 1e-6 *
-                                 static_cast<double>(sim::GAS_REFERENCE_MOLAR_VOLUME_MM3) * 60000.0 /
+                                 static_cast<double>(sim::GasReferenceMolarVolume(table)) * 60000.0 /
                                  (500.0 * 500.0 * 500.0);
         Expect(units.has_value() && std::abs(static_cast<double>(*units) - reference) <= 1.0,
                "気体の µmol → 体積の単位が double の参照と ±1 の内");
