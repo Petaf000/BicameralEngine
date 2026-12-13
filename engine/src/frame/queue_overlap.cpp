@@ -4,14 +4,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 namespace bicameral::frame {
     namespace {
-
-        // 重なりが長さのこの割合か決まった長さより短い投入は「描画と重ならなかった」(2 つのキューの時計の揃えの揺れ
-        // 〔GetClockCalibration の組ごとに数 µs〕とタイムスタンプの切れ目を重なりと数えない)
-        constexpr double ALONE_OVERLAP_RATIO = 0.01;
-        constexpr double ALONE_OVERLAP_MILLISECONDS = 0.02;
 
         double Clip(double begin, double end, double from, double to) {
             return std::max(0.0, std::min(end, to) - std::max(begin, from));
@@ -93,7 +89,7 @@ namespace bicameral::frame {
     }
 
     void QueueOverlapMeter::AddSim(double beginMilliseconds, double endMilliseconds, uint32_t units,
-                                   double unitMilliseconds, uint64_t id) {
+                                   double unitMilliseconds, uint64_t id, std::span<const double> unitEndsMilliseconds) {
         if (endMilliseconds < beginMilliseconds)
             return;
 
@@ -101,7 +97,8 @@ namespace bicameral::frame {
                          .end = endMilliseconds,
                          .units = units,
                          .unitMilliseconds = unitMilliseconds,
-                         .id = id});
+                         .id = id,
+                         .unitEnds = {unitEndsMilliseconds.begin(), unitEndsMilliseconds.end()}});
         m_simLatestEnd = std::max(m_simLatestEnd.value_or(endMilliseconds), endMilliseconds);
     }
 
@@ -187,10 +184,16 @@ namespace bicameral::frame {
 
             const double length = sim.end - sim.begin;
             const double overlap = OverlapWithRender(sim.begin, sim.end);
-            const bool alone = overlap <= std::max(length * ALONE_OVERLAP_RATIO, ALONE_OVERLAP_MILLISECONDS);
+            const bool alone = OverlapCountsAsAlone(overlap, length);
             if (verdicts != nullptr) {
-                verdicts->push_back(
-                    {.id = sim.id, .alone = alone, .lengthMilliseconds = length, .overlapMilliseconds = overlap});
+                SimVerdict verdict{
+                    .id = sim.id, .alone = alone, .lengthMilliseconds = length, .overlapMilliseconds = overlap};
+                double unitBegin = sim.begin;
+                for (const double unitEnd : sim.unitEnds) {
+                    verdict.unitOverlapMilliseconds.push_back(OverlapWithRender(unitBegin, unitEnd));
+                    unitBegin = unitEnd;
+                }
+                verdicts->push_back(std::move(verdict));
             }
 
             ++window.simCount;

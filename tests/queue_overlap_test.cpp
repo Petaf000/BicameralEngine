@@ -137,8 +137,9 @@ namespace {
     void Verdicts() {
         QueueOverlapMeter meter;
         meter.AddRender(0.0, 8.0);
-        meter.AddSim(2.0, 10.0, 3, 8.0, 11);   // 描画と 6 ms 重なる
-        meter.AddSim(10.0, 11.0, 2, 1.0, 12);  // 重ならない
+        const std::vector<double> unitEnds{4.0, 8.0, 10.0};
+        meter.AddSim(2.0, 10.0, 3, 8.0, 11, unitEnds);  // 描画と 6 ms 重なる(単位ごとに 2・4・0 ms)
+        meter.AddSim(10.0, 11.0, 2, 1.0, 12);           // 重ならない
         meter.AddRender(20.0, 28.0);
         meter.AddSim(28.0, 28.01, 0, 0.0, 13);  // 抽出だけ(揺れの 0.02 ms 以下 = 重ならない)
 
@@ -150,6 +151,13 @@ namespace {
         EXPECT(verdicts.size() == 2 && Near(verdicts[0].lengthMilliseconds, 8.0));
         EXPECT(verdicts.size() == 2 && Near(verdicts[0].overlapMilliseconds, 6.0));
         EXPECT(verdicts.size() == 2 && verdicts[1].id == 12 && verdicts[1].alone);
+        EXPECT(verdicts.size() == 2 && verdicts[0].unitOverlapMilliseconds.size() == 3);
+        EXPECT(verdicts.size() == 2 && verdicts[0].unitOverlapMilliseconds.size() == 3 &&
+               Near(verdicts[0].unitOverlapMilliseconds[0], 2.0) && Near(verdicts[0].unitOverlapMilliseconds[1], 4.0) &&
+               Near(verdicts[0].unitOverlapMilliseconds[2], 0.0));
+        EXPECT(verdicts.size() == 2 && verdicts[1].unitOverlapMilliseconds.empty());  // 単位の終わりを渡さなければ空
+        EXPECT(frame::OverlapCountsAsAlone(0.02, 1.0) && !frame::OverlapCountsAsAlone(0.03, 1.0));
+        EXPECT(frame::OverlapCountsAsAlone(0.09, 10.0) && !frame::OverlapCountsAsAlone(0.11, 10.0));
 
         meter.AddRender(40.0, 48.0);
         meter.AddSim(48.0, 49.0, 1, 1.0, 14);

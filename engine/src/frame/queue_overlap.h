@@ -15,9 +15,21 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <vector>
 
 namespace bicameral::frame {
+
+    // 描画と重ならなかったと見なす重なり: 長さのこの割合か決まった長さ以下(2 つのキューの時計の揃えの揺れ〔GetClockCalibration の組ごとに
+    // 数 µs〕とタイムスタンプの切れ目を重なりと数えない)。投入ごとと単位ごとの分け方に使う(T-1643・T-1644)
+    inline constexpr double ALONE_OVERLAP_RATIO = 0.01;
+    inline constexpr double ALONE_OVERLAP_MILLISECONDS = 0.02;
+
+    [[nodiscard]] inline bool OverlapCountsAsAlone(double overlapMilliseconds, double lengthMilliseconds) {
+        return overlapMilliseconds <= (lengthMilliseconds * ALONE_OVERLAP_RATIO > ALONE_OVERLAP_MILLISECONDS
+                                           ? lengthMilliseconds * ALONE_OVERLAP_RATIO
+                                           : ALONE_OVERLAP_MILLISECONDS);
+    }
 
     // キューのタイムスタンプ → CPU の時計の ms(GetClockCalibration の 1 組。T-1594 の試作の ReadInterval と同じ揃え方)
     struct QueueClock {
@@ -72,6 +84,8 @@ namespace bicameral::frame {
         bool alone = false;                // 描画と重ならなかった(重なりが長さの 1 % か 0.02 ms 以下)
         double lengthMilliseconds = 0.0;   // リストの始めから終わりまで
         double overlapMilliseconds = 0.0;  // そのうち描画と重なった長さ
+        // 単位ごとの、描画と重なった長さ(AddSim に単位の終わりを渡した時だけ。単位 i はリストの始めか単位 i − 1 の終わりから)
+        std::vector<double> unitOverlapMilliseconds;
     };
 
     class QueueOverlapMeter {
@@ -79,9 +93,10 @@ namespace bicameral::frame {
         // 終わったリストの始めと終わり(CPU の時計の ms)。キューごとに投げた順に届く(キューは 1 本ずつ流す)
         void AddRender(double beginMilliseconds, double endMilliseconds);
         // units: その投入の単位の数・unitMilliseconds: 単位の GPU 時間の和(SimScheduler が読むのと同じ測り)・
-        // id: 数え終えた時に SimVerdict で返す印(呼ぶ側の読み戻しと組にする)
+        // id: 数え終えた時に SimVerdict で返す印(呼ぶ側の読み戻しと組にする)・
+        // unitEndsMilliseconds: 単位ごとの終わり(単位はリストの始めから続けて並ぶ。単位ごとの重なりを返す時だけ)
         void AddSim(double beginMilliseconds, double endMilliseconds, uint32_t units, double unitMilliseconds,
-                    uint64_t id = 0);
+                    uint64_t id = 0, std::span<const double> unitEndsMilliseconds = {});
 
         // 両方のキューで確かになった所まで(この後に届く区間はそこより後に始まる)を数えて window に足す。
         // simIdleFromMilliseconds: シミュのリストが GPU に 1 つも無い時の「今」(この後のシミュは今より後に始まる)。
@@ -106,6 +121,7 @@ namespace bicameral::frame {
             uint32_t units = 0;
             double unitMilliseconds = 0.0;
             uint64_t id = 0;
+            std::vector<double> unitEnds;
         };
 
         [[nodiscard]] double OverlapWithRender(double begin, double end) const;

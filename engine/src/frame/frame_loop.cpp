@@ -284,6 +284,7 @@ namespace bicameral::frame {
         // 重なった投入で、描画と重ならずに走った長さが単独の見積もりの和をこれだけ超えたら、見積もりが軽すぎる(重くなった)と読んで測り直す
         constexpr double ALONE_ESTIMATE_LOW_RATIO = 1.25;
         constexpr double ALONE_ESTIMATE_LOW_MILLISECONDS = 0.05;
+        constexpr double LIST_OVERHEAD_SMOOTHING = 0.1;  // リストの単位の外の仕事の長さの平均の重み
 
         // 描画が読む抽出の組と混ぜ方(SubmitRender。T-1575)
         struct ViewBlend {
@@ -555,6 +556,7 @@ namespace bicameral::frame {
                 AttachReplayMachine(options, m_device.Get(), m_recorder, m_replay);
                 m_rebuilds = parts.rebuilds;
                 m_tickCosts = sim::TickCostAccumulator(m_world->UnitsPerTick());
+                m_tickOverlaps = sim::TickCostAccumulator(m_world->UnitsPerTick());
                 m_unitAloneFrame.assign(m_world->UnitsPerTick(), UINT64_MAX);
                 m_simSlotCount = m_world->FrameSlotCount();
 
@@ -611,10 +613,11 @@ namespace bicameral::frame {
             void ReportSimReadback(const sim::WorldFrameReadback& readback, bool aloneProbe);
             void ReportSimCost(const sim::WorldFrameReadback& readback, bool aloneProbe);
             void ApplySimVerdicts();
-            void ReportAloneUnits(const PendingSimCost& cost);
+            double ReportUnitCosts(const PendingSimCost& cost, const SimVerdict& verdict);
             void ReportOverlapCredit(const PendingSimCost& cost, const SimVerdict& verdict);
             [[nodiscard]] bool WantsAloneProbe(SimCursor start, uint32_t unitCount) const;
             void WatchWeight(uint32_t firstUnit, std::span<const uint64_t> unitGpuTicks,
+                             std::span<const uint64_t> unitOverlapped,
                              std::span<const sim::WorldTickSummary> summaries);
             void ReportWeightWatch();
             [[nodiscard]] double TickBudgetMilliseconds() const;
@@ -842,8 +845,10 @@ namespace bicameral::frame {
             std::vector<uint64_t> m_unitAloneFrame;  // 単位ごとに、最後に単独の時間が届いたフレーム(UINT64_MAX = まだ)
             uint64_t m_lastAloneProbeFrame = 0;
             bool m_aloneEstimateLow = false;  // 重なった投入が見積もりより長く単独で走った(測り直す)
-            Stats m_interval;                 // この 1 秒
-            Stats m_lastInterval;             // 前の 1 秒(エディタの表示)
+            double m_listOverheadMilliseconds =
+                0.0;               // シミュのリストの単位の外の仕事(抽出・写し)の長さの平均(重ならなかった投入)
+            Stats m_interval;      // この 1 秒
+            Stats m_lastInterval;  // 前の 1 秒(エディタの表示)
             double m_lastIntervalSeconds = 0.0;
             Stats m_total;  // 全体
 
@@ -858,6 +863,7 @@ namespace bicameral::frame {
 
             // --- 重さの見張り(安全網の警告。T-0413・D-468): 本物の刻みが等速の予算を超えたら警告する ---
             sim::TickCostAccumulator m_tickCosts{1};
+            sim::TickCostAccumulator m_tickOverlaps{1};  // 同じ組み方で「描画と重なった単位の数」を刻みごとに(T-1644)
             WeightWatch m_weightWatch;
 
             // --- 遊びの指標(T-0432。エディタだけ。本物の刻みの合間に回す)---
@@ -1400,15 +1406,27 @@ namespace bicameral::frame {
         // 渡すのは描画と重ならなかった投入だけ(重なった投入の時間は描画の間に伸びた長さ。T-1644)。飛ばした投入をまたぐ刻みは
         // TickCostAccumulator が数えない(単位の番号が続かない)
         void FrameLoop::WatchWeight(uint32_t firstUnit, std::span<const uint64_t> unitGpuTicks,
+                                    std::span<const uint64_t> unitOverlapped,
                                     std::span<const sim::WorldTickSummary> summaries) {
             std::vector<sim::TickCost> costs;
             (void)m_tickCosts.Add(firstUnit, unitGpuTicks, summaries, costs);
+            // 描画と重なった単位を含む刻み(同じ組み方で数える = costs と同じ刻みが同じ順に並ぶ)
+            std::vector<sim::TickCost> overlaps;
+            const std::vector<uint64_t> none(unitOverlapped.empty() ? unitGpuTicks.size() : 0, 0);
+            (void)m_tickOverlaps.Add(firstUnit,
+                                     unitOverlapped.empty() ? std::span<const uint64_t>(none) : unitOverlapped,
+                                     summaries, overlaps);
             const double allowance = TickAllowanceAtSpeed(TickBudgetMilliseconds(), m_worldSpeed);
-            for (const sim::TickCost& cost : costs) {
+            for (size_t index = 0; index < costs.size(); ++index) {
+                const sim::TickCost& cost = costs[index];
+                const double milliseconds = TimestampMilliseconds(cost.gpuTimestampTicks, m_computeFrequency);
+                // 描画と重なった単位を含む刻みは下限しか分からない: 下限が予算に入るなら数えない(重いとも軽いとも言えない)
+                const bool lowerBound = index < overlaps.size() && overlaps[index].gpuTimestampTicks > 0;
+                if (lowerBound && milliseconds <= allowance)
+                    continue;
+
                 m_weightWatch.Note(
-                    {.tick = cost.tick,
-                     .gpuMilliseconds = TimestampMilliseconds(cost.gpuTimestampTicks, m_computeFrequency),
-                     .scheduledBlocks = cost.scheduledBlocks},
+                    {.tick = cost.tick, .gpuMilliseconds = milliseconds, .scheduledBlocks = cost.scheduledBlocks},
                     allowance);
             }
         }
@@ -1611,19 +1629,26 @@ namespace bicameral::frame {
                     m_scheduler.ReportUnitTime(unit,
                                                TimestampMilliseconds(readback.unitGpuTicks[index], m_computeFrequency));
                 }
-                WatchWeight(readback.firstUnit, readback.unitGpuTicks, readback.summaries);
+                WatchWeight(readback.firstUnit, readback.unitGpuTicks, {}, readback.summaries);
             }
             if (!timed)
                 return;
 
+            // 単位はリストの始めから続けて並ぶ(GpuWorld・ProbeSim のタイムスタンプ: 始め・単位 i の終わり …)
             double unitMilliseconds = 0.0;
-            for (const uint64_t ticks : readback.unitGpuTicks)
+            std::vector<double> unitEnds;
+            unitEnds.reserve(readback.unitGpuTicks.size());
+            uint64_t unitEnd = readback.gpuBeginTimestamp;
+            for (const uint64_t ticks : readback.unitGpuTicks) {
                 unitMilliseconds += TimestampMilliseconds(ticks, m_computeFrequency);
+                unitEnd += ticks;
+                unitEnds.push_back(m_simClock.Milliseconds(unitEnd));
+            }
 
             const uint64_t id = ++m_simCostCount;
             m_queueOverlap.AddSim(m_simClock.Milliseconds(readback.gpuBeginTimestamp),
                                   m_simClock.Milliseconds(readback.gpuEndTimestamp),
-                                  static_cast<uint32_t>(readback.unitGpuTicks.size()), unitMilliseconds, id);
+                                  static_cast<uint32_t>(readback.unitGpuTicks.size()), unitMilliseconds, id, unitEnds);
             if (!classify)
                 return;
 
@@ -1654,35 +1679,60 @@ namespace bicameral::frame {
                 if (cost.unitGpuTicks.empty())
                     continue;  // 抽出だけの投入
 
-                if (verdict.alone)
-                    ReportAloneUnits(cost);
-                else if (!cost.aloneProbe)
+                const double unitMilliseconds = ReportUnitCosts(cost, verdict);
+                if (verdict.alone) {
+                    // リストの単位の外の仕事(抽出・読み戻しの写し)の長さを覚える(重なった投入の陰の分を出す時に足す)。
+                    // 重ねずに測った投入でなければ「陰で進んだ分 0」も予算へ(陰が無い場面で予算を戻す)
+                    const double overhead = std::max(verdict.lengthMilliseconds - unitMilliseconds, 0.0);
+                    m_listOverheadMilliseconds += (overhead - m_listOverheadMilliseconds) * LIST_OVERHEAD_SMOOTHING;
+                    m_aloneEstimateLow = false;
+                    if (!cost.aloneProbe)
+                        m_scheduler.ReportOverlapCredit(0.0);
+                } else if (!cost.aloneProbe) {
                     ReportOverlapCredit(cost, verdict);
+                }
             }
 
             m_simVerdicts.clear();
         }
 
-        // 描画と重ならなかった投入: 単位の単独の時間。重ねずに測った投入でなければ「陰で進んだ分 0」も予算へ(陰が無い場面で予算を戻す)
-        void FrameLoop::ReportAloneUnits(const PendingSimCost& cost) {
+        // 単位ごと: 描画と重ならなかった単位の時間だけを SimScheduler の見積もりへ(重なった単位の時間は描画の間に伸びた長さ)。
+        // 重さの見張りへは、重なった単位を下限(長さ − 重なり = 描画の間は進まなかったと見た時間)にして渡す(下限でも予算を超えた刻みは
+        // 確かに超えている。T-1644)。返すのは単位の時間の和
+        double FrameLoop::ReportUnitCosts(const PendingSimCost& cost, const SimVerdict& verdict) {
             const uint32_t unitsPerTick = m_world->UnitsPerTick();
+            const bool perUnit = verdict.unitOverlapMilliseconds.size() == cost.unitGpuTicks.size();
+            std::vector<uint64_t> lowerTicks(cost.unitGpuTicks.size());
+            std::vector<uint64_t> overlapped(cost.unitGpuTicks.size());
+            double sum = 0.0;
             for (size_t index = 0; index < cost.unitGpuTicks.size(); ++index) {
                 const auto unit = static_cast<uint32_t>((cost.firstUnit + index) % unitsPerTick);
-                m_scheduler.ReportUnitTime(unit, TimestampMilliseconds(cost.unitGpuTicks[index], m_computeFrequency));
-                m_unitAloneFrame[unit] = m_frameNumber;
+                const double milliseconds = TimestampMilliseconds(cost.unitGpuTicks[index], m_computeFrequency);
+                const double overlap = perUnit ? verdict.unitOverlapMilliseconds[index]
+                                               : (verdict.alone ? 0.0 : milliseconds);
+                sum += milliseconds;
+                if (OverlapCountsAsAlone(overlap, milliseconds)) {
+                    m_scheduler.ReportUnitTime(unit, milliseconds);
+                    m_unitAloneFrame[unit] = m_frameNumber;
+                    lowerTicks[index] = cost.unitGpuTicks[index];
+                    continue;
+                }
+
+                const double share = milliseconds > 0.0 ? std::max(milliseconds - overlap, 0.0) / milliseconds : 0.0;
+                lowerTicks[index] = static_cast<uint64_t>(static_cast<double>(cost.unitGpuTicks[index]) * share);
+                overlapped[index] = 1;
             }
 
-            m_aloneEstimateLow = false;
-            WatchWeight(cost.firstUnit, cost.unitGpuTicks, cost.summaries);
-            if (!cost.aloneProbe)
-                m_scheduler.ReportOverlapCredit(0.0);
+            WatchWeight(cost.firstUnit, lowerTicks, overlapped, cost.summaries);
+
+            return sum;
         }
 
-        // 描画と重なった投入: シミュが描画の陰で進めた仕事 = 単独の見積もりの和 − 描画と重ならずに走った長さ(0〜重なった長さ)。
-        // リストの長さは抽出と読み戻しの写しも含む(見積もりの和には入らない)ので、陰の分は少なめに出る(予算は控えめの側)
+        // 描画と重なった投入: シミュが描画の陰で進めた仕事 = 単独で走った時の長さの見積もり(単位の単独の時間の和 + リストの単位の外の仕事)
+        // − 描画と重ならずに走った長さ(0〜重なった長さ)
         void FrameLoop::ReportOverlapCredit(const PendingSimCost& cost, const SimVerdict& verdict) {
             const uint32_t unitsPerTick = m_world->UnitsPerTick();
-            double aloneMilliseconds = 0.0;
+            double aloneMilliseconds = m_listOverheadMilliseconds;
             for (size_t index = 0; index < cost.unitGpuTicks.size(); ++index) {
                 const double estimate = m_scheduler.UnitMilliseconds(
                     static_cast<uint32_t>((cost.firstUnit + index) % unitsPerTick));
