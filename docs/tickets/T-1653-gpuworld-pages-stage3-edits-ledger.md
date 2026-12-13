@@ -1,6 +1,6 @@
 # T-1653 GpuWorld をページへ移す段 3: 置く・つつく・見る体積・要約(ledger)・物質の付け替え(ADR-0643 の段 3)
 
-- Status: Doing(2026-12-14 wt2・ブランチ t-1653-pages-stage3)
+- Status: Review(2026-12-14 wt2・ブランチ t-1653-pages-stage3 = 試験が通りマージ待ち)
 - 種類: 工学
 - PC: 必須(ビルドと試験)
 - マイルストーン: R-13a の関門(D-750 = 既定の世界の切り替えは気体・液体・物が新しい世界に入ってから)/ 列 C
@@ -14,10 +14,10 @@ Pages の道(GpuWorldOptions::truth = Pages。既定は木のまま = 段 8 の 
 ## 完了条件
 - [x] 1 セルの式を共通の 1 か所(shaders/common/cell_page_edit.hlsli)・GPU の段(shaders/sim/gpu_world_pages.hlsl)・CPU の参照(sim/gpu_world_pages.cpp)
 - [x] GpuWorld の Pages の道: 当てる単位・要約(ledger + ページの区画のハッシュ)・見る体積・付け替え・物質の印(sim/gpu_world_page_steps.cpp)
-- [ ] Pages の道の CPU の参照とビット単位で同じ(gpu_world_pages の 4 = 置き場・ledger・区画・見る体積)
-- [ ] record/play を 2 回で同じハッシュ(gpu_world_pages の 4 の 2 回目)
-- [ ] ledger が置いた量と一致(gpu_world_pages の 4・cell_page_edit)
-- [ ] 木の道のハッシュ不変(gpu_world・gpu_world_reference・gpu_world_copy・window_newworld_record / play)・release の警告 0・dxil_alloca_check・float_check・archmap --check
+- [x] Pages の道の CPU の参照とビット単位で同じ(gpu_world_pages の 4 = 置き場・ledger・区画・見る体積)
+- [x] record/play を 2 回で同じハッシュ(gpu_world_pages の 4 の 2 回目)
+- [x] ledger が置いた量と一致(gpu_world_pages の 4・cell_page_edit)
+- [x] 木の道のハッシュ不変(gpu_world・gpu_world_reference・gpu_world_copy・window_newworld_record / play)・release の警告 0・dxil_alloca_check・float_check・archmap --check
 
 ## 判断待ち(仮で進めたもの)
 - **Q241【エンジン】要約の ledger と置くコマンドの量の単位を µmol から体積へ替えるか**: おすすめ = 体積を **仮(ユーザー未確認)** で入れた(ADR-0654 の 2)。
@@ -58,4 +58,5 @@ Pages の道(GpuWorldOptions::truth = Pages。既定は木のまま = 段 8 の 
   (CPU の参照も同じく読まないので GPU と CPU は合い、置いた量との比べで分かった)。直した後 gpu_world_pages は通った(段 3 の比べ・record/play の 2 回目とも)。
 - (前の作業役の)引き継ぎ: rebase main(t-1652 は main に入った)→ release のビルド → GPU の試験(gpu_world_pages は初回のシェーダーのキャッシュで 10〜15 分・上限 1800 秒)を
   順に投げた。gpu_world_pages の 4(段 3 の比べ)はまだ一度も GPU で流していない。落ちたら: 区画のハッシュ・使う印(器の段がスロットを返すか)・見る体積の順に疑う。
-
+- 2026-12-14 wt2: rebase main(t-1644 の後)→ release のビルド(警告 0)→ CPU の cell_page_*・cell_plane_layout・float_check_*・dxil_alloca_check(10 本)と
+  GPU の gpu_world・gpu_world_pages・gpu_world_reference・gpu_crossdevice_world・gpu_world_copy・window_newworld_record / play(7 本)が通った・archmap --check OK。
