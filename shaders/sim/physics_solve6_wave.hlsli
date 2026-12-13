@@ -1,5 +1,5 @@
 // physics_solve6_wave.hlsli — 物の 6×6(PxSolveSymmetric6)を 1 ウェーブの 27 レーンで分けて解く(T-0095)。
-// 入力は共有メモリの和(physics_bindings.hlsli の g_systemSum。慣性の項も入っている)、出力は解 x(全部のレーンが同じ値を持つ)。
+// 入力はレーンごとの要素の和(physics_bindings.hlsli の ReduceSystemInWave。慣性の項も入っている)、出力は解 x(全部のレーンが同じ値を持つ)。
 //
 // レーン t < 21 は下三角の要素 (r, c)(t = r(r+1)/2 + c)、t = 21〜26 は右辺の成分 r = t − 21 を持つ(レジスタ。共有メモリもバリアも使わない)。
 // 1 つの要素に対する演算(尺度合わせ・Cholesky・前進と後退の代入)の式と項は PxSolveSymmetric6(shaders/common/physics_math.hlsli)と同じで、
@@ -8,7 +8,7 @@
 //     64bit の整数の引き算は 2^64 を法として順番に依存しないので、結果はビット一致する。
 //   - 前進の代入は Cholesky の列と一緒に進める(z_j は L_jj ができた時点で決まる)。後退の代入は右辺のレーンが下から順に。
 // 1 回の解の待ち時間: 割り算 27 → 12 段・平方根 6 段・64bit の積 約 70 → 11 段(T-0093: 1 スレッドで約 42 µs だった)。
-// 使えるのは、ウェーブが 32 レーン以上で、1 物を解くグループ(64 スレッド)の幅以下のとき(グループの先頭がウェーブの先頭に揃う)。
+// 使えるのは、ウェーブが 32 レーン以上のとき(1 物を解くグループ 32 スレッドが 1 ウェーブに収まり、グループの先頭がウェーブの先頭に揃う。T-1628)。
 // それ以外(WARP の狭いウェーブなど)は、呼ぶ側が 1 スレッドで PxSolveSymmetric6 を解く(physics_bindings.hlsli の CanSolveInWave)。
 #ifndef BICAMERAL_PHYSICS_SOLVE6_WAVE_HLSLI
 #define BICAMERAL_PHYSICS_SOLVE6_WAVE_HLSLI
