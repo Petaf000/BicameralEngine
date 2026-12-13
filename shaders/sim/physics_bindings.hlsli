@@ -2,10 +2,12 @@
 // バッファの結び方・ルート定数・組の置き場所の部品。ルート署名は engine/src/sim/gpu_physics.cpp の ROOT_LAYOUT と同じ順。
 // Work Graph のノードも同じグローバルのルート署名で動く(ノードごとのローカルのルート署名は使わない)。
 //
-// 組の置き場所: 組は「持ち主」の物の枠(1 物 slotsPerBody 個)に、相手の番号の昇順で入る(持ち主 = 片方が動かない物なら動く方、それ以外は OwnsDynamicPair)。
+// 組の置き場所: 組は池(枠 pairCapacity 個)に、持ち主の番号の順・持ち主の中は相手の番号の昇順で入る
+// (持ち主 = 片方が動かない物なら動く方、それ以外は OwnsDynamicPair)。持ち主ごとに数える → 前の和で始まり → 埋める(T-1637・ADR-0649)
+// ので、持ち主 1 つの組の数に上限は無く、池の全体の数だけがある。
 // 枠は 2 組あり(currentHalf が今の小刻み、もう片方が前の小刻み)、前の小刻みの同じ組から引き継ぐ。点が 0 の枠は「組が無い」。
 // 動く物は、自分が入っている組の枠の一覧(incident)を持つ。並びは原子的な加算の順で決まらないが、読む側(6×6 の和・彩色の隣)は順番に依存しない。
-// 枠・一覧・色が足りなかったら統計の overflow に印を付ける(テストが落とす。M1 の原理の確認なので数は固定。上限なしは T-0045)。
+// 池・一覧・色が足りなかったら統計の overflow に印を付ける(テストが落とす)。
 #ifndef BICAMERAL_PHYSICS_BINDINGS_HLSLI
 #define BICAMERAL_PHYSICS_BINDINGS_HLSLI
 
@@ -26,14 +28,14 @@ struct ManifoldHeader {
 };
 
 // --- 結び付け(gpu_physics.cpp の GpuPhysicsBinding と同じ順)---
-// u1 組の見出し [2][bodyCount × slotsPerBody] / u2 持ち主の枠の使っている数 [2][bodyCount] /
-// u3 枠の相手の番号(今の小刻み)[bodyCount × slotsPerBody] / u4 物の組の一覧(枠の番号 | 物が A なら INCIDENT_IS_A)[bodyCount × incidentPerBody] /
+// u1 組の見出し [2][pairCapacity] / u2 持ち主の組の始まり [2][bodyCount + 1] + 組の池のパスの間接の引数(T-1637)/
+// u3 枠の相手と持ち主の番号(今の小刻み)[2][pairCapacity] + 広域の選別の格子 / u4 物の組の一覧(枠の番号 | 物が A なら INCIDENT_IS_A)[bodyCount × incidentPerBody] /
 // u5 一覧の数 [bodyCount] / u6 β の「触れている質量」(mg)[bodyCount] / u7 彩色の回ごとの色(交互に読み書き)[2][bodyCount] /
-// u8 統計(GpuPhysicsStats)/ u9 組の点 [2][bodyCount × slotsPerBody][PX_MANIFOLD_POINTS] /
-// u10 枠の接触の幾何(Work Graph の NarrowphaseNode → Compute の BuildManifolds。T-0092。丸めた凸の組は physics_convex.hlsl が書く。T-1591)[bodyCount × slotsPerBody] /
+// u8 統計(GpuPhysicsStats)/ u9 組の点 [2][pairCapacity][PX_MANIFOLD_POINTS] /
+// u10 枠の接触の幾何(Work Graph の NarrowphaseNode → Compute の BuildManifolds。T-0092。丸めた凸の組は physics_convex.hlsl が書く。T-1591)[pairCapacity] /
 // u11 色ごとの Work Graph の GPU の入力(D3D12_NODE_GPU_INPUT × PX_GPU_MAX_COLORS)/ u12 色ごとの物の一覧 [PX_GPU_MAX_COLORS][bodyCount] /
 // u13 色ごとの「その色の物がいる」(uint64 × PX_GPU_MAX_COLORS。色ごとの解の述語。T-0094)/
-// u14 熱の入口 [substeps][bodyCount × slotsPerBody][PX_MANIFOLD_POINTS](PxHeatEntry。T-0542)/
+// u14 熱の入口 [substeps][pairCapacity][PX_MANIFOLD_POINTS](PxHeatEntry。T-0542)/
 // u15 熱の帳簿(PxHeatLedger 32 バイト + 刻みの中の和 HEAT_SUM_*)/
 // u16 ジョイント [max(1, jointCount)](PxJoint。T-1556)/
 // u17 物ごとのジョイントの一覧(詰めた一覧: 始まり n + 1・書いた数 n・中身。ジョイントの番号 | 物が A なら INCIDENT_IS_A。動く物だけ。T-1602)/
@@ -65,7 +67,7 @@ ByteAddressBuffer g_convexPool : register(t3);
 
 cbuffer RootConstants : register(b0) {
     uint32_t g_bodyCount;
-    uint32_t g_slotsPerBody;
+    uint32_t g_pairCapacity;  // 組の池の枠の数(全体。持ち主ごとの上限は無い。T-1637)
     uint32_t g_incidentPerBody;
     uint32_t g_currentHalf;  // 今の小刻みの組の枠(0 / 1)
     uint32_t g_tickLow;
@@ -98,11 +100,11 @@ static const uint32_t STATS_CONTACT_COUNT = 8;
 static const uint32_t STATS_COLOR_COUNT = 12;
 static const uint32_t STATS_SOLVE_FAILURES = 16;
 static const uint32_t STATS_OVERFLOW = 20;
-static const uint32_t STATS_SLOTS_NEEDED = 24;     // あふれた持ち主が要った枠の数の最大(あふれなければ 0。T-1602)
+static const uint32_t STATS_PAIRS_NEEDED = 24;     // 小刻みの組の数(池の全体)の最大。池より多ければあふれ(T-1637)
 static const uint32_t STATS_INCIDENT_NEEDED = 28;  // あふれた物が要った組の一覧の数の最大(あふれなければ 0。T-1602)
 
 // --- overflow の印 ---
-static const uint32_t OVERFLOW_SLOTS = 1;      // 持ち主の枠が足りない
+static const uint32_t OVERFLOW_SLOTS = 1;      // 組の池が足りない(T-1637 から池の全体の数)
 static const uint32_t OVERFLOW_INCIDENT = 2;   // 物の組の一覧が足りない
 static const uint32_t OVERFLOW_UNCOLORED = 4;  // 彩色の回数が足りない(塗れなかった物がある)
 static const uint32_t OVERFLOW_COLORS = 8;     // 色の数が PX_GPU_MAX_COLORS を超えた
@@ -113,7 +115,7 @@ static const uint32_t INCIDENT_IS_A = 0x80000000u;
 
 // --- 小さな部品 -------------------------------------------------------------------------------
 uint32_t ManifoldIndex(uint32_t manifoldHalf, uint32_t slot) {
-    return manifoldHalf * g_bodyCount * g_slotsPerBody + slot;
+    return manifoldHalf * g_pairCapacity + slot;
 }
 
 uint64_t CurrentTick() {
@@ -129,14 +131,44 @@ void Flag(uint32_t bit) {
     g_stats.InterlockedOr(STATS_OVERFLOW, bit);
 }
 
+// --- 組の池(T-1637・ADR-0649。広域の選別の格子〔GridCount・GridScan・GridFill〕と同じ「数える → 前の和 → 埋める」)---
+// u2: 小刻みの組ごとに持ち主の始まり [2][bodyCount + 1](最後 = その小刻みの組の数。Broadphase が数を書き、PairScan が始まりに直す)。
+//     池より多い時は始まりを池の大きさで切る(後ろの持ち主の組が落ちる。overflow の印)。その後ろに組の池のパスの間接の引数(PAIR_ARGS_*)。
+// u3: [0, pairCapacity) 枠の相手 / [pairCapacity, 2 × pairCapacity) 枠の持ち主(PairFill が書く)/ その後ろに広域の選別の格子
+uint32_t PairStartIndex(uint32_t manifoldHalf, uint32_t owner) {
+    return manifoldHalf * (g_bodyCount + 1) + owner;
+}
+
+uint32_t PairStart(uint32_t manifoldHalf, uint32_t owner) {
+    return min(g_slotCounts[PairStartIndex(manifoldHalf, owner)], g_pairCapacity);
+}
+
+uint32_t PairsUsed(uint32_t manifoldHalf) {  // その小刻みの組の数(池の大きさまで)
+    return PairStart(manifoldHalf, g_bodyCount);
+}
+
+uint32_t PairOther(uint32_t slot) {
+    return g_candidates[slot];
+}
+
+uint32_t PairOwner(uint32_t slot) {
+    return g_candidates[g_pairCapacity + slot];
+}
+
+// 組の池のパスの間接の Dispatch の引数(u2 の始まりの後ろ。PairScan が書き、gpu_physics.cpp が引数のバッファへ写す)
+static const uint32_t PAIR_ARGS_SLOTS = 0;   // 組ごと(64 スレッドのグループ)
+static const uint32_t PAIR_ARGS_JOINTS = 3;  // 組ごと + 後ろにジョイントごと
+static const uint32_t PAIR_ARGS_CONVEX = 6;  // 組 1 つ = 1 グループ(x を CONVEX_GRID_WIDTH で折り返す)
+static const uint32_t PAIR_ARGS_WORDS = 9;
+static const uint32_t PAIR_CONVEX_GRID_WIDTH = 1024;  // physics_convex.hlsl の CONVEX_GRID_WIDTH
+
+uint32_t PairArgsIndex(uint32_t word) {
+    return 2 * (g_bodyCount + 1) + word;
+}
+
 // 今の小刻みの、点がある組の枠か
 bool IsLiveSlot(uint32_t slot) {
-    if (slot >= g_bodyCount * g_slotsPerBody)
-        return false;
-
-    const uint32_t owner = slot / g_slotsPerBody;
-    const uint32_t k = slot % g_slotsPerBody;
-    if (k >= g_slotCounts[g_currentHalf * g_bodyCount + owner])
+    if (slot >= PairsUsed(g_currentHalf))
         return false;
 
     return g_manifolds[ManifoldIndex(g_currentHalf, slot)].count > 0;
@@ -159,7 +191,7 @@ static const uint32_t HEAT_BUFFER_BYTES = 56;
 
 // 入口の番号(小刻み substep の枠 slot の点 k)
 uint32_t HeatEntryIndex(uint32_t substep, uint32_t slot, uint32_t k) {
-    return (substep * g_bodyCount * g_slotsPerBody + slot) * PX_MANIFOLD_POINTS + k;
+    return (substep * g_pairCapacity + slot) * PX_MANIFOLD_POINTS + k;
 }
 
 // 組(PxManifold、3 KB)を丸ごと局所に持つ関数は置かない: 組を局所に持つ Compute のパスは、別のキューの仕事(窓の描画)が割り込むと
@@ -176,15 +208,15 @@ struct GpuPreviousManifold {
     PxContactPoint Point(uint32_t j) { return g_points[PointIndex(index, j)]; }
 };
 
-// 前の小刻みの同じ組(持ち主の枠を探す。無ければ count = 0)
+// 前の小刻みの同じ組(前の小刻みの持ち主の始まりから終わりまでを探す。無ければ count = 0)
 GpuPreviousManifold FindPrevious(uint32_t owner, uint32_t a, uint32_t b) {
     const uint32_t previousHalf = 1 - g_currentHalf;
-    const uint32_t count = g_slotCounts[previousHalf * g_bodyCount + owner];
+    const uint32_t end = PairStart(previousHalf, owner + 1);
     GpuPreviousManifold previous;
     previous.index = 0;
     previous.count = 0;
-    for (uint32_t k = 0; k < count; ++k) {
-        const uint32_t index = ManifoldIndex(previousHalf, owner * g_slotsPerBody + k);
+    for (uint32_t slot = PairStart(previousHalf, owner); slot < end; ++slot) {
+        const uint32_t index = ManifoldIndex(previousHalf, slot);
         if (g_manifolds[index].count > 0 && g_manifolds[index].bodyA == a && g_manifolds[index].bodyB == b) {
             previous.index = index;
             previous.count = g_manifolds[index].count;
@@ -285,8 +317,8 @@ uint32_t NeighborOf(uint32_t i, uint32_t e) {
 
 // --- 広域の選別と接触の生成(Compute の Broadphase・Narrowphase と Work Graph の physics_graph.hlsl が共有)-----------------
 // 動く物どうしの組 (i, j) の持ち主が i か: 番号の偶奇が同じなら小さい方、違えば大きい方(T-1524)。
-// いつも小さい方にすると、番号の小さい物が山の下で近い相手を全部持って枠(slotsPerBody)があふれる。
-// 偶奇で分けると 1 物の持つ組がおよそ半分になる。組の見出しの bodyA・bodyB は持ち主によらず番号の小さい方・大きい方
+// いつも小さい方にすると、番号の小さい物が山の下で近い相手を全部持つ(T-1637 の前は持ち主ごとの枠があふれた)。
+// 偶奇で分けると 1 物の持つ組がおよそ半分になる(PairFill の 1 スレッドの仕事が揃う)。組の見出しの bodyA・bodyB は持ち主によらず番号の小さい方・大きい方
 bool OwnsDynamicPair(uint32_t i, uint32_t j) {
     return ((i ^ j) & 1) == 0 ? i < j : i > j;
 }
@@ -328,7 +360,7 @@ uint32_t GridBucketCount() {
 }
 
 uint32_t GridHeaderIndex(uint32_t word) {
-    return g_bodyCount * g_slotsPerBody + word;
+    return 2 * g_pairCapacity + word;  // 組の池の相手と持ち主の後ろ(T-1637)
 }
 
 uint32_t GridCountIndex(uint32_t bucket) {  // 数(GridScan の後は GridFill の書き込み位置)
@@ -423,11 +455,10 @@ bool GridBoxesOverlap(int3 lowA, int3 highA, uint32_t j) {
     return all(lowA <= highB) && all(lowB <= highA);
 }
 
-// 候補 j を持ち主 i の枠へ番号の昇順に入れる。枠が埋まっていれば大きい番号の方を落とす(印は呼ぶ側の NoteSlotsNeeded)
-// (総当たりが番号の昇順に入れて、埋まった後を落とすのと同じ中身)
-uint32_t InsertCandidate(uint32_t i, uint32_t count, uint32_t j) {
-    const uint32_t base = i * g_slotsPerBody;
-    if (count == g_slotsPerBody) {
+// 候補 j を持ち主の枠 [base, base + limit) へ番号の昇順に入れる。埋まっていれば大きい番号の方を落とす
+// (数えるだけの回は limit = 0 で何も書かない。埋める回の limit は数えた数なので、池があふれて切られた時だけ落ちる。T-1637)
+uint32_t InsertCandidate(uint32_t base, uint32_t limit, uint32_t count, uint32_t j) {
+    if (count == limit) {
         if (count == 0 || j > g_candidates[base + count - 1])
             return count;
 
@@ -442,15 +473,6 @@ uint32_t InsertCandidate(uint32_t i, uint32_t count, uint32_t j) {
 
     g_candidates[base + k] = j;
     return count + 1;
-}
-
-// 持ち主の候補が枠より多かったら、印と要った枠の数(計器。T-1602。あふれた時だけ原子的な操作)
-void NoteSlotsNeeded(uint32_t needed, uint32_t count) {
-    if (needed <= count)
-        return;
-
-    Flag(OVERFLOW_SLOTS);
-    g_stats.InterlockedMax(STATS_SLOTS_NEEDED, needed);
 }
 
 // 持ち主 i(動く・世界にいる)と相手 j を組にするか(総当たりと格子で共通の判定)
@@ -471,31 +493,30 @@ bool IsCandidatePair(uint32_t i, PxBody self, uint32_t j, PxParameters p, int64_
     return margin >= 0 && !IsJoinedPair(i, j);  // D-739: 直接ジョイントでつながった組は当たりを取らない
 }
 
-// 総当たり(格子が無いとき・持ち主が大きい物のとき)
-uint32_t CollectCandidatesAll(uint32_t i, PxBody self, PxParameters p, int64_t rate) {
+// 総当たり(格子が無いとき・持ち主が大きい物のとき)。候補の数を返す
+uint32_t CollectCandidatesAll(uint32_t i, PxBody self, PxParameters p, int64_t rate, uint32_t base, uint32_t limit) {
     uint32_t count = 0;
-    uint32_t needed = 0;  // 枠が足りなくても数え続ける(計器: 要った枠の数。T-1602)
+    uint32_t needed = 0;
     for (uint32_t j = 0; j < g_bodyCount; ++j) {
         if (!IsCandidatePair(i, self, j, p, rate))
             continue;
 
         needed += 1;
-        count = InsertCandidate(i, count, j);
+        count = InsertCandidate(base, limit, count, j);
     }
 
-    NoteSlotsNeeded(needed, count);
-    return count;
+    return needed;
 }
 
 // 格子: 自分のかかる格子の箱を回し、同じ相手を 1 度だけ見る(2 つの物の格子の範囲の重なりの下の隅の格子でだけ数える)。
-// 箱が重ならない相手は判定にかけない。大きい物は一覧から
-uint32_t CollectCandidatesInGrid(uint32_t i, PxBody self, PxParameters p, int64_t rate) {
+// 箱が重ならない相手は判定にかけない。大きい物は一覧から。候補の数を返す
+uint32_t CollectCandidatesInGrid(uint32_t i, PxBody self, PxParameters p, int64_t rate, uint32_t base, uint32_t limit) {
     const int3 low = GridLoad3(i, GRID_BODY_CELL);
     const int3 boxLow = GridLoad3(i, GRID_BODY_BOX_LOW);
     const int3 boxHigh = GridLoad3(i, GRID_BODY_BOX_HIGH);
     const uint32_t info = GridInfo(i);
     uint32_t count = 0;
-    uint32_t needed = 0;  // 計器: 要った枠の数(T-1602)
+    uint32_t needed = 0;
     for (uint32_t cell = 0; cell < GRID_CELLS_PER_BODY; ++cell) {
         int3 offset;
         if (!GridCellOffset(info, cell, offset))
@@ -521,7 +542,7 @@ uint32_t CollectCandidatesInGrid(uint32_t i, PxBody self, PxParameters p, int64_
                 continue;
 
             needed += 1;
-            count = InsertCandidate(i, count, j);
+            count = InsertCandidate(base, limit, count, j);
         }
     }
 
@@ -532,18 +553,18 @@ uint32_t CollectCandidatesInGrid(uint32_t i, PxBody self, PxParameters p, int64_
             continue;
 
         needed += 1;
-        count = InsertCandidate(i, count, j);
+        count = InsertCandidate(base, limit, count, j);
     }
 
-    NoteSlotsNeeded(needed, count);
-    return count;
+    return needed;
 }
 
 // Broadphase(physics_step.hlsl)の 1 グループのスレッド数(gpu_physics.cpp の BROADPHASE_GROUP_THREADS と同じ)
 static const uint32_t BROADPHASE_GROUP_THREADS = 16;
 
-// 持ち主 i の、近い相手を番号の昇順に g_candidates へ。枠の数を返す
-uint32_t CollectCandidates(uint32_t i) {
+// 持ち主 i の近い相手の数を返し、枠 [base, base + limit) へ番号の昇順に入れる(limit = 0 なら数えるだけ。T-1637:
+// Broadphase が数え、PairScan が始まりを出し、PairFill が同じ判定でもう 1 度回って埋める)
+uint32_t CollectCandidates(uint32_t i, uint32_t base, uint32_t limit) {
     const PxParameters p = g_parameters[0];
     const int64_t rate = PxStepRate(p);
     const PxBody self = g_bodies[i];
@@ -551,9 +572,9 @@ uint32_t CollectCandidates(uint32_t i) {
         return 0;
 
     if (GridReady() && (GridInfo(i) & GRID_INFO_IN_GRID) != 0)
-        return CollectCandidatesInGrid(i, self, p, rate);
+        return CollectCandidatesInGrid(i, self, p, rate, base, limit);
 
-    return CollectCandidatesAll(i, self, p, rate);
+    return CollectCandidatesAll(i, self, p, rate, base, limit);
 }
 
 // 組のどちらかが丸めた凸なら凸の式で当てる(CPU の PhysicsWorld::UsesConvex と同じ。箱どうしは前の箱の式のまま)
@@ -564,7 +585,7 @@ bool UsesConvexPair(PxBody bodyA, PxBody bodyB) {
 // 枠(相手がいる)の接触の幾何。点が無ければ count = 0。丸めた凸の組は、先に ConvexNarrowphase(sim/physics_convex.hlsl)が
 // g_geometry に書いた当たり(float の式はそのパスだけ。D-749・T-1591)
 PxContactGeometry CollideGeometry(uint32_t slot, uint32_t other) {
-    const uint32_t owner = slot / g_slotsPerBody;
+    const uint32_t owner = PairOwner(slot);
     const PxBody bodyA = g_bodies[min(owner, other)];
     const PxBody bodyB = g_bodies[max(owner, other)];
     if (UsesConvexPair(bodyA, bodyB))
@@ -633,7 +654,7 @@ void MatchByProximityInBuffer(uint32_t index, uint32_t count, PxQuat rotationA, 
 // PxBuildManifold と同じ手順を、組(3 KB)を局所に持たずにバッファの上で(T-0098: 組を局所に持つ Compute のパスは、
 // 別のキューの仕事(描画)が割り込むと結果が時々変わった)
 void BuildSlot(uint32_t slot, uint32_t other, PxContactGeometry geometry) {
-    const uint32_t owner = slot / g_slotsPerBody;
+    const uint32_t owner = PairOwner(slot);
     const uint32_t index = ManifoldIndex(g_currentHalf, slot);
     if (geometry.count == 0) {
         g_manifolds[index].count = 0;

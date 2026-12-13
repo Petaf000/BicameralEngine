@@ -39,8 +39,8 @@ uint32_t ConvexSection(uint32_t section) {
 
 #include "common/physics_convex_contact.hlsli"
 
-// 枠の番号(Dispatch は x を CONVEX_GRID_WIDTH で折り返す 2 次元。gpu_physics.cpp の RecordConvexPass と同じ)
-static const uint32_t CONVEX_GRID_WIDTH = 1024;
+// 枠の番号(Dispatch は x を CONVEX_GRID_WIDTH で折り返す 2 次元。PairScan が書く間接の引数 PAIR_ARGS_CONVEX と同じ。T-1637)
+static const uint32_t CONVEX_GRID_WIDTH = PAIR_CONVEX_GRID_WIDTH;
 
 uint32_t ConvexSlotOf(uint3 groupId) {
     return groupId.y * CONVEX_GRID_WIDTH + groupId.x;
@@ -55,14 +55,11 @@ uint32_t BodyHull(uint32_t body) {
 [numthreads(PX_CV_GROUP_THREADS, 1, 1)] void ConvexNarrowphase(uint3 groupId : SV_GroupID,
                                                                uint32_t lane : SV_GroupIndex) {
     const uint32_t slot = ConvexSlotOf(groupId);  // グループで一様(この後の早い戻りはバリアの前で全部のスレッドが同じ)
-    if (slot >= g_bodyCount * g_slotsPerBody)
+    if (slot >= PairsUsed(g_currentHalf))
         return;
 
-    const uint32_t owner = slot / g_slotsPerBody;
-    if (slot % g_slotsPerBody >= g_slotCounts[g_currentHalf * g_bodyCount + owner])
-        return;
-
-    const uint32_t other = g_candidates[slot];
+    const uint32_t owner = PairOwner(slot);
+    const uint32_t other = PairOther(slot);
     const uint32_t a = min(owner, other);
     const uint32_t b = max(owner, other);
     const PxBody bodyA = g_bodies[a];
@@ -81,7 +78,7 @@ uint32_t BodyHull(uint32_t body) {
     [numthreads(PX_CV_GROUP_THREADS, 1, 1)] void ConvexRecollide(uint3 groupId : SV_GroupID,
                                                                  uint32_t lane : SV_GroupIndex) {
     const uint32_t slot = ConvexSlotOf(groupId);
-    if (slot >= g_bodyCount * g_slotsPerBody || !IsLiveSlot(slot))
+    if (!IsLiveSlot(slot))
         return;
 
     const ManifoldHeader header = g_manifolds[ManifoldIndex(g_currentHalf, slot)];

@@ -29,9 +29,14 @@
     if (i >= g_bodyCount)
         return;
 
+    if (i == 0) {  // 組の池の始まりの最後(= 小刻みの組の数。T-1637)
+        g_slotCounts[PairStartIndex(0, g_bodyCount)] = 0;
+        g_slotCounts[PairStartIndex(1, g_bodyCount)] = 0;
+    }
+
     g_bodies[i] = g_initialBodies[i];
-    g_slotCounts[i] = 0;
-    g_slotCounts[g_bodyCount + i] = 0;
+    g_slotCounts[PairStartIndex(0, i)] = 0;
+    g_slotCounts[PairStartIndex(1, i)] = 0;
     g_jointLists[g_bodyCount + 1 + i] = 0;  // ジョイントの一覧の書いた数(始まりは CPU が写した値のまま。T-1602)
 }
 
@@ -80,15 +85,87 @@
     g_colors[PeelBase(0) + i] = PX_NO_COLOR;  // 剥がしの最初のパスも 0 の組から読む(T-1524)
 }
 
-    // --- 広域の選別: 持ち主の物ごとに、近い相手を番号の昇順に枠へ ------------------------------------------
+    // --- 広域の選別: 持ち主の物ごとに近い相手を数える → 前の和で池の始まり → 番号の昇順に池へ(T-1637・ADR-0649)-----------
     // 1 スレッドの仕事が長く(格子の箱を順に回す)スレッドの数は物の数だけなので、グループを小さくして多くの SM に散らす(T-1627)。
-    // Work Graph の広域の選別(physics_graph.hlsl の BroadphaseNode)も、このパスが書いた枠を読んで接触の幾何を起動する
+    // Work Graph の広域の選別(physics_graph.hlsl の BroadphaseNode)も、PairFill が書いた池を読んで接触の幾何を起動する
     [numthreads(BROADPHASE_GROUP_THREADS, 1, 1)] void Broadphase(uint3 id : SV_DispatchThreadID) {
     const uint32_t i = id.x;
     if (i >= g_bodyCount)
         return;
 
-    g_slotCounts[g_currentHalf * g_bodyCount + i] = CollectCandidates(i);
+    g_slotCounts[PairStartIndex(g_currentHalf, i)] = CollectCandidates(i, 0, 0);  // 数えるだけ
+}
+
+// 持ち主ごとの数の前の和(その場で始まりに直す。1 グループ = GRID_SCAN_THREADS。GridScan と同じ形)。
+// 最後に小刻みの組の数(池の全体)・計器・組の池のパスの間接の引数
+groupshared uint32_t g_pairScan[GRID_SCAN_THREADS];
+
+[numthreads(GRID_SCAN_THREADS, 1, 1)] void PairScan(uint32_t thread : SV_GroupIndex) {
+    const uint32_t perThread = (g_bodyCount + GRID_SCAN_THREADS - 1) / GRID_SCAN_THREADS;
+    const uint32_t first = thread * perThread;
+    uint32_t sum = 0;
+    for (uint32_t k = 0; k < perThread; ++k) {
+        if (first + k < g_bodyCount)
+            sum += g_slotCounts[PairStartIndex(g_currentHalf, first + k)];
+    }
+
+    g_pairScan[thread] = sum;
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint32_t stride = 1; stride < GRID_SCAN_THREADS; stride <<= 1) {
+        const uint32_t added = thread >= stride ? g_pairScan[thread - stride] : 0;
+        GroupMemoryBarrierWithGroupSync();
+        g_pairScan[thread] += added;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    uint32_t running = g_pairScan[thread] - sum;
+    for (uint32_t k = 0; k < perThread; ++k) {
+        const uint32_t owner = first + k;
+        if (owner >= g_bodyCount)
+            break;
+
+        const uint32_t count = g_slotCounts[PairStartIndex(g_currentHalf, owner)];
+        g_slotCounts[PairStartIndex(g_currentHalf, owner)] = running;
+        running += count;
+    }
+
+    if (thread != GRID_SCAN_THREADS - 1)
+        return;
+
+    const uint32_t total = g_pairScan[thread];
+    g_slotCounts[PairStartIndex(g_currentHalf, g_bodyCount)] = total;
+    g_stats.InterlockedMax(STATS_PAIRS_NEEDED, total);  // 計器: 池の全体の数(小刻みに 1 回)
+    if (total > g_pairCapacity)
+        Flag(OVERFLOW_SLOTS);
+
+    const uint32_t used = min(total, g_pairCapacity);
+    const uint32_t withJoints = used + g_jointCount;
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_SLOTS)] = (used + 63) / 64;
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_SLOTS + 1)] = 1;
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_SLOTS + 2)] = 1;
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_JOINTS)] = (withJoints + 63) / 64;
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_JOINTS + 1)] = 1;
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_JOINTS + 2)] = 1;
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_CONVEX)] = min(used, PAIR_CONVEX_GRID_WIDTH);
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_CONVEX + 1)] = (used + PAIR_CONVEX_GRID_WIDTH - 1) / PAIR_CONVEX_GRID_WIDTH;
+    g_slotCounts[PairArgsIndex(PAIR_ARGS_CONVEX + 2)] = 1;
+}
+
+    // 持ち主ごとに、近い相手を番号の昇順に池の自分の範囲へ(Broadphase と同じ判定でもう 1 度回る)。枠の持ち主も書く
+    [numthreads(BROADPHASE_GROUP_THREADS, 1, 1)] void PairFill(uint3 id : SV_DispatchThreadID) {
+    const uint32_t i = id.x;
+    if (i >= g_bodyCount)
+        return;
+
+    const uint32_t start = PairStart(g_currentHalf, i);
+    const uint32_t end = PairStart(g_currentHalf, i + 1);
+    if (end == start)
+        return;
+
+    CollectCandidates(i, start, end - start);
+    for (uint32_t slot = start; slot < end; ++slot)
+        g_candidates[g_pairCapacity + slot] = i;
 }
 
 // --- 広域の選別の格子(T-1627・ADR-0635。physics_bindings.hlsli の「広域の選別の格子」)-------------------------------
@@ -234,38 +311,29 @@ groupshared uint32_t g_gridScan[GRID_SCAN_THREADS];
 }
 
 // --- 接触の生成: 枠ごとに接触を作り、前の小刻みの同じ組から引き継ぐ。β の質量と物の一覧も -----------------------
+// 組の池のパスは間接の Dispatch(PairScan の引数 = 今の小刻みの組の数だけ。T-1637)。池の使っていない枠は読む側が飛ばす(IsLiveSlot)
 [numthreads(64, 1, 1)] void Narrowphase(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
-    if (slot >= g_bodyCount * g_slotsPerBody)
+    if (slot >= PairsUsed(g_currentHalf))
         return;
 
-    const uint32_t owner = slot / g_slotsPerBody;
-    if (slot % g_slotsPerBody >= g_slotCounts[g_currentHalf * g_bodyCount + owner]) {
-        g_manifolds[ManifoldIndex(g_currentHalf, slot)].count = 0;
-        return;
-    }
-
-    const uint32_t other = g_candidates[slot];
+    const uint32_t other = PairOther(slot);
     BuildSlot(slot, other, CollideGeometry(slot, other));
 }
 
     // Work Graph の広域の選別 → 接触の幾何(physics_graph.hlsl)の後で、枠ごとに組を作る(T-0092)。使わない枠は BroadphaseNode が空にした
     [numthreads(64, 1, 1)] void BuildManifolds(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
-    if (slot >= g_bodyCount * g_slotsPerBody)
+    if (slot >= PairsUsed(g_currentHalf))
         return;
 
-    const uint32_t owner = slot / g_slotsPerBody;
-    if (slot % g_slotsPerBody >= g_slotCounts[g_currentHalf * g_bodyCount + owner])
-        return;
-
-    BuildSlot(slot, g_candidates[slot], g_geometry[slot]);
+    BuildSlot(slot, PairOther(slot), g_geometry[slot]);
 }
 
-// --- β・硬さの引き継ぎ・線形化(組ごと。枠の後ろのスレッドはジョイントごと。T-1556)-----------------------------
+// --- β・硬さの引き継ぎ・線形化(組ごと。組の後ろのスレッドはジョイントごと。T-1556)-----------------------------
 [numthreads(64, 1, 1)] void PrepareManifolds(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
-    const uint32_t slotCount = g_bodyCount * g_slotsPerBody;
+    const uint32_t slotCount = PairsUsed(g_currentHalf);  // 間接の Dispatch(組の数 + ジョイントの数。T-1637)
     if (slot >= slotCount) {
         const uint32_t joint = slot - slotCount;
         if (joint < g_jointCount && IsJointLive(joint)) {
@@ -397,7 +465,7 @@ void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
 // --- 反復の途中の探し直し(組ごと)----------------------------------------------------------------
 [numthreads(64, 1, 1)] void Recollide(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
-    const uint32_t slotCount = g_bodyCount * g_slotsPerBody;
+    const uint32_t slotCount = PairsUsed(g_currentHalf);  // 間接の Dispatch(T-1637)
     if (slot < slotCount) {
         if (IsLiveSlot(slot))
             RecollideSlot(slot);  // physics_bindings.hlsli
@@ -405,7 +473,7 @@ void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
         return;
     }
 
-    // 枠の後ろのスレッド: ジョイントを今の推定の姿勢で線形化し直す(T-1556・ADR-0609)
+    // 組の後ろのスレッド: ジョイントを今の推定の姿勢で線形化し直す(T-1556・ADR-0609)
     const uint32_t joint = slot - slotCount;
     if (joint < g_jointCount && IsJointLive(joint))
         g_joints[joint] = PxRelinearizeJoint(g_joints[joint], g_bodies[g_joints[joint].bodyA],
@@ -435,7 +503,7 @@ void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
     // --- λ と硬さの更新(組ごと。枠の後ろのスレッドはジョイントごと。T-1556)---------------------------------------
     [numthreads(64, 1, 1)] void UpdateDuals(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
-    const uint32_t slotCount = g_bodyCount * g_slotsPerBody;
+    const uint32_t slotCount = PairsUsed(g_currentHalf);  // 間接の Dispatch(T-1637)
     if (slot < slotCount) {
         if (IsLiveSlot(slot))
             UpdateDualsSlot(slot, (int64_t)g_alphaQ16);
@@ -475,10 +543,11 @@ void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
 }
 
     // --- 熱を世界へ返す(T-0542・common/physics_heat.hlsli。CPU の PhysicsWorld::CollectHeatEntries・ReturnHeat と同じ)----------
-    // 小刻みごと(最後の本反復の後・UpdateVelocity の前。組ごと): 枠の全部の点の入口を書く(点の無い所は重み 0)。g_color = 小刻みの番号
+    // 小刻みごと(最後の本反復の後・UpdateVelocity の前。組ごと): 池の全部の枠の点の入口を書く(点の無い所・使っていない枠は重み 0。
+    // HeatShare が入口を全部読むので、池の全部の枠を回す)。g_color = 小刻みの番号
     [numthreads(64, 1, 1)] void CollectHeat(uint3 id : SV_DispatchThreadID) {
     const uint32_t slot = id.x;
-    if (slot >= g_bodyCount * g_slotsPerBody)
+    if (slot >= g_pairCapacity)
         return;
 
     const uint32_t substep = (uint32_t)g_color;
@@ -517,7 +586,7 @@ void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
     // 刻みの終わり 2: 入口ごとに返す熱を分ける(入口の全部の小刻み)
     [numthreads(64, 1, 1)] void HeatShare(uint3 id : SV_DispatchThreadID) {
     const uint32_t entryIndex = id.x;
-    if (entryIndex >= g_parameters[0].substeps * g_bodyCount * g_slotsPerBody * PX_MANIFOLD_POINTS)
+    if (entryIndex >= g_parameters[0].substeps * g_pairCapacity * PX_MANIFOLD_POINTS)
         return;
 
     const int64_t dissipated = (int64_t)g_heat.Load<uint64_t>(HEAT_SUM_DISSIPATED);

@@ -21,10 +21,7 @@ FX_CONST int64_t PX_ALPHA_ONE_Q16 = 65536;
 FX_CONST int64_t PX_NORMAL_SIMILARITY = 1020054733;  // 0.95(Q1.30)
 FX_CONST int32_t PX_NO_COLOR = -1;
 FX_CONST int32_t PX_GPU_MAX_COLORS = 16;  // GPU は色ごとに 1 回ずつ解くパスを固定の数だけ投げる(T-0090)
-// GPU の持ち主の枠の数の上限(Work Graph の広域の選別が出すレコードの数はコンパイル時に決める。T-0092)。
-// 32: 割れた直後の欠片で 16 があふれた(T-1602)。使う数は GpuPhysicsOptions::slotsPerBody(既定 16)。
-// Work Graph の広域の選別は 1 グループ 256 件の出力の上限から 16 まで(physics_graph.hlsl。17 以上は Compute の広域の選別)
-FX_CONST uint32_t PX_GPU_MAX_SLOTS_PER_BODY = 32;
+// GPU の組は持ち主ごとの固定の枠ではなく池に置く(持ち主 1 つの上限なし。GpuPhysicsOptions::pairsPerBody。T-1637・ADR-0649)
 
 // --- 物 ---------------------------------------------------------------------------------------
 struct PxBody {

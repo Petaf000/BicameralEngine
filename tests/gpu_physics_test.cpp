@@ -21,8 +21,9 @@
 //     --tolerance-report-only: 軌跡の差を出すだけで落とさない(山のように軌跡が分かれていく場面。2 回の一致と overflow は見る)
 //   --scene impact_rounded|impact_box --impact n: 試作 physics_lab --impact の 7 場面の n 番目(0〜6)の割れた直後の欠片(T-1592)。
 //     丸めた凸(塊ごとに凸包 1 つ)か箱。置いた時・積もった後の食い込みと止まった刻みを試作と同じ測りで出す(--segment 1 で刻みごと)
-//   --slots-per-body n / --incident-per-body n: GPU の持ち主の枠と物の組の一覧の数(既定は GpuPhysicsOptions。T-1602)。
-//     overflow の時は要った数(GpuPhysicsStats::slotsNeeded・incidentNeeded)を出す
+//   --pairs-per-body n / --incident-per-body n: GPU の組の池の大きさ(物の数 × n。平均で、持ち主 1 つの上限ではない。T-1637)と
+//     物の組の一覧の数(既定は GpuPhysicsOptions。T-1602)。要った組の数(GpuPhysicsStats::pairsNeeded)はいつも出し、
+//     overflow の時は要った組の一覧の数(incidentNeeded)も出す
 //   --joints-per-body n: impact_* の場面で全域木の後に足すジョイントの物 1 つあたりの上限(既定 8・0 = 上限なし。T-1602)
 //   --penetration-trace mm: 食い込みがこれを超えた刻み(CPU は一番深い組の点も)を出す / --pile-rounding-divisor n: convex_pile の丸め(T-1592)
 //   --scene convex_contacts: 当たりの有無の比べ(T-1591)。向きの違う丸めた凸(3 種)を格子に近づけて置き、無重力で 1 刻み進め、
@@ -82,7 +83,7 @@ namespace {
         uint32_t iterations = 0;                                    // 0 = 既定(PxDefaultParameters)。T-1410
         uint32_t dispatchedColors = 0;                              // 0 = 全部(T-1523 の測り)
         uint32_t colorRounds = 0;                                   // 0 = 既定(GpuPhysicsOptions)。T-1410
-        uint32_t slotsPerBody = 0;                                  // 0 = 既定(GpuPhysicsOptions)。T-1602
+        uint32_t pairsPerBody = 0;                                  // 0 = 既定(GpuPhysicsOptions)。T-1637
         uint32_t incidentPerBody = 0;                               // 0 = 既定(GpuPhysicsOptions)。T-1602
         int jointsPerBody = 8;                                      // impact_* の場面のジョイントの選び(T-1602)
         uint32_t rollingResistanceQ16 = 0;                          // 全部の物の転がりの抵抗(--rolling。T-1555)
@@ -119,6 +120,7 @@ namespace {
         uint32_t overflow = 0;            // 全区間の OR
         uint32_t maxColorCount = 0;
         uint32_t maxContactCount = 0;  // 区間の終わりの接触の点の数の最大(費用の測りの組の数の目安。T-1591)
+        uint32_t pairsNeeded = 0;      // 小刻みの組の数(池の全体)の最大(GpuPhysicsStats::pairsNeeded。T-1637)
 
         // --- 割れた欠片の場面の比べ(T-1592。試作 physics_lab --impact と同じ測り。--segment 1 で刻みごと)---
         int64_t firstPenetration = -1;  // 初めの区間の終わり(= 置いた時の重なり。2^-20 m)
@@ -173,6 +175,7 @@ namespace {
         settling.overflow |= stats.overflow;
         settling.maxColorCount = std::max(settling.maxColorCount, stats.colorCount);
         settling.maxContactCount = std::max(settling.maxContactCount, stats.contactCount);
+        settling.pairsNeeded = std::max(settling.pairsNeeded, stats.pairsNeeded);
         settling.maxMoveLast = 0;
         settling.maxSpeedLast = 0;
         for (size_t index = 0; index < bodies.size(); ++index) {
@@ -199,10 +202,11 @@ namespace {
         Log(Channel::Physics, Level::Info,
             "止まり方: 食い込み 最大 {:.3f} mm(刻み {})/ 最後 {:.3f} mm・最後の区間の動き {:.3f} mm・最後の速さ {:.3f} "
             "mm/s・"
-            "色 最大 {}・接触の点 最大 {}・overflow {:#x}",
+            "色 最大 {}・接触の点 最大 {}・組 最大 {}・overflow {:#x}",
             Millimeters(settling.maxPenetrationAll), settling.maxPenetrationTick,
             Millimeters(settling.maxPenetrationLast), Millimeters(settling.maxMoveLast),
-            Millimeters(settling.maxSpeedLast), settling.maxColorCount, settling.maxContactCount, settling.overflow);
+            Millimeters(settling.maxSpeedLast), settling.maxColorCount, settling.maxContactCount, settling.pairsNeeded,
+            settling.overflow);
         Log(Channel::Physics, Level::Info,
             "割れた欠片の測り(T-1592): 食い込み 置いた時 {:.3f} mm・積もった後(刻み {} より後){:.3f} mm・最後に 0.02 "
             "m/s "
@@ -436,8 +440,8 @@ namespace {
 
     // あふれの計器(T-1602): 印と、要った枠・一覧の数
     std::string OverflowMessage(const sim::GpuPhysicsStats& stats) {
-        return std::format("GPU の固定の数が足りない(overflow {:#x}・要った枠 {}・要った組の一覧 {})", stats.overflow,
-                           stats.slotsNeeded, stats.incidentNeeded);
+        return std::format("GPU の固定の数が足りない(overflow {:#x}・要った組の数〔池の全体〕{}・要った組の一覧 {})",
+                           stats.overflow, stats.pairsNeeded, stats.incidentNeeded);
     }
 
     // CPU の統計と GPU の統計を比べる(区間の最後の刻み)
@@ -546,8 +550,8 @@ namespace {
         if (testOptions.colorRounds != 0)
             physicsOptions.colorRounds = testOptions.colorRounds;
 
-        if (testOptions.slotsPerBody != 0)
-            physicsOptions.slotsPerBody = testOptions.slotsPerBody;
+        if (testOptions.pairsPerBody != 0)
+            physicsOptions.pairsPerBody = testOptions.pairsPerBody;
 
         if (testOptions.incidentPerBody != 0)
             physicsOptions.incidentPerBody = testOptions.incidentPerBody;
@@ -809,8 +813,8 @@ namespace {
                 options.rollingResistanceQ16 = (uint32_t)std::stoul(std::string(value));
             else if (name == "--color-rounds")
                 options.colorRounds = (uint32_t)std::stoul(std::string(value));
-            else if (name == "--slots-per-body")
-                options.slotsPerBody = (uint32_t)std::stoul(std::string(value));
+            else if (name == "--pairs-per-body")
+                options.pairsPerBody = (uint32_t)std::stoul(std::string(value));
             else if (name == "--incident-per-body")
                 options.incidentPerBody = (uint32_t)std::stoul(std::string(value));
             else if (name == "--joints-per-body")
@@ -880,11 +884,12 @@ namespace {
     // 物理の組の見出し(physics_bindings.hlsli の ManifoldHeader の HLSL の並び = 72 バイト。asm の Resource bind info で確かめた)
     constexpr size_t GPU_MANIFOLD_HEADER_STRIDE = 72;
 
-    // GPU の今の小刻みの枠の見出しから、組がある物の対(bodyA・bodyB・count)
+    // GPU の今の小刻みの枠の見出しから、組がある物の対(bodyA・bodyB・count)。slots = 池の大きさ・used = 今の小刻みの組の数
+    // (池の後ろの枠は前の小刻みの残り。T-1637)
     std::set<std::pair<uint32_t, uint32_t>> GpuManifoldPairs(std::span<const std::byte> bytes, size_t slots,
-                                                             size_t half) {
+                                                             size_t used, size_t half) {
         std::set<std::pair<uint32_t, uint32_t>> pairs;
-        for (size_t slot = 0; slot < slots; ++slot) {
+        for (size_t slot = 0; slot < used; ++slot) {
             std::array<uint32_t, 3> header{};
             std::memcpy(header.data(), bytes.data() + (half * slots + slot) * GPU_MANIFOLD_HEADER_STRIDE,
                         sizeof(header));
@@ -911,28 +916,37 @@ namespace {
             return parts.error();
 
         ID3D12Resource* manifolds = parts->physics.StateBuffers()[1].Get();
+        ID3D12Resource* pairStarts = parts->physics.StateBuffers()[2].Get();  // 持ち主の組の始まり [2][n + 1](T-1637)
         const ComPtr<ID3D12Resource> readback = gpu::CreateBuffer(device.Get(), manifolds->GetDesc().Width,
                                                                   gpu::BufferKind::Readback);
+        const ComPtr<ID3D12Resource> startsReadback = gpu::CreateBuffer(device.Get(), pairStarts->GetDesc().Width,
+                                                                        gpu::BufferKind::Readback);
         ID3D12GraphicsCommandList10* list = parts->queue.Begin();
-        if (!readback || list == nullptr)
+        if (!readback || !startsReadback || list == nullptr)
             return "読み戻しを用意できない";
 
         parts->debugRing.RecordBegin(list);
         parts->physics.RecordInitialize(list, parts->debugRing.GpuAddress());
         parts->physics.RecordStep(list, parts->debugRing.GpuAddress());
         gpu::RecordCopyToReadback(list, manifolds, readback.Get());
+        gpu::RecordCopyToReadback(list, pairStarts, startsReadback.Get());
         parts->physics.RecordReadback(list);
         parts->debugRing.RecordReadbackAndReset(list);
         if (!parts->queue.ExecuteAndWait() || parts->debugRing.Drain().assertCount > 0)
             return "GPU の実行か FX_ASSERT";
 
         std::vector<std::byte> bytes((size_t)manifolds->GetDesc().Width);
-        if (!gpu::ReadBuffer(readback.Get(), bytes) || parts->physics.ReadStats().overflow != 0)
+        std::vector<uint32_t> starts((size_t)pairStarts->GetDesc().Width / sizeof(uint32_t));
+        if (!gpu::ReadBuffer(readback.Get(), bytes) ||
+            !gpu::ReadBuffer(startsReadback.Get(), std::as_writable_bytes(std::span(starts))) ||
+            parts->physics.ReadStats().overflow != 0)
             return "読み戻せない・overflow";
 
-        const size_t slots = (size_t)parts->physics.BodyCount() * sim::GpuPhysicsOptions{}.slotsPerBody;
-        const std::set<std::pair<uint32_t, uint32_t>> gpuPairs = GpuManifoldPairs(bytes, slots,
-                                                                                  parts->physics.Cursor().currentHalf);
+        const size_t slots = parts->physics.PairCapacity();
+        const size_t half = parts->physics.Cursor().currentHalf;
+        const size_t used = std::min<size_t>(
+            starts[half * (parts->physics.BodyCount() + 1) + parts->physics.BodyCount()], slots);
+        const std::set<std::pair<uint32_t, uint32_t>> gpuPairs = GpuManifoldPairs(bytes, slots, used, half);
         std::vector<std::pair<uint32_t, uint32_t>> differing;
         std::ranges::set_symmetric_difference(cpuPairs, gpuPairs, std::back_inserter(differing));
         std::set<std::pair<uint32_t, uint32_t>> both = cpuPairs;
@@ -1078,7 +1092,7 @@ namespace {
                 "[--ticks n] [--segment n] [--gravity µm/s²] [--gravity-change 刻み:µm/s²,...] [--broadphase "
                 "compute|graph] "
                 "[--solver compute|graph|list] [--broadphase-pairs grid|all] "
-                "[--keep-empty-colors] [--profile] [--iterations n] [--color-rounds n] [--slots-per-body n] "
+                "[--keep-empty-colors] [--profile] [--iterations n] [--color-rounds n] [--pairs-per-body n] "
                 "[--incident-per-body n] [--joints-per-body n]");
             return 2;
         }

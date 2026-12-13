@@ -35,16 +35,17 @@ namespace bicameral::sim {
         ComputeList,  // 色ごとの物の一覧を、その色の物の数の間接の Dispatch で(physics_step.hlsl の SolveColorList。T-1627)
     };
 
-    // 数は固定(M1 の原理の確認。足りなければ GpuPhysicsStats::overflow に印が付く)
+    // 数は固定(足りなければ GpuPhysicsStats::overflow に印が付く)
     struct GpuPhysicsOptions {
-        uint32_t slotsPerBody = 16;     // 持ち主の物 1 つあたりの組の枠(PX_GPU_MAX_SLOTS_PER_BODY = 32 まで。T-1602)
+        // 組の池の大きさ = 物の数 × これ(平均。持ち主の物 1 つの組の数に上限は無い。T-1637・ADR-0649)。
+        // 足りない時は overflow に印が付き、GpuPhysicsStats::pairsNeeded に要った数が出る
+        uint32_t pairsPerBody = 16;
         uint32_t incidentPerBody = 24;  // 動く物 1 つあたりの、入っている組の数
         // 彩色(Jones-Plassmann)の並列の回の数(剥がしの PX_COLOR_PEEL_ROUNDS + 1 パスは別)。残りは ColorRemaining が 1 グループで
         // 塗り切るので、どの数でも同じ色になる(費用だけが変わる。1000 個の山で 8 が最も安かった。T-1638・ADR-0653)
         uint32_t colorRounds = 8;
 
         // 広域の選別 → 接触の幾何を Work Graph(physics_graph.hlsl)で走らせる。false なら Compute の 2 パス(T-0092。ADR-0002「計測」)
-        // slotsPerBody が 16 を超える時は Compute で(Work Graph の 1 グループの出力の上限。結果は同じ。T-1602)
         bool broadphaseGraph = true;
         GpuPhysicsSolver solver = GpuPhysicsSolver::ComputeList;
 
@@ -68,10 +69,11 @@ namespace bicameral::sim {
         uint32_t colorCount = 0;
         uint32_t solveFailures = 0;
         uint32_t overflow =
-            0;  // 1 枠 / 2 一覧 / 4 塗れなかった物 / 8 色が多すぎる / 16 ジョイントの一覧。0 でなければ結果は信用できない
+            0;  // 1 組の池 / 2 一覧 / 4 塗れなかった物 / 8 色が多すぎる / 16 ジョイントの一覧。0 でなければ結果は信用できない
 
-        // 計器(T-1602): あふれた時に要った数の最大(あふれなければ 0)。slotsPerBody・incidentPerBody をこれ以上にすれば収まる
-        uint32_t slotsNeeded = 0;
+        // 計器: 小刻みの組の数(池の全体)の、これまでの最大(あふれても要った数。T-1637)。PairCapacity 以下なら足りている
+        uint32_t pairsNeeded = 0;
+        // 計器(T-1602): あふれた物が要った組の一覧の数の最大(あふれなければ 0)。incidentPerBody をこれ以上にすれば収まる
         uint32_t incidentNeeded = 0;
     };
     static_assert(sizeof(GpuPhysicsStats) == 32);
@@ -116,6 +118,9 @@ namespace bicameral::sim {
 
         [[nodiscard]] uint64_t Tick() const { return m_tick; }
         [[nodiscard]] uint32_t BodyCount() const { return m_bodyCount; }
+
+        // 組の池の枠の数(u1・u9 の 1 組の大きさ。T-1637)
+        [[nodiscard]] uint32_t PairCapacity() const { return m_pairCapacity; }
 
         // 物のバッファ(PhysicsBody × BodyCount。physics_bindings.hlsli の u0)。仮の世界の刻みが押す・ハッシュ・抽出で読み書きする(T-0098)
         [[nodiscard]] ID3D12Resource* Bodies() const { return m_uavs[0].Get(); }
@@ -179,6 +184,8 @@ namespace bicameral::sim {
             GridFill,           // 格子: 物を箱へ
             SolveColorList,     // 色ごとの物の一覧を間接の Dispatch で解く(GpuPhysicsSolver::ComputeList。T-1627)
             ColorRemaining,     // 彩色の残りを 1 グループで塗り切る(T-1638)
+            PairScan,           // 組の池: 持ち主ごとの数の前の和と間接の引数(1 グループ。T-1637)
+            PairFill,           // 組の池: 持ち主ごとに池へ埋める
             BroadphaseGraph,    // Work Graph(Pipeline は無い。m_graph)
             SolveColorGraph,    // Work Graph(GpuPhysicsSolver::Graph)
             Count,
@@ -187,7 +194,7 @@ namespace bicameral::sim {
         // b0 のルート定数(physics_step.hlsl の RootConstants と同じ順)
         struct Constants {
             uint32_t bodyCount = 0;
-            uint32_t slotsPerBody = 0;
+            uint32_t pairCapacity = 0;
             uint32_t incidentPerBody = 0;
             uint32_t currentHalf = 0;
             uint32_t tickLow = 0;
@@ -223,8 +230,11 @@ namespace bicameral::sim {
                         const Constants& constants, uint32_t threadCount);
         void RecordPassGroups(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
                               const Constants& constants, uint32_t groupCount);
-        void RecordConvexPass(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
-                              const Constants& constants);
+        void RecordPairPass(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
+                            const Constants& constants, uint32_t argumentsWord);
+        void RecordPairPool(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
+                            const Constants& constants);
+        void RecordPairArgumentStates(ID3D12GraphicsCommandList10* list, bool toArguments) const;
         void RecordSolveColorGraph(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                    const Constants& constants, int32_t color);
         void RecordColorListStates(ID3D12GraphicsCommandList10* list, bool toGraphInput) const;
@@ -246,13 +256,16 @@ namespace bicameral::sim {
         GpuPhysicsOptions m_options;
         uint32_t m_bodyCount = 0;
         uint32_t m_jointCount = 0;
+        uint32_t m_pairCapacity = 0;  // 組の池の枠の数 = 物の数 × pairsPerBody(T-1637)
         uint32_t m_frictionQ16 = 0;
         uint64_t m_tick = 0;
         uint32_t m_half = 1;    // 今の小刻みの組の枠(小刻みの初めに入れ替える)
         int64_t m_gravity = 0;  // 今の重力(ルート定数で渡す。作った時は m_parameters.gravity。T-0444)
 
         ComPtr<ID3D12RootSignature> m_rootSignature;
-        ComPtr<ID3D12CommandSignature> m_dispatchSignature;  // 色ごとの間接の Dispatch(ComputeList)
+        ComPtr<ID3D12CommandSignature> m_dispatchSignature;  // 色ごとの間接の Dispatch(ComputeList)・組の池のパス
+        // 組の池のパスの間接の引数(PairScan が u2 の後ろに書いたものを小刻みごとに写す。結び付けは足さない。T-1637)
+        ComPtr<ID3D12Resource> m_pairArguments;
         std::array<ComPtr<ID3D12PipelineState>, (size_t)Pass::Count> m_pipelines;  // BroadphaseGraph は空
         std::unique_ptr<gpu::WorkGraph> m_graph;  // broadphaseGraph か solver == Graph のときだけ(physics_graph.hlsl)
         uint32_t m_broadphaseEntry = 0;
