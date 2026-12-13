@@ -119,6 +119,14 @@ namespace bicameral::sim {
                                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             list->ResourceBarrier(1, &toUav);
         }
+
+        // Pages の道の物質の印(T-1653。段 gpu_world_page_steps.cpp)
+        if (m_pageMask) {
+            list->CopyBufferRegion(m_pageMask.Get(), 0, m_pageMaskUpload.Get(), 0, m_pageMask->GetDesc().Width);
+            const D3D12_RESOURCE_BARRIER toUav = gpu::Transition(m_pageMask.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &toUav);
+        }
     }
 
     // セルのページの器(T-1541・ADR-0598): 空の器の像(CellPageStore と同じ並び)を最初のフレームで既定のヒープへ写す

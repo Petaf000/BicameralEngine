@@ -141,6 +141,11 @@ namespace bicameral::sim {
     // ほかの型(実験室の箱のセルのコマンド)はそのまま。GpuWorld がリングへ足す前に通すものと同じ
     [[nodiscard]] std::optional<Command> ToGpuWorldBoxCommand(const Command& command, const GpuWorldOptions& options);
 
+    // Pages の道(options.truth = Pages。T-1653): 置くは GW_COMMAND_TYPE_PLACE_PAGE_CELLS(量 = レベル 0 のセルあたりの体積の単位。
+    // GpuWorldPlaceUnits = Q241 の仮)・つつくは同じ・実験室の箱のコマンドは無し(Pages の道ではまだ当てない)。Tree は上と同じ
+    [[nodiscard]] std::optional<Command> ToGpuWorldBoxCommand(const Command& command, const GpuWorldOptions& options,
+                                                              const BakedReactionTable& table);
+
     // CPU の参照の 1 刻み(GpuWorld の単位 0 + 単位 1 と同じ順): 細かくする印(ApplyLabRefines。T-1557)→ 世界の長さのコマンドを
     // 箱のセルへ直し、並びの順に当てる(つつく・置くは gpu_world.hlsl の GwApplyBoxCellCommand・ほかは ApplyLabCommands)
     // → 当てた根をつつく → StepNest。commands は刻み tick のコマンド((targetTick, sequence) の昇順)。表の差し替えは扱わない
@@ -245,9 +250,8 @@ namespace bicameral::sim {
 
         // --- World: 反応表(物質の一覧が変わる表は、差し替えのティックに世界のセルを名前で付け替える。T-1542・ADR-0603)---
         [[nodiscard]] const BakedReactionTable& Table() const override { return m_table; }
-        [[nodiscard]] std::expected<void, std::string> CheckTableSwap(const BakedReactionTable& table) const override {
-            return CheckTableChange(m_table, table);
-        }
+        // Pages の道は、物質が消える差し替えと ID が u8 を超える表を断る(付け替えは ID の名前の付け替えだけ。T-1653)
+        [[nodiscard]] std::expected<void, std::string> CheckTableSwap(const BakedReactionTable& table) const override;
 
         // 表 from から表 to へ替えられるか(差し替えが続く時は 1 つ前の表から。断る時は理由)。物質の数が要約の帳簿の印(液体・押す物質)と
         // 見る物質の欄(16 bit)に入り、名前で付け替えられる(BuildSpeciesRemap)こと
@@ -331,6 +335,21 @@ namespace bicameral::sim {
         [[nodiscard]] bool CreateCellPageStore(ID3D12Device5* device);  // gpu_world_save_point.cpp
         [[nodiscard]] bool CreatePageTruth(ID3D12Device5* device);      // ページの道の置き場(gpu_world_save_point.cpp)
         void RecordPageTruthUpload(ID3D12GraphicsCommandList10* list);  // 最初のフレーム(gpu_world_save_point.cpp)
+        // --- Pages の道の入口と出口の段(gpu_world_page_steps.cpp。T-1653)---
+        [[nodiscard]] bool CreatePageSteps(ID3D12Device5* device);
+        // 状態のハッシュの区画をページの置き場(表・プール・一様の値・器の見出し・器の束・C-6 の制御)にする(木の区画は外す)
+        void MakePageStateRegions();
+        void RecordPageApply(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick);
+        void RecordPageSummarize(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex);
+        void RecordPageView(ID3D12GraphicsCommandList10* list, uint32_t target, bool writeSolidMark);
+        // 物質の付け替え(newIds = 今の ID → 新しい ID)と物質の印の写し直し(表 table の)
+        [[nodiscard]] bool RecordPageRemap(ID3D12GraphicsCommandList10* list, FrameSlot& frame,
+                                           std::span<const uint32_t> newIds);
+        [[nodiscard]] bool RecordPageMasks(ID3D12GraphicsCommandList10* list, FrameSlot& frame,
+                                           const BakedReactionTable& table);
+        void BindPageSteps(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS out,
+                           D3D12_GPU_VIRTUAL_ADDRESS in, const std::array<uint32_t, 4>& constants);
+        [[nodiscard]] uint32_t PackedPages() const;
         // --- セルのページの器の段と C-6 の制御(gpu_world_cell_pages.cpp。T-1565)---
         [[nodiscard]] bool CreateCellPageStep(ID3D12Device5* device);
         // ティック tick の初め: 押す物質の流れが止まったページを返す → 器の段 → C-6 の制御(要約 summaryIndex へ計器)→ 要求を 0 に
@@ -462,6 +481,12 @@ namespace bicameral::sim {
         uint64_t m_pageTableBytes = 0;
         uint64_t m_pagePoolBytes = 0;
         uint64_t m_pageUniformBytes = 0;
+        // --- Pages の道の段(T-1653): ルート署名(u0 表・u1 プール・u2 一様・u3 器の見出し・u4 出口・u5 入口 / 定数 4 語)・物質の印 ---
+        ComPtr<ID3D12RootSignature> m_pageRoot;
+        std::vector<ComPtr<ID3D12PipelineState>> m_pagePipelines;  // gpu_world_page_steps.cpp の PAGE_SHADERS の順
+        ComPtr<ID3D12Resource> m_pageMask;
+        ComPtr<ID3D12Resource> m_pageMaskUpload;
+        std::vector<uint32_t> m_pageMaskWords;
 
         // --- 器の段と C-6 の制御(T-1565): 要求の語・前置和の作業・制御の並び(状態の置き場に入る)と段 ---
         ComPtr<ID3D12Resource> m_cellPageRequests;

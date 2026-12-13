@@ -19,8 +19,8 @@ namespace bicameral::test {
     inline constexpr uint32_t PAGES_WOOD_LOW = 2;  // 木の塊(2〜5 の 4³ = ページ (0, 0, 0) の中だけ)
     inline constexpr uint32_t PAGES_WOOD_EDGE = 4;
 
-    // 組み立てつきの表(箱は根 2 × 2 × 2 を世界の原点に置く)
-    inline std::expected<sim::BakedReactionTable, std::string> MakeWorldPagesTable() {
+    // 組み立てつきの表の定義(箱は根 2 × 2 × 2 を世界の原点に置く)
+    inline std::expected<sim::ReactionTableDefinition, std::string> MakeWorldPagesDefinition() {
         sim::ReactionTableDefinition definition = sim::MakeCombustionTestTable();
         const auto plain = sim::BakeReactionTable(definition);
         if (!plain)
@@ -50,7 +50,25 @@ namespace bicameral::test {
                                                .sizeCells = {PAGES_WOOD_EDGE, PAGES_WOOD_EDGE, PAGES_WOOD_EDGE},
                                                .contents = woodContents,
                                                .temperatureMilliKelvin = PAGES_ROOM_MILLIKELVIN}};
-        return sim::BakeReactionTable(definition);
+        return definition;
+    }
+
+    inline std::expected<sim::BakedReactionTable, std::string> MakeWorldPagesTable() {
+        auto definition = MakeWorldPagesDefinition();
+        if (!definition)
+            return std::unexpected(definition.error());
+
+        return sim::BakeReactionTable(*definition);
+    }
+
+    // 同じ物質で ID の並びだけ違う表(先頭の物質を末尾へ。表の差し替えの付け替えの試験。T-1653)
+    inline std::expected<sim::BakedReactionTable, std::string> MakeWorldPagesRotatedTable() {
+        auto definition = MakeWorldPagesDefinition();
+        if (!definition || definition->species.empty())
+            return std::unexpected("表を作れない");
+
+        std::ranges::rotate(definition->species, definition->species.begin() + 1);
+        return sim::BakeReactionTable(*definition);
     }
 
 }  // namespace bicameral::test

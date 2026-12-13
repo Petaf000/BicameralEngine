@@ -14,11 +14,13 @@
 #include <cstdint>
 #include <expected>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "common/cell_page_table.hlsli"
 #include "sim/cell_page_store.h"
+#include "sim/command.h"
 #include "sim/lab_box.h"
 #include "sim/multires_nest.h"
 #include "sim/reaction_table.h"
@@ -33,8 +35,13 @@ namespace bicameral::sim {
 
     // 量の 1.0(セルいっぱい。ADR-0548 の 3)
     inline constexpr uint64_t CELL_UNITS_FULL = 60000;
-    // 気体を体積の単位へ直す基準のモル体積(mm³/mol。298.15 K・101325 Pa の理想気体 = 24.465 L/mol。仮〔世界の値 1 つ〕・design-gpuworld-pages §3.1)
+    // 気体を体積の単位へ直す基準のモル体積の既定(mm³/mol。298.15 K・101325 Pa の理想気体 = 24.465 L/mol)。
+    // 世界が基準の大気(table.atmosphere)を持てば、その一番低い点の温度と地面の圧力から出す(GasReferenceMolarVolume。T-1653)。
+    // 持たない世界(ブランク)だけがこの物理の既定を使う(世界の中身ではなく SI の標準の状態)
     inline constexpr uint64_t GAS_REFERENCE_MOLAR_VOLUME_MM3 = 24465000;
+
+    // 気体を体積の単位へ直す基準のモル体積(mm³/mol)= R × T ÷ P(世界の基準の大気の一番低い点の温度・地面の圧力。無ければ既定)
+    [[nodiscard]] uint64_t GasReferenceMolarVolume(const BakedReactionTable& table);
 
     // 物質 species の µmol を、レベル level(セルの辺 = cellSizeMm × 2^level)のセルの体積の単位(レベル 0 のセルの体積の 1/60000 × 8^level)へ
     // 直す(切り捨て。切り捨てた分は捨てる = 入口は保存の外)。気体は基準のモル体積・ほかは表の speciesMolarVolume。
@@ -42,6 +49,19 @@ namespace bicameral::sim {
     [[nodiscard]] std::optional<uint64_t> CellUnitsFromMicromoles(const BakedReactionTable& table, uint32_t species,
                                                                   uint64_t micromoles, uint32_t level,
                                                                   uint32_t cellSizeMm);
+
+    // --- Q241(要約の ledger と置くコマンドの量の単位)の仮 = 体積(ユーザー未確認。T-1653・ADR-0654)---
+    // 量の単位を変える所はこの 1 か所: 置くコマンドの量(µmol/m³)を、レベル 0 のセル(辺 cellSizeMm)あたりの体積の単位へ直す
+    // (切り捨て・u16 で止める。密度の無い凝縮相は無し)。ledger(要約の液体・押す物質)はこの単位の和(shaders/sim/gpu_world_pages.hlsl)。
+    // Q241 が µmol になったら: ここで直さず µmol のまま渡し、ledger は物質ごとにモル体積で µmol へ戻す形に替える(チケット T-1653)
+    [[nodiscard]] std::optional<uint32_t> GpuWorldPlaceUnits(const BakedReactionTable& table, uint32_t species,
+                                                             uint64_t micromolesPerCubicMeter, uint32_t cellSizeMm);
+
+    // 標準の表などの密度の数え(段 2 の残り = design-gpuworld-pages §8): 密度を書いていない凝縮相(液体・固体でモル体積 0)の名前
+    [[nodiscard]] std::vector<std::string> SpeciesWithoutDensity(const BakedReactionTable& table);
+
+    // Pages の道の物質の印(common/cell_page_edit.hlsli の CPE_MASK_*: 液体・押す物質・固い物。ID u8 = 256 種)
+    [[nodiscard]] std::vector<uint32_t> MakePageSpeciesMasks(const BakedReactionTable& table);
 
     // 温度 mK → 面 C の温度 u16(1/16 K。切り捨て・0〜65535 で止める)
     [[nodiscard]] uint32_t CellTemperatureFromMilliKelvin(int64_t milliKelvin);
@@ -76,6 +96,33 @@ namespace bicameral::sim {
     [[nodiscard]] std::expected<GpuWorldPagesImage, std::string> BuildGpuWorldPages(
         const MultiresNest& nest, const BakedReactionTable& table, lab::LabBoxShape shape, uint32_t cellSizeMm,
         const CellPageStoreSizes& cellPages, uint32_t uniformSlots);
+
+    // --- CPU の参照(GPU の段 shaders/sim/gpu_world_pages.hlsl と同じ common/cell_page_edit.hlsli の関数。ビット単位で同じ。T-1653)---
+
+    // 箱のセルの形のコマンド 1 つ(ToGpuWorldBoxCommand で直したもの: つつく・Pages の道の置く。ほかは当てない)を当てる。
+    // speciesCount = 表の物質の数。当てた(範囲が読めた)なら true
+    bool ApplyGpuWorldPagesCommand(GpuWorldPagesImage& image, const Command& boxCommand, uint32_t speciesCount);
+
+    // 要約: ledger(レベル 0 のセルの体積の単位の和)・真実の入り口の数・表・プール・一様の値の区画のハッシュ(GpuWorld の要約の区画と同じ)
+    struct GpuWorldPagesSummary {
+        uint64_t liquidUnits = 0;
+        uint64_t pushedUnits = 0;
+        uint32_t entries = 0;
+        std::array<uint64_t, 3> regionHashes{};  // 表・プール・一様の値
+    };
+    [[nodiscard]] GpuWorldPagesSummary SummarizeGpuWorldPages(const GpuWorldPagesImage& image,
+                                                              const BakedReactionTable& table);
+
+    // 語の並びの区画のハッシュ(GpuWorld の SummarizeWorldRegion と同じ = 道 0 | 道 1 << 32)
+    [[nodiscard]] uint64_t GpuWorldRegionWordsHash(std::span<const uint32_t> words);
+
+    // 見る体積の箱のセル (x, y, z) の 4 語(温度 mK・見る物質 3 つの量)と固い物か(GPU の ExtractWorldPageView と同じ)
+    [[nodiscard]] std::array<uint32_t, 5> GpuWorldPagesViewCell(const GpuWorldPagesImage& image,
+                                                                const BakedReactionTable& table, uint32_t x, uint32_t y,
+                                                                uint32_t z, const std::array<uint32_t, 3>& viewSpecies);
+
+    // 物質の付け替え(今の ID → 新しい ID の表。消える物質の無い差し替えだけ)をプールの全部のセルと一様の値へ
+    void RemapGpuWorldPages(GpuWorldPagesImage& image, std::span<const uint32_t> newIds);
 
     // 像の 1 セルの 48 B(面 A・B・C・D・E の順の 12 語 = 一様の値と同じ詰め方)を読む(レベル 0 の箱のセル x・y・z。試験用)
     [[nodiscard]] std::array<uint32_t, cell_table::CPT_UNIFORM_WORDS> GpuWorldPagesCell(const GpuWorldPagesImage& image,
