@@ -357,10 +357,12 @@ namespace {
         const auto place = [&](uint64_t tick, uint32_t sequence, sim::WorldPlaceKind kind, uint32_t radiusMm,
                                std::array<uint32_t, 3> cell, bool replace, uint32_t species,
                                const sim::BakedReactionTable& table) {
+            // 球は大きさ 1 だけ(大きさ 2・3 が 0 でない球は読まない = cell_edit.hlsli の CellEditDecodePlace)
+            const uint32_t sideMm = kind == sim::WorldPlaceKind::Sphere ? 0 : radiusMm;
             const sim::WorldPlace shape{.center = CellCenter(cell[0], cell[1], cell[2]),
                                         .size1Mm = radiusMm,
-                                        .size2Mm = radiusMm,
-                                        .size3Mm = radiusMm,
+                                        .size2Mm = sideMm,
+                                        .size3Mm = sideMm,
                                         .kind = kind,
                                         .replace = replace,
                                         .temperatureMilliKelvin = 350000};
