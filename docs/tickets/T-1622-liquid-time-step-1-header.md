@@ -23,6 +23,8 @@ ADR-0632 の本実装の 1 本目。液体のページが自分の時間幅(1〜
   LqWakeList が窓を決め(窓の終わり or 細かくする要求で進む・幅 = 窓の位置 + 1・次の k = 目標以下で窓の揃う最大)、待っていたページが進むティックは起きると同じ(LqWake が面 E を戻し預かりを配る)、
   k > 0 のページは進んだティックの終わりに LqSleep が眠ると同じく凍らせる。LQ_FLAG_MULTIRATE(2048)の時だけ・ティックの番号はルート定数の 13 語目。
   gpu_liquid_pages に CheckMultirate(時間幅 1 = ビット単位で同じ・時間幅 2・4・8 = 量が毎ティック厳密・待つページがある・全部が目標の k に・2 回で同じ)。
+- 2026-12-14 wt5(サーバー停止で切れた後の仕上げ): rebase main(cc250741 の上・衝突なし)→ release のビルド 警告 0 → float_check 5 本・dxil_alloca_check・gpu_liquid_pages(30 秒・CheckMultirate を含む)・
+  gpu_crossdevice_liquid(RTX と WARP で堤を抜く場面の結論の量が許容の中)・gpu_cell_page_store が通った。12-12 の gpu_liquid_pages の Timeout(323 秒)はサーバー停止の時の重なりで、今回は 30 秒。
 
 ## 1 本目の結果(2026-12-12 wt5・RTX)
 - 時間幅 1 だけ(1 レベルの 3 次元の波・堤を抜く 120 ティック): LQ_FLAG_MULTIRATE の有無でページ・P がビット単位で同じ。
