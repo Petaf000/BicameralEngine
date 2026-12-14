@@ -12,9 +12,9 @@ Pages の道(GpuWorldOptions::truth = Pages。既定は木のまま)で、温度
 ページの見出し(cell_page_store の CP_FLAG_ASLEEP・CP_H_QUIET・CP_H_WAKE)でスリープ・ウェイクする。法則は温度だけ(反応は段 5・気体は段 6・液体は段 7)。
 
 ## 完了条件
-- [ ] 伝導の 1 面・1 セルの式を共通の 1 か所(shaders/common/cell_page_conduct.hlsli 仮名)・GPU の段(gpu_world_pages.hlsl に足す)・CPU の参照(sim/gpu_world_pages.cpp)
-- [ ] Pages の道の CPU の参照とビット単位で同じ(整数だけ)・record/play を 2 回で同じハッシュ
-- [ ] gpu_crossdevice の組に Pages の道を足して RTX と WARP で同じ
+- [x] 伝導の 1 面・1 セルの式を共通の 1 か所(shaders/common/cell_page_conduct.hlsli 仮名)・GPU の段(gpu_world_pages.hlsl に足す)・CPU の参照(sim/gpu_world_pages.cpp)
+- [x] Pages の道の CPU の参照とビット単位で同じ(整数だけ)・record/play を 2 回で同じハッシュ
+- [ ] gpu_crossdevice の組に Pages の道を足して RTX と WARP で同じ(段 4a は gpu_world_pages_warp で代えた = 引き継ぎ)
 - [ ] スリープしても結果が変わらない(スリープを切った CPU の参照とビット単位で同じ = D-428)・ウェイク(置く・つつく・隣のページの縁が変わった)が 1 ティックで効く
 - [ ] C-3 の bench(gpu_world_cell_pages_bench か gpu_cell_same_pass_bench)の温度だけ ≤ 0.1 ns/セル(C-1a で 0.05 = 測った)
 - [ ] 木の道のハッシュ不変(gpu_world・gpu_world_reference・gpu_world_copy・window_newworld_record / play)・release の警告 0・dxil_alloca_check・float_check・archmap --check
@@ -53,4 +53,20 @@ Pages の道(GpuWorldOptions::truth = Pages。既定は木のまま)で、温度
 
 ## 作業ログ
 - 2026-12-14 wt2: T-1653 の仕上げの後、案と引き継ぎだけ書いた(コードなし)。次の作業役は 4a(同じレベルの伝導 + CPU の参照 + gpu_world_pages の 5)から。
-- 2026-12-14 wt2(2 体目): 段 4a を実装(cell_page_conduct.hlsli・GPU の 4 つの段・CPU の参照・熱の表・gpu_world_pages の 5)。ADR-0655。release のビルドと試験は下。
+- 2026-12-14 wt2(2 体目): 段 4a を実装(cell_page_conduct.hlsli・GPU の 4 つの段・CPU の参照・熱の表・gpu_world_pages の 5)。ADR-0655。
+  release 警告 0。gpu_world_pages(RTX 135 秒)・gpu_world_pages_warp(新設・WARP 271 秒)が通った = 段 3 と段 4a が CPU の参照とビット単位で同じ・
+  伝導率 1000 倍の場面で 16 刻みに温度の変わったセルの延べ 2289・2 回で同じハッシュ(20db9eba1a46eb52)。dxil_alloca_check・float_check・cell_page* も通った。
+
+## 引き継ぎ(段 4b・4c)
+- **4b(レベルの違う隣)**: 今の Pages の道の像(BuildGpuWorldPages)はレベル 0 だけがページで、レベル 1 以上は「覆われた」= 4b を確かめる場面がまだ無い。
+  粗いページを持つ像(C-6 で粗くする・初めの世界の一様な大きい塊をレベル 1 以上に置く)ができてから。形は案 6(面積 = 細かい側の面・距離 = 両側の辺の和の半分・
+  粗い側は面に触れる細かいセル 4^Δ 個の流れを決まった順で足す)。CpcNeighborOf を「同じレベルに無ければ粗い方へ・覆われたなら細かい方の 4 つ」に広げる形。
+- **4c(スリープ・ウェイク)**: 眠る条件は「ページの全部のセルの ΣF が 0(= 鍵の乱数の丸めに入る前に流れが無い)で、6 面の隣の縁も変わっていない」が N_s ティック続く。
+  ΣF = 0 なら温度は変わらない(CpcNextTemperature は flowOut = 0 で早く返す)ので、回さなくてもビット単位で同じ(D-428)。
+  鍵の乱数の丸めは流れのあるページを眠らせない(現実の値の世界では温度の差がある所はいつも起きている)= 起きたページの数を数えて速さを見る。
+- **速さ(完了条件 ≤ 0.1 ns/セル)はまだ測っていない**。今の形の重い所(見込み): 1 セルで 7 セル分の物質の熱の値を作り直す(56 回の表の読み・7 回の 64bit の割り算)・
+  一様なページの印を毎ティック全部の一様なページの 6 面 × 64 セルで回す・使い始めを 1 スレッドで全部の入り口を回す。4c で、ページごとに熱の値を控える
+  (1 セル 1 語 = 伝導の段の前に作る)・眠った一様なページの印を飛ばす、で縮める。
+- GpuWorld の伝導の作業の置き場は (3 × レベル 0 のページの数 + プール × 256) 語(状態の区画の外)。ConductWorldPages は Dispatch(8, ページの数) = ページの数 65535 まで。
+- gpu_crossdevice_world(木の道の場面)には Pages の道を足していない: 段 4a は整数だけで CPU の参照とビット単位で同じなので、gpu_world_pages_warp(WARP で同じ試験)で
+  RTX と WARP で同じを示した。float の入る段(液体 = 段 7)で gpu_crossdevice に Pages の道の場面を足す。
