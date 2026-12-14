@@ -25,7 +25,7 @@ namespace bicameral::sim {
         constexpr uint32_t COLOR_PREDICATE_UAV = 13;  // u13 色ごとの「その色の物がいる」(述語。T-0094)
 
         // shaders/CMakeLists.txt で入口ごとに作る .cso(Pass の順)
-        constexpr std::array<const char*, 30> SHADER_NAMES = {
+        constexpr std::array<const char*, 32> SHADER_NAMES = {
             "sim/physics_initialize.cso",         "sim/physics_begin_substep.cso",
             "sim/physics_broadphase.cso",         "sim/physics_narrowphase.cso",
             "sim/physics_prepare_manifolds.cso",  "sim/physics_color_round.cso",
@@ -40,17 +40,18 @@ namespace bicameral::sim {
             "sim/physics_grid_prepare.cso",       "sim/physics_grid_clear.cso",
             "sim/physics_grid_measure.cso",       "sim/physics_grid_count.cso",
             "sim/physics_grid_scan.cso",          "sim/physics_grid_fill.cso",
-            "sim/physics_solve_color_list.cso",   "sim/physics_color_remaining.cso"};
+            "sim/physics_solve_color_list.cso",   "sim/physics_color_remaining.cso",
+            "sim/physics_pair_scan.cso",          "sim/physics_pair_fill.cso"};
 
         // 計測の表示名(Pass の順)
-        constexpr std::array<const char*, 32> PASS_NAMES = {
-            "Initialize",        "BeginSubstep",    "Broadphase",     "Narrowphase",     "PrepareManifolds",
-            "ColorRound",        "FinishColoring",  "Recollide",      "SolveColor",      "UpdateDuals",
-            "UpdateVelocity",    "Finish",          "BuildManifolds", "CollectHeat",     "HeatSum",
-            "HeatShare",         "HeatFinish",      "PeelRound",      "BuildJointLists", "UpdateJointDamage",
-            "ConvexNarrowphase", "ConvexRecollide", "GridPrepare",    "GridClear",       "GridMeasure",
-            "GridCount",         "GridScan",        "GridFill",       "SolveColorList",  "ColorRemaining",
-            "BroadphaseGraph",   "SolveColorGraph"};
+        constexpr std::array<const char*, 34> PASS_NAMES = {
+            "Initialize",        "BeginSubstep",    "Broadphase",      "Narrowphase",     "PrepareManifolds",
+            "ColorRound",        "FinishColoring",  "Recollide",       "SolveColor",      "UpdateDuals",
+            "UpdateVelocity",    "Finish",          "BuildManifolds",  "CollectHeat",     "HeatSum",
+            "HeatShare",         "HeatFinish",      "PeelRound",       "BuildJointLists", "UpdateJointDamage",
+            "ConvexNarrowphase", "ConvexRecollide", "GridPrepare",     "GridClear",       "GridMeasure",
+            "GridCount",         "GridScan",        "GridFill",        "SolveColorList",  "ColorRemaining",
+            "PairScan",          "PairFill",        "BroadphaseGraph", "SolveColorGraph"};
 
         // physics_bindings.hlsli の HEAT_BUFFER_BYTES(熱の帳簿 + 刻みの中の和。T-0542)
         constexpr uint64_t HEAT_BUFFER_BYTES = 56;
@@ -65,11 +66,17 @@ namespace bicameral::sim {
         constexpr uint64_t COLOR_DISPATCH_ARGS_BYTES = sizeof(D3D12_DISPATCH_ARGUMENTS);
         static_assert(COLOR_DISPATCH_ARGS_BYTES == 12);
 
-        // physics_graph.hlsl の BroadphaseNode の NumThreads と NodeMaxDispatchGrid
-        constexpr uint32_t BROADPHASE_THREADS = 16;
-        constexpr uint32_t
-            GRAPH_MAX_SLOTS_PER_BODY = 16;  // physics_graph.hlsl の PHYSICS_GRAPH_MAX_SLOTS_PER_BODY(T-1602)
-        constexpr uint32_t BROADPHASE_MAX_GROUPS = 1024;
+        // physics_graph.hlsl の BroadphaseNode の NumThreads と NodeMaxDispatchGrid(1 スレッド = 組の池の枠 1 つ。T-1637)
+        constexpr uint32_t BROADPHASE_THREADS = 64;
+        constexpr uint32_t BROADPHASE_MAX_GROUPS = 65535;
+
+        // physics_bindings.hlsli の PAIR_ARGS_*(組の池のパスの間接の Dispatch の引数。u2 の持ち主の始まり [2][n + 1] の後ろ。T-1637)
+        constexpr uint32_t PAIR_ARGS_SLOTS = 0;   // 組ごと(PAIR_GROUP_THREADS = 16 スレッドのグループ)
+        constexpr uint32_t PAIR_ARGS_JOINTS = 3;  // 組ごと + 後ろにジョイントごと
+        constexpr uint32_t PAIR_ARGS_CONVEX = 6;  // 組 1 つ = 1 グループ(丸めた凸の当たり)
+        constexpr uint64_t PAIR_ARGS_WORDS = 9;
+        constexpr uint64_t
+            PAIR_SCRATCH_PER_BODY = 16;  // physics_step.hlsl の数える回の控え(上限ではない。u3 の格子の後ろ)
 
         // physics_bindings.hlsli の BROADPHASE_GROUP_THREADS(Compute の Broadphase の 1 グループ。T-1627)
         constexpr uint32_t BROADPHASE_GROUP_THREADS = 16;
@@ -98,8 +105,6 @@ namespace bicameral::sim {
         // --- 丸めた凸の池(T-1591。sim/physics_convex.hlsl の CONVEX_SECTION_* と同じ並び)---
         // 見出し(uint32 × 8 = 区画の始まりのバイト)・物ごとの凸包の番号・凸包・頂点・面・辺・輪。区画は 8 バイトに揃える(64bit の欄)
         constexpr size_t CONVEX_HEADER_WORDS = 8;
-        constexpr uint32_t
-            CONVEX_GRID_WIDTH = 1024;  // physics_convex.hlsl の CONVEX_GRID_WIDTH(枠の Dispatch の x の折り返し)
         static_assert(sizeof(PxConvexHull) == 72 && sizeof(PxVec3) == 24 && sizeof(PxConvexFace) == 32 &&
                       sizeof(PxConvexEdge) == 16);  // physics_convex.hlsl の CONVEX_*_BYTES
 
@@ -180,13 +185,15 @@ namespace bicameral::sim {
         result.m_jointCount = (uint32_t)scene.joints.size();
         result.m_frictionQ16 = scene.frictionQ16;
 
-        if (options.slotsPerBody > PX_GPU_MAX_SLOTS_PER_BODY)
-            return std::unexpected(std::format("slotsPerBody は {} まで", PX_GPU_MAX_SLOTS_PER_BODY));
+        // 組の池(T-1637): 熱の入口の数(小刻み × 枠 × 点)が 32bit に収まり、Work Graph の広域の選別のグループの数の上限に収まる大きさ
+        const uint64_t pairCapacity = (uint64_t)result.m_bodyCount * options.pairsPerBody;
+        const uint64_t heatEntries = (uint64_t)parameters.substeps * pairCapacity * PX_MANIFOLD_POINTS;
+        if (options.pairsPerBody == 0 || heatEntries > UINT32_MAX ||
+            pairCapacity > (uint64_t)BROADPHASE_MAX_GROUPS * BROADPHASE_THREADS)
+            return std::unexpected(
+                std::format("組の池の大きさ(物 {} × {})が扱えない", result.m_bodyCount, options.pairsPerBody));
 
-        // Work Graph の広域の選別は 1 グループの出力の上限(256 件 = 16 スレッド × 16 枠)から枠 16 まで。
-        // それより多い枠は Compute の広域の選別で(同じ候補・同じ結果。T-1602)
-        if (options.slotsPerBody > GRAPH_MAX_SLOTS_PER_BODY)
-            result.m_options.broadphaseGraph = false;
+        result.m_pairCapacity = (uint32_t)pairCapacity;
 
         if (auto created = result.CreatePipelines(device); !created)
             return std::unexpected(created.error());
@@ -222,8 +229,8 @@ namespace bicameral::sim {
             return std::unexpected("物理の色ごとの間接の Dispatch の署名を作れない");
 
         if (m_options.broadphaseGraph || m_options.solver == GpuPhysicsSolver::Graph) {
-            if ((m_bodyCount + BROADPHASE_THREADS - 1) / BROADPHASE_THREADS > BROADPHASE_MAX_GROUPS)
-                return std::unexpected("物が多すぎる(広域の選別の Work Graph の NodeMaxDispatchGrid)");
+            if ((m_pairCapacity + BROADPHASE_THREADS - 1) / BROADPHASE_THREADS > BROADPHASE_MAX_GROUPS)
+                return std::unexpected("組の池が大きすぎる(広域の選別の Work Graph の NodeMaxDispatchGrid)");
 
             const auto library = gpu::LoadShader("sim/physics_graph.cso");
             if (!library)
@@ -246,14 +253,15 @@ namespace bicameral::sim {
     // バッファ(physics_bindings.hlsli の結び付けの順)・アップロード・読み戻し
     std::expected<void, std::string> GpuPhysics::CreateBuffers(ID3D12Device5* device, const PhysicsScene& scene) {
         const uint64_t n = m_bodyCount;
-        const uint64_t slots = n * m_options.slotsPerBody;
+        const uint64_t slots = m_pairCapacity;  // 組の池(T-1637)
         const uint64_t heatEntries = (uint64_t)m_parameters.substeps * slots * PX_MANIFOLD_POINTS;
         const uint64_t jointSlots = std::max<uint64_t>(1, m_jointCount);  // 0 個でも 1 個ぶん(空のバッファは作れない)
         const std::array<uint64_t, 18> uavBytes = {
-            n * sizeof(PhysicsBody),                           // u0 物
-            2 * slots * MANIFOLD_HEADER_BYTES,                 // u1 組の見出し
-            2 * n * sizeof(uint32_t),                          // u2 持ち主の枠の数
-            (slots + GridWords(n)) * sizeof(uint32_t),         // u3 枠の相手 + 広域の選別の格子(T-1627)
+            n * sizeof(PhysicsBody),                             // u0 物
+            2 * slots * MANIFOLD_HEADER_BYTES,                   // u1 組の見出し
+            (2 * (n + 1) + PAIR_ARGS_WORDS) * sizeof(uint32_t),  // u2 持ち主の組の始まり + 組の池の間接の引数(T-1637)
+            (2 * slots + GridWords(n) + n * PAIR_SCRATCH_PER_BODY) *
+                sizeof(uint32_t),  // u3 枠の相手と持ち主 + 広域の選別の格子(T-1627)+ 数える回の控え(T-1637)
             n * m_options.incidentPerBody * sizeof(uint32_t),  // u4 物の組の一覧
             n * sizeof(uint32_t),                              // u5 一覧の数
             n * sizeof(uint64_t),                              // u6 触れている質量
@@ -275,6 +283,11 @@ namespace bicameral::sim {
             if (!m_uavs[i])
                 return std::unexpected("物理のバッファを作れない");
         }
+
+        m_pairArguments = gpu::CreateBuffer(device, PAIR_ARGS_WORDS * sizeof(uint32_t),
+                                            gpu::BufferKind::UnorderedAccess);
+        if (!m_pairArguments)
+            return std::unexpected("組の池の間接の引数のバッファを作れない");
 
         std::vector<PhysicsBody> initialBodies;
         initialBodies.reserve(scene.bodies.size());
@@ -319,7 +332,7 @@ namespace bicameral::sim {
 
     GpuPhysics::Constants GpuPhysics::BaseConstants() const {
         return {.bodyCount = m_bodyCount,
-                .slotsPerBody = m_options.slotsPerBody,
+                .pairCapacity = m_pairCapacity,
                 .incidentPerBody = m_options.incidentPerBody,
                 .currentHalf = m_half,
                 .tickLow = (uint32_t)m_tick,
@@ -353,23 +366,52 @@ namespace bicameral::sim {
         RecordTimestamp(list, pass);
     }
 
-    // 丸めた凸の当たりのパス(1 グループ = 枠 1 つ。x を CONVEX_GRID_WIDTH で折り返す。T-1591)
-    void GpuPhysics::RecordConvexPass(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
-                                      const Constants& constants) {
-        const uint32_t slotCount = m_bodyCount * m_options.slotsPerBody;
-        if (slotCount == 0)
-            return;
-
+    // 組の池のパス(T-1637): 今の小刻みの組の数だけの間接の Dispatch(PairScan が書いた引数 argumentsWord から)。
+    // 丸めた凸の当たり(1 グループ = 組 1 つ。x を折り返す)・組ごと・組 + ジョイントごとの 3 種
+    void GpuPhysics::RecordPairPass(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing, Pass pass,
+                                    const Constants& constants, uint32_t argumentsWord) {
         RecordProfileStart(list);
         list->SetComputeRootSignature(m_rootSignature.Get());
         list->SetPipelineState(m_pipelines[(size_t)pass].Get());
         m_graphProgramSet = false;
         BindRoot(list, debugRing, constants);
-        list->Dispatch(std::min(slotCount, CONVEX_GRID_WIDTH), (slotCount + CONVEX_GRID_WIDTH - 1) / CONVEX_GRID_WIDTH,
-                       1);
+        list->ExecuteIndirect(m_dispatchSignature.Get(), 1, m_pairArguments.Get(), argumentsWord * sizeof(uint32_t),
+                              nullptr, 0);
         const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
         list->ResourceBarrier(1, &barrier);
         RecordTimestamp(list, pass);
+    }
+
+    // 組の池を作る(T-1637・ADR-0649): 持ち主ごとに数える(Broadphase)→ 前の和で始まり・間接の引数(PairScan。1 グループ)
+    // → 引数を引数のバッファへ写す → 持ち主ごとに埋める(PairFill)。引数のバッファは小刻みの間だけ INDIRECT_ARGUMENT
+    void GpuPhysics::RecordPairPool(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
+                                    const Constants& constants) {
+        const uint32_t broadphaseGroups = (m_bodyCount + BROADPHASE_GROUP_THREADS - 1) / BROADPHASE_GROUP_THREADS;
+        RecordPassGroups(list, debugRing, Pass::Broadphase, constants, broadphaseGroups);
+        RecordPassGroups(list, debugRing, Pass::PairScan, constants, 1);
+
+        const D3D12_RESOURCE_STATES uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const D3D12_RESOURCE_STATES source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        D3D12_RESOURCE_BARRIER barrier = gpu::Transition(m_uavs[2].Get(), uav, source);
+        list->ResourceBarrier(1, &barrier);
+        // 引数のバッファは COPY_DEST(前の小刻みの終わり)か COMMON(リストの初め。写しで COPY_DEST に暗黙に昇格する)
+        const uint64_t argumentsOffset = 2 * ((uint64_t)m_bodyCount + 1) * sizeof(uint32_t);
+        list->CopyBufferRegion(m_pairArguments.Get(), 0, m_uavs[2].Get(), argumentsOffset,
+                               PAIR_ARGS_WORDS * sizeof(uint32_t));
+        barrier = gpu::Transition(m_uavs[2].Get(), source, uav);
+        list->ResourceBarrier(1, &barrier);
+        RecordPairArgumentStates(list, true);
+
+        RecordPassGroups(list, debugRing, Pass::PairFill, constants, broadphaseGroups);
+    }
+
+    // 組の池の間接の引数: 写した後 COPY_DEST → INDIRECT_ARGUMENT、小刻みの終わりに戻す(次の小刻みの写し・リストの終わりの COMMON)
+    void GpuPhysics::RecordPairArgumentStates(ID3D12GraphicsCommandList10* list, bool toArguments) const {
+        const D3D12_RESOURCE_STATES copy = D3D12_RESOURCE_STATE_COPY_DEST;
+        const D3D12_RESOURCE_STATES arguments = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        const D3D12_RESOURCE_BARRIER barrier = gpu::Transition(m_pairArguments.Get(), toArguments ? copy : arguments,
+                                                               toArguments ? arguments : copy);
+        list->ResourceBarrier(1, &barrier);
     }
 
     // 広域の選別の格子を作る 5 パス(T-1627・ADR-0635)。GridScan は 1 グループ(GRID_SCAN_THREADS)
@@ -390,7 +432,7 @@ namespace bicameral::sim {
         SetGraphProgram(list);
         BindRoot(list, debugRing, constants);
 
-        const uint32_t groupCount = (m_bodyCount + BROADPHASE_THREADS - 1) / BROADPHASE_THREADS;
+        const uint32_t groupCount = (m_pairCapacity + BROADPHASE_THREADS - 1) / BROADPHASE_THREADS;
         gpu::WorkGraph::DispatchFromCpu(list, m_broadphaseEntry, &groupCount, 1, sizeof(groupCount));
         const D3D12_RESOURCE_BARRIER barrier = gpu::UavBarrier(nullptr);
         list->ResourceBarrier(1, &barrier);
@@ -578,7 +620,6 @@ namespace bicameral::sim {
                                    uint32_t substep) {
         m_half = 1 - m_half;
         Constants constants = BaseConstants();
-        const uint32_t slotCount = m_bodyCount * m_options.slotsPerBody;
 
         constants.resetStats = substep == 0 ? 1 : 0;
         RecordPass(list, debugRing, Pass::BeginSubstep, constants, m_bodyCount);
@@ -586,24 +627,23 @@ namespace bicameral::sim {
         if (m_options.broadphaseGrid)
             RecordBroadphaseGrid(list, debugRing, constants);
 
-        // 候補を集めるのはどちらも Compute の Broadphase(T-1627)。丸めた凸の組の当たりは、枠が決まった後・組を作る前に
+        // 候補を集めるのはどちらも Compute の組の池のパス(T-1627・T-1637)。丸めた凸の組の当たりは、枠が決まった後・組を作る前に
         // 別のパスで g_geometry へ(float はそのパスだけ。T-1591)
-        const uint32_t broadphaseGroups = (m_bodyCount + BROADPHASE_GROUP_THREADS - 1) / BROADPHASE_GROUP_THREADS;
-        RecordPassGroups(list, debugRing, Pass::Broadphase, constants, broadphaseGroups);
+        RecordPairPool(list, debugRing, constants);
         if (m_graph) {
             RecordBroadphaseGraph(list, debugRing, constants);
             if (m_hasConvex)
-                RecordConvexPass(list, debugRing, Pass::ConvexNarrowphase, constants);
+                RecordPairPass(list, debugRing, Pass::ConvexNarrowphase, constants, PAIR_ARGS_CONVEX);
 
-            RecordPass(list, debugRing, Pass::BuildManifolds, constants, slotCount);
+            RecordPairPass(list, debugRing, Pass::BuildManifolds, constants, PAIR_ARGS_SLOTS);
         } else {
             if (m_hasConvex)
-                RecordConvexPass(list, debugRing, Pass::ConvexNarrowphase, constants);
+                RecordPairPass(list, debugRing, Pass::ConvexNarrowphase, constants, PAIR_ARGS_CONVEX);
 
-            RecordPass(list, debugRing, Pass::Narrowphase, constants, slotCount);
+            RecordPairPass(list, debugRing, Pass::Narrowphase, constants, PAIR_ARGS_SLOTS);
         }
 
-        RecordPass(list, debugRing, Pass::PrepareManifolds, constants, slotCount + m_jointCount);  // 後ろはジョイント
+        RecordPairPass(list, debugRing, Pass::PrepareManifolds, constants, PAIR_ARGS_JOINTS);  // 後ろはジョイント
         RecordColoring(list, debugRing, constants);
         if (SkipsEmptyColors())
             RecordColorPredicateStates(list, true);  // FinishColoring が書いた「その色の物がいる」を述語に
@@ -613,6 +653,7 @@ namespace bicameral::sim {
             RecordColorPredicateStates(list, false);
 
         RecordPass(list, debugRing, Pass::Finish, constants, m_bodyCount);
+        RecordPairArgumentStates(list, false);
     }
 
     // 彩色: 優先度を決める剥がし(PX_COLOR_PEEL_ROUNDS + 1 パス。T-1524)→ 回ごとに色の組を入れ替える並列の回(colorRounds)→
@@ -637,7 +678,6 @@ namespace bicameral::sim {
     // 本反復は α = 1、最後の 1 回は α = 0。途中で接触を探し直し、最後の本反復の後で速度を決める
     void GpuPhysics::RecordIterations(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS debugRing,
                                       Constants constants, uint32_t substep) {
-        const uint32_t slotCount = m_bodyCount * m_options.slotsPerBody;
         const uint32_t iterations = m_parameters.iterations;
         const bool graph = m_options.solver == GpuPhysicsSolver::Graph;
         const bool colorList = m_options.solver == GpuPhysicsSolver::ComputeList;
@@ -650,22 +690,21 @@ namespace bicameral::sim {
         for (uint32_t iteration = 0; iteration <= iterations; ++iteration) {
             if (iteration == m_parameters.recollideIteration) {
                 if (m_hasConvex)
-                    RecordConvexPass(list, debugRing, Pass::ConvexRecollide, constants);
+                    RecordPairPass(list, debugRing, Pass::ConvexRecollide, constants, PAIR_ARGS_CONVEX);
 
-                RecordPass(list, debugRing, Pass::Recollide, constants, slotCount + m_jointCount);  // 後ろはジョイント
+                RecordPairPass(list, debugRing, Pass::Recollide, constants, PAIR_ARGS_JOINTS);  // 後ろはジョイント
             }
 
             constants.alphaQ16 = iteration < iterations ? (uint32_t)PX_ALPHA_ONE_Q16 : 0;
             RecordSolveColors(list, debugRing, constants);
 
             if (iteration < iterations)
-                RecordPass(list, debugRing, Pass::UpdateDuals, constants,
-                           slotCount + m_jointCount);  // 後ろはジョイント
+                RecordPairPass(list, debugRing, Pass::UpdateDuals, constants, PAIR_ARGS_JOINTS);  // 後ろはジョイント
 
             if (iteration + 1 == iterations) {
                 Constants heat = constants;
                 heat.color = (int32_t)substep;  // CollectHeat は色を使わない。小刻みの番号を渡す(T-0542)
-                RecordPass(list, debugRing, Pass::CollectHeat, heat, slotCount);
+                RecordPass(list, debugRing, Pass::CollectHeat, heat, m_pairCapacity);  // 池の全部(HeatShare が全部読む)
                 RecordPass(list, debugRing, Pass::UpdateVelocity, constants, m_bodyCount);
             }
         }
@@ -725,7 +764,7 @@ namespace bicameral::sim {
     }
 
     uint32_t GpuPhysics::HeatEntryCount() const {
-        return m_parameters.substeps * m_bodyCount * m_options.slotsPerBody * PX_MANIFOLD_POINTS;
+        return m_parameters.substeps * m_pairCapacity * PX_MANIFOLD_POINTS;
     }
 
     void GpuPhysics::RecordReadback(ID3D12GraphicsCommandList10* list) const {
