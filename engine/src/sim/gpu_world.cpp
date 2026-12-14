@@ -1126,12 +1126,15 @@ namespace bicameral::sim {
                 }
 
                 // コマンドと細かくする印は単位 0 が当てたので、箱の刻みにはコマンドなしで(刻みの段は LabStepOptions)。
-                // Pages の道はまだ法則を持たない(段 4 から。木は真実ではないので刻まない = T-1653)
+                // Pages の道は木を刻まず(木は真実ではない = T-1653)、ページの上の法則を回す(段 4a = 温度の伝導。T-1654)
                 const bool treeTruth = m_options.truth == GpuWorldTruth::Tree;
                 if (treeTruth && !m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, {}, 0)) {
                     Log(Channel::Sim, Level::Error, "GpuWorld の刻み {} を記録できない", tick);
                     return false;
                 }
+
+                if (!treeTruth)
+                    RecordPageConduct(list, tick);  // gpu_world_page_steps.cpp
 
                 // 物の 1 刻みと物の状態のハッシュ(物を持つ世界だけ。T-1685)
                 if (!RecordObjectsTick(list, slot, summaryIndex, tick))

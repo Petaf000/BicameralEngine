@@ -8,6 +8,7 @@
 #include <map>
 #include <span>
 
+#include "common/cell_page_conduct.hlsli"
 #include "common/cell_page_edit.hlsli"
 #include "common/fixed.hlsli"
 #include "common/gpu_world.hlsli"
@@ -226,6 +227,36 @@ namespace bicameral::sim {
             [[nodiscard]] uint32_t NewId(uint32_t oldId) const { return oldId < newIds.size() ? newIds[oldId] : 0u; }
         };
 
+        // 物質の熱の表(cell_page_conduct.hlsli の Heat の約束)
+        struct WordHeat {
+            std::span<const uint32_t> words;
+
+            [[nodiscard]] uint32_t Conductivity(uint32_t species) const {
+                return words[species * cell_page_conduct::CPC_HEAT_WORDS];
+            }
+            [[nodiscard]] uint32_t Capacity(uint32_t species) const {
+                return words[(species * cell_page_conduct::CPC_HEAT_WORDS) + 1];
+            }
+        };
+
+        // 一様なページの印(Flags の約束)
+        struct FlagWords {
+            std::vector<uint32_t>* flags = nullptr;
+
+            [[nodiscard]] uint32_t Flag(uint32_t index) const { return flags->at(index); }
+            void ClearFlag(uint32_t index) const { flags->at(index) = 0; }
+        };
+
+        // 温度の控え(Cache の約束。1 語 = セル 2 つ)
+        struct CacheWords {
+            std::span<const uint32_t> words;
+
+            [[nodiscard]] uint32_t Temperature(uint32_t slot, uint32_t cell) const {
+                const uint32_t word = words[(slot * (CELL_PAGE_CELLS / 2)) + (cell / 2)];
+                return (word >> ((cell % 2) * 16)) & 0xFFFFu;
+            }
+        };
+
         constexpr uint64_t GAS_CONSTANT_MICRO = 8314462618;  // R = 8.314462618 J/(mol·K) の 10^9 倍
         constexpr uint64_t PASCALS_TO_MILLI = 1000;
 
@@ -310,6 +341,32 @@ namespace bicameral::sim {
             return UINT64_MAX;
 
         return fx::FxDivU128By64(numerator, denominator).quotient;
+    }
+
+    std::vector<uint32_t> MakePageHeatWords(const BakedReactionTable& table, uint32_t cellSizeMm) {
+        using namespace cell_page_conduct;
+        std::vector<uint32_t> words(CPC_HEAT_TOTAL_WORDS);
+        const uint64_t cellVolume = uint64_t{cellSizeMm} * cellSizeMm * cellSizeMm;
+        const size_t limit = std::min<size_t>(table.species.size(), CPC_SPECIES);
+        for (size_t species = 1; species < limit; ++species) {
+            const reaction::RxSpecies& entry = table.species[species];
+            const bool gas = species >= table.speciesPhase.size() || table.speciesPhase[species] == SpeciesPhase::Gas;
+            const uint64_t molarVolume = gas                                         ? GasReferenceMolarVolume(table)
+                                         : species < table.speciesMolarVolume.size() ? table.speciesMolarVolume[species]
+                                                                                     : 0;
+            words[species * CPC_HEAT_WORDS] = entry.conductivity;
+            if (molarVolume == 0)
+                continue;
+
+            // µJ/K = mJ/(mol·K) × 1000 × (セルの体積 ÷ 60000)÷ モル体積 = モル比熱 × セルの体積 ÷(60 × モル体積)
+            const fx::FxU128 numerator = fx::FxMulU64Full(entry.heatCapacity, cellVolume);
+            const uint64_t denominator = molarVolume * (CELL_UNITS_FULL / 1000);
+            const uint64_t capacity = numerator.hi >= denominator ? UINT64_MAX
+                                                                  : fx::FxDivU128By64(numerator, denominator).quotient;
+            words[(species * CPC_HEAT_WORDS) + 1] = static_cast<uint32_t>(std::min<uint64_t>(capacity, UINT32_MAX));
+        }
+
+        return words;
     }
 
     uint32_t CellTemperatureFromMilliKelvin(int64_t milliKelvin) {
@@ -455,6 +512,46 @@ namespace bicameral::sim {
             static_cast<void>(CpeApplyRangeCell(pages, range, i));
 
         return true;
+    }
+
+    uint32_t StepGpuWorldPagesConduction(GpuWorldPagesImage& image, std::span<const uint32_t> heatWords,
+                                         uint64_t tick) {
+        using namespace cell_page_conduct;
+        ImagePages pages = MakeImagePages(image);
+        const WordHeat heat{.words = heatWords};
+        const uint32_t count = pages.pagesX * pages.pagesY * pages.pagesZ;
+
+        // --- 1. 一様なページの印 → 2. 使い始める(GPU の ConductWorldPagesMark・Plan と同じ順)---
+        std::vector<uint32_t> flags(count);
+        for (uint32_t index = 0; index < count; ++index) {
+            for (uint32_t position = 0; position < CPC_FACE_CELLS; ++position)
+                flags[index] |= CpcUniformNeedsPage(pages, heat, index, position) ? 1u : 0u;
+        }
+
+        std::vector<std::pair<uint32_t, uint32_t>> materialized;
+        CpcPlanPages(pages, FlagWords{.flags = &flags}, MaterializeList{.entries = &materialized});
+        for (const auto& [slot, uniformSlot] : materialized) {
+            for (uint32_t cell = 0; cell < CELL_PAGE_CELLS; ++cell)
+                CpeMaterializeCell(pages, slot, uniformSlot, cell);
+        }
+
+        // --- 3. 温度の控え → 4. 伝導 ---
+        std::vector<uint32_t> cache(size_t{image.poolPages} * (CELL_PAGE_CELLS / 2));
+        for (uint32_t i = 0; i < cache.size(); ++i)
+            cache[i] = CpcCacheWord(pages, i / (CELL_PAGE_CELLS / 2), i % (CELL_PAGE_CELLS / 2));
+
+        const std::vector<uint32_t> before = image.pool;
+        const CacheWords cached{.words = cache};
+        for (uint32_t index = 0; index < count; ++index) {
+            for (uint32_t cell = 0; cell < CELL_PAGE_CELLS; ++cell)
+                CpcConductCell(pages, heat, cached, index, cell, static_cast<uint32_t>(tick));
+        }
+
+        uint32_t changed = 0;
+        for (size_t word = 0; word < before.size(); ++word)
+            changed += before[word] != image.pool[word] ? 1 : 0;
+
+        return changed;
     }
 
     uint64_t GpuWorldRegionWordsHash(std::span<const uint32_t> words) {

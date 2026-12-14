@@ -9,7 +9,10 @@
 //      刻みごとの ledger(液体)が CPU の参照と同じで、置いた量(置いた単位 × 覆ったセル)と一致・区画のハッシュ(表・プール・一様の値)が同じ・
 //      見る体積が CPU の参照と同じ。同じ入力をもう 1 回流すとハッシュの列が同じ(record/play)。
 //      (既定の Tree の世界のハッシュは gpu_world・window_newworld_* が守る)
-// 引数は gpu_test_options.h。HW だけ(置き場の写しだけで、端末で変わる式は無い)。
+//   5. 段 4a(T-1654・ADR-0655): 温度の伝導。1〜4 の CPU の参照は刻みごとに StepGpuWorldPagesConduction も回す(GPU の刻む単位と同じ順)。
+//      4 の場面を伝導率を 1000 倍にした表(1 ティックで温度が目に見えて動く)でも流し、フレームごとに置き場が CPU の参照とビット単位で同じ・
+//      伝導で温度が変わったセルがある・2 回で同じハッシュの列。
+// 引数は gpu_test_options.h。HW と WARP(gpu_world_pages_warp = 段 4a の伝導が端末をまたいで同じ。式は整数だけ)。
 #include <algorithm>
 #include <array>
 #include <format>
@@ -39,6 +42,7 @@ namespace {
     constexpr uint32_t FRAME_COUNT = 4;  // 16 刻み
     constexpr lab::LabBoxShape SHAPE = {.rootsX = 2, .rootsY = 2, .rootsZ = 2, .refineBlocks = 0};
     constexpr uint32_t POOL_PAGES = 6;
+    constexpr uint32_t CONDUCTIVITY_BOOST = 1000;  // 段 4a の場面の伝導率の倍率(0.5 m のセルで 1 ティックに温度が動く)
     constexpr uint32_t UNIFORM_SLOTS = 3;
 
     // 置き場の 5 つ(表・プール・一様の値・器の見出し + 密な並び・器の置き場の束)
@@ -225,7 +229,13 @@ namespace {
         if (!start)
             return std::unexpected(start.error());
 
-        if (*start != initial)
+        // 刻む単位が温度の伝導を回す(T-1654)ので、CPU の像も同じ 4 ティック進めて比べる
+        sim::GpuWorldPagesImage conducted = *cpu;
+        const std::vector<uint32_t> heat = sim::MakePageHeatWords(table, sim::GpuWorld::CELL_SIZE_MM);
+        for (uint64_t tick = 0; tick < TICKS_PER_FRAME; ++tick)
+            static_cast<void>(sim::StepGpuWorldPagesConduction(conducted, heat, tick));
+
+        if (*start != ImagesOf(conducted))
             return std::unexpected("最初のフレームの後の置き場が CPU の像とビット単位で違う");
 
         // --- 2. セーブポイント ---
@@ -253,13 +263,11 @@ namespace {
         if (auto stepped = driver.Step(TICKS_PER_FRAME, {}, sim::WORLD_NO_SAVE_POINT, 1, nullptr, summaries); !stepped)
             return stepped;
 
-        // 戻した後に 1 フレーム刻んでいる = 刻む段がページを書かないなら row 1 の像(器の段の計器も同じ入力なので同じ)
+        // 戻した後に 1 フレーム刻んでいる = row 1(first)から同じ 1 フレームを刻んだ像(刻む段の伝導も器の段の計器も同じ入力なので同じ。
+        // 戻さなければ second から刻んだ像になって違う)
         auto restored = ReadPages(device, *queue, world);
         if (!restored || *restored != *saved)
             return std::unexpected("row 1 へ戻して刻んだ置き場が row 1 から刻んだ像と違う");
-
-        if (restored->table != first.table || restored->pool != first.pool || restored->uniform != first.uniform)
-            return std::unexpected("row 1 へ戻した表・プール・一様の値が写した時の像でない");
 
         world.DiscardSavePointsAfter(0);
         if (auto stepped = driver.Step(0, {}, sim::WORLD_NO_SAVE_POINT, 0, nullptr, summaries); !stepped)
@@ -292,7 +300,7 @@ namespace {
             !stepped)
             return stepped;
 
-        // 写した後に 1 フレーム刻んでいる = 写す元も同じ 1 フレームを刻めば同じ像
+        // 写した後に 1 フレーム刻んでいる = 写す元も同じ 1 フレームを刻めば同じ像(刻む単位の伝導も同じ入力で同じ = T-1654)
         driver.fenceValue = copyDriver.fenceValue;
         if (auto stepped = driver.Step(TICKS_PER_FRAME, {}, sim::WORLD_NO_SAVE_POINT, sim::WORLD_NO_SAVE_POINT, nullptr,
                                        summaries);
@@ -303,9 +311,6 @@ namespace {
         auto sourceAfter = ReadPages(device, *queue, world);
         if (!adopted || !sourceAfter || *adopted != *sourceAfter)
             return std::unexpected("早送りで写した置き場が写す元と違う");
-
-        if (adopted->table != second.table || adopted->pool != second.pool || adopted->uniform != second.uniform)
-            return std::unexpected("早送りで写した表・プール・一様の値が写す元の像でない");
 
         Log(Channel::Gpu, Level::Info,
             "gpu_world_pages_test: 置き場は CPU の像と同じ・セーブポイントに戻る・早送りで写る(OK)");
@@ -422,11 +427,9 @@ namespace {
     }
 
     // 1 回流す: 刻みごとの要約(と、確かめる時は CPU の参照との比べ)
-    std::expected<std::vector<sim::WorldTickSummary>, std::string> RunEdits(ID3D12Device5* device,
-                                                                            const test::GpuTestOptions& options,
-                                                                            const sim::BakedReactionTable& tableA,
-                                                                            const sim::BakedReactionTable& tableB,
-                                                                            bool compare) {
+    std::expected<std::vector<sim::WorldTickSummary>, std::string> RunEdits(
+        ID3D12Device5* device, const test::GpuTestOptions& options, const sim::BakedReactionTable& tableA,
+        const sim::BakedReactionTable& tableB, bool compare, uint32_t* conducted = nullptr) {
         auto queue = gpu::ImmediateQueue::Create(device, options.queueType);
         ComPtr<ID3D12Fence> fence;
         if (!queue || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
@@ -490,6 +493,12 @@ namespace {
                         static_cast<void>(
                             sim::ApplyGpuWorldPagesCommand(*image, *box, static_cast<uint32_t>(table->species.size())));
                 }
+
+                // 刻む単位: 温度の伝導(T-1654。熱の表は今の表から)
+                const uint32_t changed = sim::StepGpuWorldPagesConduction(
+                    *image, sim::MakePageHeatWords(*table, sim::GpuWorld::CELL_SIZE_MM), tick);
+                if (conducted != nullptr)
+                    *conducted += changed;
 
                 const sim::GpuWorldPagesSummary cpu = sim::SummarizeGpuWorldPages(*image, *table);
                 const sim::WorldTickSummary& gpu = summaries.at(before + (tick - first));
@@ -600,11 +609,45 @@ namespace {
             return 1;
         }
 
+        // --- 5. 段 4a: 伝導率を 1000 倍にした表で同じ場面(温度が 1 ティックで動く)---
+        const auto boosted = test::MakeWorldPagesTable(CONDUCTIVITY_BOOST);
+        const auto boostedRotated = test::MakeWorldPagesRotatedTable(CONDUCTIVITY_BOOST);
+        if (!boosted || !boostedRotated) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_pages_test: FAILED(伝導率を上げた表を作れない)");
+            return 1;
+        }
+
+        uint32_t conducted = 0;
+        const auto hot = RunEdits(device->Get(), *options, *boosted, *boostedRotated, true, &conducted);
+        const auto hotPlayed = RunEdits(device->Get(), *options, *boosted, *boostedRotated, false);
+        if (!hot || !hotPlayed) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_pages_test: FAILED(段 4a: {})",
+                !hot ? hot.error() : hotPlayed.error());
+            return 1;
+        }
+
+        const bool hotSame = std::ranges::equal(*hot, *hotPlayed,
+                                                [](const sim::WorldTickSummary& a, const sim::WorldTickSummary& b) {
+                                                    return a.tick == b.tick && a.WorldHash() == b.WorldHash();
+                                                });
+        if (conducted == 0 || !hotSame || hot->back().WorldHash() == recorded->back().WorldHash()) {
+            Log(Channel::Gpu, Level::Error,
+                "gpu_world_pages_test: FAILED(段 4a: 伝導で温度が変わったセル {}・2 回で同じ {}・伝導率で結果が変わる "
+                "{})",
+                conducted, hotSame, hot->back().WorldHash() != recorded->back().WorldHash());
+            return 1;
+        }
+
+        Log(Channel::Gpu, Level::Info,
+            "gpu_world_pages_test: 段 4a の伝導が CPU の参照とビット単位で同じ(16 刻みで温度が変わったセルの延べ {})",
+            conducted);
+
         if (!test::PassesValidation(*device, "gpu_world_pages_test"))
             return 1;
 
         Log(Channel::Gpu, Level::Info,
-            "gpu_world_pages_test: OK(段 3 = 置く・つつく・付け替え・要約・見る体積が CPU の参照と同じ・2 "
+            "gpu_world_pages_test: OK(段 3 = 置く・つつく・付け替え・要約・見る体積・段 4a = 温度の伝導が CPU "
+            "の参照と同じ・2 "
             "回で同じハッシュ {:016x})",
             recorded->back().WorldHash());
         return 0;

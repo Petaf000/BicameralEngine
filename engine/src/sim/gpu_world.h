@@ -355,6 +355,8 @@ namespace bicameral::sim {
         void RecordPageApply(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick);
         void RecordPageSummarize(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex);
         void RecordPageView(ID3D12GraphicsCommandList10* list, uint32_t target, bool writeSolidMark);
+        // 温度の伝導の 1 ティック(刻む単位の器の段の後・要約の前。T-1654 の段 4a)
+        void RecordPageConduct(ID3D12GraphicsCommandList10* list, uint64_t tick);
         // 物質の付け替え(newIds = 今の ID → 新しい ID)と物質の印の写し直し(表 table の)
         [[nodiscard]] bool RecordPageRemap(ID3D12GraphicsCommandList10* list, FrameSlot& frame,
                                            std::span<const uint32_t> newIds);
@@ -363,6 +365,7 @@ namespace bicameral::sim {
         void BindPageSteps(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS out,
                            D3D12_GPU_VIRTUAL_ADDRESS in, const std::array<uint32_t, 4>& constants);
         [[nodiscard]] uint32_t PackedPages() const;
+        [[nodiscard]] uint32_t Level0PageCount() const;
         // --- セルのページの器の段と C-6 の制御(gpu_world_cell_pages.cpp。T-1565)---
         [[nodiscard]] bool CreateCellPageStep(ID3D12Device5* device);
         // --- 物(gpu_world_objects.cpp。T-1685)---
@@ -510,6 +513,11 @@ namespace bicameral::sim {
         ComPtr<ID3D12Resource> m_pageMask;
         ComPtr<ID3D12Resource> m_pageMaskUpload;
         std::vector<uint32_t> m_pageMaskWords;
+        // 物質の熱の表(表の差し替えで写し直す)と伝導の作業の置き場(ティックの中だけ。状態の区画に入れない。T-1654)
+        ComPtr<ID3D12Resource> m_pageHeat;
+        ComPtr<ID3D12Resource> m_pageHeatUpload;
+        std::vector<uint32_t> m_pageHeatWords;
+        ComPtr<ID3D12Resource> m_pageConduct;
 
         // --- 器の段と C-6 の制御(T-1565): 要求の語・前置和の作業・制御の並び(状態の置き場に入る)と段 ---
         ComPtr<ID3D12Resource> m_cellPageRequests;
