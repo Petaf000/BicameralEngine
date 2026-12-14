@@ -14,6 +14,7 @@ import lip
 from lip import Grid, G, pcg
 
 DT0 = 1.0 / 60.0
+VARIANT = os.environ.get('MR_VARIANT', '')  # 比べ: GPU の形をまねる(T-1664)
 
 
 class MRLiquid(lip.Liquid):
@@ -59,6 +60,21 @@ class MRLiquid(lip.Liquid):
         g = self.g
         if not mask.any():
             return
+        if 'F' in VARIANT:
+            # GPU の形: 柱(面の層)ごとの預かりの和を、入れる時は下の満ちていないセルから・取る時は上のセルから
+            for ci in np.unique(g.col[mask & (self.pending != 0)]):
+                ids = g.colcells[ci]
+                tot = float(np.sum(self.pending[ids]))
+                self.pending[ids] = 0.0
+                order = ids if tot > 0 else ids[::-1]
+                for c in order:
+                    if tot == 0 or g.solid[c]:
+                        continue
+                    have = self.fill[c] * g.vol[c]
+                    d = min(tot, g.vol[c] - have) if tot > 0 else max(tot, -have)
+                    self.fill[c] = (have + d) / g.vol[c]
+                    tot -= d
+                self.pending[ids[-1]] += tot
         v = self._rint(self.fill[mask] * g.vol[mask] + self.pending[mask])
         self.fill[mask] = v / g.vol[mask]
         self.pending[mask] = 0.0
@@ -266,11 +282,22 @@ class MRLiquid(lip.Liquid):
         dtc = self.K[self.rcell] * DT0  # セルの時間幅
         self.apply_pending(active)
         eta = self.column_height()
+        if 'S' in VARIANT:
+            # GPU の形: 凍った(待つ)柱の水面はその柱が最後に進んだステップの初めの値のまま(η_run)
+            if not hasattr(self, 'eta_last'):
+                self.eta_last = eta.copy()
+            acol = fire[self.rcol]
+            eta = np.where(acol, eta, self.eta_last)
+            self.eta_last = np.where(acol, eta, self.eta_last)
         a, b = g.fa, g.fb
         dtf = np.minimum(dtc[a], dtc[b])  # 面の時間幅 = 持ち主(K の小さい側)の時間幅
         touch = self.iface & (active[a] ^ active[b])  # 凍った相手との境目
         firing_side = np.where(active[a], self.rcell[a], self.rcell[b])
         own = touch & (self.owner == firing_side)
+        if 'D' in VARIANT:
+            # GPU の Neumann なし(T-1623 の形): 同じ時間幅の境目は両側が凍った相手の P で解き、自分の窓の分を動かす
+            same = self.K[self.rcell[a]] == self.K[self.rcell[b]]
+            own = own | (touch & same)
         neu = touch & ~own
         dself = np.where(active[a], dtc[a], dtc[b])
         neu_u = np.where(neu, self.uint / dself, 0.0)
