@@ -1569,6 +1569,49 @@ add_test(NAME window_newworld_objects_copy
          COMMAND bicameral --new-world-objects --world sample --editor --play --auto-ignite --auto-copy --frames 20000)
 set_tests_properties(window_newworld_objects_copy PROPERTIES LABELS gpu TIMEOUT 600
   PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9].*--auto-copy: OK")
+# 新しい世界の物を押す・重力の差し替え(T-1686 = T-1641 段 b・ADR-0660。仮の世界の window_replay_record の --auto-push・
+# window_gravity_reload_* の新しい世界の版): --check-physics が CPU の物理を並べて刻みごとの物のハッシュを突き合わせる(食い違うと
+# 「物理の突き合わせ」の行が出る)。押す: 60 フレーム目の押すコマンドが積み木に届き(CPU の側のログ)、記録 → 再生・刻み 0 の保存点へ戻して
+# 再生し直しても同じ。重力: --auto-reload で環境の重力を月にした刻みから物の重力が替わり、再生(パッケージなし)でも同じ・
+# 刻み 0 へ戻して差し替えをもう一度当てても同じ(再生の --auto-rewind は保存点が 2 つになった所 = 差し替えの前で戻る。差し替えの後から
+# 差し替えの前へ戻す道 = 戻す時に物の重力も表と一緒に戻るかは、この組では通らない。T-1686 の票)
+set(WINDOW_NEWWORLD_PUSH_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_push.bcreplay)
+add_test(NAME window_newworld_push_record
+         COMMAND bicameral --new-world-objects --world sample --frames 300 --auto-click --auto-push --check-physics
+                 --record ${WINDOW_NEWWORLD_PUSH_FILE})
+add_test(NAME window_newworld_push_play COMMAND bicameral --replay ${WINDOW_NEWWORLD_PUSH_FILE} --target-fps 30 --check-physics)
+add_test(NAME window_newworld_push_rewind
+         COMMAND bicameral --replay ${WINDOW_NEWWORLD_PUSH_FILE} --editor --auto-rewind --save-interval 40)
+set_tests_properties(window_newworld_push_record PROPERTIES LABELS gpu FIXTURES_SETUP window_newworld_push TIMEOUT 900
+  PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9].*--check-physics: 刻み [0-9]+ の押すコマンドが物 [0-9]+ を押した"
+  FAIL_REGULAR_EXPRESSION "物理の突き合わせ")
+set_tests_properties(window_newworld_push_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld_push TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9].*を押した.*再生: OK.*一致 [1-9]" FAIL_REGULAR_EXPRESSION "物理の突き合わせ")
+set_tests_properties(window_newworld_push_rewind PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld_push TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9].*巻き戻し: 刻み [0-9]+.*→ 保存点の刻み 0.*再生: OK")
+set(WINDOW_NEWWORLD_GRAVITY_PACKAGES ${CMAKE_CURRENT_BINARY_DIR}/newworld_gravity_packages)
+set(WINDOW_NEWWORLD_GRAVITY_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_gravity_reload.bcreplay)
+add_test(NAME window_newworld_gravity_reload_copy
+         COMMAND ${CMAKE_COMMAND} -E copy_directory ${PROJECT_SOURCE_DIR}/data/packages ${WINDOW_NEWWORLD_GRAVITY_PACKAGES})
+add_test(NAME window_newworld_gravity_reload_record
+         COMMAND bicameral --new-world-objects --world sample --auto-reload --auto-reload-environment --check-physics
+                 --packages ${WINDOW_NEWWORLD_GRAVITY_PACKAGES} --frames 3000 --record ${WINDOW_NEWWORLD_GRAVITY_FILE})
+add_test(NAME window_newworld_gravity_reload_play
+         COMMAND bicameral --replay ${WINDOW_NEWWORLD_GRAVITY_FILE} --packages ${CMAKE_CURRENT_BINARY_DIR}/no_such_packages)
+add_test(NAME window_newworld_gravity_reload_rewind
+         COMMAND bicameral --replay ${WINDOW_NEWWORLD_GRAVITY_FILE} --packages ${CMAKE_CURRENT_BINARY_DIR}/no_such_packages
+                 --editor --auto-rewind --save-interval 40)
+set_tests_properties(window_newworld_gravity_reload_copy PROPERTIES FIXTURES_SETUP window_newworld_gravity_packages)
+set_tests_properties(window_newworld_gravity_reload_record PROPERTIES LABELS gpu TIMEOUT 900
+  FIXTURES_REQUIRED window_newworld_gravity_packages FIXTURES_SETUP window_newworld_gravity_reload
+  PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9].*から重力を 1620000 .*--auto-reload: 刻み [0-9]+ まで流した"
+  FAIL_REGULAR_EXPRESSION "物理の突き合わせ")
+set_tests_properties(window_newworld_gravity_reload_play PROPERTIES LABELS gpu TIMEOUT 600
+  FIXTURES_REQUIRED window_newworld_gravity_reload
+  PASS_REGULAR_EXPRESSION "再生ファイルの表を使う.*から重力を 1620000 .*再生: OK.*一致 [1-9]")
+set_tests_properties(window_newworld_gravity_reload_rewind PROPERTIES LABELS gpu TIMEOUT 600
+  FIXTURES_REQUIRED window_newworld_gravity_reload
+  PASS_REGULAR_EXPRESSION "巻き戻し: 刻み [0-9]+.*→ 保存点の刻み 0.*から重力を 1620000 .*再生: OK")
 # ブランクの世界(D-455)の新しい世界: 何も起きない世界の記録 → 再生・刻み 0 の保存点へ戻して再生し直しても同じ
 set(WINDOW_BLANK_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_blank_newworld.bcreplay)
 add_test(NAME window_blank_newworld_record

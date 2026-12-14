@@ -26,3 +26,4 @@ GpuWorld に物(GpuPhysics)を持たせ、窓の既定の世界を替えても�
 ## 作業ログ
 - 2026-12-12 wt2: T-1639 から起票(コードなし)。
 - 2026-12-14 wt6: 段 a を T-1685(docs/tickets/T-1685-gpuworld-objects-stage-a.md・ADR-0659)として作った(ブランチ t-1641a-gpuworld-objects)。
+- 2026-12-14 wt6: 段 b を T-1686(docs/tickets/T-1686-gpuworld-objects-stage-b-push.md・ADR-0660 = 押すはリングを素通しで単位 0 に物へ・物の重力は今の表に従う)として作った(ブランチ t-1641b-gpuworld-push)。新しい世界の物を描く口は T-1687 に分けた(段の表の外・Todo)。

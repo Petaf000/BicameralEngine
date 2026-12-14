@@ -378,6 +378,10 @@ namespace bicameral::sim {
                                              uint64_t tick);
         // セーブポイントへ戻した・早送りで写した後: 物の刻みの位置をティック tick の境界へ(状態は置き場ごと写してある)
         void ResetObjectsCursor(uint64_t tick);
+        // 刻み tick の単位 0 のセルの段の前: 刻み tick の押すコマンドを物へ(T-1686)
+        void RecordObjectsCommands(ID3D12GraphicsCommandList10* list, uint64_t tick);
+        // 表を替える前: 環境の重力が変われば物の重力も(T-1686)
+        void ChangeObjectsGravity(const BakedReactionTable& table);
         // ティック tick の初め: 押す物質の流れが止まったページを返す → 器の段 → C-6 の制御(要約 summaryIndex へ計器)→ 要求を 0 に
         void RecordCellPageTick(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex, uint64_t tick);
         [[nodiscard]] bool ValidateInput(uint32_t slot, const WorldFrameInput& input) const;
@@ -550,6 +554,8 @@ namespace bicameral::sim {
         // --- 物(T-1685)---
         std::unique_ptr<GpuPhysics> m_physics;
         ComPtr<ID3D12PipelineState> m_summarizeBodiesPipeline;  // 物の状態のハッシュ(shaders/sim/gpu_world_bodies.hlsl)
+        ComPtr<ID3D12PipelineState> m_applyPushesPipeline;      // 押すコマンド(同じファイル。T-1686)
+        int64_t m_physicsRate = 0;                              // 物理の 1 秒あたりの小刻みの数(押す力積の式)
     };
 
 }  // namespace bicameral::sim
