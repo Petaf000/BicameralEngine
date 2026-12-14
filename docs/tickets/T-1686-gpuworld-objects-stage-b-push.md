@@ -53,3 +53,6 @@
   - 20261214-023345-test(仮の世界の回帰): window_replay_record・window_gravity_reload_copy / _record / _play は通った。window_replay_play(仮の世界・
     --sim-load 400000 --sim-split 3)が「再生: OK 113 / 113」を出した後に終わらず 241 秒で時間切れ → 1 本だけ流し直すと通った(20261214-024314-test・42.9 秒)。
     この票の変更は仮の世界の道に触れない(frame_loop は --check-physics の作る条件と押した物のログだけ)ので、終わる時に止まる揺らぎと見る(司令塔へ・未調査)。
+- 2026-12-14 wt6: main(77626dd9 = T-1685 段 a・T-1654 ページの段 4a・T-1659・T-1629 のマージの後)へ rebase(衝突なし)。release ビルド警告 0(20261214-024749-build)・
+  試験(20261214-025737-test・20261214-030015-test): dxil_alloca_check・float_check_* 5・window_newworld_push_* 3・window_newworld_gravity_reload_* 4・
+  window_newworld_objects_* 4・gpu_world・window_newworld_record / _play が通った。archmap --check OK(関数は動かしていない)。
