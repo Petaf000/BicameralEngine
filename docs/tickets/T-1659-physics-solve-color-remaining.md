@@ -60,3 +60,7 @@
   float_check_* 5 本 + dxil_alloca_check + gpu_physics_(stack|pile|wall|stack_warp|stack_alternative|pendulum|chain|bridge) 20261213-230601-test・
   gpu_physics_(convex_drop|convex_heap|convex_heap_alternative|convex_pile_rolling〔転がりの 5 行の組〕|bridge_break|pile_gravity_change)+ gpu_crossdevice_physics_heap 20261213-233235-test・
   割れた直後の 7 場面 + impact_box_2・all_joints 20261213-233336-test。すべて通った。archmap --check OK。CPU の物理(physics_*)はコードを変えていないので回していない(T-1638 の 20261213-210353-test で通過)。
+- 2026-12-14 wt3: rebase main(a0692547 = T-1638・T-1644 のマージの後)の後: release のビルド 20261214-000317-build(警告 0)・float_check_* 5 本 + dxil_alloca_check +
+  gpu_physics_(stack|stack_warp|stack_alternative|convex_heap|convex_pile_rolling|bridge|impact_rounded_0|impact_box_2)+ gpu_crossdevice_physics_heap 20261214-001430-test がすべて通った。
+  測り直し 20261214-001706-run: SolveColorList 1.48 ms・合計 3.44 ms・ハッシュ 438a03887671a542(同じ)。1 回目(1.83 / 4.11)より速いのは揺れ(GPU のクロック・ほかの作業ツリーとの重なり)
+  と見ている。前の値 2.69 は別の時刻の測りなので、**同じ時刻に前後を測った比べは未確認**(本体がマージの後に main の前後で測ると確か)。
