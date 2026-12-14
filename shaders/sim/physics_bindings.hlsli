@@ -742,6 +742,133 @@ PxBodySystem PointContribution(uint32_t i, PxBody body, uint32_t e, uint32_t k, 
                           angularB);
 }
 
+// --- 点の行を 1 行ずつレーンに配る(T-1659・ADR-0656)---
+// 1 色の時間はウェーブの命令の数で決まる(T-1628: 物の数に比例)。組の点 1 つを 1 レーンにすると、組の 8 枠のうち使う点は 3 前後で残りのレーンは
+// 空回りし、使うレーンも 3 行(法線・接線 2 本)の 128bit の積を順に行う。組 × 点 × 行を通し番号でレーンに配ると 1 レーンの仕事は 1 行になる。
+// 足し算は 2^64 を法とするので、足す順が変わっても和は同じ(PxAddPointRows を点ごとに足す形と同じ値)
+
+// 組の点 1 つの行の数(転がりの抵抗のある組は 5 行。転がりの行を使わない点は AddPointRow が何も足さない = PxUsesRow)
+uint32_t PointRowsOf(uint32_t rollingQ16) {
+    return rollingQ16 != 0 ? PX_POINT_ROWS : PX_FIRST_ROLLING_ROW;
+}
+
+// 点の行 r を読む(行を決まった添字で選ぶ。動的な添字で読むと局所の配列〔alloca〕になりうる。JointRowContribution と同じ形。T-0397)
+PxRow LoadPointRow(uint32_t pointIndex, uint32_t r) {
+    PxRow row = g_points[pointIndex].rows[0];
+    FX_UNROLL
+    for (uint32_t k = 1; k < PX_POINT_ROWS; ++k) {
+        if (k != r)
+            continue;
+
+        row = g_points[pointIndex].rows[k];
+    }
+
+    return row;
+}
+
+// 物の組の一覧の entry の組の、点 k の行 r を system に足す(PxAddPointRows の行 r の 1 回と同じ式)
+PxBodySystem AddPointRow(PxBodySystem system, PxBody body, uint32_t entry, uint32_t k, uint32_t r, int64_t alphaQ16,
+                         PxParameters p) {
+    const bool isA = (entry & INCIDENT_IS_A) != 0;
+    const uint32_t index = ManifoldIndex(g_currentHalf, entry & ~INCIDENT_IS_A);
+    const uint32_t pointIndex = PointIndex(index, k);
+    const int64_t rollingQ16 = (int64_t)g_manifolds[index].rollingQ16;
+    if (!PxUsesRow(r, rollingQ16, g_points[pointIndex].feature))
+        return system;
+
+    // 上下限は点の法線の λ から(PxFrictionBound に法線の行だけ入れた点を渡す)
+    PxContactPoint normalOnly = (PxContactPoint)0;
+    normalOnly.rows[0].lambda = g_points[pointIndex].rows[0].lambda;
+    const int64_t frictionBound = PxFrictionBound(normalOnly, g_manifolds[index].frictionQ16);
+    const int64_t rollingBound = PxFrictionBound(normalOnly, rollingQ16);
+    const PxRowBounds bounds = PxRowBoundsOf(r, frictionBound, rollingBound);
+
+    const uint32_t partner = isA ? g_manifolds[index].bodyB : g_manifolds[index].bodyA;
+    const PxVec3 partnerLinear = g_bodies[partner].deltaLinear;
+    const PxVec3 partnerAngular = g_bodies[partner].deltaAngular;
+    const PxVec3 linearA = PxSelect(isA, body.deltaLinear, partnerLinear);
+    const PxVec3 angularA = PxSelect(isA, body.deltaAngular, partnerAngular);
+    const PxVec3 linearB = PxSelect(isA, partnerLinear, body.deltaLinear);
+    const PxVec3 angularB = PxSelect(isA, partnerAngular, body.deltaAngular);
+
+    const PxRow row = LoadPointRow(pointIndex, r);
+    const int64_t constraint = PxConstraintValue(row, r == 0, alphaQ16, p.gapSlop, linearA, angularA, linearB,
+                                                 angularB);
+    const int64_t force = PxRowForce(row, constraint, bounds.lower, bounds.upper);
+    const PxVec3 direction = PxSelect(isA, PxNegate(row.direction), row.direction);
+
+    return PxAddRow(system, direction, PxSelect(isA, row.angularA, row.angularB), row.penalty, force);
+}
+
+// 物 i の組の点の行を、ウェーブのレーンに通し番号で配って足す(グループ = 1 ウェーブの全部のレーンが呼ぶ。CanSolveInWave のときだけ)。
+// 組の一覧を 32 ずつ読み、レーン l が組 l の行の数(点の数 × 行の数)を持つ。前置きの和が組の初めの通し番号。
+// 通し番号 item の持ち主は、初めが item 以下の最後のレーン(二分探し 5 段。行の無い組のレーンは次のレーンと同じ初めなので選ばれない)
+PxBodySystem AddPointRowsInWave(PxBodySystem system, uint32_t i, PxBody body, uint32_t lane, int64_t alphaQ16,
+                                PxParameters p) {
+    const uint32_t count = IncidentCount(i);
+    for (uint32_t chunk = 0; chunk < count; chunk += SOLVE_GROUP_THREADS) {
+        uint32_t entry = 0;
+        uint32_t rows = PX_FIRST_ROLLING_ROW;
+        uint32_t items = 0;
+        if (chunk + lane < count) {
+            entry = g_incident[i * g_incidentPerBody + chunk + lane];
+            const uint32_t index = ManifoldIndex(g_currentHalf, entry & ~INCIDENT_IS_A);
+            rows = PointRowsOf(g_manifolds[index].rollingQ16);
+            items = g_manifolds[index].count * rows;
+        }
+
+        const uint32_t first = WavePrefixSum(items);
+        const uint32_t total = WaveActiveSum(items);
+
+        // 回しはウェーブで一様(total は全部のレーンで同じ)。WaveReadLaneAt は全部のレーンが動いている所で読む
+        for (uint32_t base = 0; base < total; base += SOLVE_GROUP_THREADS) {
+            const uint32_t item = base + lane;
+            uint32_t owner = 0;
+            FX_UNROLL
+            for (uint32_t step = SOLVE_GROUP_THREADS / 2; step > 0; step >>= 1) {
+                if (WaveReadLaneAt(first, owner + step) <= item)
+                    owner += step;
+            }
+
+            const uint32_t ownerEntry = WaveReadLaneAt(entry, owner);
+            const uint32_t ownerRows = WaveReadLaneAt(rows, owner);
+            const uint32_t ownerFirst = WaveReadLaneAt(first, owner);
+            if (item >= total)
+                continue;
+
+            // 行の数は 3 か 5 の決まった値で割る(変数の割り算を避ける)
+            const uint32_t offset = item - ownerFirst;
+            const uint32_t k = ownerRows == PX_POINT_ROWS ? offset / PX_POINT_ROWS : offset / PX_FIRST_ROLLING_ROW;
+            const uint32_t r = offset - k * ownerRows;
+            system = AddPointRow(system, body, ownerEntry, k, r, alphaQ16, p);
+        }
+    }
+
+    return system;
+}
+
+// 狭いウェーブの GPU(WARP): スレッド lane は組 base + lane / 8 の点 lane % 8(T-1628 までの形)
+PxBodySystem AddPointsInGroup(PxBodySystem system, uint32_t i, PxBody body, uint32_t lane, int64_t alphaQ16,
+                              PxParameters p) {
+    const uint32_t count = IncidentCount(i);
+    for (uint32_t base = 0; base < count; base += SOLVE_GROUP_MANIFOLDS) {
+        const uint32_t e = base + lane / PX_MANIFOLD_POINTS;
+        if (e >= count)
+            continue;
+
+        const PxBodySystem contribution = PointContribution(i, body, e, lane % PX_MANIFOLD_POINTS, alphaQ16, p);
+        FX_UNROLL
+        for (uint32_t v = 0; v < 36; ++v)
+            system.lhs.m[v] += contribution.lhs.m[v];
+
+        FX_UNROLL
+        for (uint32_t v = 0; v < 6; ++v)
+            system.rhs.v[v] += contribution.rhs.v[v];
+    }
+
+    return system;
+}
+
 // 物 i のジョイントの一覧の e 番目のジョイントの行 r(切れた・世界にいないジョイントは 0)
 static const uint32_t SOLVE_JOINT_LANES = 8;  // ジョイント 1 つに 8 スレッド(行 6 本 + 空き 2)
 static const uint32_t SOLVE_GROUP_JOINTS = SOLVE_GROUP_THREADS / SOLVE_JOINT_LANES;
@@ -891,7 +1018,7 @@ PxSolveResult SolveSystemInGroup(PxBodySystem local, uint32_t lane) {
 // 物 i を 1 グループ(SOLVE_GROUP_THREADS 本のスレッド。lane はグループの中の番号)で解く。グループの全部のスレッドが呼ぶ
 // (狭いウェーブの GPU では中でグループのバリアを使う)
 void SolveBodyInGroup(uint32_t i, uint32_t lane) {
-    // --- 点ごとの寄与: スレッド lane は組 base + lane / 8 の点 lane % 8 ---
+    // --- 点の寄与: ウェーブで解けるなら行ごとにレーンへ(T-1659)、狭いウェーブは点ごと ---
     // 慣性の項はスレッド 0 が和に入れる(2^64 を法とする和なので、和の後に足す CPU と同じ値)
     const PxParameters p = g_parameters[0];
     const int64_t alphaQ16 = (int64_t)g_alphaQ16;
@@ -900,21 +1027,10 @@ void SolveBodyInGroup(uint32_t i, uint32_t lane) {
     if (lane == 0)
         local = PxBeginSystemOf(body);
 
-    const uint32_t count = IncidentCount(i);
-    for (uint32_t base = 0; base < count; base += SOLVE_GROUP_MANIFOLDS) {
-        const uint32_t e = base + lane / PX_MANIFOLD_POINTS;
-        if (e >= count)
-            continue;
-
-        const PxBodySystem contribution = PointContribution(i, body, e, lane % PX_MANIFOLD_POINTS, alphaQ16, p);
-        FX_UNROLL
-        for (uint32_t v = 0; v < 36; ++v)
-            local.lhs.m[v] += contribution.lhs.m[v];
-
-        FX_UNROLL
-        for (uint32_t v = 0; v < 6; ++v)
-            local.rhs.v[v] += contribution.rhs.v[v];
-    }
+    if (CanSolveInWave())
+        local = AddPointRowsInWave(local, i, body, lane, alphaQ16, p);
+    else
+        local = AddPointsInGroup(local, i, body, lane, alphaQ16, p);
 
     // --- ジョイントの行: スレッド lane はジョイント base + lane / 8 の行 lane % 8(T-1556)---
     const uint32_t jointCount = JointListCount(i);
