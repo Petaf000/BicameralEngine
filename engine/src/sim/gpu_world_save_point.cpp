@@ -120,10 +120,15 @@ namespace bicameral::sim {
             list->ResourceBarrier(1, &toUav);
         }
 
-        // Pages の道の物質の印(T-1653。段 gpu_world_page_steps.cpp)
-        if (m_pageMask) {
-            list->CopyBufferRegion(m_pageMask.Get(), 0, m_pageMaskUpload.Get(), 0, m_pageMask->GetDesc().Width);
-            const D3D12_RESOURCE_BARRIER toUav = gpu::Transition(m_pageMask.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+        // Pages の道の物質の印(T-1653)と物質の熱の表(T-1654)。段は gpu_world_page_steps.cpp
+        const std::array<std::pair<ID3D12Resource*, ID3D12Resource*>, 2> tables = {
+            {{m_pageMask.Get(), m_pageMaskUpload.Get()}, {m_pageHeat.Get(), m_pageHeatUpload.Get()}}};
+        for (const auto& [to, from] : tables) {
+            if (to == nullptr)
+                continue;
+
+            list->CopyBufferRegion(to, 0, from, 0, to->GetDesc().Width);
+            const D3D12_RESOURCE_BARRIER toUav = gpu::Transition(to, D3D12_RESOURCE_STATE_COPY_DEST,
                                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             list->ResourceBarrier(1, &toUav);
         }

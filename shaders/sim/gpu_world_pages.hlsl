@@ -6,9 +6,13 @@
 //   SummarizeWorldPages: 要約の ledger(液体・押す物質 = レベル 0 のセルの体積の単位の和)。1 グループ = 表の入り口 1 つ
 //   ExtractWorldPageView / ExtractWorldPageSolidMark: 見る体積(並びは common/view_volume.hlsli。量は体積の単位・温度は mK)
 //   RemapWorldPages: 表の差し替えで物質 ID を名前で付け替える(プールの全部のセルと一様の値。消える物質の無い差し替えだけ)
+//   ConductWorldPagesMark → ConductWorldPagesPlan → ConductWorldPagesCache → ConductWorldPages: 温度の伝導(T-1654 の段 4a・ADR-0655。
+//     1 セルの式は common/cell_page_conduct.hlsli = CPU の参照 StepGpuWorldPagesConduction と同じ関数)。刻む単位の器の段の後・要約の前
 // ルート署名: u0 表・u1 プール・u2 一様の値・u3 器の見出し + 密な並び・u4 出口(リング / 要約 / 見る体積)・u5 入口(出来事 / 物質の印 /
 //   付け替えの表)/ 定数 8 語(0〜3 は段ごと・4 = プールのスロットの数・5 = 一様の値のスロットの数)。
+//   伝導の段は u4 = 伝導の作業の置き場(GwpConduct*)・u5 = 物質の熱の表(CPC_HEAT_TOTAL_WORDS 語)。
 // 浮動小数点は使わない(シミュのコード)。
+#include "common/cell_page_conduct.hlsli"
 #include "common/cell_page_edit.hlsli"
 #include "common/gpu_world.hlsli"
 #include "common/lab_box.hlsli"
@@ -91,6 +95,49 @@ struct GwpList {
         gs_materialize[2 * gs_materializeCount] = slot;
         gs_materialize[(2 * gs_materializeCount) + 1] = uniformSlot;
         gs_materializeCount = gs_materializeCount + 1;
+    }
+};
+
+// --- cell_page_conduct.hlsli の約束(温度の伝導。T-1654)---
+// u4 の伝導の作業の置き場(P = レベル 0 のページの数): [0, P) 一様なページの印・[P, 3P) 使い始めた (スロット, 一様の値のスロット)・
+// [3P, 3P + プールのスロット × 256) 温度の控え(1 語 = セル 2 つ)。どれもティックの中だけの値(状態の区画に入れない)
+
+uint32_t GwpLevel0Pages(GwpPages pages) {
+    return pages.pagesX * pages.pagesY * pages.pagesZ;
+}
+
+struct GwpHeat {
+    uint32_t unused;
+
+    uint32_t Conductivity(uint32_t species) { return g_worldIn[species * CPC_HEAT_WORDS]; }
+    uint32_t Capacity(uint32_t species) { return g_worldIn[(species * CPC_HEAT_WORDS) + 1]; }
+};
+
+struct GwpFlags {
+    uint32_t unused;
+
+    uint32_t Flag(uint32_t index) { return g_worldOut[index]; }
+    void ClearFlag(uint32_t index) { g_worldOut[index] = 0; }
+};
+
+groupshared uint32_t gs_conductPlanned;
+
+struct GwpConductList {
+    uint32_t listBase;
+
+    void Add(uint32_t slot, uint32_t uniformSlot) {
+        g_worldOut[listBase + (2 * gs_conductPlanned)] = slot;
+        g_worldOut[listBase + (2 * gs_conductPlanned) + 1] = uniformSlot;
+        gs_conductPlanned = gs_conductPlanned + 1;
+    }
+};
+
+struct GwpCache {
+    uint32_t cacheBase;
+
+    uint32_t Temperature(uint32_t slot, uint32_t cell) {
+        const uint32_t word = g_worldOut[cacheBase + (slot * (CELL_PAGE_CELLS / 2)) + (cell / 2)];
+        return (word >> ((cell % 2) * 16)) & 0xFFFFu;
     }
 };
 
@@ -334,5 +381,66 @@ void GwpRecordEvent(uint32_t base, CpeRange range, uint32_t tickLow, uint32_t ti
     FX_UNROLL
     for (uint32_t word = 0; word < CPT_UNIFORM_WORDS; ++word)
         g_uniform[(uniformSlot * CPT_UNIFORM_WORDS) + word] = value.words[word];
+}
+
+// 温度の伝導 1. 一様なページの印(1 グループ = 表のレベル 0 の入り口 1 つ・64 スレッド = 面の上の位置)。g_constant2 = レベル 0 のページの数
+[numthreads(GW_GROUP_THREADS, 1, 1)] void ConductWorldPagesMark(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+    GwpPages pages = MakeGwpPages(g_constant2);
+    const uint32_t index = groupId.x;
+    if (index >= GwpLevel0Pages(pages))
+        return;
+
+    GwpHeat heat;
+    heat.unused = 0;
+    if (CpcUniformNeedsPage(pages, heat, index, groupThreadId.x))
+        InterlockedOr(g_worldOut[index], 1u);
+}
+
+// 2. 印の付いた一様なページを使い始める(1 グループ 256 スレッド。スレッド 0 が表の番号の順にスロットを取り、全部のスレッドで写す)
+[numthreads(GW_APPLY_GROUP_THREADS, 1, 1)] void ConductWorldPagesPlan(uint3 groupThreadId : SV_GroupThreadID) {
+    GwpPages pages = MakeGwpPages(g_constant2);
+    const uint32_t count = GwpLevel0Pages(pages);
+    const uint32_t thread = groupThreadId.x;
+    if (thread == 0) {
+        gs_conductPlanned = 0;
+        GwpFlags flags;
+        flags.unused = 0;
+        GwpConductList list;
+        list.listBase = count;
+        CpcPlanPages(pages, flags, list);
+    }
+
+    DeviceMemoryBarrierWithGroupSync();
+
+    const uint32_t copies = gs_conductPlanned * CELL_PAGE_CELLS;
+    for (uint32_t i = thread; i < copies; i += GW_APPLY_GROUP_THREADS) {
+        const uint32_t k = i / CELL_PAGE_CELLS;
+        CpeMaterializeCell(pages, g_worldOut[count + (2 * k)], g_worldOut[count + (2 * k) + 1], i % CELL_PAGE_CELLS);
+    }
+}
+
+// 3. 温度の控え(1 スレッド = プールのセル 2 つ。使っていないスロットも写す = 表に依らない)
+[numthreads(GW_GROUP_THREADS, 1, 1)] void ConductWorldPagesCache(uint3 dispatchThreadId : SV_DispatchThreadID) {
+    GwpPages pages = MakeGwpPages(g_constant2);
+    const uint32_t i = dispatchThreadId.x;
+    const uint32_t pairs = CELL_PAGE_CELLS / 2;
+    if (i >= g_poolPages * pairs)
+        return;
+
+    g_worldOut[(3 * GwpLevel0Pages(pages)) + i] = CpcCacheWord(pages, i / pairs, i % pairs);
+}
+
+// 4. 伝導(グループ (x, y) = ページ y のセル 64 x 〜 64 x + 63。g_constant0 = ティックの下 32 bit = 鍵)
+[numthreads(GW_GROUP_THREADS, 1, 1)] void ConductWorldPages(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID) {
+    GwpPages pages = MakeGwpPages(g_constant2);
+    const uint32_t index = groupId.y;
+    if (index >= GwpLevel0Pages(pages))
+        return;
+
+    GwpHeat heat;
+    heat.unused = 0;
+    GwpCache cache;
+    cache.cacheBase = 3 * GwpLevel0Pages(pages);
+    CpcConductCell(pages, heat, cache, index, (groupId.x * GW_GROUP_THREADS) + groupThreadId.x, g_constant0);
 }
 // clang-format on

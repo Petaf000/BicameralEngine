@@ -19,9 +19,14 @@ namespace bicameral::test {
     inline constexpr uint32_t PAGES_WOOD_LOW = 2;  // 木の塊(2〜5 の 4³ = ページ (0, 0, 0) の中だけ)
     inline constexpr uint32_t PAGES_WOOD_EDGE = 4;
 
-    // 組み立てつきの表の定義(箱は根 2 × 2 × 2 を世界の原点に置く)
-    inline std::expected<sim::ReactionTableDefinition, std::string> MakeWorldPagesDefinition() {
+    // 組み立てつきの表の定義(箱は根 2 × 2 × 2 を世界の原点に置く)。conductivityBoost = 全部の物質の伝導率の倍率
+    // (温度の伝導の試験 = T-1654。0.5 m のセルの現実の値では 1 ティックの温度の変わりが 1/16 K に届かない)
+    inline std::expected<sim::ReactionTableDefinition, std::string> MakeWorldPagesDefinition(
+        uint32_t conductivityBoost = 1) {
         sim::ReactionTableDefinition definition = sim::MakeCombustionTestTable();
+        for (sim::SpeciesDefinition& species : definition.species)
+            species.thermalConductivity *= conductivityBoost;
+
         const auto plain = sim::BakeReactionTable(definition);
         if (!plain)
             return std::unexpected("表を作れない");
@@ -53,8 +58,8 @@ namespace bicameral::test {
         return definition;
     }
 
-    inline std::expected<sim::BakedReactionTable, std::string> MakeWorldPagesTable() {
-        auto definition = MakeWorldPagesDefinition();
+    inline std::expected<sim::BakedReactionTable, std::string> MakeWorldPagesTable(uint32_t conductivityBoost = 1) {
+        auto definition = MakeWorldPagesDefinition(conductivityBoost);
         if (!definition)
             return std::unexpected(definition.error());
 
@@ -62,8 +67,9 @@ namespace bicameral::test {
     }
 
     // 同じ物質で ID の並びだけ違う表(先頭の物質を末尾へ。表の差し替えの付け替えの試験。T-1653)
-    inline std::expected<sim::BakedReactionTable, std::string> MakeWorldPagesRotatedTable() {
-        auto definition = MakeWorldPagesDefinition();
+    inline std::expected<sim::BakedReactionTable, std::string> MakeWorldPagesRotatedTable(
+        uint32_t conductivityBoost = 1) {
+        auto definition = MakeWorldPagesDefinition(conductivityBoost);
         if (!definition || definition->species.empty())
             return std::unexpected("表を作れない");
 

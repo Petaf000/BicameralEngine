@@ -63,6 +63,11 @@ namespace bicameral::sim {
     // Pages の道の物質の印(common/cell_page_edit.hlsli の CPE_MASK_*: 液体・押す物質・固い物。ID u8 = 256 種)
     [[nodiscard]] std::vector<uint32_t> MakePageSpeciesMasks(const BakedReactionTable& table);
 
+    // Pages の道の物質の熱の表(common/cell_page_conduct.hlsli の CPC_HEAT_*: 物質 ID ごとに伝導率 mW/(m·K)・
+    // レベル 0 のセル(辺 cellSizeMm)の体積の 1 単位あたりの熱容量 µJ/K = モル比熱 × 1 単位の体積 ÷ モル体積。気体は基準のモル体積。
+    // 密度の無い凝縮相は熱容量 0。T-1654・ADR-0655)
+    [[nodiscard]] std::vector<uint32_t> MakePageHeatWords(const BakedReactionTable& table, uint32_t cellSizeMm);
+
     // 温度 mK → 面 C の温度 u16(1/16 K。切り捨て・0〜65535 で止める)
     [[nodiscard]] uint32_t CellTemperatureFromMilliKelvin(int64_t milliKelvin);
 
@@ -120,6 +125,10 @@ namespace bicameral::sim {
     [[nodiscard]] std::array<uint32_t, 5> GpuWorldPagesViewCell(const GpuWorldPagesImage& image,
                                                                 const BakedReactionTable& table, uint32_t x, uint32_t y,
                                                                 uint32_t z, const std::array<uint32_t, 3>& viewSpecies);
+
+    // 温度の伝導の 1 ティック(GPU の ConductWorldPages* と同じ段・同じ関数 = common/cell_page_conduct.hlsli。T-1654 の段 4a)。
+    // heatWords = MakePageHeatWords の表・tick = 鍵のティック。温度の変わったセルの数を返す
+    uint32_t StepGpuWorldPagesConduction(GpuWorldPagesImage& image, std::span<const uint32_t> heatWords, uint64_t tick);
 
     // 物質の付け替え(今の ID → 新しい ID の表。消える物質の無い差し替えだけ)をプールの全部のセルと一様の値へ
     void RemapGpuWorldPages(GpuWorldPagesImage& image, std::span<const uint32_t> newIds);

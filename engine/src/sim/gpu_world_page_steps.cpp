@@ -2,13 +2,16 @@
 // (T-1653・ADR-0654・design-gpuworld-pages §4 の段 3)。段は shaders/sim/gpu_world_pages.hlsl、1 セルの式は common/cell_page_edit.hlsli
 // (CPU の参照 sim/gpu_world_pages.cpp の ApplyGpuWorldPagesCommand など = 同じ関数でビット単位で同じ)。
 //   当てる単位: ApplyWorldPageCommands(つつく・Pages の道の置く)/ 刻む単位: 器の段の後に SummarizeWorldPages(ledger)+ 区画のハッシュ
-//   (区画 = ページの置き場。木の区画は外す)/ 見る体積: ExtractWorldPageView(+ 固い物の印)/ 表の差し替え: RemapWorldPages + 物質の印。
-// 木は Pages の道では真実ではない(刻まない・当てない・要約しない)。法則(温度の伝導・反応・気体・液体)は段 4〜7 で足す。
+//   (区画 = ページの置き場。木の区画は外す)/ 見る体積: ExtractWorldPageView(+ 固い物の印)/ 表の差し替え: RemapWorldPages + 物質の印・熱の表。
+//   刻む単位の法則: 温度の伝導 ConductWorldPages*(T-1654 の段 4a。1 セルの式は common/cell_page_conduct.hlsli = CPU の参照 StepGpuWorldPagesConduction)。
+// 木は Pages の道では真実ではない(刻まない・当てない・要約しない)。ほかの法則(反応・気体・液体)は段 5〜7 で足す。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #include <array>
 #include <cstring>
 #include <format>
+#include <tuple>
 
+#include "common/cell_page_conduct.hlsli"
 #include "common/cell_page_edit.hlsli"
 #include "core/log.h"
 #include "gpu/resources.h"
@@ -22,6 +25,7 @@ namespace bicameral::sim {
         constexpr uint32_t PAGE_CONSTANTS = 8;  // 0〜3 = 段ごと・4 = プールのスロットの数・5 = 一様の値のスロットの数
         constexpr uint64_t SUMMARY_BYTES = uint64_t{gpuworld::GW_SUMMARY_WORDS} * 4;
         constexpr uint64_t MASK_BYTES = uint64_t{cell_page_edit::CPE_MASK_TOTAL_WORDS} * 4;
+        constexpr uint64_t HEAT_BYTES = uint64_t{cell_page_conduct::CPC_HEAT_TOTAL_WORDS} * 4;
 
         // 段(m_pagePipelines の順)
         enum PageShader : uint32_t {
@@ -30,13 +34,19 @@ namespace bicameral::sim {
             Extract,
             ExtractSolid,
             Remap,
+            ConductMark,
+            ConductPlan,
+            ConductCache,
+            Conduct,
             ShaderCount,
         };
 
         constexpr std::array<const char*, ShaderCount> PAGE_SHADERS = {
-            "sim/gpu_world_pages_apply.cso",   "sim/gpu_world_pages_summarize.cso",
-            "sim/gpu_world_pages_extract.cso", "sim/gpu_world_pages_extract_solid.cso",
-            "sim/gpu_world_pages_remap.cso",
+            "sim/gpu_world_pages_apply.cso",        "sim/gpu_world_pages_summarize.cso",
+            "sim/gpu_world_pages_extract.cso",      "sim/gpu_world_pages_extract_solid.cso",
+            "sim/gpu_world_pages_remap.cso",        "sim/gpu_world_pages_conduct_mark.cso",
+            "sim/gpu_world_pages_conduct_plan.cso", "sim/gpu_world_pages_conduct_cache.cso",
+            "sim/gpu_world_pages_conduct.cso",
         };
 
         constexpr uint32_t DivideUp(uint32_t value, uint32_t divisor) {
@@ -105,7 +115,15 @@ namespace bicameral::sim {
         m_pageMaskWords = MakePageSpeciesMasks(m_table);
         m_pageMaskUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(m_pageMaskWords)));
         m_pageMask = gpu::CreateBuffer(device, MASK_BYTES, gpu::BufferKind::UnorderedAccess);
-        return m_pageMaskUpload && m_pageMask;
+
+        // --- 物質の熱の表(最初のフレームで写す)と伝導の作業の置き場(印 P・使い始めた 2P・温度の控え プール × 256 語)---
+        m_pageHeatWords = MakePageHeatWords(m_table, CELL_SIZE_MM);
+        m_pageHeatUpload = gpu::CreateFilledUpload(device, std::as_bytes(std::span(m_pageHeatWords)));
+        m_pageHeat = gpu::CreateBuffer(device, HEAT_BYTES, gpu::BufferKind::UnorderedAccess);
+        const uint64_t conductWords = (3 * uint64_t{Level0PageCount()}) +
+                                      (uint64_t{m_options.cellPages.poolPages} * (cell_planes::CELL_PAGE_CELLS / 2));
+        m_pageConduct = gpu::CreateBuffer(device, conductWords * 4, gpu::BufferKind::UnorderedAccess);
+        return m_pageMaskUpload && m_pageMask && m_pageHeatUpload && m_pageHeat && m_pageConduct;
     }
 
     void GpuWorld::MakePageStateRegions() {
@@ -131,6 +149,11 @@ namespace bicameral::sim {
         const std::array<uint32_t, 3> cells = GpuWorldBoxCells(m_options.shape);
         const uint32_t edge = cell_table::CPT_PAGE_EDGE;
         return (cells[0] / edge) | ((cells[1] / edge) << 8) | ((cells[2] / edge) << 16);
+    }
+
+    uint32_t GpuWorld::Level0PageCount() const {
+        const uint32_t packed = PackedPages();
+        return (packed & 0xFFu) * ((packed >> 8) & 0xFFu) * ((packed >> 16) & 0xFFu);
     }
 
     void GpuWorld::BindPageSteps(ID3D12GraphicsCommandList10* list, D3D12_GPU_VIRTUAL_ADDRESS out,
@@ -170,6 +193,30 @@ namespace bicameral::sim {
         BindPageSteps(list, summary, m_pageMask->GetGPUVirtualAddress(), {tableWords, 0, PackedPages(), 0});
         list->SetPipelineState(m_pagePipelines[Summarize].Get());
         list->Dispatch(tableWords - cell_table::CPT_LEVELS, 1, 1);
+    }
+
+    // 温度の伝導(T-1654 の段 4a): 一様なページの印 → 使い始める → 温度の控え → 伝導。段の間は UAV の壁
+    void GpuWorld::RecordPageConduct(ID3D12GraphicsCommandList10* list, uint64_t tick) {
+        const uint32_t pages = Level0PageCount();
+        const uint32_t pool = m_options.cellPages.poolPages;
+        if (pages == 0 || pool == 0)
+            return;
+
+        BindPageSteps(list, m_pageConduct->GetGPUVirtualAddress(), m_pageHeat->GetGPUVirtualAddress(),
+                      {static_cast<uint32_t>(tick), 0, PackedPages(), 0});
+        UavBarrier(list);
+        list->SetPipelineState(m_pagePipelines[ConductMark].Get());
+        list->Dispatch(pages, 1, 1);
+        UavBarrier(list);
+        list->SetPipelineState(m_pagePipelines[ConductPlan].Get());
+        list->Dispatch(1, 1, 1);
+        UavBarrier(list);
+        list->SetPipelineState(m_pagePipelines[ConductCache].Get());
+        list->Dispatch(DivideUp(pool * (cell_planes::CELL_PAGE_CELLS / 2), gpuworld::GW_GROUP_THREADS), 1, 1);
+        UavBarrier(list);
+        list->SetPipelineState(m_pagePipelines[Conduct].Get());
+        list->Dispatch(cell_planes::CELL_PAGE_CELLS / gpuworld::GW_GROUP_THREADS, pages, 1);
+        UavBarrier(list);
     }
 
     void GpuWorld::RecordPageView(ID3D12GraphicsCommandList10* list, uint32_t target, bool writeSolidMark) {
@@ -223,22 +270,29 @@ namespace bicameral::sim {
     bool GpuWorld::RecordPageMasks(ID3D12GraphicsCommandList10* list, FrameSlot& frame,
                                    const BakedReactionTable& table) {
         std::vector<uint32_t> masks = MakePageSpeciesMasks(table);
-        if (masks == m_pageMaskWords)
-            return true;
-
+        std::vector<uint32_t> heat = MakePageHeatWords(table, CELL_SIZE_MM);
         ComPtr<ID3D12Device> device;
         if (FAILED(list->GetDevice(IID_PPV_ARGS(&device))))
             return false;
 
-        ComPtr<ID3D12Resource> upload = gpu::CreateFilledUpload(device.Get(), std::as_bytes(std::span(masks)));
-        if (!upload)
-            return false;
+        // 物質の印と熱の表(変わったものだけ写し直す。物質の ID が変わる差し替えでは熱の表も変わる = T-1654)
+        const std::array<std::tuple<std::vector<uint32_t>*, std::vector<uint32_t>*, ID3D12Resource*>, 2> parts = {
+            {{&masks, &m_pageMaskWords, m_pageMask.Get()}, {&heat, &m_pageHeatWords, m_pageHeat.Get()}}};
+        for (const auto& [words, current, buffer] : parts) {
+            if (*words == *current)
+                continue;
 
-        Transition(list, m_pageMask.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->CopyBufferRegion(m_pageMask.Get(), 0, upload.Get(), 0, MASK_BYTES);
-        Transition(list, m_pageMask.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        frame.keepAlive.push_back(std::move(upload));
-        m_pageMaskWords = std::move(masks);
+            ComPtr<ID3D12Resource> upload = gpu::CreateFilledUpload(device.Get(), std::as_bytes(std::span(*words)));
+            if (!upload)
+                return false;
+
+            Transition(list, buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyBufferRegion(buffer, 0, upload.Get(), 0, words->size() * 4);
+            Transition(list, buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            frame.keepAlive.push_back(std::move(upload));
+            *current = std::move(*words);
+        }
+
         return true;
     }
 
