@@ -996,10 +996,13 @@ void RecollideSlot(uint32_t slot) {
     g_stats.InterlockedAdd(STATS_CONTACT_COUNT, count - header.count);
 }
 
-// λ と硬さの更新
-void UpdateDualsSlot(uint32_t slot, int64_t alphaQ16) {
-    const PxParameters p = g_parameters[0];
+// 組の点 k の λ と硬さの更新(UpdateDuals の 1 スレッド。点ごとに独立。T-1629)
+void UpdateDualsPoint(uint32_t slot, uint32_t k, int64_t alphaQ16) {
     const uint32_t index = ManifoldIndex(g_currentHalf, slot);
+    if (k >= g_manifolds[index].count)
+        return;
+
+    const PxParameters p = g_parameters[0];
     const uint32_t a = g_manifolds[index].bodyA;
     const uint32_t b = g_manifolds[index].bodyB;
     const PxVec3 linearA = g_bodies[a].deltaLinear;
@@ -1010,12 +1013,8 @@ void UpdateDualsSlot(uint32_t slot, int64_t alphaQ16) {
     const int64_t rollingQ16 = (int64_t)g_manifolds[index].rollingQ16;
     const int64_t beta = g_manifolds[index].beta;
     const int64_t maxPenalty = g_manifolds[index].maxPenalty;
-    const uint32_t count = g_manifolds[index].count;
-    for (uint32_t k = 0; k < count; ++k) {
-        g_points[PointIndex(index, k)] = PxUpdatePointDuals(g_points[PointIndex(index, k)], frictionQ16, rollingQ16,
-                                                            beta, maxPenalty, alphaQ16, p, linearA, angularA, linearB,
-                                                            angularB);
-    }
+    g_points[PointIndex(index, k)] = PxUpdatePointDuals(g_points[PointIndex(index, k)], frictionQ16, rollingQ16, beta,
+                                                        maxPenalty, alphaQ16, p, linearA, angularA, linearB, angularB);
 }
 
 // ジョイントの λ と硬さの更新と最後の力(行ごとにバッファの上で。ジョイント〔888 B〕を局所に写さない)
@@ -1040,7 +1039,9 @@ void UpdateJointDualsOf(uint32_t joint, int64_t alphaQ16) {
 }
 
 // --- 彩色の優先度を決める剥がし(smallest-last。PeelRound。T-1524)---
-// g_colors の [2N, 4N) は剥がした回の 2 組(PX_NO_COLOR = まだ残っている)、[4N, 4N + 3) は「残りの隣の数の最小」の 3 つの置き場。
+// g_colors の [2N, 4N) は剥がした回の 2 組(0 以上 = 剥がした回、負 = まだ残っている)、[4N, 4N + 3) は「残りの隣の数の最小」の 3 つの置き場。
+// 残っている動く物の値は「-1 - このパスの後の残りの隣の数」(T-1629)。次のパスはそれを読むだけで済み、隣ごとに隣の隣を数え直さない
+// (前は隣の数 × 隣の数の読み)。負はどれも「残った」(PxPeelRank)なので、彩色の読みと結果は変わらない。
 // パス p(0〜PX_COLOR_PEEL_ROUNDS)は組 p % 2 を読んで (p + 1) % 2 に書き、最小を置き場 p % 3 から読んで (p + 1) % 3 へ集め、(p + 2) % 3 を空にする。
 // パス 0 は数えるだけ。パス p ≥ 1 が回 p - 1 を剥がす(PhysicsWorld::PeelBodies と同じ)
 static const int32_t PEEL_NO_DEGREE = 0x7fffffff;
@@ -1064,37 +1065,37 @@ bool IsPeelCandidate(uint32_t i, uint32_t inBase) {
     return PxIsDynamic(body) && body.active != 0 && g_colors[inBase + i] < 0;
 }
 
-// まだ残っている動く隣の数(隣の数え方は IsLocalMaximum と同じ)
-int32_t RemainingDegree(uint32_t i, uint32_t inBase) {
-    int32_t degree = 0;
-    const uint32_t count = NeighborCount(i);
-    for (uint32_t e = 0; e < count; ++e) {
-        const uint32_t j = NeighborOf(i, e);
-        if (j == NO_NEIGHBOR)
-            continue;
-
-        if (g_bodies[j].massMilligrams != 0 && g_colors[inBase + j] < 0)
-            degree += 1;
-    }
-
-    return degree;
+// 残っている物の値 ⇔ 残りの隣の数(隣の数え方は IsLocalMaximum と同じ。T-1629)
+int32_t PeelRemainingDegree(int32_t peelValue) {
+    return -1 - peelValue;
 }
 
+int32_t PeelRemainingValue(int32_t degree) {
+    return -1 - degree;
+}
+
+// パス p で剥がすか。残りの隣の数は前のパスが書いた値(パス 0 は数えるだけで剥がさないので、組 0 の初めの値は読まない)
 bool PeelsInPass(uint32_t i, uint32_t inBase, uint32_t pass, int32_t minDegree) {
-    return pass > 0 && IsPeelCandidate(i, inBase) && RemainingDegree(i, inBase) <= minDegree;
+    return pass > 0 && IsPeelCandidate(i, inBase) && PeelRemainingDegree(g_colors[inBase + i]) <= minDegree;
 }
 
-// 剥がしの 1 パスの物 i: 剥がした回を次の組に書き、まだ残るなら「このパスの後の残りの隣の数」を最小へ集める
+// 剥がしの 1 パスの物 i: 剥がした回を次の組に書き、まだ残るなら「このパスの後の残りの隣の数」を次の組に書いて最小へ集める
 void PeelBody(uint32_t i, uint32_t pass) {
     const uint32_t inBase = PeelBase(pass % 2);
+    const uint32_t outBase = PeelBase((pass + 1) % 2);
     if (i == 0)
         g_colors[PeelMinSlot((pass + 2) % 3)] = PEEL_NO_DEGREE;  // 次のパスが集める置き場
 
-    const int32_t minDegree = g_colors[PeelMinSlot(pass % 3)];
-    const bool peels = PeelsInPass(i, inBase, pass, minDegree);
-    g_colors[PeelBase((pass + 1) % 2) + i] = peels ? (int32_t)pass - 1 : g_colors[inBase + i];
-    if (peels || !IsPeelCandidate(i, inBase))
+    if (!IsPeelCandidate(i, inBase)) {
+        g_colors[outBase + i] = g_colors[inBase + i];
         return;
+    }
+
+    const int32_t minDegree = g_colors[PeelMinSlot(pass % 3)];
+    if (PeelsInPass(i, inBase, pass, minDegree)) {
+        g_colors[outBase + i] = (int32_t)pass - 1;
+        return;
+    }
 
     int32_t degree = 0;
     const uint32_t count = NeighborCount(i);
@@ -1107,6 +1108,7 @@ void PeelBody(uint32_t i, uint32_t pass) {
             degree += 1;
     }
 
+    g_colors[outBase + i] = PeelRemainingValue(degree);
     InterlockedMin(g_colors[PeelMinSlot((pass + 1) % 3)], degree);
 }
 
