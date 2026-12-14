@@ -1,6 +1,6 @@
 # T-1659 物の物理の色ごとの解の残り(2.8 ms → 2 ms 前後)
 
-- Status: In Progress(2026-12-14 wt3 の作業役。ブランチ t-1659-solve-color-remaining は **t-1638-color-rounds〔T-1638 彩色を塗り終わるまで・ADR-0653〕の上に積んだ**〔T-1638 がまだ main に入っていないため〕)
+- Status: Done(2026-12-14 wt3 の作業役。ADR-0656 = 組 × 点 × 行を 1 レーンずつ配る。SolveColorList 2.69 → 1.83 ms。ブランチ t-1659-solve-color-remaining は初め t-1638-color-rounds の上に積み、T-1638〔彩色を塗り終わるまで・ADR-0653〕が main に入った後〔a0692547〕に rebase main した)
 - 種類: 研究
 - PC: 必須
 - マイルストーン: D-746(物の物理の 1 ティックの目安 4 ms)
@@ -38,3 +38,25 @@
   2. (b) ウェーブの解き(SolveSymmetric6InWave の 12 段の割り算)の時間を、解きを飛ばした一時の版との差で測り、0.3 ms を超える時だけ割り算の待ちを減らす形を試す。
   3. (c) レジスタ(占有率)は、物 250 個 = ウェーブ 250 本が 1 色で、SM 48 本に 5 本ずつしか載らないので効かないと見て試さない(測りで違えば戻る)。
 - 打ち切り: 2 時間(2026-12-14 の巡目)。1〜2 のどれでも 1 色の時間が 2 割以上縮まなければ、元の条件 3(反復の数・小刻みの見直しをユーザーへ)。
+
+## 結果(2026-12-14 wt3。RTX 3070 Ti・convex_heap 1000・240 ティック・小刻み 1・反復 10。docs/perf.md)
+- 試す順 1(a')で目安に届いた: **SolveColorList 2.69 → 1.83 ms(−32 %)・合計 4.68 → 4.11 ms**。最後のハッシュ 438a03887671a542 は同じ(D-428)。
+  入れた形は ADR-0656(physics_bindings.hlsli の AddPointRowsInWave・AddPointRow・LoadPointRow。狭いウェーブの GPU は前の形を AddPointsInGroup に移しただけ)。
+- 試す順 2(割り算の待ち)・3(占有率)は、目安に届いたので試していない。D-746(1 ティック 4 ms)まで残り 0.11 ms は、ほかのパス(T-1629・wt4)で縮める。
+- 共通の式(shaders/common の PxAddPointRows・PxAddRow など)は変えていない。行 1 本の式は PxAddPointRows の回しの 1 回と同じ呼び方。
+
+## マージの注意
+- main(a0692547 = T-1638・T-1644 のマージの後)の上。
+- wt4 の T-1637(組の枠を池に)も physics_bindings.hlsli を広く書き換える。こちらが触ったのは SolveBodyInGroup の点の寄与の回し(関数 2 つに分けて呼ぶだけにした)と、
+  その前に足した新しい関数(PointRowsOf・LoadPointRow・AddPointRow・AddPointRowsInWave・AddPointsInGroup)。T-1637 の版の PointContribution・SolveBodyInGroup は
+  main と同じ(2026-12-14 に wt4 の作業ツリーで確かめた)ので、文字の衝突は出ても位置がずれるだけのはず。
+  **意味の衝突の候補**: こちらは g_incident[i * g_incidentPerBody + …]・ManifoldIndex(g_currentHalf, entry & ~INCIDENT_IS_A)・g_manifolds[index].count を、
+  PointContribution と同じ形で読む。T-1637 が組の一覧(g_incident)や組の番号(ManifoldIndex)の意味を変えていれば、AddPointRowsInWave の読み方も PointContribution と同じに直す。
+  マージ後に convex_heap のハッシュ 438a03887671a542・impact_rounded 0〜6・gpu_physics_* で確かめる。
+
+## 作業ログ
+- 2026-12-14 wt3: 打ち切り条件を書いてから (a') を入れ、1 回の測りで目安に届いた(20261213-225623-run)。試験は下。
+- 試験(2026-12-14 wt3。t-1638-color-rounds〔a9e05667〕の上): release のビルド 20261213-224812-build(警告 0。float_check はビルドの中)・
+  float_check_* 5 本 + dxil_alloca_check + gpu_physics_(stack|pile|wall|stack_warp|stack_alternative|pendulum|chain|bridge) 20261213-230601-test・
+  gpu_physics_(convex_drop|convex_heap|convex_heap_alternative|convex_pile_rolling〔転がりの 5 行の組〕|bridge_break|pile_gravity_change)+ gpu_crossdevice_physics_heap 20261213-233235-test・
+  割れた直後の 7 場面 + impact_box_2・all_joints 20261213-233336-test。すべて通った。archmap --check OK。CPU の物理(physics_*)はコードを変えていないので回していない(T-1638 の 20261213-210353-test で通過)。
