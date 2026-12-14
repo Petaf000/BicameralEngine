@@ -1009,16 +1009,18 @@ void NoteFastFlow(LqThread self, float speed) {
         InterlockedOr(pageSide[CpSideWord(self.slot, CP_H_WAKE)], bits);
 }
 
-// 時間幅の段(T-1663・ADR-0652): + 側の隣が窓の途中で待つページの面は移流しない(解いた速さのまま)。
-// 待つ隣が次に進む時に Neumann の固定の速さとして読む値を、このステップで動かした量(解いた速さで数えた)と揃える
-// (移流した値を読ませると、隣の発散が受け取った量と食い違い、位相の組の境目で波が育った = W-2 の水路の測り)。内側の版はコンパイルで消える
+// 時間幅の段(T-1663・ADR-0652): + 側の隣が窓の途中で待つ時間幅の長いページ(次に進む時にこの面を Neumann で読む = NeumannFace)の面は
+// 移流しない(解いた速さのまま)。待つ隣が Neumann の固定の速さとして読む値を、このステップで動かした量(解いた速さで数えた)と揃える
+// (移流した値を読ませると、隣の発散が受け取った量と食い違い、位相の組の境目で波が育った = W-2 の水路の測り)。
+// 同じ時間幅の待つ隣は Neumann で読まず自分で解く(T-1664)= 眠った隣と同じく移流する。内側の版はコンパイルで消える
 float CarriedOrSolved(LqThread self, uint axis) {
-    if (LQ_NEAR_ASLEEP && MultirateOn()) {
+    if (LQ_NEAR_ASLEEP && MultirateOn() && (flags & LQ_FLAG_NO_NEUMANN) == 0u) {
         const int coordinate = axis == 0u ? self.p.x : (axis == 1u ? self.p.y : self.p.z);
         const LqPair plus = PairPlus(self.cell, self.p, self.level, axis);
         const bool edge = (coordinate & 7) == 7 && plus.open && plus.cellB != LQ_NONE;
-        if (edge && (pageSide[CpSideWord(plus.cellB >> 9u, CP_H_FLAGS)] & (CP_FLAG_WAITING | CP_FLAG_ASLEEP)) ==
-                        CP_FLAG_WAITING)
+        const uint neighborFlags = edge ? pageSide[CpSideWord(plus.cellB >> 9u, CP_H_FLAGS)] : 0u;
+        if ((neighborFlags & (CP_FLAG_WAITING | CP_FLAG_ASLEEP)) == CP_FLAG_WAITING &&
+            (1u << CpStepLog2(neighborFlags)) > PageStepTicks(self.slot))
             return LoadVelocity(self.cell, axis);
     }
 

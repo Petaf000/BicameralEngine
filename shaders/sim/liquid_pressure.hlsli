@@ -70,8 +70,12 @@ static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
 #define LQ_FLAG_REFINE_SHIFT 14u
 // 比べだけ: 位相の種を全部 0 に(位相の組の境目を無くす = 時間の粗さだけの差を測る。T-1663)
 #define LQ_FLAG_PHASE_ONE 65536u
-// 比べだけ: 長い側の境目の Neumann を切る(T-1623 の形 = 待つ持ち主の面も凍った隣として解く。T-1663)
+// 比べだけ: 長い側の境目の Neumann を切る(T-1623 の形 = 待つ持ち主の面も凍った隣として解く。T-1663。
+// 同じ時間幅の位相の境目は既定でこの形 = T-1664)
 #define LQ_FLAG_NO_NEUMANN 131072u
+// 比べだけ: 位相の種の並び(bit 18〜19。T-1664 = 位相の組の境目で波が育つ所を分ける)。0 = 既定(組 = 横 4 ページの塊の斜めの番号)・
+// 1 = 境目 1 つ(ページの x が 16 から位相 1)・2 = 組ごとに位相 0 と 1 を交互・3 = 組ごとに位相 0 と 2 を交互
+#define LQ_FLAG_PHASE_PATTERN_SHIFT 18u
 
 // --- 時間幅の値(T-1622・D-765 = ADR-0632 の仮 3 つを確定)---
 // 目標の時間幅 = 2^レベル(セルの大きさに比例 = v·dt/dx を全部の輪で揃える)・上限 8 ティック(k = 3)。
@@ -683,16 +687,17 @@ uint FaceStepTicks(uint awake, uint cellA, uint cellB) {
 }
 
 // 長い側の境目の Neumann(T-1663・ADR-0632 の 3・ADR-0652): 面(cellA, cellB)の awake のページでない側が窓の途中で待つページで、
-// その面の持ち主(時間幅の短い側・同じなら − 側 = T-1577 の試作 mr.py の owner と同じ)なら、awake の側はこの面を解かない:
+// その面の持ち主(時間幅の短い側)なら、awake の側はこの面を解かない:
 // 行列の外・右辺の項なし・速さは持ち主が最後に計算した値で固定(発散には入る)・量は動かさない(持ち主が動かした量は預かりで受け取った)。
-// 持ち主の時間幅が自分と同じなら固定の速さ = 持ち主の ∫u dt ÷ 自分の時間幅 と同じ。短い持ち主は最後のステップの値(近似。量は厳密)。
-// 時間幅の違う所の境目が 2 回流れる(持ち主の窓と相手の窓で同じ面を数える)のを止める。内側の版はコンパイルで消える
+// 短い持ち主の固定の速さは最後のステップの値(近似。量は厳密)。時間幅の違う所の境目が 2 回流れる(持ち主の窓と相手の窓で同じ面を数える)のを止める。
+// 同じ時間幅の位相の境目は Neumann にしない(T-1664・ADR-0658): 両側がそれぞれの窓で凍った相手の P で解いて動かす(T-1623 の形)。
+// 同じ時間幅でも Neumann にすると時間幅 4 以上で波が育った(W-2 の水路の境目 1 つ λ 8 m で跳ね返り 55.9 %・位相 0〜3 で 2229 %。
+// CPU の試作でも時間幅 8 の位相 0〜7 で通った波が 141 〜 146 % に育ち、T-1623 の形では 17 〜 20 %)。内側の版はコンパイルで消える
 bool NeumannFace(uint awake, uint cellA, uint cellB) {
     if (!LQ_NEAR_ASLEEP || !MultirateOn() || (flags & LQ_FLAG_NO_NEUMANN) != 0u)
         return false;
 
-    const bool otherIsMinus = (cellA >> 9u) != (awake >> 9u);
-    const uint other = otherIsMinus ? cellA : cellB;
+    const uint other = (cellA >> 9u) != (awake >> 9u) ? cellA : cellB;
     if (other == LQ_NONE || (other >> 9u) == (awake >> 9u))
         return false;
 
@@ -702,7 +707,7 @@ bool NeumannFace(uint awake, uint cellA, uint cellB) {
 
     const uint otherTicks = 1u << CpStepLog2(otherFlags);
     const uint ownTicks = PageStepTicks(awake >> 9u);
-    return otherTicks < ownTicks || (otherTicks == ownTicks && otherIsMinus);
+    return otherTicks < ownTicks;
 }
 
 // ticks ティック分の時間(s)。幅 1 は LQ_DT そのもの
@@ -725,6 +730,12 @@ uint PhaseSeedOf(uint entry) {
         return 0u;
 
     const uint3 page = PageCoordOf(entry & LQ_COORD_MASK, entry >> LQ_LEVEL_SHIFT);
+    const uint pattern = (flags >> LQ_FLAG_PHASE_PATTERN_SHIFT) & 3u;
+    if (pattern == 1u)
+        return page.x >= 16u ? 1u : 0u;
+    if (pattern != 0u)
+        return ((page.x >> LQ_PHASE_CHUNK_SHIFT) & 1u) * (pattern == 2u ? 1u : 2u);
+
     return ((page.x >> LQ_PHASE_CHUNK_SHIFT) + (page.z >> LQ_PHASE_CHUNK_SHIFT)) & CP_STEP_PHASE_MASK;
 }
 

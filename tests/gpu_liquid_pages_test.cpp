@@ -88,7 +88,9 @@ namespace {
     constexpr uint32_t FLAG_NO_REFINE = 1u << FLAG_REFINE_SHIFT;
     constexpr uint32_t FLAG_PHASE_ONE = 65536;  // 比べだけ: 位相の種を全部 0 に(位相の組の境目なし。LQ_FLAG_PHASE_ONE)
     constexpr uint32_t
-        FLAG_NO_NEUMANN = 131072;         // 比べだけ: 長い側の境目の Neumann を切る(T-1623 の形。LQ_FLAG_NO_NEUMANN)
+        FLAG_NO_NEUMANN = 131072;  // 比べだけ: 長い側の境目の Neumann を切る(T-1623 の形。LQ_FLAG_NO_NEUMANN)
+    // 比べだけ: 位相の種の並び(T-1664。LQ_FLAG_PHASE_PATTERN_SHIFT。1 = 境目 1 つ・2 = 組ごとに 0 と 1・3 = 組ごとに 0 と 2)
+    constexpr uint32_t FLAG_PHASE_PATTERN_SHIFT = 18;
     constexpr uint32_t RUN_COLUMNS = 64;  // ページの柱の数(runTops の 1 ページ分)
     constexpr uint32_t ITERATIONS = 8;
     constexpr uint32_t MAX_QUERIES = 1024;
@@ -2569,7 +2571,23 @@ namespace {
         bool wakeTrace = false;     // T-1535 5 本目: 眠りと起きの繰り返しの原因を数える
         bool wakeTraceAll = false;  // 同じく眠る値の ε の倍率 1〜4 を並べる
         bool multirate = false;     // T-1663: 時間幅の差の原因(位相の境目・速い流れ)と W-2 の水路の跳ね返りを測る
+        bool phaseBorder = false;   // T-1664: 時間幅 4・8 の位相の組の境目の跳ね返りを、境目の数・比べの flags で分ける
+        uint32_t phaseRows = ~0u;   // --rows=0,3: --phase-border の行を選ぶ(GPU を 1 本 10 分以内に分けて流す。T-1664)
+        double phaseWavelength = 0;  // --lambda=8: --phase-border の波長(m)を 1 つに(0 = 4 m と 8 m)
     };
+
+    // "0,3,8" → 行の bit
+    uint32_t RowMask(std::string_view list) {
+        uint32_t mask = 0;
+        size_t start = 0;
+        while (start < list.size()) {
+            const size_t end = std::min(list.find(',', start), list.size());
+            mask |= 1u << std::stoi(std::string(list.substr(start, end - start)));
+            start = end + 1;
+        }
+
+        return mask;
+    }
 
     Arguments TakeArguments(std::vector<char*>& arguments) {
         Arguments taken;
@@ -2589,6 +2607,12 @@ namespace {
                 taken.wakeTrace = taken.wakeTraceAll = true;
             else if (name == "--multirate")
                 taken.multirate = true;
+            else if (name == "--phase-border")
+                taken.phaseBorder = true;
+            else if (name.starts_with("--rows="))
+                taken.phaseRows = RowMask(name.substr(7));
+            else if (name.starts_with("--lambda="))
+                taken.phaseWavelength = std::stod(std::string(name.substr(9)));
             else
                 return false;
 
@@ -3964,6 +3988,72 @@ namespace {
         return MultirateChannel(context);
     }
 
+    // ===== T-1664: 時間幅 4・8 の位相の組の境目(--phase-border)=====
+    // W-2 の水路(一様 0.5 m・深さ 2.25 m)で、位相の並び(境目 1 つ → 組ごとに 2 つの位相 → 0〜3)と比べの flags(Neumann なし・移流なし・
+    // 面の速さ f32・細かくしない)を変え、跳ね返り ÷ 入った波を同じ flags の毎ティック(時間幅の段なし)と比べる。
+    // CPU の試作(tools/liquid_multirate_proto bench_mr.py joint。λ 4 / 8 m)の値: 境目 1 つ ph4 5.4 / 4.3 %・組ごとに 0 と 1 pc4 18.3 / 17.0 %・
+    // 0 と 2 pd4 20.1 / 18.7 %・0〜3 pa4 14.9 / 13.7 %・時間幅 8 の 0〜7 pa8 45.7 / 48.3 %(通った波 141 / 146 % = 試作でも育つ)。
+    // 同じ時間幅の境目を Neumann にしない形(T-1664 の既定 = MR_VARIANT=D): ph4 5.2 / 5.9 %・pc4 20.0 / 22.0 %・pd4 21.9 / 23.8 %・
+    // pa4 16.2 / 18.4 %・pa8 16.8 / 19.7 %・ph8 は Neumann の有無で同じ形(境目 1 つ)。
+    // 行は --rows=0,3 で、波長は --lambda=8 で選べる(GPU を 1 本 10 分以内に分けて流す)
+    std::expected<void, std::string> MeasurePhaseBorder(Context& context, const Arguments& arguments) {
+        struct Row {
+            const char* name;
+            uint32_t extra;
+            uint32_t flags;
+        };
+
+        const std::vector<Row> rows = {
+            {"時間幅 4・境目 1 つ(64 m・位相 0 / 1)", 2u, 1u << FLAG_PHASE_PATTERN_SHIFT},
+            {"時間幅 4・組ごとに位相 0 と 1", 2u, 2u << FLAG_PHASE_PATTERN_SHIFT},
+            {"時間幅 4・組ごとに位相 0 と 2", 2u, 3u << FLAG_PHASE_PATTERN_SHIFT},
+            {"時間幅 4・位相 0〜3", 2u, 0u},
+            {"時間幅 4・位相 0〜3・Neumann なし", 2u, FLAG_NO_NEUMANN},
+            {"時間幅 4・位相 0〜3・細かくしない", 2u, FLAG_NO_REFINE},
+            {"時間幅 4・位相 0〜3・移流なし", 2u, FLAG_NO_CARRY},
+            {"時間幅 4・位相 0〜3・面の速さ f32", 2u, FLAG_VELOCITY_F32},
+            {"時間幅 8・位相 = 組の番号 0〜5", 3u, 0u},
+            {"時間幅 8・境目 1 つ(64 m・位相 0 / 1)", 3u, 1u << FLAG_PHASE_PATTERN_SHIFT},
+            {"時間幅 8・境目 1 つ・Neumann なし", 3u, (1u << FLAG_PHASE_PATTERN_SHIFT) | FLAG_NO_NEUMANN},
+            {"時間幅 8・境目 1 つ・細かくしない", 3u, (1u << FLAG_PHASE_PATTERN_SHIFT) | FLAG_NO_REFINE},
+            {"時間幅 8・位相 全部 0(境目なし)", 3u, FLAG_PHASE_ONE},
+        };
+
+        Log(Channel::Gpu, Level::Info,
+            "| λ | 場面 | 入った波 | 跳ね返り(差)| ÷ 入った波(同じ flags の毎ティックと)| 量 |");
+        Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|");
+        const uint32_t saved = context.flags;
+        for (const double wavelength : {4.0, 8.0}) {
+            constexpr double DEPTH = 2.25;
+            if (arguments.phaseWavelength != 0 && wavelength != arguments.phaseWavelength)
+                continue;
+
+            for (size_t index = 0; index < rows.size(); ++index) {
+                const Row& row = rows[index];
+                if ((arguments.phaseRows & (1u << index)) == 0u)
+                    continue;
+
+                context.flags = row.flags & (FLAG_NO_CARRY | FLAG_VELOCITY_F32);
+                auto base = RunChannel(context, false, DEPTH, wavelength);
+                context.flags = FLAG_MULTIRATE | (row.extra << FLAG_STEP_EXTRA_SHIFT) | row.flags;
+                auto rate = base ? RunChannel(context, false, DEPTH, wavelength) : base;
+                context.flags = saved;
+                if (!base || !rate)
+                    return std::unexpected(!base ? base.error() : rate.error());
+
+                double difference = 0;
+                for (size_t tick = 0; tick < std::min(base->etaA.size(), rate->etaA.size()); ++tick)
+                    difference = std::max(difference, std::abs(base->etaA[tick] - rate->etaA[tick]));
+
+                Log(Channel::Gpu, Level::Info, "| {:.0f} m | {} | {:.1f} mm | {:.2f} mm | {:.1f} % | {} |", wavelength,
+                    row.name, base->incoming * 1e3, difference * 1e3, 100.0 * difference / base->incoming,
+                    rate->conserved ? "厳密" : "ずれ");
+            }
+        }
+
+        return {};
+    }
+
     // W-2 の水路の跳ね返り(÷ 入った波)。一様 0.5 m の時間幅 2・4・8(位相の組 = 横 4 ページごと)と、下流 1 m(案 C = レベル 1 は時間幅 2)。
     // 参照はどちらも同じ場面の毎ティック。T-1577 の試作(joint)の値: 時間幅 2 で位相 1 ずらし 2.5 %・案 C 1.8 %・時間幅 8(境目 1 つ)4.9 %
     std::expected<void, std::string> MultirateChannel(Context& context) {
@@ -4034,6 +4124,8 @@ namespace {
             return TraceWakeCauses(context, arguments.wakeTraceAll);
         if (arguments.multirate)
             return MeasureMultirate(context);
+        if (arguments.phaseBorder)
+            return MeasurePhaseBorder(context, arguments);
 
         Expect(LayoutMatches(), "面 C の液体の P の暖めた始まり(f16)= 登録の計算で C の 2 B 目・ページ 24 KB");
         if (auto height = CheckHeightReference(context, Solve::Float32); !height)
