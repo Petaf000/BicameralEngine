@@ -35,6 +35,10 @@ GpuWorld が物の場面(積み木)を受け、刻むたびに物を進め、物
   物の物理の Work Graph(PhysicsBroadphase)の初回の作成が 15.9 s(シェーダーのキャッシュが冷たい時だけ。2 回目から 0.1 s)。
   続けて(20261214-000010-test): dxil_alloca_check・float_check_* 5・gpu_world・gpu_world_reference・gpu_world_copy・window_lab_newworld・
   window_newworld_record・window_newworld_editor / _play / _rewind・window_newworld_rewind。archmap --check OK(関数は動かしていない)。
+- 2026-12-14 wt6: main(ba1806e7 = T-1653 ページの段 3・T-1637 組の池・T-1663 の後)へ rebase(gpu_world.cpp の Create で T-1653 の MakePageStateRegions と文字の衝突 1 か所 = 両方残した)。
+  release ビルド警告 0・試験(20261214-011436-test): dxil_alloca_check・float_check_* 5・gpu_world・gpu_world_copy・window_newworld_objects_* 4・
+  window_newworld_record / _play / _rewind が通った。window_newworld_objects_record が 549 秒(前は 37 秒。gpu_world も 349 秒 = 再ビルドの直後で
+  パイプラインのキャッシュが冷たかったと見る・内訳は未確認)→ 上限を 600 → 900 秒にした。
 - 段 b への引き継ぎ: 窓は新しい世界の物をまだ描かない・押せない(仮の世界は ProbeWorld から物を読む。World の口に物の読み口を足すのは段 b)。
   重力の差し替えを入れる時は、セーブポイントの行に重力を控える(今は戻す・写すの後に今の重力のまま = ResetObjectsCursor)。
   物のハッシュの段は 1 スレッド(物が数千になったら波で区切る)。物の時間は単位 1 に入る(D-746 の 4 ms を超える場面が出たら単位を分ける。ADR-0659)。

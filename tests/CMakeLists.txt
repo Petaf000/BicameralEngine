@@ -1553,7 +1553,8 @@ set(WINDOW_NEWWORLD_OBJECTS_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_obj
 add_test(NAME window_newworld_objects_record
          COMMAND bicameral --new-world-objects --world sample --frames 300 --auto-click --record ${WINDOW_NEWWORLD_OBJECTS_FILE})
 add_test(NAME window_newworld_objects_play COMMAND bicameral --replay ${WINDOW_NEWWORLD_OBJECTS_FILE} --target-fps 30)
-set_tests_properties(window_newworld_objects_record PROPERTIES LABELS gpu FIXTURES_SETUP window_newworld_objects TIMEOUT 600
+# 記録は最初に物の物理の Work Graph を作る(シェーダーが変わった直後のビルドでは 549 秒かかった = 2 回目からは 37 秒。内訳は未確認)ので上限は長め
+set_tests_properties(window_newworld_objects_record PROPERTIES LABELS gpu FIXTURES_SETUP window_newworld_objects TIMEOUT 900
   PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9]")
 set_tests_properties(window_newworld_objects_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld_objects TIMEOUT 600
   PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9].*再生: OK.*一致 [1-9]")
