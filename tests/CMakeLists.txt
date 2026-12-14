@@ -1573,8 +1573,8 @@ set_tests_properties(window_newworld_objects_copy PROPERTIES LABELS gpu TIMEOUT 
 # window_gravity_reload_* の新しい世界の版): --check-physics が CPU の物理を並べて刻みごとの物のハッシュを突き合わせる(食い違うと
 # 「物理の突き合わせ」の行が出る)。押す: 60 フレーム目の押すコマンドが積み木に届き(CPU の側のログ)、記録 → 再生・刻み 0 の保存点へ戻して
 # 再生し直しても同じ。重力: --auto-reload で環境の重力を月にした刻みから物の重力が替わり、再生(パッケージなし)でも同じ・
-# 刻み 0 へ戻して差し替えをもう一度当てても同じ(再生の --auto-rewind は保存点が 2 つになった所 = 差し替えの前で戻る。差し替えの後から
-# 差し替えの前へ戻す道 = 戻す時に物の重力も表と一緒に戻るかは、この組では通らない。T-1686 の票)
+# 刻み 0 へ戻して差し替えをもう一度当てても同じ(2026-12-14 は差し替え = 刻み 34・戻すのは刻み 41 → 0 = 差し替えの後から前へ戻り、
+# 物の重力も表と一緒に地球へ戻ってから、足し直した差し替えでまた月になる)
 set(WINDOW_NEWWORLD_PUSH_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_push.bcreplay)
 add_test(NAME window_newworld_push_record
          COMMAND bicameral --new-world-objects --world sample --frames 300 --auto-click --auto-push --check-physics

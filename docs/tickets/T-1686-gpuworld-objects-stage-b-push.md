@@ -1,6 +1,6 @@
 # T-1686 新しい世界(GpuWorld)に物を持たせる段 b(押すコマンド・重力の差し替え・--check-physics)
 
-- Status: Doing(2026-12-14 wt6・t-1641b-gpuworld-push。ADR-0660 Proposed・物は今も --new-world-objects の旗の時だけ〔仮・ユーザー未確認〕)
+- Status: Done(2026-12-14 wt6・t-1641b-gpuworld-push。ADR-0660 Proposed・物は今も --new-world-objects の旗の時だけ〔仮・ユーザー未確認〕)
 - 種類: 工学
 - PC: 必須
 - 見積もり: 2 時間 × 1 本
@@ -11,11 +11,11 @@
 新しい世界の物を押せる(--auto-push・Shift + クリック)・表の環境の重力の差し替えが物に効く・--check-physics(CPU の物理と刻みごとの物のハッシュの突き合わせ)が新しい世界でも動く。
 
 ## 完了条件(チェックできる形で)
-- [ ] 押すコマンドが物を持つ新しい世界のリングに入り、刻みの単位 0(セルのコマンドの前)で物に当たる。物の無い世界では前と同じく捨てる(ハッシュ不変)
-- [ ] 表の差し替えで環境の重力が変わると、その刻みから物の重力が変わる。戻す・写すの表の付け替えでも物の重力が表に従う
-- [ ] --check-physics が物を持つ世界だけで CPU の物理を作る(物の無い新しい世界で食い違いを出さない)
-- [ ] 窓の試験(新しい世界の版): window_newworld_push_record / _play / _rewind・window_newworld_gravity_reload_record / _play / _rewind が通る(食い違いの行が出ない・再生が一致)
-- [ ] 物の無い新しい世界の試験(window_newworld_record / _play・window_replay_newworld_*)・段 a の window_newworld_objects_* が前のまま通る
+- [x] 押すコマンドが物を持つ新しい世界のリングに入り、刻みの単位 0(セルのコマンドの前)で物に当たる。物の無い世界では前と同じく捨てる(ハッシュ不変)
+- [x] 表の差し替えで環境の重力が変わると、その刻みから物の重力が変わる。戻す・写すの表の付け替えでも物の重力が表に従う
+- [x] --check-physics が物を持つ世界だけで CPU の物理を作る(物の無い新しい世界で食い違いを出さない)
+- [x] 窓の試験(新しい世界の版): window_newworld_push_record / _play / _rewind・window_newworld_gravity_reload_record / _play / _rewind が通る(食い違いの行が出ない・再生が一致)
+- [x] 物の無い新しい世界の試験(window_newworld_record / _play・window_replay_newworld_*)・段 a の window_newworld_objects_* が前のまま通る
 
 ## メモ・参考
 - 作り(ADR-0660):
@@ -39,3 +39,17 @@
 
 ## 作業ログ
 - 2026-12-14 wt6: 押す(素通し・押す段)・重力(表に従う)・--check-physics の作る条件・押した物のログ・窓の試験 6 本(+ パッケージの写し 1 本)。
+  release ビルド警告 0(20261214-020847-build)。試験:
+  - 20261214-022417-test: window_newworld_push_record / _play / _rewind。刻み 34 の押すコマンドが物 6(11 個のうち)に当たり、--check-physics の食い違い 0・
+    再生 122 / 122 一致・刻み 41 → 0 へ戻して 163 一致。
+  - 20261214-022503-test: window_newworld_gravity_reload_copy / _record / _play / _rewind + 段 a の window_newworld_objects_* 4 本。差し替えは刻み 34(重力 1620000 µm/s²)・
+    --check-physics の食い違い 0・再生 64 / 64・戻す試験は刻み 41(差し替えの後)→ 0 へ戻り、物の重力が地球(9806650)へ戻ってから足し直した差し替えでまた月 = 105 一致
+    (戻す時に物の重力が表と一緒に戻る道も通った)。
+  - 20261214-022751-test: dxil_alloca_check・float_check_* 5・gpu_world・gpu_world_copy・window_newworld_record / _play / _rewind・window_replay_newworld_record / _play。
+  - 物の無い新しい世界のハッシュ不変: main のビルドが記録した window_newworld.bcreplay をこのブランチのビルドで再生して 349 / 349 一致(20261214-023120-run)。
+  - 時間(温まった時・RTX 3070 Ti・2026-12-14): window_newworld_objects_record 4.2 秒(段 a の rebase 直後は 549 秒・その前は 37 秒)・gpu_world 10.9 秒(同 349 秒)・
+    window_newworld_push_record 11.0 秒。段 a の遅さはシェーダーが変わった直後の冷たいキャッシュ(物の物理の Work Graph の初回の作成など)と見てよい = D-468 の不具合ではない
+    (同じ版を 2 回目に流すと戻る。冷たい時の内訳は未確認。今回はシェーダーを足した直後の 1 回目でも 11 秒 = 物の物理の Work Graph は変えていないので冷えなかった)。
+  - 20261214-023345-test(仮の世界の回帰): window_replay_record・window_gravity_reload_copy / _record / _play は通った。window_replay_play(仮の世界・
+    --sim-load 400000 --sim-split 3)が「再生: OK 113 / 113」を出した後に終わらず 241 秒で時間切れ → 1 本だけ流し直すと通った(20261214-024314-test・42.9 秒)。
+    この票の変更は仮の世界の道に触れない(frame_loop は --check-physics の作る条件と押した物のログだけ)ので、終わる時に止まる揺らぎと見る(司令塔へ・未調査)。
