@@ -4,12 +4,16 @@
 //      ビット単位で同じ
 //   2. セーブポイント: 刻み 0 で row 0・置き場を書き換えて刻み 4 で row 1 → さらに書き換えて row 1 へ戻すと row 1 の像・row 0 へ戻すと初めの像
 //   3. 早送り(adoptFrom): 別の Pages の世界が写すと写す元の置き場と同じ像
-//   4. 木の道は変わらない: 同じ場面(火を付ける)を Tree と Pages で 16 刻み流すと要約(状態のハッシュ・帳簿)が同じ
-//      (段 2 は刻む段がページを読まない・書かない。既定の Tree の世界のハッシュは gpu_world・window_newworld_* が守る)
+//   4. 段 3(T-1653・ADR-0654): 置く(置き換え・足す・一様なページを使い始める)・つつく・表の差し替えの付け替えを 16 刻み流すと、
+//      フレームごとに表・プール・一様の値・器の使う印が CPU の参照(ApplyGpuWorldPagesCommand・RemapGpuWorldPages)とビット単位で同じ・
+//      刻みごとの ledger(液体)が CPU の参照と同じで、置いた量(置いた単位 × 覆ったセル)と一致・区画のハッシュ(表・プール・一様の値)が同じ・
+//      見る体積が CPU の参照と同じ。同じ入力をもう 1 回流すとハッシュの列が同じ(record/play)。
+//      (既定の Tree の世界のハッシュは gpu_world・window_newworld_* が守る)
 // 引数は gpu_test_options.h。HW だけ(置き場の写しだけで、端末で変わる式は無い)。
 #include <algorithm>
 #include <array>
 #include <format>
+#include <ranges>
 #include <span>
 #include <utility>
 #include <vector>
@@ -23,6 +27,7 @@
 #include "sim/gpu_world.h"
 #include "sim/gpu_world_pages.h"
 #include "sim/lab_box.h"
+#include "sim/species_remap.h"
 #include "sim/world_command.h"
 #include "world_pages_scene.h"
 
@@ -35,9 +40,6 @@ namespace {
     constexpr lab::LabBoxShape SHAPE = {.rootsX = 2, .rootsY = 2, .rootsZ = 2, .refineBlocks = 0};
     constexpr uint32_t POOL_PAGES = 6;
     constexpr uint32_t UNIFORM_SLOTS = 3;
-    constexpr uint64_t IGNITE_TICK = 3;
-    constexpr uint32_t IGNITE_MILLIKELVIN = 1500000;
-    constexpr sim::LabCellPosition IGNITE_CELL = {.x = 3, .y = 3, .z = 3};
 
     // 置き場の 5 つ(表・プール・一様の値・器の見出し + 密な並び・器の置き場の束)
     struct PageImages {
@@ -146,14 +148,17 @@ namespace {
 
         std::expected<void, std::string> Step(uint64_t firstTick, std::span<const sim::Command> commands,
                                               uint32_t saveTo, uint32_t restoreFrom, const sim::World* adoptFrom,
-                                              std::vector<sim::WorldTickSummary>& summaries) {
+                                              std::vector<sim::WorldTickSummary>& summaries,
+                                              std::span<const sim::WorldTableSwap> swaps = {}, bool extract = false) {
             const uint32_t slot = frame++ % world->FrameSlotCount();
             const sim::WorldFrameInput input{.firstTick = firstTick,
                                              .unitCount = TICKS_PER_FRAME * world->UnitsPerTick(),
+                                             .extract = extract,
                                              .commands = commands,
                                              .saveTo = saveTo,
                                              .restoreFrom = restoreFrom,
-                                             .adoptFrom = adoptFrom};
+                                             .adoptFrom = adoptFrom,
+                                             .tableSwaps = swaps};
             ID3D12CommandList* list = world->RecordFrame(slot, input);
             if (list == nullptr)
                 return std::unexpected(std::format("刻み {} のフレームを記録できない", firstTick));
@@ -307,30 +312,245 @@ namespace {
         return {};
     }
 
-    // --- 4. 木の道は変わらない ---
-    std::expected<std::vector<sim::WorldTickSummary>, std::string> RunSummaries(ID3D12Device5* device,
-                                                                                const test::GpuTestOptions& options,
-                                                                                const sim::BakedReactionTable& table,
-                                                                                sim::GpuWorldTruth truth) {
+    // --- 4. 段 3: 置く・つつく・付け替え・要約・見る体積(T-1653)---
+    constexpr uint32_t EDIT_POOL_PAGES = 12;  // 空気の一様なページ 7 つを使い始めても入る
+    constexpr uint32_t EDIT_TICKS = FRAME_COUNT * TICKS_PER_FRAME;
+    constexpr uint64_t SWAP_TICK = 9;
+    constexpr int64_t CELL_MM = sim::GpuWorld::CELL_SIZE_MM;
+
+    sim::WorldPointMm CellCenter(uint32_t x, uint32_t y, uint32_t z) {
+        return {.x = (int64_t{x} * CELL_MM) + (CELL_MM / 2),
+                .y = (int64_t{y} * CELL_MM) + (CELL_MM / 2),
+                .z = (int64_t{z} * CELL_MM) + (CELL_MM / 2)};
+    }
+
+    // 相が液体で密度のある最初の物質(無ければ 0)
+    uint32_t FirstLiquid(const sim::BakedReactionTable& table) {
+        for (uint32_t species = 1; species < table.speciesPhase.size(); ++species) {
+            const bool liquid = table.speciesPhase[species] == sim::SpeciesPhase::Liquid;
+            if (liquid && species < table.speciesMolarVolume.size() && table.speciesMolarVolume[species] != 0)
+                return species;
+        }
+
+        return 0;
+    }
+
+    // 半分の体積を満たす濃さ(µmol/m³ = 0.5 × 10^15 ÷ モル体積 mm³/mol)
+    uint64_t HalfFullDensity(const sim::BakedReactionTable& table, uint32_t species) {
+        return 500000000000000ULL / table.speciesMolarVolume.at(species);
+    }
+
+    struct EditScene {
+        std::vector<sim::Command> commands;     // 刻みの順
+        uint64_t expectedLiquidAfterTick3 = 0;  // 置いた量(単位 × 覆ったセル)
+    };
+
+    std::expected<EditScene, std::string> MakeEditScene(const sim::BakedReactionTable& tableA,
+                                                        const sim::BakedReactionTable& tableB,
+                                                        const sim::GpuWorldOptions& options) {
+        const uint32_t liquidA = FirstLiquid(tableA);
+        const uint32_t liquidB = FirstLiquid(tableB);
+        if (liquidA == 0 || liquidB == 0)
+            return std::unexpected("表に密度のある液体が無い");
+
+        EditScene scene;
+        const auto place = [&](uint64_t tick, uint32_t sequence, sim::WorldPlaceKind kind, uint32_t radiusMm,
+                               std::array<uint32_t, 3> cell, bool replace, uint32_t species,
+                               const sim::BakedReactionTable& table) {
+            // 球は大きさ 1 だけ(大きさ 2・3 が 0 でない球は読まない = cell_edit.hlsli の CellEditDecodePlace)
+            const uint32_t sideMm = kind == sim::WorldPlaceKind::Sphere ? 0 : radiusMm;
+            const sim::WorldPlace shape{.center = CellCenter(cell[0], cell[1], cell[2]),
+                                        .size1Mm = radiusMm,
+                                        .size2Mm = sideMm,
+                                        .size3Mm = sideMm,
+                                        .kind = kind,
+                                        .replace = replace,
+                                        .temperatureMilliKelvin = 350000};
+            const std::array<sim::WorldPlaceAmount, 1> amounts = {
+                {{.species = species, .micromolesPerCubicMeter = HalfFullDensity(table, species)}}};
+            scene.commands.push_back(sim::MakeWorldPlaceCommand(tick, sequence, shape, amounts));
+        };
+
+        // 刻み 1: 液体の球(半径 3 セル)を箱の真ん中へ置き換え(8 ページ全部に掛かる = 空気の一様なページを使い始める)
+        place(1, 0, sim::WorldPlaceKind::Sphere, 3 * CELL_MM, {8, 8, 8}, true, liquidA, tableA);
+        // 刻み 3: 真ん中の 3³ に同じ量を足す
+        place(3, 1, sim::WorldPlaceKind::Box, CELL_MM, {8, 8, 8}, false, liquidA, tableA);
+        // 刻み 5: 木をつつく・刻み 6: 角のセルに液体を置き換え
+        scene.commands.push_back(sim::MakeWorldPokeCommand(5, 2, CellCenter(3, 3, 3)));
+        place(6, 3, sim::WorldPlaceKind::Sphere, 0, {15, 15, 15}, true, liquidA, tableA);
+        // 刻み 13(差し替えの後のフレーム): 新しい表の ID で足す
+        place(13, 4, sim::WorldPlaceKind::Sphere, CELL_MM, {3, 12, 3}, false, liquidB, tableB);
+
+        // --- 置いた量(刻み 3 の後): 覆ったセルの数 × 単位 ---
+        const auto units = sim::GpuWorldPlaceUnits(tableA, liquidA, HalfFullDensity(tableA, liquidA),
+                                                   sim::GpuWorld::CELL_SIZE_MM);
+        if (!units || *units == 0)
+            return std::unexpected("液体を体積の単位へ直せない");
+
+        uint64_t sphereCells = 0;
+        for (int32_t z = 5; z <= 11; ++z) {
+            for (int32_t y = 5; y <= 11; ++y) {
+                for (int32_t x = 5; x <= 11; ++x) {
+                    const int32_t d2 = ((x - 8) * (x - 8)) + ((y - 8) * (y - 8)) + ((z - 8) * (z - 8));
+                    sphereCells += d2 <= 9 ? 1 : 0;
+                }
+            }
+        }
+
+        scene.expectedLiquidAfterTick3 = uint64_t{*units} * (sphereCells + 27);
+        static_cast<void>(options);
+        return scene;
+    }
+
+    std::expected<std::vector<uint32_t>, std::string> ReadWords(ID3D12Device5* device, gpu::ImmediateQueue& queue,
+                                                                ID3D12Resource* buffer) {
+        const uint64_t bytes = buffer->GetDesc().Width;
+        ComPtr<ID3D12Resource> readback = gpu::CreateBuffer(device, bytes, gpu::BufferKind::Readback);
+        ID3D12GraphicsCommandList10* list = queue.Begin();
+        if (!readback || list == nullptr)
+            return std::unexpected("読み戻しを作れない");
+
+        list->CopyBufferRegion(readback.Get(), 0, buffer, 0, bytes);
+        if (!queue.ExecuteAndWait())
+            return std::unexpected("読み戻せない");
+
+        std::vector<uint32_t> words(bytes / 4);
+        if (!gpu::ReadBuffer(readback.Get(), std::as_writable_bytes(std::span(words))))
+            return std::unexpected("読めない");
+
+        return words;
+    }
+
+    // 1 回流す: 刻みごとの要約(と、確かめる時は CPU の参照との比べ)
+    std::expected<std::vector<sim::WorldTickSummary>, std::string> RunEdits(ID3D12Device5* device,
+                                                                            const test::GpuTestOptions& options,
+                                                                            const sim::BakedReactionTable& tableA,
+                                                                            const sim::BakedReactionTable& tableB,
+                                                                            bool compare) {
         auto queue = gpu::ImmediateQueue::Create(device, options.queueType);
         ComPtr<ID3D12Fence> fence;
         if (!queue || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
             return std::unexpected("キューかフェンスを作れない");
 
-        auto created = sim::GpuWorld::Create(device, table, PagesOptions(options, truth));
-        if (!created)
-            return std::unexpected(created.error());
+        sim::GpuWorldOptions worldOptions = PagesOptions(options, sim::GpuWorldTruth::Pages);
+        worldOptions.cellPages.poolPages = EDIT_POOL_PAGES;
+        const uint32_t liquidA = FirstLiquid(tableA);
+        worldOptions.viewSpecies = {liquidA, 0, 0};
+        auto created = sim::GpuWorld::Create(device, tableA, worldOptions);
+        auto image = sim::BuildGpuWorldPages(sim::MakeGpuWorldNest(tableA, worldOptions), tableA, SHAPE,
+                                             sim::GpuWorld::CELL_SIZE_MM, worldOptions.cellPages,
+                                             worldOptions.uniformSlots);
+        const auto scene = MakeEditScene(tableA, tableB, worldOptions);
+        const auto remap = sim::BuildSpeciesRemap(tableA, tableB);
+        if (!created || !image || !scene || !remap)
+            return std::unexpected("世界・像・場面・付け替えを作れない");
 
-        const std::array<sim::Command, 1> ignite = {
-            sim::MakeLabTemperatureCommand(IGNITE_TICK, 0, IGNITE_CELL, IGNITE_MILLIKELVIN)};
-        Driver driver{.queue = &*queue, .fence = fence.Get(), .world = &**created};
+        sim::GpuWorld& world = **created;
+        if (auto checked = world.CheckTableSwap(tableB); !checked)
+            return std::unexpected(checked.error());
+
+        Driver driver{.queue = &*queue, .fence = fence.Get(), .world = &world};
+        const std::array<sim::WorldTableSwap, 1> swaps = {{{.tick = SWAP_TICK, .table = &tableB}}};
         std::vector<sim::WorldTickSummary> summaries;
+        const sim::BakedReactionTable* table = &tableA;
+        std::array<uint32_t, 3> viewSpecies = {liquidA, 0, 0};
         for (uint32_t frame = 0; frame < FRAME_COUNT; ++frame) {
-            const auto commands = frame == 0 ? std::span<const sim::Command>(ignite) : std::span<const sim::Command>{};
-            if (auto stepped = driver.Step(uint64_t{frame} * TICKS_PER_FRAME, commands, sim::WORLD_NO_SAVE_POINT,
-                                           sim::WORLD_NO_SAVE_POINT, nullptr, summaries);
+            const uint64_t first = uint64_t{frame} * TICKS_PER_FRAME;
+            std::vector<sim::Command> commands;
+            for (const sim::Command& command : scene->commands) {
+                if (command.targetTick >= first && command.targetTick < first + TICKS_PER_FRAME)
+                    commands.push_back(command);
+            }
+
+            const bool swapFrame = SWAP_TICK >= first && SWAP_TICK < first + TICKS_PER_FRAME;
+            const size_t before = summaries.size();
+            if (auto stepped = driver.Step(
+                    first, commands, sim::WORLD_NO_SAVE_POINT, sim::WORLD_NO_SAVE_POINT, nullptr, summaries,
+                    swapFrame ? std::span<const sim::WorldTableSwap>(swaps) : std::span<const sim::WorldTableSwap>{},
+                    true);
                 !stepped)
                 return std::unexpected(stepped.error());
+
+            if (!compare)
+                continue;
+
+            // --- CPU の参照を同じ刻みだけ進め、刻みごとの ledger を比べる ---
+            for (uint64_t tick = first; tick < first + TICKS_PER_FRAME; ++tick) {
+                if (tick == SWAP_TICK) {
+                    sim::RemapGpuWorldPages(*image, remap->newIds);
+                    table = &tableB;
+                    viewSpecies[0] = remap->newIds.at(liquidA);
+                }
+
+                for (const sim::Command& command : commands) {
+                    if (command.targetTick != tick)
+                        continue;
+
+                    if (const auto box = sim::ToGpuWorldBoxCommand(command, worldOptions, *table))
+                        static_cast<void>(
+                            sim::ApplyGpuWorldPagesCommand(*image, *box, static_cast<uint32_t>(table->species.size())));
+                }
+
+                const sim::GpuWorldPagesSummary cpu = sim::SummarizeGpuWorldPages(*image, *table);
+                const sim::WorldTickSummary& gpu = summaries.at(before + (tick - first));
+                if (gpu.liquidAmount != cpu.liquidUnits || gpu.pushedAmount != cpu.pushedUnits) {
+                    return std::unexpected(std::format("刻み {} の ledger が CPU と違う(液体 GPU {} / CPU {})",
+                                                       tick + 1, gpu.liquidAmount, cpu.liquidUnits));
+                }
+
+                if (tick == 3 && cpu.liquidUnits != scene->expectedLiquidAfterTick3) {
+                    return std::unexpected(std::format("刻み 4 の ledger {} が置いた量 {} と違う", cpu.liquidUnits,
+                                                       scene->expectedLiquidAfterTick3));
+                }
+            }
+
+            // --- 置き場(表・プール・一様の値・器の使う印)・区画のハッシュ ---
+            auto pages = ReadPages(device, *queue, world);
+            if (!pages)
+                return std::unexpected(pages.error());
+
+            if (pages->table != image->table || pages->pool != image->pool || pages->uniform != image->uniform)
+                return std::unexpected(std::format("フレーム {} の後の表・プール・一様の値が CPU の参照と違う", frame));
+
+            for (uint32_t slot = 0; slot < image->poolPages; ++slot) {
+                const uint32_t word = cell_page::CpSideWord(slot, cell_page::CP_H_FLAGS);
+                if ((pages->side.at(word) & cell_page::CP_FLAG_IN_USE) !=
+                    (image->side.at(word) & cell_page::CP_FLAG_IN_USE))
+                    return std::unexpected(std::format("フレーム {} の後のスロット {} の使う印が違う", frame, slot));
+            }
+
+            const sim::GpuWorldPagesSummary cpu = sim::SummarizeGpuWorldPages(*image, *table);
+            const std::vector<uint64_t>& regions = world.LastRegionHashes();
+            if (regions.size() < 3 || !std::ranges::equal(std::span(regions).first(3), cpu.regionHashes))
+                return std::unexpected(std::format("フレーム {} の区画のハッシュ(表・プール・一様の値)が違う", frame));
+
+            // --- 見る体積(箱を囲む立方体 = 箱そのもの)---
+            auto view = ReadWords(device, *queue, world.ViewTarget(0));
+            if (!view)
+                return std::unexpected(view.error());
+
+            const uint32_t side = world.ViewVolume().cellsPerSide;
+            for (uint32_t index = 0; index < side * side * side; ++index) {
+                const auto cell = sim::GpuWorldPagesViewCell(*image, *table, index % side, (index / side) % side,
+                                                             index / (side * side), viewSpecies);
+                for (uint32_t word = 0; word < 4; ++word) {
+                    if (view->at((uint64_t{index} * sim::VIEW_VOLUME_CELL_WORDS) + word) != cell.at(word))
+                        return std::unexpected(
+                            std::format("フレーム {} の見る体積のセル {} が CPU と違う", frame, index));
+                }
+            }
+        }
+
+        if (compare) {
+            Log(Channel::Gpu, Level::Info,
+                "gpu_world_pages_test: 段 3 の置き場・ledger・区画・見る体積が 16 刻み CPU の参照とビット単位で同じ"
+                "(使ったスロット {} / {}・最後の液体 {} 単位)",
+                std::ranges::count_if(std::views::iota(0u, image->poolPages),
+                                      [&](uint32_t slot) {
+                                          return (image->side.at(cell_page::CpSideWord(slot, cell_page::CP_H_FLAGS)) &
+                                                  cell_page::CP_FLAG_IN_USE) != 0;
+                                      }),
+                image->poolPages, summaries.back().liquidAmount);
         }
 
         return summaries;
@@ -356,22 +576,27 @@ namespace {
             return 1;
         }
 
-        const auto tree = RunSummaries(device->Get(), *options, *table, sim::GpuWorldTruth::Tree);
-        const auto pages = RunSummaries(device->Get(), *options, *table, sim::GpuWorldTruth::Pages);
-        if (!tree || !pages || tree->size() != size_t{FRAME_COUNT} * TICKS_PER_FRAME) {
-            Log(Channel::Gpu, Level::Error, "gpu_world_pages_test: FAILED(木の道の比べを流せない: {})",
-                !tree ? tree.error() : (!pages ? pages.error() : "要約の数"));
+        const auto rotated = test::MakeWorldPagesRotatedTable();
+        if (!rotated) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_pages_test: FAILED(差し替えの表を作れない)");
             return 1;
         }
 
-        const bool same = std::ranges::equal(*tree, *pages,
-                                             [](const sim::WorldTickSummary& a, const sim::WorldTickSummary& b) {
-                                                 return a.tick == b.tick && a.WorldHash() == b.WorldHash() &&
-                                                        a.energy == b.energy && a.liquidAmount == b.liquidAmount;
-                                             });
-        if (!same || tree->front().WorldHash() == tree->back().WorldHash()) {
+        const auto recorded = RunEdits(device->Get(), *options, *table, *rotated, true);
+        const auto played = RunEdits(device->Get(), *options, *table, *rotated, false);
+        if (!recorded || !played) {
+            Log(Channel::Gpu, Level::Error, "gpu_world_pages_test: FAILED(段 3: {})",
+                !recorded ? recorded.error() : played.error());
+            return 1;
+        }
+
+        const bool same = std::ranges::equal(
+            *recorded, *played, [](const sim::WorldTickSummary& a, const sim::WorldTickSummary& b) {
+                return a.tick == b.tick && a.WorldHash() == b.WorldHash() && a.liquidAmount == b.liquidAmount;
+            });
+        if (recorded->size() != EDIT_TICKS || !same || recorded->front().WorldHash() == recorded->back().WorldHash()) {
             Log(Channel::Gpu, Level::Error,
-                "gpu_world_pages_test: FAILED(Tree と Pages で木の道の要約が違う・または動かない)");
+                "gpu_world_pages_test: FAILED(段 3 の 2 回目のハッシュの列が 1 回目と違う・または動かない)");
             return 1;
         }
 
@@ -379,8 +604,9 @@ namespace {
             return 1;
 
         Log(Channel::Gpu, Level::Info,
-            "gpu_world_pages_test: OK(Tree と Pages の要約が 16 刻み同じ・最後のハッシュ {:016x})",
-            tree->back().WorldHash());
+            "gpu_world_pages_test: OK(段 3 = 置く・つつく・付け替え・要約・見る体積が CPU の参照と同じ・2 "
+            "回で同じハッシュ {:016x})",
+            recorded->back().WorldHash());
         return 0;
     }
 

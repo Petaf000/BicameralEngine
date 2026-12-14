@@ -25,31 +25,8 @@ RWStructuredBuffer<uint32_t> g_worldIn : register(u5);
 
 // --- 刻みの要約 ---
 
-// 64bit の和を 32bit の 2 つで(下位の桁上がりを上位へ)
-void GwAddWide(uint32_t lowWord, uint32_t low, uint32_t high) {
-    uint32_t previous = 0;
-    InterlockedAdd(g_worldOut[lowWord], low, previous);
-
-    const uint32_t carry = (previous + low) < previous ? 1u : 0u;
-    InterlockedAdd(g_worldOut[lowWord + 1], high + carry);
-}
-
-// 64bit の値を波の中で足し、波の先頭が 1 回だけ原子的に足す。下位の語は 16bit の 2 つに分けて足す
-// (波が 128 レーンまでなら 16bit × 128 は 32bit に収まる = 桁上がりを失わない)。64bit の引き算・比べは使わない(CLAUDE.md §4)
-void GwWaveAddWide(uint32_t lowWord, uint64_t value) {
-    const uint32_t low = (uint32_t)value;
-    const uint32_t lowerHalves = WaveActiveSum(low & 0xFFFFu);
-    const uint32_t upperHalves = WaveActiveSum(low >> 16);
-    const uint32_t high = WaveActiveSum((uint32_t)(value >> 32));
-    if (!WaveIsFirstLane())
-        return;
-
-    const uint32_t sumLow = lowerHalves + (upperHalves << 16);
-    const uint32_t carry = sumLow < lowerHalves ? 1u : 0u;
-    const uint32_t sumHigh = high + (upperHalves >> 16) + carry;
-    if (sumLow != 0 || sumHigh != 0)
-        GwAddWide(lowWord, sumLow, sumHigh);
-}
+// 64bit の和を要約の語へ足す GwAddWide・GwWaveAddWide は sim/gpu_world_wide_add.hlsli(Pages の道の要約と共通。T-1653)
+#include "sim/gpu_world_wide_add.hlsli"
 
 // 帳簿の物質の印の 1 つ(u5 の base から。物質 s は語 base + s / 32 のビット s % 32。common/gpu_world.hlsli の GwMarkedAmount の約束)
 struct GwLedgerMask {
@@ -348,21 +325,7 @@ GwViewValues GwLoadViewValues(uint32_t cellIndex, bool values) {
 
 // --- コマンドのリング(T-1436。並びは common/gpu_world.hlsli)---
 
-// リングの position 番目(通し番号)のコマンドの最初の語
-uint32_t GwRecordWord(uint32_t position) {
-    return GW_RING_HEADER_WORDS + ((position & (GW_RING_CAPACITY - 1)) * GW_COMMAND_WORDS);
-}
-
-// 刻みの前後を 32bit の語で比べる(64bit の比べを並べない。CLAUDE.md §4)。-1 = a が前・0 = 同じ・1 = a が後
-int32_t GwCompareTick(uint32_t aLow, uint32_t aHigh, uint32_t bLow, uint32_t bHigh) {
-    if (aHigh != bHigh)
-        return aHigh < bHigh ? -1 : 1;
-
-    if (aLow != bLow)
-        return aLow < bLow ? -1 : 1;
-
-    return 0;
-}
+// リングの語の番地(GwRecordWord)と刻みの比べ(GwCompareTick)は common/gpu_world.hlsli(Pages の道の当てる段と共通。T-1653)
 
 // common/lab_box.hlsli の Blocks の約束(箱の根の枠)
 struct GwBlocks {

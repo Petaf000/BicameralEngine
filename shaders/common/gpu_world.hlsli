@@ -97,6 +97,8 @@ namespace bicameral::gpuworld {
     // 世界の長さのコマンドを箱のセルへ直した型(sim::Command の type。仮の世界の型 1〜4・実験室の 0x4C01〜・世界の 16・17 と重ねない)
     FX_CONST uint32_t GW_COMMAND_TYPE_POKE_CELL = 0x4701;
     FX_CONST uint32_t GW_COMMAND_TYPE_PLACE_CELLS = 0x4702;
+    // Pages の道の置く(T-1653): 形は GW_COMMAND_TYPE_PLACE_CELLS と同じ・量はレベル 0 のセルあたりの体積の単位(Q241 の仮。sim::GpuWorldPlaceUnits)
+    FX_CONST uint32_t GW_COMMAND_TYPE_PLACE_PAGE_CELLS = 0x4703;
     FX_CONST uint32_t GW_CELL_SIZE_MM = 500;  // 箱のレベル 0 のセル(0.5 m)
 
     // 段の 1 グループのスレッドの数(shaders/sim/gpu_world.hlsl の numthreads と同じ)
@@ -108,6 +110,22 @@ namespace bicameral::gpuworld {
     FX_CONST uint32_t GW_RING_CAPACITY = 1024;  // 2 の冪
     FX_CONST uint32_t GW_COMMAND_WORDS = 16;
     FX_CONST uint32_t GW_RING_WORDS = GW_RING_HEADER_WORDS + (GW_RING_CAPACITY * GW_COMMAND_WORDS);
+
+    // リングの position 番目(通し番号)のコマンドの最初の語
+    FX_FN uint32_t GwRecordWord(uint32_t position) {
+        return GW_RING_HEADER_WORDS + ((position & (GW_RING_CAPACITY - 1)) * GW_COMMAND_WORDS);
+    }
+
+    // 刻みの前後を 32bit の語で比べる(64bit の比べを並べない。CLAUDE.md §4)。-1 = a が前・0 = 同じ・1 = a が後
+    FX_FN int32_t GwCompareTick(uint32_t aLow, uint32_t aHigh, uint32_t bLow, uint32_t bHigh) {
+        if (aHigh != bHigh)
+            return aHigh < bHigh ? -1 : 1;
+
+        if (aLow != bLow)
+            return aLow < bLow ? -1 : 1;
+
+        return 0;
+    }
 
     // コマンドを当てる段の 1 グループのスレッドの数(ApplyWorldCommands。仮の世界の PROBE_APPLY_GROUP_SIZE と同じ = ADR-0125)
     FX_CONST uint32_t GW_APPLY_GROUP_THREADS = 256;

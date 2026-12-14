@@ -395,11 +395,16 @@ namespace bicameral::sim {
         std::unique_ptr<GpuWorld> world(
             new GpuWorld(table, std::move(*box), std::move(*ring), std::move(initial), effective));
         world->m_pagesInitial = std::move(pages);
-        if (!world->MakeStateRegions())
+        const bool pagesTruth = options.truth == GpuWorldTruth::Pages;
+        if (!pagesTruth && !world->MakeStateRegions())
             return std::unexpected("GpuWorld の状態の区画を GPU の置き場に合わせられない(ログ)");
 
         if (!world->CreateResources(device))
             return std::unexpected("GpuWorld のバッファ・段を作れない");
+
+        // Pages の道の区画はページの置き場(作った後に GPU の番地が決まる。T-1653)
+        if (pagesTruth)
+            world->MakePageStateRegions();
 
         return world;
     }
@@ -488,7 +493,7 @@ namespace bicameral::sim {
         if (!m_ledgerMaskUpload || !m_ledgerMask)
             return false;
 
-        if (!CreatePageTruth(device) || !CreateCellPageStore(device))
+        if (!CreatePageTruth(device) || !CreateCellPageStore(device) || !CreatePageSteps(device))
             return false;
 
         m_pagesInitial.reset();  // 写す元(アップロードのヒープ)に置いたので像は要らない
@@ -690,7 +695,14 @@ namespace bicameral::sim {
             }
 
             // --- 世界の長さのコマンドは箱のセルの形へ(箱の外・押すは当てない = リングへ足さない。T-1500)---
-            const std::optional<Command> boxCommand = ToGpuWorldBoxCommand(command, m_options);
+            // Pages の道の置くは量を表のモル体積で直すので、コマンドの刻みに効いている表で(このフレームの差し替えを含む。T-1653)
+            const BakedReactionTable* tableAtTick = &m_table;
+            for (const WorldTableSwap& swap : input.tableSwaps) {
+                if (swap.table != nullptr && swap.tick <= command.targetTick)
+                    tableAtTick = swap.table;
+            }
+
+            const std::optional<Command> boxCommand = ToGpuWorldBoxCommand(command, m_options, *tableAtTick);
             if (!boxCommand)
                 continue;
 
@@ -793,6 +805,44 @@ namespace bicameral::sim {
             return std::nullopt;
 
         return command;
+    }
+
+    std::optional<Command> ToGpuWorldBoxCommand(const Command& command, const GpuWorldOptions& options,
+                                                const BakedReactionTable& table) {
+        std::optional<Command> boxCommand = ToGpuWorldBoxCommand(command, options);
+        if (options.truth == GpuWorldTruth::Tree || !boxCommand)
+            return boxCommand;
+
+        if (boxCommand->type == gpuworld::GW_COMMAND_TYPE_POKE_CELL)
+            return boxCommand;
+
+        if (boxCommand->type != gpuworld::GW_COMMAND_TYPE_PLACE_CELLS)
+            return std::nullopt;  // 実験室の箱のコマンドは Pages の道ではまだ当てない(T-1653)
+
+        // --- 置く: 量を µmol/m³ からレベル 0 のセルあたりの体積の単位へ(Q241 の仮。直す所は GpuWorldPlaceUnits 1 か所)---
+        const std::optional<WorldPlaceDecoded> decoded = DecodeWorldPlace(command);
+        if (!decoded)
+            return std::nullopt;
+
+        // payload の材料の行([物質][量の下位][量の上位])の物質ごとに、世界のコマンドの同じ物質の濃さから直す
+        const uint32_t count = std::min(decoded->count, WORLD_PLACE_MAX_SPECIES);
+        for (uint32_t entry = 0; entry < CELL_EDIT_PLACE_MAX_SPECIES; ++entry) {
+            const uint32_t word = CELL_EDIT_PLACE_WORD_ENTRIES + (entry * CELL_EDIT_PLACE_WORDS_PER_ENTRY);
+            const uint32_t species = boxCommand->payload.at(word);
+            std::optional<uint32_t> units;
+            for (uint32_t i = 0; i < count && species != 0; ++i) {
+                if (decoded->amounts[i].species == species) {
+                    units = GpuWorldPlaceUnits(table, species, decoded->amounts[i].micromolesPerCubicMeter,
+                                               GpuWorld::CELL_SIZE_MM);
+                }
+            }
+
+            boxCommand->payload.at(word + 1) = units.value_or(0);
+            boxCommand->payload.at(word + 2) = 0;
+        }
+
+        boxCommand->type = static_cast<uint16_t>(gpuworld::GW_COMMAND_TYPE_PLACE_PAGE_CELLS);
+        return boxCommand;
     }
 
     void GpuWorld::RetireQueuedTicks(uint64_t endTick) {
@@ -954,6 +1004,11 @@ namespace bicameral::sim {
     // 刻み tick のコマンドをリングの先頭から当てる(1 グループ 256 スレッド。ApplyWorldCommands)
     void GpuWorld::RecordApply(ID3D12GraphicsCommandList10* list, FrameSlot& frame, uint64_t tick) {
         GlobalUavBarrier(list);  // 前の段(Enqueue・前の刻みの要約)がリングとセルを読み書きし終える
+        if (m_options.truth == GpuWorldTruth::Pages) {
+            RecordPageApply(list, frame, tick);  // gpu_world_page_steps.cpp(T-1653)
+            GlobalUavBarrier(list);
+            return;
+        }
 
         GpuMultires& nest = m_box.Nest();
         nest.SetExternalViews(m_commandRing->GetGPUVirtualAddress(), frame.events->GetGPUVirtualAddress());
@@ -1059,8 +1114,10 @@ namespace bicameral::sim {
                                    (slot * TIMESTAMPS_PER_SLOT) + CELL_PAGE_STAMP_BASE + summaryIndex);
                 }
 
-                // コマンドと細かくする印は単位 0 が当てたので、箱の刻みにはコマンドなしで(刻みの段は LabStepOptions)
-                if (!m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, {}, 0)) {
+                // コマンドと細かくする印は単位 0 が当てたので、箱の刻みにはコマンドなしで(刻みの段は LabStepOptions)。
+                // Pages の道はまだ法則を持たない(段 4 から。木は真実ではないので刻まない = T-1653)
+                const bool treeTruth = m_options.truth == GpuWorldTruth::Tree;
+                if (treeTruth && !m_box.RecordTickFromBuffer(list, m_ring.GpuAddress(), tick, {}, 0)) {
                     Log(Channel::Sim, Level::Error, "GpuWorld の刻み {} を記録できない", tick);
                     return false;
                 }
@@ -1116,8 +1173,17 @@ namespace bicameral::sim {
 
         frame.keepAlive.insert(frame.keepAlive.end(), retired->begin(), retired->end());
 
+        // --- Pages の道: ページの面 A を付け替え・物質の印を写し直す(木は真実ではないので付け替えない。T-1653)---
+        if (m_options.truth == GpuWorldTruth::Pages) {
+            if (remap && !RecordPageRemap(list, frame, remap->newIds))
+                return false;
+
+            if (!RecordPageMasks(list, frame, table))
+                return false;
+        }
+
         // --- 世界のセル(一様の値と頁 = MultiresNest::cells の並び)を新しい表の ID へ(CPU の参照は RemapLabBox)---
-        if (remap) {
+        if (remap && m_options.truth == GpuWorldTruth::Tree) {
             GlobalUavBarrier(list);  // 前の段が書いたセルを読む
             if (!m_box.RecordSpeciesRemap(list, m_ring.GpuAddress(), PackSpeciesRemap(*remap),
                                           static_cast<uint32_t>(DenseCellCount(m_initial)))) {
@@ -1169,9 +1235,15 @@ namespace bicameral::sim {
         const D3D12_GPU_VIRTUAL_ADDRESS summary = m_slots[slot].summaries->GetGPUVirtualAddress() +
                                                   (uint64_t{summaryIndex} * SUMMARY_BYTES);
         const uint32_t blocks = nest.BlockCapacity();
-        nest.SetExternalViews(summary, m_ledgerMask->GetGPUVirtualAddress());
-        nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_summarizePipeline.Get(), blocks,
-                                    {blocks, static_cast<uint32_t>(m_table.species.size()), 0, 0});
+        if (m_options.truth == GpuWorldTruth::Pages) {
+            RecordPageSummarize(list, slot, summaryIndex);  // ledger はページから(T-1653)
+            // 区画のハッシュの出口(u4)は要約。結ばないと前の段(保存点の置き場など)が残り、そこへ足してしまう
+            nest.SetExternalViews(summary, 0);
+        } else {
+            nest.SetExternalViews(summary, m_ledgerMask->GetGPUVirtualAddress());
+            nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_summarizePipeline.Get(), blocks,
+                                        {blocks, static_cast<uint32_t>(m_table.species.size()), 0, 0});
+        }
 
         std::vector<GpuMultires::ExternalDispatch> dispatches;
         for (uint32_t region = 0; region < m_regions.size(); ++region) {
@@ -1213,6 +1285,10 @@ namespace bicameral::sim {
     // 見る体積を書く(前の段が書いたセルを読む)。固い物の印は頼まれた時だけ
     void GpuWorld::RecordViewVolume(ID3D12GraphicsCommandList10* list, uint32_t target, bool writeSolidMark) {
         GlobalUavBarrier(list);
+        if (m_options.truth == GpuWorldTruth::Pages) {
+            RecordPageView(list, target, writeSolidMark);  // gpu_world_page_steps.cpp(T-1653)
+            return;
+        }
 
         GpuMultires& nest = m_box.Nest();
         ID3D12Resource* view = m_views[target].Get();
