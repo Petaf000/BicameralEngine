@@ -581,9 +581,11 @@ namespace bicameral::frame {
                 if (options.autoCopy)
                     m_worldCopy.StartAuto();
 
-                // --check-physics: 窓と同じ場面の CPU の物理(重力は起動時の表の環境の値。T-0400)
+                // --check-physics: 窓と同じ場面の CPU の物理(重力は起動時の表の環境の値。T-0400)。物を持つ世界だけ
+                // (新しい世界は --new-world-objects の時だけ物を持つ。T-1686)
                 const sim::BakedReactionTable& initialTable = m_tableReload.Find(m_tableReload.InitialVersion())->table;
-                if (HasStackScene(options, initialTable) && options.checkPhysics) {
+                const bool worldHasObjects = m_probe != nullptr || options.newWorldObjects;
+                if (HasStackScene(options, initialTable) && options.checkPhysics && worldHasObjects) {
                     m_physicsCheck = std::make_unique<sim::PhysicsWorld>(
                         sim::MakeLayoutPhysicsScene(initialTable.worldLayout),
                         sim::PhysicsParametersFor(initialTable.environment));
@@ -1476,8 +1478,8 @@ namespace bicameral::frame {
                 span.peakRatio * 100.0, span.peakBlocks);
         }
 
-        // 押すコマンド(world_command.hlsli の WORLD_COMMAND_TYPE_PUSH の payload)を CPU の物理へ
-        void PushFromCommand(sim::PhysicsWorld& world, const sim::Command& command) {
+        // 押すコマンド(world_command.hlsli の WORLD_COMMAND_TYPE_PUSH の payload)を CPU の物理へ。押した物の番号(無ければ UINT32_MAX)
+        uint32_t PushFromCommand(sim::PhysicsWorld& world, const sim::Command& command) {
             const auto word64 = [&](size_t index) {
                 return static_cast<int64_t>(uint64_t{command.payload[index]} |
                                             (uint64_t{command.payload[index + 1]} << 32));
@@ -1486,8 +1488,8 @@ namespace bicameral::frame {
                 return static_cast<int64_t>(static_cast<int32_t>(command.payload[index]));
             };
 
-            (void)world.Push(physics::PxMakeVec3(word64(0), word64(2), word64(4)),
-                             physics::PxMakeVec3(direction(6), direction(7), direction(8)), command.payload[9]);
+            return world.Push(physics::PxMakeVec3(word64(0), word64(2), word64(4)),
+                              physics::PxMakeVec3(direction(6), direction(7), direction(8)), command.payload[9]);
         }
 
         // CPU の物理を S(summary.tick) まで進めて、物のハッシュを比べる(押すコマンドは同じ刻みの Step の前に)
@@ -1499,9 +1501,15 @@ namespace bicameral::frame {
                         m_physicsCheck->SetGravity(gravity);
                 }
 
+                // 押した物はログへ(押すコマンドが物に届いたことを窓の試験が見る。GPU の側は物のハッシュで突き合わせる。T-1686)
                 for (const sim::Command& command : m_physicsCheckPushes) {
-                    if (command.targetTick == tick)
-                        PushFromCommand(*m_physicsCheck, command);
+                    if (command.targetTick != tick)
+                        continue;
+
+                    const uint32_t pushed = PushFromCommand(*m_physicsCheck, command);
+                    if (pushed != UINT32_MAX)
+                        Log(Channel::Sim, Level::Info, "--check-physics: 刻み {} の押すコマンドが物 {} を押した", tick,
+                            pushed);
                 }
 
                 m_physicsCheck->Step();

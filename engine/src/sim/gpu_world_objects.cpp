@@ -5,13 +5,17 @@
 // (shaders/sim/gpu_world_bodies.hlsl → WorldTickSummary::bodyHash)。物の状態(GpuPhysics::StateBuffers)は状態の置き場(StateSpans)に
 // 入るので、セーブポイントと早送りはセルと同じ形(1 KiB のチャンク)で写す。写した後は物の刻みの位置(CPU の側)をそのティックへ戻す。
 // 物の場面が無い世界は何もしない(0 パス・状態の置き場もハッシュも前と同じ)。
-// まだの所(T-1641 の段 b・c): 押すコマンド・重力の差し替え・--check-physics(段 b)、物とセルの間(物がセルを押す・物の熱。段 c)。
+// 段 b(T-1686・ADR-0660): 押すコマンドはそのままリングへ入れ(TakeFrameCommands)、刻みの単位 0 のセルの段の前に物へ当てる
+// (shaders/sim/gpu_world_bodies.hlsl の ApplyWorldPushes)。物の重力は世界の表の環境の値に従う(表を替えるたび = 差し替え・
+// セーブポイントの表へ戻す・写す元の表へ、の全部が RecordTableChange を通る)。
+// まだの所(T-1641 の段 c): 物とセルの間(物がセルを押す・物の熱)。
 // 浮動小数点は使わない(engine/src/sim は検査の対象。04 §4)。
 #include <array>
 
 #include "core/log.h"
 #include "gpu/resources.h"
 #include "sim/gpu_world.h"
+#include "sim/world_physics.h"
 
 namespace bicameral::sim {
     namespace {
@@ -45,7 +49,45 @@ namespace bicameral::sim {
         if (!m_summarizeBodiesPipeline)
             return std::unexpected("新しい世界の物の状態のハッシュの段を作れない");
 
+        // --- 押す段(T-1686)。力積の式は物を作った時の 1 秒あたりの小刻みの数を使う(仮の世界の m_physicsRate と同じ)---
+        const auto pushShader = gpu::LoadShader("sim/gpu_world_apply_pushes.cso");
+        if (!pushShader)
+            return std::unexpected("新しい世界の押す段を読めない");
+
+        m_applyPushesPipeline = gpu::CreateComputePipeline(device, m_box.Nest().RootSignature(), *pushShader);
+        if (!m_applyPushesPipeline)
+            return std::unexpected("新しい世界の押す段を作れない");
+
+        m_physicsRate = physics::PxStepRate(m_options.physicsParameters);
+
         return {};
+    }
+
+    // 刻み tick の単位 0 のセルの段(RecordApply)の前: リングの先頭から刻み tick の押すコマンドを物へ当てる(物が無ければ 0 パス)。
+    // セルの段はリングの先頭を進めるので、その前に読む(押すコマンドはセルの段では何もしない型 = 読み飛ばされる)
+    void GpuWorld::RecordObjectsCommands(ID3D12GraphicsCommandList10* list, uint64_t tick) {
+        if (!m_physics)
+            return;
+
+        GlobalUavBarrier(list);  // 前の段(足したコマンド・前の刻みの物の段)がリングと物を書き終える
+        GpuMultires& nest = m_box.Nest();
+        nest.SetExternalViews(m_commandRing->GetGPUVirtualAddress(), m_physics->Bodies()->GetGPUVirtualAddress());
+        nest.RecordExternalDispatch(list, m_ring.GpuAddress(), m_applyPushesPipeline.Get(), 1,
+                                    {m_physics->BodyCount(), static_cast<uint32_t>(tick),
+                                     static_cast<uint32_t>(tick >> 32), static_cast<uint32_t>(m_physicsRate)});
+    }
+
+    // 表を替える時(RecordTableChange・今の表 m_table を替える前): 環境の重力が変われば、次に記録する物の刻みから新しい重力
+    // (仮の世界の ProbeSim::ApplyEnvironment と同じ決まり。差し替えは刻み t の単位 0・物の刻み t は単位 1 なので、刻み t から替わる =
+    // --check-physics の CPU の物理と同じ)。戻す・写すも表を替えるので、物の重力はいつも今の表の重力のまま
+    void GpuWorld::ChangeObjectsGravity(const BakedReactionTable& table) {
+        if (!m_physics ||
+            table.environment.gravityMicrometersPerSecond2 == m_table.environment.gravityMicrometersPerSecond2)
+            return;
+
+        Log(Channel::Sim, Level::Info, "新しい世界の物: 表の差し替えの刻みから重力を {} µm/s² にする(表の環境の値)",
+            table.environment.gravityMicrometersPerSecond2);
+        m_physics->SetGravity(PhysicsGravityFor(table.environment));
     }
 
     void GpuWorld::RecordObjectsUpload(ID3D12GraphicsCommandList10* list) {
@@ -81,8 +123,8 @@ namespace bicameral::sim {
     }
 
     // 物の刻みの位置(CPU の側)だけを戻す。組の枠(half)は小刻みごとに入れ替わる(初めは 1。GpuPhysics::RecordSubstep)ので、
-    // ティック tick の境界の枠は tick × 小刻みの数の偶奇で決まる。重力は今のまま(重力の差し替えは段 b。差し替えを入れたら
-    // セーブポイントの行に重力も控える)
+    // ティック tick の境界の枠は tick × 小刻みの数の偶奇で決まる。重力は今のまま(物の重力は今の表に従い、戻す・写すの表の付け替えが
+    // ChangeObjectsGravity で合わせる。T-1686。セーブポイントの行に重力を控えなくてよい)
     void GpuWorld::ResetObjectsCursor(uint64_t tick) {
         if (!m_physics)
             return;

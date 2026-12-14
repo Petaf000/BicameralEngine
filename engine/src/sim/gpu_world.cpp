@@ -706,7 +706,10 @@ namespace bicameral::sim {
                     tableAtTick = swap.table;
             }
 
-            const std::optional<Command> boxCommand = ToGpuWorldBoxCommand(command, m_options, *tableAtTick);
+            // 押すは物を持つ世界だけ、世界の長さのままリングへ(物の座標は世界と同じ。当てるのは物の押す段 = T-1686)
+            const bool push = command.type == WORLD_COMMAND_TYPE_PUSH && m_physics;
+            const std::optional<Command> boxCommand = push ? std::optional<Command>{command}
+                                                           : ToGpuWorldBoxCommand(command, m_options, *tableAtTick);
             if (!boxCommand)
                 continue;
 
@@ -804,7 +807,7 @@ namespace bicameral::sim {
             return placed;
         }
 
-        // --- 押す: 新しい世界はまだ物を持たない(当てない)---
+        // --- 押す: 箱のセルの形は無い(物を持つ世界は GpuWorld::TakeFrameCommands がそのままリングへ入れる。T-1686)---
         if (command.type == WORLD_COMMAND_TYPE_PUSH)
             return std::nullopt;
 
@@ -1159,6 +1162,7 @@ namespace bicameral::sim {
             if (!RecordRefines(list, frame, tick))
                 return false;
 
+            RecordObjectsCommands(list, tick);  // 押す(物を持つ世界だけ。セルの段がリングの先頭を進める前に。T-1686)
             RecordApply(list, frame, tick);
             list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, (slot * TIMESTAMPS_PER_SLOT) + index + 1);
         }
@@ -1238,6 +1242,7 @@ namespace bicameral::sim {
             m_ledgerMaskWords = std::move(mask);
         }
 
+        ChangeObjectsGravity(table);  // 物の重力も今の表の環境の値へ(物を持つ世界だけ。T-1686)
         m_table = table;
 
         return true;
