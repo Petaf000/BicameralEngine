@@ -46,7 +46,7 @@
 - 共通の式(shaders/common の PxAddPointRows・PxAddRow など)は変えていない。行 1 本の式は PxAddPointRows の回しの 1 回と同じ呼び方。
 
 ## マージの注意
-- main(a0692547 = T-1638・T-1644 のマージの後)の上。
+- main(ba1806e7 = T-1638・T-1644・T-1637〔組の池〕などのマージの後)の上。T-1637 の後も PointContribution の読み方〔g_incident・ManifoldIndex・g_manifolds[index].count〕は同じで、AddPointRowsInWave はそのまま合う。
 - wt4 の T-1637(組の枠を池に)も physics_bindings.hlsli を広く書き換える。こちらが触ったのは SolveBodyInGroup の点の寄与の回し(関数 2 つに分けて呼ぶだけにした)と、
   その前に足した新しい関数(PointRowsOf・LoadPointRow・AddPointRow・AddPointRowsInWave・AddPointsInGroup)。T-1637 の版の PointContribution・SolveBodyInGroup は
   main と同じ(2026-12-14 に wt4 の作業ツリーで確かめた)ので、文字の衝突は出ても位置がずれるだけのはず。
@@ -64,3 +64,7 @@
   gpu_physics_(stack|stack_warp|stack_alternative|convex_heap|convex_pile_rolling|bridge|impact_rounded_0|impact_box_2)+ gpu_crossdevice_physics_heap 20261214-001430-test がすべて通った。
   測り直し 20261214-001706-run: SolveColorList 1.48 ms・合計 3.44 ms・ハッシュ 438a03887671a542(同じ)。1 回目(1.83 / 4.11)より速いのは揺れ(GPU のクロック・ほかの作業ツリーとの重なり)
   と見ている。前の値 2.69 は別の時刻の測りなので、**同じ時刻に前後を測った比べは未確認**(本体がマージの後に main の前後で測ると確か)。
+- 2026-12-14 wt3: もう一度 rebase main(ba1806e7 = T-1637 組の池・T-1663 などの後。衝突は docs/perf.md の行だけ)。release のビルド 20261214-011841-build(警告 0)・
+  float_check_* 5 本 + dxil_alloca_check + gpu_physics_(stack|stack_warp|convex_heap|convex_heap_alternative|convex_pile_rolling|impact_rounded_0|impact_box_2|bridge)+
+  gpu_crossdevice_physics_heap 20261214-014954-test がすべて通った。測り 20261214-015136-run: SolveColorList 1.49 ms・合計 3.33 ms・ハッシュ 438a03887671a542(同じ)。
+  **D-746(物の物理の 1 ティック 4 ms)の目安を下回った**(この 1 回の測り。前後を同じ時刻に比べたのではない)。
