@@ -66,12 +66,25 @@ static const float LQ_WAKE_SPEED = 0.004f;  // m/s(C-5 の εu。T-1470)
 #define LQ_FLAG_MULTIRATE 2048u
 // 比べだけ: 時間幅の目標(k)に足す数(flags の bit 12〜13。1 レベルの場面で時間幅 2・4・8 の窓を試す)
 #define LQ_FLAG_STEP_EXTRA_SHIFT 12u
+// 比べだけ: 速い流れで細かくする閾値(flags の bit 14〜15。0 = 既定 LQ_REFINE_COURANT・1 = 細かくしない〔T-1623 の形〕・2 = 1.0・3 = 0.25。T-1663)
+#define LQ_FLAG_REFINE_SHIFT 14u
+// 比べだけ: 位相の種を全部 0 に(位相の組の境目を無くす = 時間の粗さだけの差を測る。T-1663)
+#define LQ_FLAG_PHASE_ONE 65536u
+// 比べだけ: 長い側の境目の Neumann を切る(T-1623 の形 = 待つ持ち主の面も凍った隣として解く。T-1663)
+#define LQ_FLAG_NO_NEUMANN 131072u
 
 // --- 時間幅の値(T-1622・D-765 = ADR-0632 の仮 3 つを確定)---
 // 目標の時間幅 = 2^レベル(セルの大きさに比例 = v·dt/dx を全部の輪で揃える)・上限 8 ティック(k = 3)。
 // 状態は細かくする向きにだけ効く: 下の要求(起こすのと同じ口)が立つページは窓の途中でも今のティックに進み、時間幅 1 に戻る
 #define LQ_STEP_LOG2_MAX 3u
 #define LQ_STEP_REFINE_WAKES (CP_WAKE_COMMAND | CP_WAKE_FORCED)
+// 速い流れで細かくする(T-1663・ADR-0652): 面の速さ |v| × 時間幅 dt / dx が閾値 LQ_REFINE_COURANT を超える時間幅の印。
+// 器のウェイクの要求の語(CP_H_WAKE)の上の bit 16 + j = 「時間幅 2^j では速すぎる」(j = 1〜3。液体の段の値 = 器の CP_WAKE_* は bit 0〜5)。
+// Apply(CarryMomentum)がページの進んだティックに原子的な OR で立て、LqWakeList が時間幅の上限にして消す
+#define LQ_WAKE_FAST_SHIFT 16u
+#define LQ_WAKE_FAST_BITS (14u << LQ_WAKE_FAST_SHIFT)
+// 1 ステップに面の速さで動く距離 ÷ セルの辺の上限(仮 = 測って直す。T-1663 の票)
+static const float LQ_REFINE_COURANT = 0.5f;
 // 位相の組 = 横 2^shift × 2^shift ページの塊(組を続いた塊にして、位相の違う境目の総延長を小さくする。ADR-0632 の 5。仮)
 #define LQ_PHASE_CHUNK_SHIFT 2u
 
@@ -669,6 +682,29 @@ uint FaceStepTicks(uint awake, uint cellA, uint cellB) {
     return ticks == LQ_STEP_FROZEN ? own : ticks;
 }
 
+// 長い側の境目の Neumann(T-1663・ADR-0632 の 3・ADR-0652): 面(cellA, cellB)の awake のページでない側が窓の途中で待つページで、
+// その面の持ち主(時間幅の短い側・同じなら − 側 = T-1577 の試作 mr.py の owner と同じ)なら、awake の側はこの面を解かない:
+// 行列の外・右辺の項なし・速さは持ち主が最後に計算した値で固定(発散には入る)・量は動かさない(持ち主が動かした量は預かりで受け取った)。
+// 持ち主の時間幅が自分と同じなら固定の速さ = 持ち主の ∫u dt ÷ 自分の時間幅 と同じ。短い持ち主は最後のステップの値(近似。量は厳密)。
+// 時間幅の違う所の境目が 2 回流れる(持ち主の窓と相手の窓で同じ面を数える)のを止める。内側の版はコンパイルで消える
+bool NeumannFace(uint awake, uint cellA, uint cellB) {
+    if (!LQ_NEAR_ASLEEP || !MultirateOn() || (flags & LQ_FLAG_NO_NEUMANN) != 0u)
+        return false;
+
+    const bool otherIsMinus = (cellA >> 9u) != (awake >> 9u);
+    const uint other = otherIsMinus ? cellA : cellB;
+    if (other == LQ_NONE || (other >> 9u) == (awake >> 9u))
+        return false;
+
+    const uint otherFlags = pageSide[CpSideWord(other >> 9u, CP_H_FLAGS)];
+    if ((otherFlags & (CP_FLAG_WAITING | CP_FLAG_ASLEEP)) != CP_FLAG_WAITING)
+        return false;
+
+    const uint otherTicks = 1u << CpStepLog2(otherFlags);
+    const uint ownTicks = PageStepTicks(awake >> 9u);
+    return otherTicks < ownTicks || (otherTicks == ownTicks && otherIsMinus);
+}
+
 // ticks ティック分の時間(s)。幅 1 は LQ_DT そのもの
 float StepSeconds(uint ticks) {
     return LQ_DT * (float)ticks;
@@ -685,6 +721,9 @@ float DampOver(uint ticks) {
 
 // 位相の種 = ページの位置の塊(横 2^LQ_PHASE_CHUNK_SHIFT ページ)の斜めの番号(同じ時間幅の組が続いた塊になる)
 uint PhaseSeedOf(uint entry) {
+    if ((flags & LQ_FLAG_PHASE_ONE) != 0u)
+        return 0u;
+
     const uint3 page = PageCoordOf(entry & LQ_COORD_MASK, entry >> LQ_LEVEL_SHIFT);
     return ((page.x >> LQ_PHASE_CHUNK_SHIFT) + (page.z >> LQ_PHASE_CHUNK_SHIFT)) & CP_STEP_PHASE_MASK;
 }
@@ -699,6 +738,21 @@ uint StepTargetOf(uint entry) {
     return min((entry >> LQ_LEVEL_SHIFT) + extra, LQ_STEP_LOG2_MAX);
 }
 
+// 速い流れで細かくする閾値(既定 LQ_REFINE_COURANT。比べの値で 細かくしない・1.0・0.25)
+float RefineCourant() {
+    const uint mode = (flags >> LQ_FLAG_REFINE_SHIFT) & 3u;
+    if (mode == 1u)
+        return 1.0e30f;
+
+    return mode == 2u ? 1.0f : (mode == 3u ? 0.25f : LQ_REFINE_COURANT);
+}
+
+// 速い流れの印(LQ_WAKE_FAST_BITS)が許す時間幅の上限 k = 印の立ったいちばん小さい j − 1(印が無ければ上限なし)
+uint FastStepLimit(uint wake) {
+    const uint bits = (wake & LQ_WAKE_FAST_BITS) >> LQ_WAKE_FAST_SHIFT;
+    return bits == 0u ? CP_STEP_LOG2_MASK : firstbitlow(bits) - 1u;
+}
+
 // 起きたページ(眠っていない)のこのティックの窓の決め(LqWakeList。ティックの初め)。新しい見出しの印の語を返す:
 // 窓の終わり(か細かくする要求)なら このティックに進む幅 = 窓の位置 + 1(窓の途中で細かくする時は待った分だけ進む)・
 // 次の時間幅 = 目標以下で窓の揃う k(CpNextStepLog2)・待つ印を外す / それ以外は待つ印・進む幅 0
@@ -706,11 +760,13 @@ uint StepFlagsOf(uint entry, uint pageFlags, uint wake) {
     const uint exponent = CpStepLog2(pageFlags);
     const uint phase = PhaseSeedOf(entry);
     const uint position = CpStepWindowPosition(tick, exponent, phase);
-    const bool refine = (wake & LQ_STEP_REFINE_WAKES) != 0u;
+    const bool command = (wake & LQ_STEP_REFINE_WAKES) != 0u;
+    const uint fastLimit = FastStepLimit(wake);  // 前のステップの速い流れの印(T-1663)
+    const bool refine = command || exponent > fastLimit;
     if (position != (1u << exponent) - 1u && !refine)
         return CpWithStep(pageFlags | CP_FLAG_WAITING, exponent, 0u, phase);
 
-    const uint target = refine ? 0u : StepTargetOf(entry);
+    const uint target = command ? 0u : min(StepTargetOf(entry), fastLimit);
     return CpWithStep(pageFlags & ~CP_FLAG_WAITING, CpNextStepLog2(tick, target, phase), position + 1u, phase);
 }
 
@@ -1252,6 +1308,12 @@ LqTransfer TransferOf(LqPair pair, uint axis, uint awake) {
     LqTransfer transfer;
     const float speed = LoadVelocity(pair.cellA, axis);
     transfer.upward = speed > 0;
+    if (NeumannFace(awake, pair.cellA,
+                    pair.cellB)) {  // 長い側の境目の Neumann: 持ち主が動かした量は預かりで受け取った(T-1663)
+        transfer.amount = 0u;
+        return transfer;
+    }
+
     const uint have = LiquidOf(transfer.upward ? pair.cellA : pair.cellB);
     // 最も近い整数(切り捨ては波を遅らせる = T-1453)
     // 面の時間幅(T-1623): 両側のセルが同じ幅で数える = 出し手と受け手の量が同じ

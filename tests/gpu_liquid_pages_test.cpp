@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <expected>
@@ -82,7 +83,13 @@ namespace {
     constexpr uint32_t FLAG_SLEEP = 64;             // 眠る段を使う(静かの判定・Sleep。T-1535 3 本目)
     constexpr uint32_t FLAG_MULTIRATE = 2048;       // 時間幅を場所で変える(T-1622・ADR-0632。LQ_FLAG_MULTIRATE)
     constexpr uint32_t FLAG_STEP_EXTRA_SHIFT = 12;  // 比べだけ: 目標の時間幅(k)に足す数(bit 12〜13)
-    constexpr uint32_t RUN_COLUMNS = 64;            // ページの柱の数(runTops の 1 ページ分)
+    constexpr uint32_t
+        FLAG_REFINE_SHIFT = 14;  // 比べだけ: 速い流れで細かくする閾値(0 = 既定・1 = しない・2 = 1.0・3 = 0.25)
+    constexpr uint32_t FLAG_NO_REFINE = 1u << FLAG_REFINE_SHIFT;
+    constexpr uint32_t FLAG_PHASE_ONE = 65536;  // 比べだけ: 位相の種を全部 0 に(位相の組の境目なし。LQ_FLAG_PHASE_ONE)
+    constexpr uint32_t
+        FLAG_NO_NEUMANN = 131072;         // 比べだけ: 長い側の境目の Neumann を切る(T-1623 の形。LQ_FLAG_NO_NEUMANN)
+    constexpr uint32_t RUN_COLUMNS = 64;  // ページの柱の数(runTops の 1 ページ分)
     constexpr uint32_t ITERATIONS = 8;
     constexpr uint32_t MAX_QUERIES = 1024;
     constexpr float WET_DEPTH_METERS = 0.001f;  // 濡れの線(T-1464 の仮。液体の表の値)
@@ -2262,6 +2269,25 @@ namespace {
         return gauge;
     }
 
+    std::expected<std::vector<uint32_t>, std::string> ReadSide(const Context& context, const World& world);
+
+    // 預かりの和(細かい単位。粗いページの預かりは粗いセルの単位 = × 8。時間幅の段の窓の途中の量)
+    std::expected<int64_t, std::string> FineDepositTotal(const Context& context, const World& world) {
+        using namespace bicameral::cell_page;
+        auto side = ReadSide(context, world);
+        if (!side)
+            return std::unexpected(side.error());
+
+        int64_t total = 0;
+        for (uint32_t slot = 0; slot < world.scene.PoolPages(); ++slot) {
+            const int64_t scale = slot < world.scene.PageCount() ? 1 : 8;
+            for (uint32_t face = 0; face < CP_FACES; ++face)
+                total += scale * static_cast<int32_t>((*side)[CpDepositWord(slot, face, CP_FACE_LIQUID)]);
+        }
+
+        return total;
+    }
+
     struct ChannelResult {
         std::vector<double> etaA;
         double incoming = 0;
@@ -2296,7 +2322,15 @@ namespace {
             if (!snapshot)
                 return std::unexpected(snapshot.error());
 
-            const uint64_t total = FineUnitsTotal(*snapshot);
+            uint64_t total = FineUnitsTotal(*snapshot);
+            if ((context.flags & FLAG_MULTIRATE) != 0) {  // 時間幅の段は窓の途中の量が預かりにある(T-1663)
+                auto deposits = FineDepositTotal(context, *world);
+                if (!deposits)
+                    return std::unexpected(deposits.error());
+
+                total = static_cast<uint64_t>(static_cast<int64_t>(total) + *deposits);
+            }
+
             start = tick == 0 ? total : start;
             result.conserved = result.conserved && total == start && snapshot->missingFields == 0;
             if (tick == 0)
@@ -2534,6 +2568,7 @@ namespace {
         bool crossDevice = false;   // T-1620: 堤を抜く場面を本物の GPU と WARP で回して結論を比べる(だけ)
         bool wakeTrace = false;     // T-1535 5 本目: 眠りと起きの繰り返しの原因を数える
         bool wakeTraceAll = false;  // 同じく眠る値の ε の倍率 1〜4 を並べる
+        bool multirate = false;     // T-1663: 時間幅の差の原因(位相の境目・速い流れ)と W-2 の水路の跳ね返りを測る
     };
 
     Arguments TakeArguments(std::vector<char*>& arguments) {
@@ -2552,6 +2587,8 @@ namespace {
                 taken.wakeTrace = true;
             else if (name == "--wake-trace-all")
                 taken.wakeTrace = taken.wakeTraceAll = true;
+            else if (name == "--multirate")
+                taken.multirate = true;
             else
                 return false;
 
@@ -3086,7 +3123,11 @@ namespace {
         }
 
         // 遅れ = 眠る段のある世界でページが見て分かるほど変わったティック − 何も眠らない世界のそれ(何も眠らない世界で変わったページだけ)
+        // 遅れを数えるのは、何も眠らない世界で変わったティックにまだ眠っていたページだけ(起きる遅れ)。それより前に起きていたページの
+        // 見える変わりの差は眠った間の状態の差 = 水面の差の確かめが見る(T-1663: 預かりを段ごとに比例で配ってから、起きたティックに
+        // 列へ寄った預かりで「見て分かるほど」変わることが無くなり、閾値を超えるティックが数ティック前後する。記録だけ)
         int32_t maxDelay = 0;
+        int32_t awakeDelay = 0;
         std::string table;
         for (uint32_t coord = 0; coord < scene.PageCount(); ++coord) {
             table += std::format(" {}:{}/{}/{}", coord, firstPlain[coord], firstSlept[coord], wokeAt[coord]);
@@ -3096,14 +3137,18 @@ namespace {
             const int32_t delay = firstSlept[coord] == 0 ? static_cast<int32_t>(DAM_TICKS)
                                                          : static_cast<int32_t>(firstSlept[coord]) -
                                                                static_cast<int32_t>(firstPlain[coord]);
-            maxDelay = std::max(maxDelay, delay);
+            if (wokeAt[coord] != 0 && wokeAt[coord] < firstPlain[coord])
+                awakeDelay = std::max(awakeDelay, delay);
+            else
+                maxDelay = std::max(maxDelay, delay);
         }
 
         Log(Channel::Gpu, Level::Info,
             "起きる段: 堰を壊す ページ:眠らない世界で変わった/眠る世界で変わった/起きた ティック{}", table);
         Log(Channel::Gpu, Level::Info,
-            "起きる段: 堰を壊す 水面の差 最大 {:.4f} m(ティック {}・柱 x = {})・最後 {:.4f} m・20 ティックごと(cm){}",
-            etaGap, gapTick, gapColumn, lastGap, gaps);
+            "起きる段: 堰を壊す 水面の差 最大 {:.4f} m(ティック {}・柱 x = {})・最後 {:.4f} m・20 ティックごと(cm){}・"
+            "先に起きていたページの見える変わりの差 最大 {} ティック",
+            etaGap, gapTick, gapColumn, lastGap, gaps, awakeDelay);
         Expect(asleepBefore == scene.PageCount(),
                std::format("起きる段: 堰を壊す前に全部のページが眠る({} / {})", asleepBefore, scene.PageCount()));
         Expect(conserved, "起きる段: 堰を壊す 4 秒の量(セル + 預かり)が毎ティック厳密(眠らない世界も)");
@@ -3675,6 +3720,8 @@ namespace {
         return record;
     }
 
+    std::expected<void, std::string> CheckCommandConsumed(Context& context);
+
     std::expected<void, std::string> CheckMultirate(Context& context) {
         constexpr uint32_t TICKS = 240;
 
@@ -3706,8 +3753,9 @@ namespace {
         if (!plain)
             return std::unexpected(plain.error());
 
-        // 1 本目(T-1622・各パスが幅を読まない)の 4 秒の水面の差(m。2026-12-12 RTX)
-        constexpr std::array<double, 4> GAP_T1622 = {0.0, 0.63, 1.01, 1.07};
+        // 2 本目(T-1623・境目の面が 2 回流れる・速い流れで細かくしない)の 4 秒の水面の差(m。2026-12-14 RTX)。
+        // T-1663(長い側の境目の Neumann・速い流れで細かくする・預かりを段ごとに比例で配る)はこれより小さい
+        constexpr std::array<double, 4> GAP_T1623 = {0.0, 0.423, 0.253, 0.544};
         for (const uint32_t extra : {1u, 2u, 3u}) {
             const uint32_t flags = FLAG_MULTIRATE | (extra << FLAG_STEP_EXTRA_SHIFT);
             auto first = RunMultirate(context, MultirateScene(), flags, TICKS);
@@ -3719,21 +3767,263 @@ namespace {
             Expect(first->conserved && second->conserved,
                    std::format("T-1622: 時間幅 {}(位相の組 2 つ)の液体の量(セル + 預かり)が毎ティック ビット単位で同じ",
                                1u << extra));
-            Expect(first->waitingMax > 0 && first->log2Last[extra] == pages,
-                   std::format("T-1622: 時間幅 {} で窓の途中のページが待つ(1 ティックの最大 {} ページ)・最後に全部 {} "
-                               "ページが k {}"
-                               "(k ごと {}/{}/{}/{})",
-                               1u << extra, first->waitingMax, pages, extra, first->log2Last[0], first->log2Last[1],
-                               first->log2Last[2], first->log2Last[3]));
+            uint32_t above = 0;
+            for (uint32_t k = extra + 1; k < 4; ++k)
+                above += first->log2Last[k];
+            Expect(
+                first->waitingMax > 0 && first->log2Last[extra] > 0 && above == 0,
+                std::format("T-1622: 時間幅 {} で窓の途中のページが待つ(1 ティックの最大 {} ページ)・最後に {} ページの"
+                            "うち k {} があり、それより粗いページは無い(速い流れの所は細かい。k ごと {}/{}/{}/{})",
+                            1u << extra, first->waitingMax, pages, extra, first->log2Last[0], first->log2Last[1],
+                            first->log2Last[2], first->log2Last[3]));
             Expect(first->last.pages == second->last.pages,
                    std::format("T-1622: 時間幅 {} を 2 回流してページがビット単位で同じ", 1u << extra));
             const double gap = EtaGap(MultirateScene(), plain->last, first->last);
             Expect(
-                gap < GAP_T1622[extra],
-                std::format("T-1623: 時間幅 {} の 4 秒の水面の差(毎ティックと){:.3f} m が 1 本目の {:.2f} m より小さい",
-                            1u << extra, gap, GAP_T1622[extra]));
+                gap < GAP_T1623[extra],
+                std::format("T-1663: 時間幅 {} の 4 秒の水面の差(毎ティックと){:.3f} m が 2 本目の {:.3f} m より小さい",
+                            1u << extra, gap, GAP_T1623[extra]));
         }
 
+        if (auto command = CheckCommandConsumed(context); !command)
+            return command;
+
+        // ② W-2 の水路(深さ 2.25 m・λ 4 m)の下流 1 m(案 C = レベル 1 は時間幅 2)の跳ね返りが打ち切りの線 5 % の内・量が厳密
+        // (一様 0.5 m の毎ティックと比べる = T-1577 の試作の物差し。試作 joint の x2 = 1.8 %)
+        const uint32_t saved = context.flags;
+        context.flags = 0;
+        auto uniform = RunChannel(context, false, 2.25, 4.0);
+        context.flags = FLAG_MULTIRATE;
+        auto rate = RunChannel(context, true, 2.25, 4.0);
+        context.flags = saved;
+        if (!uniform || !rate)
+            return std::unexpected(!uniform ? uniform.error() : rate.error());
+
+        double difference = 0;
+        for (size_t tick = 0; tick < std::min(uniform->etaA.size(), rate->etaA.size()); ++tick)
+            difference = std::max(difference, std::abs(uniform->etaA[tick] - rate->etaA[tick]));
+
+        const double percent = 100.0 * difference / uniform->incoming;
+        Expect(rate->conserved && percent <= 5.0, std::format("T-1663: W-2 の水路の案 C(下流 1 m を時間幅 2)の跳ね返り "
+                                                              "{:.1f} % ≤ 5 %(試作 1.8 %)・量(セル + 預かり)が"
+                                                              "毎ティック厳密",
+                                                              percent));
+        return {};
+    }
+
+    // ③ 起きて進むページのコマンドの要求は、読んだティックに消える(T-1663。前は消えず、そのページは時間幅 1 のままだった)
+    std::expected<void, std::string> CheckCommandConsumed(Context& context) {
+        using namespace bicameral::cell_page;
+        const Scene scene = MultirateScene();
+        const uint32_t flags = FLAG_MULTIRATE | (2u << FLAG_STEP_EXTRA_SHIFT) | FLAG_NO_REFINE;
+        auto world = StartWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+        if (auto run = RunWith(context, *world, flags, 40); !run)
+            return run;
+
+        auto side = ReadSide(context, *world);
+        if (!side)
+            return std::unexpected(side.error());
+
+        // この試験の世界は器の取る要求を通さずに置く = CP_FLAG_IN_USE が立たない。ページは場面の位置から数える
+        for (uint32_t coord = 0; coord < scene.PageCount(); ++coord)
+            (*side)[CpSideWord(scene.SlotOf(coord), CP_H_WAKE)] |= CP_WAKE_COMMAND;
+
+        if (!Upload(context, world->pageSide.Get(), std::as_bytes(std::span(*side))))
+            return std::unexpected("コマンドのウェイクの要求を送れない");
+        if (auto run = RunWith(context, *world, flags, 1); !run)
+            return run;
+
+        auto refined = ReadSide(context, *world);
+        if (auto run = RunWith(context, *world, flags, 8); !run)
+            return run;
+
+        auto after = ReadSide(context, *world);
+        if (!refined || !after)
+            return std::unexpected(!refined ? refined.error() : after.error());
+
+        uint32_t stepped = 0;
+        uint32_t commands = 0;
+        uint32_t coarse = 0;
+        for (uint32_t coord = 0; coord < scene.PageCount(); ++coord) {
+            const uint32_t slot = scene.SlotOf(coord);
+            stepped += CpStepTicks((*refined)[CpSideWord(slot, CP_H_FLAGS)]) != 0 ? 1 : 0;
+            commands += ((*after)[CpSideWord(slot, CP_H_WAKE)] & CP_WAKE_COMMAND) != 0 ? 1 : 0;
+            coarse += CpStepLog2((*after)[CpSideWord(slot, CP_H_FLAGS)]) == 2 ? 1 : 0;
+        }
+
+        Expect(
+            stepped == scene.PageCount() && commands == 0 && coarse == scene.PageCount(),
+            std::format(
+                "T-1663: 時間幅 4 でコマンドの要求を受けたページは次のティックに全部進み({}/{})、要求は消え(残り {})、"
+                "8 ティック後に時間幅 4 へ戻る({}/{})",
+                stepped, scene.PageCount(), commands, coarse, scene.PageCount()));
+        return {};
+    }
+
+    // ===== T-1663: 時間幅の差の原因の測り(--multirate)=====
+    // 堤を抜く場面(MultirateScene)を時間幅 1〜8 × 位相(組 2 つ / 全部 0)× 速い流れで細かくする(既定 / しない)で回し、毎ティックとの
+    // 水面の差を 0.5・1・2・4 秒で・面の速さの最大(4 ティックごと)・|v| 幅 dt / dx > 1 の面の累計・壁の時計を並べる。
+    // 続けて W-2 の水路(深さ 2.25 m・λ 4 / 8 m)で、時間幅の境目の跳ね返り ÷ 入った波を T-1577 の CPU の試作(joint)の値と並べる
+    struct MultirateTrace {
+        std::array<double, 4> gaps{};  // 0.5・1・2・4 秒の水面の差(毎ティックと。m)
+        double speedMax = 0;           // 面の速さの最大(m/s)
+        uint32_t fastFaces = 0;
+        std::array<uint32_t, 4> log2Last{};
+        double seconds = 0;  // 壁の時計(読み戻しを含む)
+    };
+
+    constexpr std::array<uint32_t, 4> MULTIRATE_MARKS = {30, 60, 120, 240};
+
+    std::expected<void, std::string> MultirateChannel(Context& context);
+
+    std::expected<MultirateTrace, std::string> TraceMultirate(Context& context, uint32_t flags,
+                                                              const std::array<Snapshot, 4>* plain,
+                                                              std::array<Snapshot, 4>* keep) {
+        using namespace bicameral::cell_page;
+        const Scene scene = MultirateScene();
+        auto world = StartWorld(context, scene);
+        if (!world)
+            return std::unexpected(world.error());
+
+        MultirateTrace trace;
+        const auto begin = std::chrono::steady_clock::now();
+        uint32_t mark = 0;
+        for (uint32_t tick = 1; tick <= MULTIRATE_MARKS.back(); ++tick) {
+            if (auto run = RunWith(context, *world, flags, 1); !run)
+                return std::unexpected(run.error());
+
+            const bool atMark = tick == MULTIRATE_MARKS[mark];
+            if (tick % 4 != 0 && !atMark)
+                continue;
+
+            auto snapshot = ReadWorld(context, *world, false);
+            if (!snapshot)
+                return std::unexpected(snapshot.error());
+
+            trace.speedMax = std::max(trace.speedMax, MaxFaceSpeed(*world, *snapshot));
+            trace.fastFaces = snapshot->fastFaces;
+            if (!atMark)
+                continue;
+
+            if (plain != nullptr)
+                trace.gaps[mark] = EtaGap(scene, (*plain)[mark], *snapshot);
+            if (keep != nullptr)
+                (*keep)[mark] = std::move(*snapshot);
+            ++mark;
+        }
+
+        trace.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        auto side = ReadSide(context, *world);
+        if (!side)
+            return std::unexpected(side.error());
+
+        for (uint32_t slot = 0; slot < scene.PoolPages(); ++slot)
+            ++trace.log2Last[std::min<uint32_t>(CpStepLog2((*side)[CpSideWord(slot, CP_H_FLAGS)]), 3)];
+
+        return trace;
+    }
+
+    std::expected<void, std::string> MeasureMultirate(Context& context) {
+        std::array<Snapshot, 4> plain;
+        auto reference = TraceMultirate(context, 0, nullptr, &plain);
+        if (!reference)
+            return std::unexpected(reference.error());
+
+        Log(Channel::Gpu, Level::Info, "堤を抜く 32 m(毎ティック: 面の速さの最大 {:.2f} m/s・速い面 {}・{:.1f} 秒)",
+            reference->speedMax, reference->fastFaces, reference->seconds);
+        Log(Channel::Gpu, Level::Info,
+            "| 時間幅 | 位相 | 細かくする | 差 0.5 秒 | 1 秒 | 2 秒 | 4 秒 | 速さの最大 | 最大 v 幅 dt/dx | 速い面 | k "
+            "ごと(最後)| 秒 |");
+        Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|---|---|---|---|");
+        for (const uint32_t extra : {1u, 2u, 3u}) {
+            for (const bool phaseOne : {false, true}) {
+                for (const uint32_t refine : {1u, 0u, 2u, 5u}) {  // 5 = 細かくしない・Neumann なし(T-1623 の形)
+                    const uint32_t flags = FLAG_MULTIRATE | (extra << FLAG_STEP_EXTRA_SHIFT) |
+                                           ((refine & 3u) << FLAG_REFINE_SHIFT) | (phaseOne ? FLAG_PHASE_ONE : 0u) |
+                                           (refine == 5u ? FLAG_NO_NEUMANN : 0u);
+                    auto trace = TraceMultirate(context, flags, &plain, nullptr);
+                    if (!trace)
+                        return std::unexpected(trace.error());
+
+                    const double courant = trace->speedMax * (1u << extra) * TICK_SECONDS / MultirateScene().dx;
+                    Log(Channel::Gpu, Level::Info,
+                        "| {} | {} | {} | {:.3f} | {:.3f} | {:.3f} | {:.3f} | {:.2f} | {:.2f} | {} | {}/{}/{}/{} | "
+                        "{:.1f} |",
+                        1u << extra, phaseOne ? "全部 0" : "組 2 つ",
+                        refine == 5u ? "しない・Neumann なし"
+                                     : (refine == 1u ? "しない" : (refine == 2u ? "1.0" : "既定 0.5")),
+                        trace->gaps[0], trace->gaps[1], trace->gaps[2], trace->gaps[3], trace->speedMax, courant,
+                        trace->fastFaces, trace->log2Last[0], trace->log2Last[1], trace->log2Last[2],
+                        trace->log2Last[3], trace->seconds);
+                }
+            }
+        }
+
+        return MultirateChannel(context);
+    }
+
+    // W-2 の水路の跳ね返り(÷ 入った波)。一様 0.5 m の時間幅 2・4・8(位相の組 = 横 4 ページごと)と、下流 1 m(案 C = レベル 1 は時間幅 2)。
+    // 参照はどちらも同じ場面の毎ティック。T-1577 の試作(joint)の値: 時間幅 2 で位相 1 ずらし 2.5 %・案 C 1.8 %・時間幅 8(境目 1 つ)4.9 %
+    std::expected<void, std::string> MultirateChannel(Context& context) {
+        Log(Channel::Gpu, Level::Info,
+            "| 深さ | λ | 場面 | 細かくする | 入った波 | 跳ね返り(差)| ÷ 入った波(同じ場面の毎ティックと)| "
+            "÷ 入った波(一様 0.5 m の毎ティックと = 試作の物差し)| 量 |");
+        Log(Channel::Gpu, Level::Info, "|---|---|---|---|---|---|---|---|---|");
+        const uint32_t saved = context.flags;
+        for (const double wavelength : {4.0, 8.0}) {
+            constexpr double DEPTH = 2.25;
+            std::optional<ChannelResult> uniform;
+            for (const bool cross : {false, true}) {
+                context.flags = 0;
+                auto base = RunChannel(context, cross, DEPTH, wavelength);
+                if (!base) {
+                    context.flags = saved;
+                    return std::unexpected(base.error());
+                }
+                if (!cross)
+                    uniform = *base;
+
+                // 比べ(時間幅の足し, その他の flags): 位相を全部 0(境目なし)・Neumann を切る(T-1623 の形)・細かくしない
+                using Row = std::pair<uint32_t, uint32_t>;
+                const std::vector<Row> rows = cross ? std::vector<Row>{{0u, 0u}, {0u, FLAG_NO_NEUMANN}}
+                                                    : std::vector<Row>{{1u, 0u},
+                                                                       {1u, FLAG_PHASE_ONE},
+                                                                       {1u, FLAG_NO_NEUMANN},
+                                                                       {2u, 0u},
+                                                                       {2u, FLAG_PHASE_ONE},
+                                                                       {3u, 0u},
+                                                                       {3u, FLAG_NO_REFINE}};
+                for (const auto& [extra, more] : rows) {
+                    context.flags = FLAG_MULTIRATE | (extra << FLAG_STEP_EXTRA_SHIFT) | more;
+                    auto rate = RunChannel(context, cross, DEPTH, wavelength);
+                    if (!rate) {
+                        context.flags = saved;
+                        return std::unexpected(rate.error());
+                    }
+
+                    double difference = 0;
+                    double fromUniform = 0;
+                    for (size_t tick = 0; tick < std::min(base->etaA.size(), rate->etaA.size()); ++tick)
+                        difference = std::max(difference, std::abs(base->etaA[tick] - rate->etaA[tick]));
+                    for (size_t tick = 0; tick < std::min(uniform->etaA.size(), rate->etaA.size()); ++tick)
+                        fromUniform = std::max(fromUniform, std::abs(uniform->etaA[tick] - rate->etaA[tick]));
+
+                    const std::string name = (cross ? std::string("下流 1 m(レベル 1 = 時間幅 2)")
+                                                    : std::format("0.5 m・時間幅 {}", 1u << extra)) +
+                                             ((more & FLAG_PHASE_ONE) != 0 ? "・位相 全部 0" : "") +
+                                             ((more & FLAG_NO_NEUMANN) != 0 ? "・Neumann なし" : "");
+                    Log(Channel::Gpu, Level::Info,
+                        "| {} | {:.0f} m | {} | {} | {:.1f} mm | {:.2f} mm | {:.1f} % | {:.1f} % | {} |", DEPTH,
+                        wavelength, name, (more & FLAG_NO_REFINE) != 0 ? "しない" : "既定 0.5", base->incoming * 1e3,
+                        difference * 1e3, 100.0 * difference / base->incoming, 100.0 * fromUniform / uniform->incoming,
+                        rate->conserved ? "厳密" : "ずれ");
+                }
+            }
+        }
+
+        context.flags = saved;
         return {};
     }
 
@@ -3742,6 +4032,8 @@ namespace {
             return MeasureChannel(context);
         if (arguments.wakeTrace)
             return TraceWakeCauses(context, arguments.wakeTraceAll);
+        if (arguments.multirate)
+            return MeasureMultirate(context);
 
         Expect(LayoutMatches(), "面 C の液体の P の暖めた始まり(f16)= 登録の計算で C の 2 B 目・ページ 24 KB");
         if (auto height = CheckHeightReference(context, Solve::Float32); !height)
@@ -3890,7 +4182,7 @@ namespace {
         if (!options) {
             Log(Channel::Gpu, Level::Error,
                 "使い方: gpu_liquid_pages_test [--warp] [--queue direct|compute] [--no-gbv] [--measure] [--int] "
-                "[--channel] [--wake-trace] [--wake-trace-all]");
+                "[--channel] [--wake-trace] [--wake-trace-all] [--multirate]");
             return 2;
         }
 

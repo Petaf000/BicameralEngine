@@ -262,8 +262,19 @@ groupshared uint g_wakeCount;
         } else if (resume) {
             pageSide[CpSideWord(slot, CP_H_FLAGS)] = stepFlags | CP_FLAG_JUST_WOKE;
             pageSide[CpSideWord(slot, CP_H_WAKE)] = wake & CP_WAKE_DEPOSIT;
-        } else if (stepFlags != pageFlags) {
-            pageSide[CpSideWord(slot, CP_H_FLAGS)] = stepFlags;
+        } else {
+            if (stepFlags != pageFlags)
+                pageSide[CpSideWord(slot, CP_H_FLAGS)] = stepFlags;
+
+            // 起きて進むページが読んだ要求(コマンド・速い流れの印)を消す(T-1663。消さないとコマンドの後ずっと時間幅 1 のまま・
+            // 眠る段の静かの数えも始まらなかった)。速い流れの印はこのティックの Apply が測り直す。
+            // コマンドは眠る段の静かな窓を初めから数え直す(前の形 = 要求が残る間は静かでない、の 1 回分)
+            const uint consumed = wake & (CP_WAKE_COMMAND | LQ_WAKE_FAST_BITS);
+            if (!asleep && !waiting && consumed != 0u) {
+                pageSide[CpSideWord(slot, CP_H_WAKE)] = wake & ~consumed;
+                if ((consumed & CP_WAKE_COMMAND) != 0u)
+                    pageSide[CpSideWord(slot, CP_H_QUIET)] = 0u;
+            }
         }
 
         if (wakeNow || resume || (!asleep && !waiting && (wake & CP_WAKE_DEPOSIT) != 0u)) {
@@ -328,18 +339,35 @@ uint WakePrefix(uint value, uint thread, out uint total) {
     return before + inclusive;
 }
 
-// 面の 1 層を 1 回: 各セルの入る余地(入れる)/ 持つ量(取る)を前置和で並べ、残りを順に配る。配った量を返す
-uint WakeLayer(uint slot, uint face, uint layer, uint cap, bool fill, uint remaining, uint thread) {
+// 面の 1 層の 1 段(横の面 = 同じ高さの 8 セル・縦の面 = 層の 64 セル)を 1 回: 各セルの入る余地(入れる)/ 持つ量(取る)に比例して配る。
+// 配った量を返す。段の余地の和が残りより小さければ全部を満たす。そうでなければ 余地 × 残り ÷ 和 の切り捨てを配り、
+// 端数(段のセルの数より少ない)は前置和の順に 1 ずつ(整数だけ = 量は厳密・順に依らない)。
+// 段ごとに比例で配る訳(T-1663): 層の 64 セルを前置和の順に満たすと、預かりが面の端の列(z = 0 など)の水面に寄り、
+// 時間幅の段の位相の境目で横の偏り = 波が育った(W-2 の水路の跳ね返り。CPU の試作は列の偏りを持たない)
+uint WakeRow(uint slot, uint face, uint layer, uint row, uint cap, bool fill, uint remaining, uint thread) {
     const uint cell = slot * LQ_PAGE_CELLS + LocalIndex(WakeCellOf(face, layer, thread, fill));
     uint2 ids = pagesRead.Load2(PlaneAddress(cell, LQ_PLANE_A, 8u));
     uint4 amounts = pagesRead.Load4(PlaneAddress(cell, LQ_PLANE_B, 16u));
     const bool solid = wallId != 0 && IdAt(ids, 0) == wallId;
+    const bool inRow = face % 3u == 1u || (thread >> 3u) == row;
     const uint liquid = LiquidIn(ids, amounts);
-    const uint room = solid ? 0u : (fill ? (liquid < cap ? cap - liquid : 0u) : liquid);
+    const uint room = solid || !inRow ? 0u : (fill ? (liquid < cap ? cap - liquid : 0u) : liquid);
     uint total = 0;
-    const uint inclusive = WakePrefix(room, thread, total);
-    const uint exclusive = inclusive - room;
-    const uint share = remaining > exclusive ? min(room, remaining - exclusive) : 0u;
+    WakePrefix(room, thread, total);
+    if (total == 0u)  // 段で同じ値 = グループで揃って返る
+        return 0u;
+
+    uint share = room;
+    if (remaining < total) {
+        const uint base = (uint)(((uint64_t)remaining * room) / total);
+        uint given = 0;
+        WakePrefix(base, thread, given);
+        const uint mark = room > base ? 1u : 0u;
+        uint marks = 0;
+        const uint order = WakePrefix(mark, thread, marks);
+        share = base + (mark != 0u && order <= remaining - given ? 1u : 0u);
+    }
+
     if (share != 0u) {
         SetLiquid(ids, amounts, fill ? liquid + share : liquid - share, false);
         pagesRead.Store2(PlaneAddress(cell, LQ_PLANE_A, 8u), ids);
@@ -387,14 +415,16 @@ void VelocityToFaces(uint slot, uint thread) {
         for (uint round = 0; round < (fill ? 2u : 1u); ++round) {
             const uint cap = round == 0u ? LQ_FULL : LQ_HOLD_MAX;
             for (uint layer = 0; layer < 8u; ++layer) {
-                const uint remaining = g_wakeRemaining;
-                if (remaining == 0u)
-                    break;
+                for (uint row = 0; row < (face % 3u == 1u ? 1u : 8u); ++row) {
+                    const uint remaining = g_wakeRemaining;
+                    if (remaining == 0u)
+                        break;
 
-                const uint given = WakeLayer(slot, face, layer, cap, fill, remaining, thread.x);
-                if (thread.x == 0u)
-                    g_wakeRemaining = remaining - given;
-                GroupMemoryBarrierWithGroupSync();
+                    const uint given = WakeRow(slot, face, layer, row, cap, fill, remaining, thread.x);
+                    if (thread.x == 0u)
+                        g_wakeRemaining = remaining - given;
+                    GroupMemoryBarrierWithGroupSync();
+                }
             }
         }
 
@@ -421,10 +451,12 @@ void VelocityToFaces(uint slot, uint thread) {
     [unroll] for (uint axis = 0; axis < 3u; ++axis) {
         const LqPair pair = PairPlus(self.cell, self.p, self.level, axis);
         const uint ticks = FaceStepTicks(self.cell, self.cell, pair.cellB);
-        float speed = StateVelocity(self.cell, axis) * DampOver(ticks);
+        // 長い側の境目の Neumann(T-1663): 持ち主が最後に計算した速さのまま(摩擦も重さも足さない)
+        const bool fixedSpeed = NeumannFace(self.cell, self.cell, pair.cellB);
+        float speed = fixedSpeed ? StateVelocity(self.cell, axis) : StateVelocity(self.cell, axis) * DampOver(ticks);
         if (!pair.open)
             speed = PlusBoundary(self, axis) ? speed : 0.0f;
-        else if (axis == 1u && !unknownSelf && !IsUnknown(pair.cellB, pair.pointB, pair.level))
+        else if (axis == 1u && !fixedSpeed && !unknownSelf && !IsUnknown(pair.cellB, pair.pointB, pair.level))
             speed -= LQ_G * StepSeconds(ticks);
 
         speeds[axis] = speed;
@@ -447,6 +479,11 @@ void VelocityToFaces(uint slot, uint thread) {
         const LqPair minus = PairMinus(self.cell, self.p, self.level, minusAxis);
         if (!minus.open || !AsleepFrom(self.cell, minus.cellA))
             continue;
+
+        if (NeumannFace(self.cell, minus.cellA, self.cell)) {  // 長い側の境目の Neumann(T-1663): 持ち主の速さのまま
+            velocity.Store(minus.cellA * 12u + minusAxis * 4u, asuint(StateVelocity(minus.cellA, minusAxis)));
+            continue;
+        }
 
         float speed = StateVelocity(minus.cellA, minusAxis) * DampOver(ownTicks);
         if (minusAxis == 1u && !IsUnknown(minus.cellA, minus.pointA, minus.level) && !unknownSelf)
@@ -498,7 +535,10 @@ void BoundaryAssemble(LqThread self, inout float diag, inout uint diagSum, inout
         if (plus.open) {
             const LqFace face = FaceOf(plus, axis);
             // 行列の重み = 面の係数 × 面の時間幅(ADR-0632 の 2。面の両側で同じ値 = 対称。T-1623)
-            const float coef = face.coef * scale * (float)FaceStepTicks(self.cell, self.cell, plus.cellB);
+            // 長い側の境目の Neumann(T-1663)は行列の外・右辺の項なし(係数 0)。発散には固定の速さで入る
+            const float coef = NeumannFace(self.cell, self.cell, plus.cellB)
+                                   ? 0.0f
+                                   : face.coef * scale * (float)FaceStepTicks(self.cell, self.cell, plus.cellB);
             // スリープした隣は行列の外: 係数を置かず、両側が未知数なら隣の固定の P を右辺へ(T-1535・T-1454 §6)
             const bool frozen = AsleepFrom(self.cell, plus.cellB);
             plusBits[axis] = face.pressure && !frozen ? CoefBits(coef) : 0u;
@@ -518,7 +558,9 @@ void BoundaryAssemble(LqThread self, inout float diag, inout uint diagSum, inout
             ZeroPlusCoefficient(minus.cellA, axis);
         if (minus.open && unknownSelf) {
             const LqFace face = FaceOf(minus, axis);
-            const float coef = face.coef * scale * (float)FaceStepTicks(self.cell, minus.cellA, self.cell);
+            const float coef = NeumannFace(self.cell, minus.cellA, self.cell)
+                                   ? 0.0f
+                                   : face.coef * scale * (float)FaceStepTicks(self.cell, minus.cellA, self.cell);
             divergence -= LoadVelocity(minus.cellA, axis) * area;
             diag += coef;
             diagSum += CoefBits(coef);
@@ -760,6 +802,8 @@ uint2 PackFaces(float3 v, uint marks) {
 float NewFaceSpeed(LqPair pair, uint axis, float speed, float edge, uint awake) {
     if (!pair.open)
         return 0.0f;
+    if (NeumannFace(awake, pair.cellA, pair.cellB))
+        return speed;  // 長い側の境目の Neumann(T-1663): 予測の固定の速さのまま
 
     const bool unknownA = IsUnknown(pair.cellA, pair.pointA, pair.level);
     const bool unknownB = IsUnknown(pair.cellB, pair.pointB, pair.level);
@@ -948,6 +992,39 @@ uint BoundaryApply(LqThread self, uint next) {
     CountBoundaryFaces(self);
 }
 
+// 速い流れで細かくする(T-1663・ADR-0652): このセルの面の速さの最大 speed で、時間幅 2^j の 1 ステップに動く距離 ÷ 辺が
+// 閾値を超える j の印をページのウェイクの要求の語へ(ウェーブで OR してから 1 回。LqWakeList が時間幅の上限にして消す)
+void NoteFastFlow(LqThread self, float speed) {
+    if (!MultirateOn())
+        return;
+
+    const float perTick = speed * LQ_DT / self.edge;
+    uint tooCoarse = 0u;
+
+    [unroll] for (uint exponent = 1u; exponent <= LQ_STEP_LOG2_MAX; ++exponent)
+        tooCoarse |= perTick * (float)(1u << exponent) > RefineCourant() ? 1u << exponent : 0u;
+
+    const uint bits = WaveActiveBitOr(tooCoarse << LQ_WAKE_FAST_SHIFT);
+    if (WaveIsFirstLane() && bits != 0u)
+        InterlockedOr(pageSide[CpSideWord(self.slot, CP_H_WAKE)], bits);
+}
+
+// 時間幅の段(T-1663・ADR-0652): + 側の隣が窓の途中で待つページの面は移流しない(解いた速さのまま)。
+// 待つ隣が次に進む時に Neumann の固定の速さとして読む値を、このステップで動かした量(解いた速さで数えた)と揃える
+// (移流した値を読ませると、隣の発散が受け取った量と食い違い、位相の組の境目で波が育った = W-2 の水路の測り)。内側の版はコンパイルで消える
+float CarriedOrSolved(LqThread self, uint axis) {
+    if (LQ_NEAR_ASLEEP && MultirateOn()) {
+        const int coordinate = axis == 0u ? self.p.x : (axis == 1u ? self.p.y : self.p.z);
+        const LqPair plus = PairPlus(self.cell, self.p, self.level, axis);
+        const bool edge = (coordinate & 7) == 7 && plus.open && plus.cellB != LQ_NONE;
+        if (edge && (pageSide[CpSideWord(plus.cellB >> 9u, CP_H_FLAGS)] & (CP_FLAG_WAITING | CP_FLAG_ASLEEP)) ==
+                        CP_FLAG_WAITING)
+            return LoadVelocity(self.cell, axis);
+    }
+
+    return CarriedVelocity(self.cell, self.p, self.level, axis);
+}
+
 // 運動量の移流(3 軸・保存形。縦は LQ_FLAG_NO_VERTICAL_CARRY で切れる)を書きのページの面 E へ(面 E はこのセルだけが書く。速さのスクラッチは隣が TransferOf で読むので触らない)。
 // f32 で持ち越す比べの時は coefficients を置き場にして LqSettle がスクラッチへ写す(coefficients は次の Assemble まで使わない)
 void CarryMomentum(LqThread self) {
@@ -955,9 +1032,9 @@ void CarryMomentum(LqThread self) {
         return;
 
     const bool vertical = (flags & LQ_FLAG_NO_VERTICAL_CARRY) == 0u;
-    const float speedX = CarriedVelocity(self.cell, self.p, self.level, 0);
-    const float speedY = vertical ? CarriedVelocity(self.cell, self.p, self.level, 1) : LoadVelocity(self.cell, 1);
-    const float speedZ = CarriedVelocity(self.cell, self.p, self.level, 2);
+    const float speedX = CarriedOrSolved(self, 0);
+    const float speedY = vertical ? CarriedOrSolved(self, 1) : LoadVelocity(self.cell, 1);
+    const float speedZ = CarriedOrSolved(self, 2);
     const uint address = PlaneAddress(self.cell, LQ_PLANE_E, 8u);
     const uint2 e = pagesWrite.Load2(address);
     const uint bitsY = vertical ? ToHalfNearest(speedY) << 16u : e.x & 0xFFFF0000u;
@@ -970,6 +1047,8 @@ void CarryMomentum(LqThread self) {
                       (abs(speedZ) > limit ? 1u : 0u);
     if (fast != 0u)
         InterlockedAdd(stats[2], fast);
+
+    NoteFastFlow(self, max(abs(speedX), max(abs(speedY), abs(speedZ))));
 }
 
 // --- ④ 当てる(移す前の量 u32 へ)---
