@@ -4014,6 +4014,9 @@ namespace {
             {"時間幅 4・位相 0〜3・面の速さ f32", 2u, FLAG_VELOCITY_F32},
             {"時間幅 8・位相 = 組の番号 0〜5", 3u, 0u},
             {"時間幅 8・境目 1 つ(64 m・位相 0 / 1)", 3u, 1u << FLAG_PHASE_PATTERN_SHIFT},
+            {"時間幅 8・境目 1 つ・Neumann なし", 3u, (1u << FLAG_PHASE_PATTERN_SHIFT) | FLAG_NO_NEUMANN},
+            {"時間幅 8・境目 1 つ・細かくしない", 3u, (1u << FLAG_PHASE_PATTERN_SHIFT) | FLAG_NO_REFINE},
+            {"時間幅 8・位相 全部 0(境目なし)", 3u, FLAG_PHASE_ONE},
         };
 
         Log(Channel::Gpu, Level::Info,
