@@ -112,7 +112,7 @@ namespace bicameral::save {
         }
 
         std::expected<void, std::string> CheckMachine(const ReplayFile& replay) {
-            if (static_cast<uint32_t>(replay.simulation) > static_cast<uint32_t>(ReplaySimulation::GpuWorld))
+            if (static_cast<uint32_t>(replay.simulation) > static_cast<uint32_t>(ReplaySimulation::GpuWorldObjects))
                 return std::unexpected(std::format("知らない世界の作り {}", static_cast<uint32_t>(replay.simulation)));
 
             if (replay.machine.adapterName.size() > REPLAY_MAX_ADAPTER_NAME_BYTES) {
@@ -308,7 +308,7 @@ namespace bicameral::save {
 
             MachineBlock block;
             std::memcpy(&block, blockBytes->data(), MACHINE_BYTES);
-            if (block.simulation > static_cast<uint32_t>(ReplaySimulation::GpuWorld))
+            if (block.simulation > static_cast<uint32_t>(ReplaySimulation::GpuWorldObjects))
                 return std::unexpected(std::format("知らない世界の作り {}", block.simulation));
 
             if ((block.flags & ~MACHINE_FLAGS) != 0 || block.reserved != 0 ||

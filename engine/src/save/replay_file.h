@@ -53,9 +53,10 @@ namespace bicameral::save {
 
     // どの世界の作り(シミュ)の記録か。世界の種類(中身。ReplayWorld)とは別の軸(--new-world)。版 3 から
     enum class ReplaySimulation : uint8_t {
-        Unknown = 0,   // 版 1・2 のファイル(書いていない)。再生は起動の値(--new-world の有無)のまま
-        Probe = 1,     // 仮の世界(64³。sim::ProbeWorld)
-        GpuWorld = 2,  // 新しい世界(sim::GpuWorld。--new-world。R-7)
+        Unknown = 0,          // 版 1・2 のファイル(書いていない)。再生は起動の値(--new-world の有無)のまま
+        Probe = 1,            // 仮の世界(64³。sim::ProbeWorld)
+        GpuWorld = 2,         // 新しい世界(sim::GpuWorld。--new-world。R-7)
+        GpuWorldObjects = 3,  // 新しい世界 + 物(--new-world-objects。T-1685・ADR-0659)
     };
 
     // 記録した機械の指紋(版 3〜。D-709: 決定性は同じ機械・同じ入力まで)。全部同じなら再生のハッシュのずれは不具合、

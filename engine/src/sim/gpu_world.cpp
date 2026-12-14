@@ -406,6 +406,10 @@ namespace bicameral::sim {
         if (pagesTruth)
             world->MakePageStateRegions();
 
+        // 物(T-1685。物の場面がある時だけ。gpu_world_objects.cpp)
+        if (auto objects = world->CreateObjects(device); !objects)
+            return std::unexpected(objects.error());
+
         return world;
     }
 
@@ -899,6 +903,7 @@ namespace bicameral::sim {
             list->CopyBufferRegion(m_ledgerMask.Get(), 0, m_ledgerMaskUpload.Get(), 0, LEDGER_MASK_BYTES);
             CopiedToUav(list, m_ledgerMask.Get());
             RecordPageTruthUpload(list);
+            RecordObjectsUpload(list);
             if (m_cellPageSide) {
                 list->CopyBufferRegion(m_cellPageSide.Get(), 0, m_cellPageSideUpload.Get(), 0, m_cellPageSideBytes);
                 list->CopyBufferRegion(m_cellPageBundle.Get(), 0, m_cellPageBundleUpload.Get(), 0,
@@ -913,8 +918,12 @@ namespace bicameral::sim {
         }
 
         // --- スナップショットの早送り: 写す元の S(firstTick) をこの世界へ(セーブポイントの前 = 写した状態をそのまま写せる)---
-        if (input.adoptFrom != nullptr && !RecordAdopt(list, frame, *static_cast<const GpuWorld*>(input.adoptFrom)))
-            return nullptr;
+        if (input.adoptFrom != nullptr) {
+            if (!RecordAdopt(list, frame, *static_cast<const GpuWorld*>(input.adoptFrom)))
+                return nullptr;
+
+            ResetObjectsCursor(input.firstTick);
+        }
 
         // --- 保存点: 戻す / 写す(単位とコマンドの前 = S(firstTick))---
         if (!RecordSavePoints(list, frame, input))
@@ -938,6 +947,8 @@ namespace bicameral::sim {
         if (input.readBodies || !frame.queries.empty()) {
             GlobalUavBarrier(list);
             m_box.RecordReadback(list);
+            if (input.readBodies && m_physics)
+                m_physics->RecordReadback(list);
         }
 
         m_querySlot = frame.queries.empty() ? m_querySlot : slot;
@@ -1121,6 +1132,10 @@ namespace bicameral::sim {
                     Log(Channel::Sim, Level::Error, "GpuWorld の刻み {} を記録できない", tick);
                     return false;
                 }
+
+                // 物の 1 刻みと物の状態のハッシュ(物を持つ世界だけ。T-1685)
+                if (!RecordObjectsTick(list, slot, summaryIndex, tick))
+                    return false;
 
                 RecordSummarize(list, slot, summaryIndex++);
                 list->EndQuery(m_timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
@@ -1416,6 +1431,8 @@ namespace bicameral::sim {
 
                 result.summaries.push_back({.tick = frame.firstTick + index + 1,
                                             .cellHash = CombineRegionHashes(m_lastRegionHashes),
+                                            .bodyHash = JoinWords(summary[gpuworld::GW_SUMMARY_BODY_HASH_LOW],
+                                                                  summary[gpuworld::GW_SUMMARY_BODY_HASH_HIGH]),
                                             .energy = JoinLevelWords(summary, gpuworld::GW_SUMMARY_ENERGY_LOW,
                                                                      gpuworld::GW_SUMMARY_ENERGY_REMAINDER_LOW),
                                             .liquidAmount = JoinLevelWords(summary, gpuworld::GW_SUMMARY_LIQUID_LOW,

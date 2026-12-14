@@ -158,6 +158,7 @@ add_library(bicameral_sim STATIC
   src/sim/gpu_world_save_point.cpp  # GpuWorld の保存点(変わったチャンクだけ写す。R-8a・T-1512)
   src/sim/gpu_world_adopt.cpp  # GpuWorld のスナップショットの早送り(adoptFrom。R-8b・T-1528)
   src/sim/gpu_world_cell_pages.cpp  # GpuWorld がティックの初めに器の段と C-6 の制御を回す(T-1565・ADR-0607)
+  src/sim/gpu_world_objects.cpp  # GpuWorld が物(GpuPhysics)を持つ所(T-1685・ADR-0659)
   src/sim/gpu_world_reference.cpp  # GpuWorld の CPU の参照の 1 刻み(許容誤差で比べる。T-1538)
   src/sim/gpu_world_pages.cpp  # GpuWorld のページの道の像(表・プール・一様の値)を初めの世界の木から作る(T-1652・ADR-0648)・CPU の参照(T-1653)
   src/sim/gpu_world_page_steps.cpp  # GpuWorld の Pages の道の入口と出口の段を並べる(T-1653・ADR-0654)

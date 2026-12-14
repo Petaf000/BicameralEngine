@@ -1546,6 +1546,26 @@ add_test(NAME window_replay_newworld_no_packages
          COMMAND bicameral --replay ${WINDOW_REPLAY_NEWWORLD_FILE} --packages ${CMAKE_CURRENT_BINARY_DIR}/no_such_packages)
 set_tests_properties(window_replay_newworld_no_packages PROPERTIES LABELS gpu FIXTURES_REQUIRED window_replay_newworld
   TIMEOUT 600 PASS_REGULAR_EXPRESSION "再生ファイルの表を使う.*再生: OK")
+# 新しい世界に物(T-1685 = T-1641 段 a・ADR-0659。--new-world-objects・仮): サンプルの世界の積み木を GpuWorld の刻む単位で進め、
+# 物の状態のハッシュが世界のハッシュに入る。記録 → 再生で全部一致・刻み 0 の保存点へ戻して再生し直しても同じ(物の状態もセーブポイントが写す)・
+# 写しの早送り(--auto-copy)の刻みごとのハッシュが本物と同じ(物の状態も早送りが写す)。再生ファイル(版 3)が世界の作り(新しい世界 + 物)を持つ
+set(WINDOW_NEWWORLD_OBJECTS_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_newworld_objects.bcreplay)
+add_test(NAME window_newworld_objects_record
+         COMMAND bicameral --new-world-objects --world sample --frames 300 --auto-click --record ${WINDOW_NEWWORLD_OBJECTS_FILE})
+add_test(NAME window_newworld_objects_play COMMAND bicameral --replay ${WINDOW_NEWWORLD_OBJECTS_FILE} --target-fps 30)
+# 記録は最初に物の物理の Work Graph を作る(シェーダーが変わった直後のビルドでは 549 秒かかった = 2 回目からは 37 秒。内訳は未確認)ので上限は長め
+set_tests_properties(window_newworld_objects_record PROPERTIES LABELS gpu FIXTURES_SETUP window_newworld_objects TIMEOUT 900
+  PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9]")
+set_tests_properties(window_newworld_objects_play PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld_objects TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9].*再生: OK.*一致 [1-9]")
+add_test(NAME window_newworld_objects_rewind
+         COMMAND bicameral --replay ${WINDOW_NEWWORLD_OBJECTS_FILE} --editor --auto-rewind --save-interval 40)
+set_tests_properties(window_newworld_objects_rewind PROPERTIES LABELS gpu FIXTURES_REQUIRED window_newworld_objects TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9].*巻き戻し: 刻み [0-9]+.*→ 保存点の刻み 0.*再生: OK")
+add_test(NAME window_newworld_objects_copy
+         COMMAND bicameral --new-world-objects --world sample --editor --play --auto-ignite --auto-copy --frames 20000)
+set_tests_properties(window_newworld_objects_copy PROPERTIES LABELS gpu TIMEOUT 600
+  PASS_REGULAR_EXPRESSION "新しい世界の物: [1-9].*--auto-copy: OK")
 # ブランクの世界(D-455)の新しい世界: 何も起きない世界の記録 → 再生・刻み 0 の保存点へ戻して再生し直しても同じ
 set(WINDOW_BLANK_NEWWORLD_FILE ${CMAKE_CURRENT_BINARY_DIR}/window_blank_newworld.bcreplay)
 add_test(NAME window_blank_newworld_record

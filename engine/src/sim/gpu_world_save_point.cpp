@@ -67,6 +67,12 @@ namespace bicameral::sim {
             spans.push_back({.address = m_pageUniform->GetGPUVirtualAddress(), .bytes = m_pageUniformBytes});
         }
 
+        // 物(T-1685): 刻みをまたいで残る物の物理の状態(一時的なものも含めて全部。仮の世界の保存点と同じ)
+        if (m_physics) {
+            for (const ComPtr<ID3D12Resource>& buffer : m_physics->StateBuffers())
+                spans.push_back({.address = buffer->GetGPUVirtualAddress(), .bytes = buffer->GetDesc().Width});
+        }
+
         return spans;
     }
 
@@ -323,6 +329,7 @@ namespace bicameral::sim {
         // --- 戻す: 状態を書き戻し、待っていたコマンドを捨て、保存点の境界の表へ ---
         if (input.restoreFrom != WORLD_NO_SAVE_POINT) {
             RecordSaveSpans(list, m_saveRestorePipeline.Get(), input.restoreFrom);
+            ResetObjectsCursor(input.firstTick);
             RecordRingClear(list);
             if (!RecordRestoreTable(list, frame, input.restoreFrom))
                 return false;

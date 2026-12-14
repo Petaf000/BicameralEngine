@@ -78,6 +78,9 @@
 //                                    箱 32³ セルを世界のセル 16〜47 に置き、見る体積は箱そのもの(32³。T-1501)。
 //                                    反応 + 熱の伝導だけ(流れ・物はまだ。保存点・巻き戻し・元に戻すは R-8a・T-1512 から)。
 //                                    版 3 の再生ファイルは世界の作りを持つので、--replay の時は要らない(T-1516。版 1・2 の記録は付ける)
+//   --new-world-objects              --new-world に物(表の世界の組み立ての積み木。sim/gpu_physics)を持たせる(仮。T-1685 = T-1641 段 a・
+//                                    ADR-0659)。物は刻む単位で 1 刻み進み、ハッシュ・セーブポイント・早送りに入る。押す・重力の差し替え・
+//                                    物とセルの間はまだ(段 b・c)。再生ファイルは世界の作り(新しい世界 + 物)を持つ
 //   --packages <path>                反応表のパッケージのフォルダ(直下のフォルダが 1 つずつパッケージ。sample の既定: exe の横の
 //                                    data/packages)。ゲーム本体はマニフェストに game = true と書いたもの(sample は必須・blank は
 //                                    無ければ全部 Mod。T-0557)。場面は --packages data/scenes/<場面>(ADR-0240)。
@@ -391,7 +394,10 @@ namespace {
             loop.autoWorldSpeed = true;
         else if (argument == L"--new-world")
             loop.newWorld = true;
-        else if (argument == L"--no-physics")
+        else if (argument == L"--new-world-objects") {
+            loop.newWorld = true;
+            loop.newWorldObjects = true;
+        } else if (argument == L"--no-physics")
             loop.physics = false;
         else if (argument == L"--check-physics")
             loop.checkPhysics = true;

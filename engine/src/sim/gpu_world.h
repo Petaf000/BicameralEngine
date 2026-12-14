@@ -61,6 +61,7 @@
 #include "sim/cell_coarsen.h"
 #include "sim/cell_page_store.h"
 #include "sim/gpu_lab_box.h"
+#include "sim/gpu_physics.h"
 #include "sim/gpu_world_pages.h"
 #include "sim/world.h"
 
@@ -106,6 +107,14 @@ namespace bicameral::sim {
         GpuWorldTruth truth = GpuWorldTruth::Tree;
         // 一様の値のスロットの数(Pages の時。0 = 初めの世界が使う数)
         uint32_t uniformSlots = 0;
+
+        // --- 物(T-1685 = T-1641 段 a・ADR-0659 Proposed。gpu_world_objects.cpp)---
+        // 物の場面(nullptr = 物を持たない。物の段は 0 パス・状態の置き場もハッシュも前と同じ)。作る時だけ読む(呼んだ後は持たなくてよい。
+        // GpuWorld::Options() では nullptr に戻してある)。物の刻みは刻む単位(単位 1)のセルの段の後ろで、物の状態のハッシュは
+        // 要約の欄 GW_SUMMARY_BODY_HASH_* → WorldTickSummary::bodyHash(仮の世界と同じ式 PxHashBody)
+        const PhysicsScene* physicsScene = nullptr;
+        physics::PxParameters physicsParameters = physics::PxDefaultParameters();
+        GpuPhysicsOptions physicsOptions{};
     };
 
     // 初めの世界の木(CPU。GpuWorld が最初のフレームで GPU へ写すもの = CPU の参照の試験の出発点)。根は x → y → z の順に枠 0 から・
@@ -283,6 +292,10 @@ namespace bicameral::sim {
         // (タイムスタンプの刻み。器を持つ世界だけ・持たなければ空。T-1566)
         [[nodiscard]] const std::vector<uint64_t>& LastCellPageGpuTicks() const { return m_lastCellPageTicks; }
 
+        // --- 物(T-1685。持たなければ nullptr)---
+        // WorldFrameInput::readBodies のフレームは物の読み戻しも写す(そのリストを GPU が終えた後に ReadBodies)
+        [[nodiscard]] const GpuPhysics* Physics() const { return m_physics.get(); }
+
     private:
         struct FrameSlot {
             ComPtr<ID3D12CommandAllocator> allocator;
@@ -352,6 +365,16 @@ namespace bicameral::sim {
         [[nodiscard]] uint32_t PackedPages() const;
         // --- セルのページの器の段と C-6 の制御(gpu_world_cell_pages.cpp。T-1565)---
         [[nodiscard]] bool CreateCellPageStep(ID3D12Device5* device);
+        // --- 物(gpu_world_objects.cpp。T-1685)---
+        // 物の場面から物の物理と、物の状態のハッシュの段を作る(場面が無ければ何もしない)
+        [[nodiscard]] std::expected<void, std::string> CreateObjects(ID3D12Device5* device);
+        // 最初のフレーム: 物の初めの状態を置く
+        void RecordObjectsUpload(ID3D12GraphicsCommandList10* list);
+        // 刻む単位(ティック tick)のセルの段の後ろ: 物の 1 刻み → 物の状態のハッシュを要約 summaryIndex へ(物が無ければ 0 パス)
+        [[nodiscard]] bool RecordObjectsTick(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex,
+                                             uint64_t tick);
+        // セーブポイントへ戻した・早送りで写した後: 物の刻みの位置をティック tick の境界へ(状態は置き場ごと写してある)
+        void ResetObjectsCursor(uint64_t tick);
         // ティック tick の初め: 押す物質の流れが止まったページを返す → 器の段 → C-6 の制御(要約 summaryIndex へ計器)→ 要求を 0 に
         void RecordCellPageTick(ID3D12GraphicsCommandList10* list, uint32_t slot, uint32_t summaryIndex, uint64_t tick);
         [[nodiscard]] bool ValidateInput(uint32_t slot, const WorldFrameInput& input) const;
@@ -515,6 +538,10 @@ namespace bicameral::sim {
         ComPtr<ID3D12PipelineState> m_saveChunksPipeline;
         ComPtr<ID3D12PipelineState> m_saveRestorePipeline;
         ComPtr<ID3D12PipelineState> m_saveFinishPipeline;
+
+        // --- 物(T-1685)---
+        std::unique_ptr<GpuPhysics> m_physics;
+        ComPtr<ID3D12PipelineState> m_summarizeBodiesPipeline;  // 物の状態のハッシュ(shaders/sim/gpu_world_bodies.hlsl)
     };
 
 }  // namespace bicameral::sim
