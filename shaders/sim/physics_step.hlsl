@@ -348,12 +348,27 @@ groupshared uint32_t g_gridScan[GRID_SCAN_THREADS];
 }
 
 // --- β・硬さの引き継ぎ・線形化(組ごと。組の後ろのスレッドはジョイントごと。T-1556)-----------------------------
-[numthreads(PAIR_GROUP_THREADS, 1, 1)] void PrepareManifolds(uint3 id : SV_DispatchThreadID) {
-    const uint32_t slot = id.x;
+// 点ごとのパス(T-1629): 1 スレッド = 組の点 1 つ(組 1 つに PX_MANIFOLD_POINTS 本)。1 グループの組の数は PAIR_GROUP_THREADS のままなので、
+// 組ごとのパスと同じ間接の引数(組 + ジョイントの数のグループ)で回せる。点ごとの更新は互いに独立で、組の値(物・β・硬さの幅)は
+// 同じなので、結果は組ごとに点を順に回した時と同じ。組の後ろのスレッドはジョイントごと(点 0 の 1 本だけが動く)
+static const uint32_t POINT_GROUP_THREADS = PAIR_GROUP_THREADS * PX_MANIFOLD_POINTS;
+
+uint32_t PointPassSlot(uint32_t group, uint32_t thread) {
+    return group * PAIR_GROUP_THREADS + thread / PX_MANIFOLD_POINTS;
+}
+
+uint32_t PointPassContact(uint32_t thread) {
+    return thread % PX_MANIFOLD_POINTS;
+}
+
+[numthreads(POINT_GROUP_THREADS, 1, 1)] void PrepareManifolds(uint3 groupId : SV_GroupID,
+                                                              uint32_t thread : SV_GroupIndex) {
+    const uint32_t slot = PointPassSlot(groupId.x, thread);
+    const uint32_t contact = PointPassContact(thread);
     const uint32_t slotCount = PairsUsed(g_currentHalf);  // 間接の Dispatch(組の数 + ジョイントの数。T-1637)
     if (slot >= slotCount) {
         const uint32_t joint = slot - slotCount;
-        if (joint < g_jointCount && IsJointLive(joint)) {
+        if (contact == 0 && joint < g_jointCount && IsJointLive(joint)) {
             const PxParameters p = g_parameters[0];
             g_joints[joint] = PxPrepareJoint(g_joints[joint], g_bodies[g_joints[joint].bodyA],
                                              g_bodies[g_joints[joint].bodyB], p, PxStepRate(p));
@@ -369,18 +384,20 @@ groupshared uint32_t g_gridScan[GRID_SCAN_THREADS];
     const PxParameters p = g_parameters[0];
     const uint32_t index = ManifoldIndex(g_currentHalf, slot);
     const ManifoldHeader header = g_manifolds[index];
+    if (contact == 0)
+        g_manifolds[index].beta = PxBetaOf(PxMaxU64(g_touchMass[header.bodyA], g_touchMass[header.bodyB]), p);
+
+    if (contact >= header.count)
+        return;
+
     const PxBody bodyA = g_bodies[header.bodyA];
     const PxBody bodyB = g_bodies[header.bodyB];
-    g_manifolds[index].beta = PxBetaOf(PxMaxU64(g_touchMass[header.bodyA], g_touchMass[header.bodyB]), p);
-    for (uint32_t k = 0; k < header.count; ++k) {
-        PxContactPoint contactPoint = g_points[PointIndex(index, k)];
-        FX_UNROLL
-        for (uint32_t r = 0; r < PX_POINT_ROWS; ++r)
-            contactPoint.rows[r] = PxDecayPenalty(contactPoint.rows[r], p.gammaQ16, header.minPenalty,
-                                                  header.maxPenalty);
+    PxContactPoint contactPoint = g_points[PointIndex(index, contact)];
+    FX_UNROLL
+    for (uint32_t r = 0; r < PX_POINT_ROWS; ++r)
+        contactPoint.rows[r] = PxDecayPenalty(contactPoint.rows[r], p.gammaQ16, header.minPenalty, header.maxPenalty);
 
-        g_points[PointIndex(index, k)] = PxLinearizePoint(contactPoint, bodyA, bodyB);
-    }
+    g_points[PointIndex(index, contact)] = PxLinearizePoint(contactPoint, bodyA, bodyB);
 }
 
     // --- 彩色の優先度を決める剥がしの 1 パス(smallest-last。g_colorIn = パスの番号。PeelBody は physics_bindings.hlsli。T-1524)---
@@ -518,18 +535,20 @@ void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
 }
 
     // --- λ と硬さの更新(組ごと。枠の後ろのスレッドはジョイントごと。T-1556)---------------------------------------
-    [numthreads(PAIR_GROUP_THREADS, 1, 1)] void UpdateDuals(uint3 id : SV_DispatchThreadID) {
-    const uint32_t slot = id.x;
+    [numthreads(POINT_GROUP_THREADS, 1, 1)] void UpdateDuals(uint3 groupId : SV_GroupID,
+                                                             uint32_t thread : SV_GroupIndex) {
+    const uint32_t slot = PointPassSlot(groupId.x, thread);  // 点ごと(T-1629)
+    const uint32_t contact = PointPassContact(thread);
     const uint32_t slotCount = PairsUsed(g_currentHalf);  // 間接の Dispatch(T-1637)
     if (slot < slotCount) {
         if (IsLiveSlot(slot))
-            UpdateDualsSlot(slot, (int64_t)g_alphaQ16);
+            UpdateDualsPoint(slot, contact, (int64_t)g_alphaQ16);
 
         return;
     }
 
     const uint32_t joint = slot - slotCount;
-    if (joint < g_jointCount && IsJointLive(joint))
+    if (contact == 0 && joint < g_jointCount && IsJointLive(joint))
         UpdateJointDualsOf(joint, (int64_t)g_alphaQ16);
 }
 
@@ -560,28 +579,27 @@ void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
 }
 
     // --- 熱を世界へ返す(T-0542・common/physics_heat.hlsli。CPU の PhysicsWorld::CollectHeatEntries・ReturnHeat と同じ)----------
-    // 小刻みごと(最後の本反復の後・UpdateVelocity の前。組ごと): 池の全部の枠の点の入口を書く(点の無い所・使っていない枠は重み 0。
-    // HeatShare が入口を全部読むので、池の全部の枠を回す)。g_color = 小刻みの番号
+    // 小刻みごと(最後の本反復の後・UpdateVelocity の前。1 スレッド = 入口 1 つ = 枠の点 1 つ。T-1629): 池の全部の枠の点の入口を書く
+    // (点の無い所・使っていない枠は重み 0。HeatShare が入口を全部読むので、池の全部の枠を回す)。g_color = 小刻みの番号。
+    // 重みの和は波の中で足してから 1 回だけ原子的に足す(整数の和なので足す順に依らない。前は枠ごとに 1 つの語へ原子的な加算)
     [numthreads(64, 1, 1)] void CollectHeat(uint3 id : SV_DispatchThreadID) {
-    const uint32_t slot = id.x;
+    const uint32_t slot = id.x / PX_MANIFOLD_POINTS;
+    const uint32_t k = id.x % PX_MANIFOLD_POINTS;
     if (slot >= g_pairCapacity)
         return;
 
     const uint32_t substep = (uint32_t)g_color;
-    const bool live = IsLiveSlot(slot);
-    const uint32_t index = ManifoldIndex(g_currentHalf, slot);
-    const ManifoldHeader header = g_manifolds[index];
-    uint64_t weightSum = 0;
-    for (uint32_t k = 0; k < PX_MANIFOLD_POINTS; ++k) {
-        PxHeatEntry entry = (PxHeatEntry)0;
-        if (live && k < header.count)
+    PxHeatEntry entry = (PxHeatEntry)0;
+    if (IsLiveSlot(slot)) {
+        const uint32_t index = ManifoldIndex(g_currentHalf, slot);
+        const ManifoldHeader header = g_manifolds[index];
+        if (k < header.count)
             entry = PxMakeHeatEntry(g_points[PointIndex(index, k)], g_bodies[header.bodyA], g_bodies[header.bodyB]);
-
-        g_heatEntries[HeatEntryIndex(substep, slot, k)] = entry;
-        weightSum += entry.weight;
     }
 
-    if (weightSum != 0) {
+    g_heatEntries[HeatEntryIndex(substep, slot, k)] = entry;
+    const uint64_t weightSum = WaveActiveSum(entry.weight);
+    if (WaveIsFirstLane() && weightSum != 0) {
         uint64_t original;
         g_heat.InterlockedAdd64(HEAT_SUM_WEIGHT, weightSum, original);
     }
@@ -612,9 +630,11 @@ void ColorRemainingSweep(uint32_t lane, uint32_t base, uint32_t sweep) {
     const int64_t available = PxHeatAvailableMilliJoules(PxHeatSource(dissipated, returned));
     const int64_t share = PxHeatShare(available, g_heatEntries[entryIndex].weight, weightSum);
     g_heatEntries[entryIndex].milliJoules = share;
-    if (share != 0) {
+    const uint64_t shareSum = WaveActiveSum(
+        (uint64_t)share);  // 波の中で足してから 1 回(T-1629。2 の補数の和なので順に依らない)
+    if (WaveIsFirstLane() && shareSum != 0) {
         uint64_t original;
-        g_heat.InterlockedAdd64(HEAT_SUM_RETURNED, (uint64_t)share, original);
+        g_heat.InterlockedAdd64(HEAT_SUM_RETURNED, shareSum, original);
     }
 }
 

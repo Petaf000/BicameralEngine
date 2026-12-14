@@ -704,7 +704,8 @@ namespace bicameral::sim {
             if (iteration + 1 == iterations) {
                 Constants heat = constants;
                 heat.color = (int32_t)substep;  // CollectHeat は色を使わない。小刻みの番号を渡す(T-0542)
-                RecordPass(list, debugRing, Pass::CollectHeat, heat, m_pairCapacity);  // 池の全部(HeatShare が全部読む)
+                RecordPass(list, debugRing, Pass::CollectHeat, heat,
+                           m_pairCapacity * PX_MANIFOLD_POINTS);  // 池の全部の点(HeatShare が全部読む。T-1629)
                 RecordPass(list, debugRing, Pass::UpdateVelocity, constants, m_bodyCount);
             }
         }
